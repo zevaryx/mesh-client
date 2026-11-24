@@ -303,10 +303,12 @@ check_ratspeak_patches() {
     'rsReticulum-slow-rf-announce-filter.patch|ratspeak/rsReticulum||rsReticulum slow-RF announce filter (local + RF-learned + on-demand only)|'
     'rsReticulum-ble-rnode-flow-control-ready-timeout.patch|ratspeak/rsReticulum||rsReticulum BLE RNode flow-control READY timeout|'
     'rsReticulum-ble-rnode-host-rssi-cache.patch|ratspeak/rsReticulum||rsReticulum BLE RNode host-RSSI cache for Interface Signal meters|'
+    'rsReticulum-btleplug-0.13.5.patch|ratspeak/rsReticulum||rsReticulum btleplug exact pin 0.13.4→0.13.5 (shared with mesh-client btleplug_win)|'
     'rsReticulum-response-resource-window-fast.patch|ratspeak/rsReticulum||rsReticulum response Resource WINDOW_MAX_FAST on sub-second RTT|'
     'rsReticulum-rncp-picker-pinned-jail.patch|ratspeak/rsReticulum||rsReticulum RNCP native-picker pinned fetch jail|'
     'rsReticulum-rncp-inbound-admission.patch|ratspeak/rsReticulum||rsReticulum RNCP pre-advertisement inbound admission|'
     'rsNomad-picker-pinned-roots.patch|Colorado-Mesh/rsNomad||rsNomad native-picker pinned content roots|'
+    'rsNomad-request-outcome-reply-value.patch|Colorado-Mesh/rsNomad||rsNomad RequestOutcome ReplyBytes/ReplyFile source for rsReticulum 1.5|'
     'rsLXMF-file-attachments-list.patch|ratspeak/rsLXMF|7|rsLXMF multi-file attachment APIs|https://github.com/ratspeak/rsLXMF/pull/7'
     'rsLXMF-propagation-sync-peering.patch|ratspeak/rsLXMF|4|rsLXMF propagation sync peering|https://github.com/ratspeak/rsLXMF/pull/4'
     'rsLXMF-propagation-node-policy-setters.patch|ratspeak/rsLXMF|6|rsLXMF PropagationNode policy setters|https://github.com/ratspeak/rsLXMF/pull/6'
@@ -610,26 +612,37 @@ process.exit(a === b || a.startsWith(b) || b.startsWith(a) ? 0 : 1);
 # stub-kind: games-parity → warn only when a published release is newer than reviewed-ref.
 # (voice/games stubs cleared after lxst-telephony / lrgp-rs integration; empty stub = informational.)
 RATSPEAK_RELEASE_WATCH_ENTRIES=(
-  'ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.3.0'
+  'ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.4.0'
   'ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.1'
-  'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.0.34'
-  'ratspeak/LXMFace||LXMFace identicons (vendored in renderer)|file:js/lxmface.js@308a729d5bf951880633e5e174b3b7628203106b'
+  'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.1.0'
+  'ratspeak/LXMFace||LXMFace identicons (vendored in renderer)|file:js/lxmface.js@d1af21c4f4d1c2250991b7fe02a23898fe054851'
   # Identity vault is refreshed from the latest ratspeak/Ratspeak release by
   # scripts/sync-ratspeak-releases.mjs during `pnpm run update` — no file: watch.
 )
 
 # Non-Ratspeak vendored upstreams (same file:<path>@<sha> reviewed-ref format).
-# Keep in sync when re-vendoring MECP engine/languages from https://github.com/xiang-dev-1/MECP
+# Protocol + language packs: https://github.com/mecp-org/MECP (default branch main).
+# Reference engine lives in https://github.com/mecp-org/mecp-app — mesh-client's
+# freetext decode is intentionally ahead of mecp-app until that engine implements
+# MECP 1.4.1 §6.1 patterns (R03 decimal-fraction rejection + envelope); bump the engine pin when re-syncing from mecp-app.
 MECP_UPSTREAM_WATCH_ENTRIES=(
-  'xiang-dev-1/MECP||MECP engine (vendored in renderer)|file:engine/src@1441c5d13bd777e8dac8e12567bbd144b1a73e16'
-  'xiang-dev-1/MECP||MECP language packs (vendored in renderer)|file:languages@ee17ef3d58d372d8c5157407c036f846869ab251'
+  'mecp-org/mecp-app||MECP engine (vendored in renderer)|file:engine/src@59090c8d157754216261018aba1bdae61c28184d'
+  'mecp-org/MECP||MECP language packs (vendored in renderer)|file:languages@2d43243a9f201a01ae8c9717fcfe85d0c6818f09'
+  'mecp-org/MECP||MECP freetext patterns (vendored in renderer)|file:freetext@eab95105cad121b3b80f7a49bf5e05ca7aa80c9d'
+)
+
+# MeshCom firmware wire contract (no npm SDK). Format matches RATSPEAK_RELEASE_WATCH_ENTRIES.
+# On newer tag: review extudp_functions.cpp, phone_commands.cpp, ble_phone_frame.h, country
+# profiles, EXTUDP JSON; update golden fixtures / meshcomCountryProfiles.ts; bump reviewed-ref.
+MESHCOM_UPSTREAM_WATCH_ENTRIES=(
+  'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.40a.11.14'
 )
 
 # Open MECP upstream PRs carried locally ahead of the languages pin.
 # Format: "github-owner/repo|pr-number|display-label|review-url"
 # When PR merges: re-vendor languages/, bump MECP_UPSTREAM_WATCH_ENTRIES file:languages@sha, drop entry.
+# Empty: M16 (#5) merged and already present in vendored languages/.
 MECP_PR_WATCH_ENTRIES=(
-  'xiang-dev-1/MECP|5|M16 medical supply drop|https://github.com/xiang-dev-1/MECP/pull/5'
 )
 
 RATSPEAK_KNOWN_ORG_REPOS=(
@@ -672,6 +685,10 @@ print_ratspeak_upstream_catalog() {
   done
   echo 'MECP_PR_WATCH_ENTRIES:'
   for entry in "${MECP_PR_WATCH_ENTRIES[@]}"; do
+    echo "  ${entry}"
+  done
+  echo 'MESHCOM_UPSTREAM_WATCH_ENTRIES:'
+  for entry in "${MESHCOM_UPSTREAM_WATCH_ENTRIES[@]}"; do
     echo "  ${entry}"
   done
 }
@@ -727,6 +744,92 @@ check_mecp_upstream() {
 
   if [ "${has_upstream_warning}" -eq 0 ]; then
     echo '  MECP upstream watch complete (reviewed baselines current).'
+  fi
+}
+
+# Warn when crates.io btleplug is newer than reticulum-sidecar Windows pin (btleplug_win).
+# Non-Windows LoRa GATT stays on 0.11 (rsReticulum ObjC class conflict). rns-interface may
+# exact-pin the same 0.13.x — bump via overlay (rsReticulum-btleplug-*.patch) until upstream floats.
+check_btleplug_upstream() {
+  local toml='reticulum-sidecar/Cargo.toml'
+  local pinned latest
+  local url='https://crates.io/crates/btleplug'
+
+  echo ''
+  echo 'Checking btleplug (Windows btleplug_win) on crates.io...'
+
+  if [ ! -f "${toml}" ]; then
+    echo '  reticulum-sidecar/Cargo.toml missing — skipping btleplug watch.'
+    return 0
+  fi
+  if ! command -v cargo > /dev/null 2>&1; then
+    echo '  cargo not on PATH — skipping btleplug watch.'
+    return 0
+  fi
+
+  pinned="$(
+    sed -n 's/^btleplug_win = { package = "btleplug", version = "\([^"]*\)".*/\1/p' "${toml}" | head -1
+  )"
+  if [ -z "${pinned}" ]; then
+    echo '  btleplug_win pin not found in Cargo.toml — skipping.'
+    return 0
+  fi
+
+  latest="$(cargo search btleplug --limit 1 2> /dev/null | sed -n 's/^btleplug = "\([^"]*\)".*/\1/p' | head -1)"
+  if [ -z "${latest}" ]; then
+    echo '  could not query crates.io for btleplug — skipping.'
+    return 0
+  fi
+
+  if [ "${pinned}" = "${latest}" ]; then
+    echo "  btleplug_win ${pinned} matches crates.io latest."
+    return 0
+  fi
+
+  warn_box 'btleplug (btleplug_win)' "${pinned}" "${latest}" "${url}"
+  echo '  Reason tracked: Windows LoRa GATT / shared rsReticulum BLE stack — bump Cargo.toml,'
+  echo '  refresh rsReticulum exact-pin overlay if present, then cargo update -p btleplug@OLD --precise NEW.'
+  HAS_WARNING=1
+}
+
+# Warn when a published MeshCom firmware release differs from reviewed-ref.
+check_meshcom_upstream() {
+  local entry repo stub label reviewed summary tag published first four url
+  local has_upstream_warning=0
+
+  echo ''
+  echo 'Checking MeshCom firmware published releases...'
+
+  for entry in "${MESHCOM_UPSTREAM_WATCH_ENTRIES[@]}"; do
+    IFS='|' read -r repo stub label reviewed <<< "${entry}"
+    url="https://github.com/${repo}/releases"
+
+    summary="$(github_latest_release_summary "${repo}")"
+    if [ -z "${summary}" ]; then
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: no published GitHub release (reviewed ${reviewed})"
+      else
+        echo "  ${label}: no published GitHub release"
+      fi
+      continue
+    fi
+    IFS='|' read -r tag published first four <<< "${summary}"
+    if [ -n "${reviewed}" ] && release_refs_equal "${tag}" "${reviewed}"; then
+      echo "  ${label}: ${tag} (${published}; reviewed; current)"
+      continue
+    fi
+    echo "  ${label}: ${tag} (${published}) — ${first}"
+    warn_box "${label}" "${reviewed:-none}" "${tag}" "${url}"
+    echo "  Reason tracked: published release is newer than reviewed-ref ${reviewed:-none} —"
+    echo "    review EXTUDP/BLE/serial wire (extudp_functions.cpp, phone_commands.cpp,"
+    echo "    ble_phone_frame.h, country profiles), update fixtures / meshcomCountryProfiles.ts,"
+    echo "    then bump MESHCOM_UPSTREAM_WATCH_ENTRIES reviewed-ref."
+    has_upstream_warning=1
+    HAS_WARNING=1
+  done
+
+  if [ "${has_upstream_warning}" -eq 0 ]; then
+    echo '  MeshCom firmware watch complete (reviewed baselines current).'
   fi
 }
 
@@ -912,8 +1015,12 @@ if [ "${UPDATE_SH_TEST_HOOK:-}" = 'ratspeak-patches-only' ]; then
 fi
 
 # Test hook: exercise check_mecp_prs (fake gh via PATH).
+# Injects a sample entry so PR-state coverage does not depend on a live watch list.
 if [ "${UPDATE_SH_TEST_HOOK:-}" = 'mecp-prs-only' ]; then
   HAS_WARNING=0
+  MECP_PR_WATCH_ENTRIES=(
+    'mecp-org/MECP|5|M16 medical supply drop|https://github.com/mecp-org/MECP/pull/5'
+  )
   check_mecp_prs
   printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
   exit 0
@@ -938,6 +1045,7 @@ WATCH_ENTRIES=(
   'readable-stream|readable-stream|https://www.npmjs.com/package/readable-stream|Custom patch (bundler process/ path compat)'
   'debug|debug|https://www.npmjs.com/package/debug|Custom patch (inlined ms/humanize for bundler compat)'
   'mqtt-packet|mqtt-packet|https://www.npmjs.com/package/mqtt-packet|Custom patch (reject oversized inbound MQTT packets before buffering)'
+  'eslint-plugin-jsx-a11y|eslint-plugin-jsx-a11y|https://www.npmjs.com/package/eslint-plugin-jsx-a11y|Custom patch (minimatch@11 named export compat for GHSA-g3hv-75wg-m249 floor)'
 )
 
 # --- Snapshot old versions ---
@@ -1019,6 +1127,8 @@ check_ratspeak_patches
 check_ratspeak_upstream
 check_mecp_upstream
 check_mecp_prs
+check_meshcom_upstream
+check_btleplug_upstream
 
 if [ "${HAS_WARNING}" -eq 0 ]; then
   echo 'No updates to watched packages — safe to proceed.'

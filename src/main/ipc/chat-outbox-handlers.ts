@@ -7,6 +7,7 @@
 import { ipcMain } from 'electron';
 
 import { MESH_PROTOCOL_SET } from '../../shared/meshProtocol';
+import { outboxIdentityIdForInsert } from '../chatOutboxIdentity';
 import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from '../db-ipc-lifecycle';
 import { assertIpcSender } from '../validate-ipc-sender';
 
@@ -51,8 +52,8 @@ export function registerChatOutboxIpcHandlers(): void {
           `INSERT INTO chat_outbox
         (protocol, view_key, channel, to_node, payload, reply_id, status, error,
          attempt_count, next_retry_at, created_at, updated_at, group_id, group_index, group_total,
-         priority)
-       VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)`,
+         priority, identity_id)
+       VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)`,
         )
         .run(
           e.protocol,
@@ -70,6 +71,7 @@ export function registerChatOutboxIpcHandlers(): void {
           e.groupIndex ?? null,
           e.groupTotal ?? null,
           e.priority === 'emergency' ? 'emergency' : 'normal',
+          outboxIdentityIdForInsert(e.identityId),
         );
       const row = db
         .prepareOnce('SELECT * FROM chat_outbox WHERE id = ?')
@@ -159,5 +161,7 @@ function rowToOutboxEntry(row: Record<string, unknown>) {
     groupIndex: (row.group_index as number | null) ?? null,
     groupTotal: (row.group_total as number | null) ?? null,
     priority: (row.priority as string) === 'emergency' ? 'emergency' : 'normal',
+    identityId:
+      typeof row.identity_id === 'string' && row.identity_id.length > 0 ? row.identity_id : null,
   };
 }

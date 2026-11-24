@@ -218,7 +218,7 @@ fn decode_f32_le_base64(samples_b64: &str) -> Result<Vec<f32>, String> {
         return Err("samples_b64_misaligned".into());
     }
     let mut samples = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(samples)
@@ -293,6 +293,7 @@ fn opus_tags_packet() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stack::lxmf_compose;
 
     #[test]
     fn mux_opus_ogg_writes_head_and_magic() {
@@ -416,7 +417,6 @@ mod tests {
         use base64::Engine as _;
         use lxmf_core::constants::AM_OPUS_OGG;
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
 
         let mgr = VoiceMemoManager::new();
         let start = mgr.start().expect("start");
@@ -433,7 +433,7 @@ mod tests {
             .decode(stop["ogg_base64"].as_str().expect("b64"))
             .expect("decode");
 
-        let mut msg = LxMessage::new(
+        let mut msg = lxmf_compose::test_support::draft(
             [0u8; 16],
             [1u8; 16],
             "",
@@ -441,6 +441,7 @@ mod tests {
             DeliveryMethod::Direct,
         );
         msg.set_audio_field(AM_OPUS_OGG, &ogg).expect("set");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let audio = msg.audio_field().expect("field").expect("some");
         assert_eq!(audio.mode, AM_OPUS_OGG);
         assert_eq!(audio.bytes, ogg.as_slice());

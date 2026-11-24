@@ -1,8 +1,14 @@
 import { useCallback, useMemo } from 'react';
 
-import { meshcoreConnectionType, protocolTransportParams } from '../lib/protocolTransportParams';
+import { isMeshtasticAttachSupersededError } from '../lib/meshtastic/meshtasticAttachSuperseded';
+import {
+  meshcomConnectionType,
+  meshcoreConnectionType,
+  protocolTransportParams,
+} from '../lib/protocolTransportParams';
 import type { RfConnectAutomaticFn, RfConnectFn } from '../lib/rfConnectionTypes';
 import { rfConnectionTransportOpts } from '../lib/rfConnectionTypes';
+import { getMeshcomSession } from '../lib/sessions/meshcomSession';
 import { getMeshcoreSession } from '../lib/sessions/meshcoreSession';
 import { getMeshtasticSession } from '../lib/sessions/meshtasticSession';
 import { getReticulumSession } from '../lib/sessions/reticulumSession';
@@ -69,6 +75,12 @@ export function useProtocolConnect(): (
         return;
       }
 
+      if (protocol === 'meshcom') {
+        const mcType = meshcomConnectionType(type);
+        await getMeshcomSession().connect(mcType, httpAddress, blePeripheralId);
+        return;
+      }
+
       if (protocol === 'reticulum') {
         await getReticulumSession().connect();
         return;
@@ -79,12 +91,25 @@ export function useProtocolConnect(): (
         rfConnectionTransportOpts(type, { httpAddress, blePeripheralId }),
       );
       const meshtastic = getMeshtasticSession();
-      await meshtastic.prepareRfConnect(type, httpAddress, blePeripheralId);
+      const attemptGeneration = await meshtastic.prepareRfConnect(
+        type,
+        httpAddress,
+        blePeripheralId,
+      );
       let driverIdentityId: string | undefined;
       try {
         driverIdentityId = await driverConnect('meshtastic', params);
-        await meshtastic.attachRfSession(driverIdentityId, type);
+        await meshtastic.attachRfSession(driverIdentityId, type, undefined, attemptGeneration);
       } catch (err) {
+        if (isMeshtasticAttachSupersededError(err)) {
+          // Match connect/connectAutomatic: stale attach must not report failure or tear down
+          // the live session. attachRfSession already left the owning device on deviceRef;
+          // ConnectionDriver may still hold this attempt's handle until the owner reconnects.
+          console.debug(
+            '[useProtocolConnect] Meshtastic attach superseded by a newer session — skipping failure teardown',
+          );
+          return;
+        }
         await meshtastic.handleRfConnectFailure(driverIdentityId, err);
         throw err;
       }
@@ -98,6 +123,8 @@ export function useProtocolDisconnect() {
   return useCallback(async (protocol: MeshProtocol) => {
     if (protocol === 'meshcore') {
       await getMeshcoreSession().finalizeDriverDisconnect({ disconnectDriver: true });
+    } else if (protocol === 'meshcom') {
+      await getMeshcomSession().finalizeDriverDisconnect({ disconnectDriver: true });
     } else if (protocol === 'reticulum') {
       await getReticulumSession().finalizeDriverDisconnect();
     } else {
@@ -128,6 +155,23 @@ export function useProtocolConnectionActions(protocol: MeshProtocol): ProtocolCo
           meshType,
           httpAddress,
           lastSerialPortId ?? null,
+        );
+      }
+      if (protocol === 'meshcom') {
+        if (
+          type !== 'ble' &&
+          type !== 'serial' &&
+          type !== 'http' &&
+          type !== 'udp' &&
+          type !== 'tcp'
+        ) {
+          return Promise.reject(new Error(`MeshCom connectAutomatic: unsupported type ${type}`));
+        }
+        return getMeshcomSession().connectAutomatic(
+          type,
+          httpAddress,
+          lastSerialPortId ?? null,
+          blePeripheralId,
         );
       }
       if (protocol === 'reticulum') {

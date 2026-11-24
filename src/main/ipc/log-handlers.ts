@@ -8,20 +8,28 @@ import {
   clearLogFile,
   getLogPath,
   getRecentLines,
+  isVerboseLoggingEnabled,
   logDeviceConnection,
   sanitizeLogMessage,
 } from '../log-service';
-import { errorMessageText } from '../sanitize-log-message';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 
 /** Register `log:*`. Channel name literals keep check:ipc-contract aligned. */
 export function registerLogIpcHandlers(): void {
+  ipcMain.handle('log:isVerboseEnabled', (event) => {
+    assertIpcSender(event, 'log:isVerboseEnabled');
+    return isVerboseLoggingEnabled();
+  });
+
   ipcMain.handle('log:getPath', (event) => {
     assertIpcSender(event, 'log:getPath');
     try {
       return getLogPath();
     } catch (err) {
-      console.error('[IPC] log:getPath failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0117 [IPC] log:getPath failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -31,7 +39,10 @@ export function registerLogIpcHandlers(): void {
     try {
       return getRecentLines();
     } catch (err) {
-      console.error('[IPC] log:getRecentLines failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0118 [IPC] log:getRecentLines failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -43,7 +54,10 @@ export function registerLogIpcHandlers(): void {
     try {
       clearLogFile();
     } catch (err) {
-      console.error('[IPC] log:clear failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0119 [IPC] log:clear failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });

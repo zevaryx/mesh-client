@@ -22,6 +22,13 @@ STAGED_LIST=$(mktemp)
 trap 'rm -f "$STAGED_LIST"' EXIT
 git diff --cached --name-only --diff-filter=ACM > "$STAGED_LIST" || fail 'git diff --cached (staged file list)'
 
+# Amend with an empty index still rewrites HEAD — lint/format the commit's files.
+if [ ! -s "$STAGED_LIST" ]; then
+  if git rev-parse --verify HEAD > /dev/null 2>&1; then
+    git diff-tree --no-commit-id --name-only -r HEAD > "$STAGED_LIST" 2> /dev/null || true
+  fi
+fi
+
 staged_match() {
   grep -qE "$1" "$STAGED_LIST" 2> /dev/null
 }
@@ -65,28 +72,34 @@ skip_manifest_only() {
 # Format and lint only staged files for intentionality and speed.
 # Skip entirely if no files staged (e.g., empty commit).
 if [ -s "$STAGED_LIST" ]; then
-  # Format only staged files
+  # Format staged files in one Prettier process (avoids per-file node SIGKILL under memory pressure).
+  PRETTIER_LIST=$(mktemp)
+  trap 'rm -f "$STAGED_LIST" "$PRETTIER_LIST"' EXIT
   while IFS= read -r f || [ -n "$f" ]; do
     [ -n "$f" ] || continue
     [ -e "$f" ] || continue
-    # LICENSE / binary assets have no Prettier parser; ignore-unknown skips them.
-    pnpm exec prettier --write --ignore-unknown "$f" || fail "prettier --write $f"
+    printf '%s\0' "$f" >> "$PRETTIER_LIST"
   done < "$STAGED_LIST"
+  if [ -s "$PRETTIER_LIST" ]; then
+    # LICENSE / binary assets have no Prettier parser; ignore-unknown skips them.
+    xargs -0 pnpm exec prettier --write --ignore-unknown < "$PRETTIER_LIST" \
+      || fail 'prettier --write (batched)'
+  fi
 
   # Lint only staged .md files
   MARKDOWN_LIST=$(mktemp)
-  trap 'rm -f "$STAGED_LIST" "$MARKDOWN_LIST"' EXIT
+  trap 'rm -f "$STAGED_LIST" "$PRETTIER_LIST" "$MARKDOWN_LIST"' EXIT
   while IFS= read -r f || [ -n "$f" ]; do
     case "$f" in
-      *.md) printf '%s\n' "$f" >> "$MARKDOWN_LIST" ;;
+      *.md)
+        [ -e "$f" ] || continue
+        printf '%s\0' "$f" >> "$MARKDOWN_LIST"
+        ;;
     esac
   done < "$STAGED_LIST"
 
   if [ -s "$MARKDOWN_LIST" ]; then
-    while IFS= read -r f || [ -n "$f" ]; do
-      [ -n "$f" ] || continue
-      pnpm exec markdownlint-cli2 "$f" || fail 'markdownlint-cli2'
-    done < "$MARKDOWN_LIST"
+    xargs -0 pnpm exec markdownlint-cli2 < "$MARKDOWN_LIST" || fail 'markdownlint-cli2'
   fi
 
   if [ "$deps_changed" -eq 1 ]; then
@@ -181,6 +194,14 @@ else
   printf 'pre-commit: skip check:db-migrations (no DB schema paths staged)\n' >&2
 fi
 
+# Production main-bundle budget (same suite as bundle-size.yaml). String entrypoints are
+# invisible to vitest related, so path-gate the explicit check when main/esbuild paths change.
+if staged_match '^(src/main/|scripts/esbuild-main-build(\.mjs|\.test\.mjs)|scripts/esbuild-main-externals\.mjs)'; then
+  pnpm run check:main-bundle || fail 'pnpm run check:main-bundle'
+else
+  printf 'pre-commit: skip check:main-bundle (no main/esbuild bundle paths staged)\n' >&2
+fi
+
 if staged_match '^(src/shared/electron-api\.types\.ts|src/preload/|src/main/index\.ts|src/main/ipc/|src/main/updater\.ts|src/main/linuxWebBluetoothCancelIpc\.ts|scripts/check-ipc-contract\.mjs)'; then
   pnpm run check:ipc-contract || fail 'pnpm run check:ipc-contract'
 else
@@ -230,6 +251,38 @@ fi
 if [ "$manifest_only" -eq 0 ]; then
   pnpm run check:console-log || fail 'pnpm run check:console-log'
   pnpm run check:silent-catches || fail 'pnpm run check:silent-catches'
+  pnpm run check:log-ids || fail 'pnpm run check:log-ids'
+  # Semgrep: scan only staged JS/TS/JSX/MJS/CJS/TSX/CTS/MTS files.
+  # Falls back to no-op when no code is staged, so manifest-only commits keep their green.
+  SEMGREP_LIST=$(mktemp)
+  trap 'rm -f "$STAGED_LIST" "$MARKDOWN_LIST" "$ESLINT_LIST" "$SEMGREP_LIST"' EXIT
+  : > "$SEMGREP_LIST"
+  if [ -s "$STAGED_LIST" ]; then
+    while IFS= read -r f || [ -n "$f" ]; do
+      case "$f" in
+        *.js | *.jsx | *.mjs | *.cjs | *.ts | *.tsx | *.mts | *.cts)
+          [ -e "$f" ] || continue
+          printf '%s\n' "$f" >> "$SEMGREP_LIST"
+          ;;
+      esac
+    done < "$STAGED_LIST"
+  fi
+  if [ -s "$SEMGREP_LIST" ]; then
+    (
+      set --
+      while IFS= read -r f || [ -n "$f" ]; do
+        set -- "$@" "$f"
+        if [ "$#" -eq 50 ]; then
+          pnpm run check:semgrep -- "$@" || exit 1
+          set --
+        fi
+      done < "$SEMGREP_LIST"
+      [ "$#" -eq 0 ] || pnpm run check:semgrep -- "$@"
+    ) || fail 'semgrep (staged)'
+  else
+    printf 'pre-commit: skip semgrep (no staged JS/TS)\n' >&2
+  fi
+
   pnpm run check:url-hostname-sanitization || fail 'pnpm run check:url-hostname-sanitization'
   pnpm run check:xss-patterns || fail 'pnpm run check:xss-patterns'
   pnpm run check:protocol-string-gates || fail 'pnpm run check:protocol-string-gates'
@@ -240,7 +293,7 @@ if [ "$manifest_only" -eq 0 ]; then
     pnpm run check:i18n:branch || fail 'pnpm run check:i18n:branch'
   fi
 else
-  skip_manifest_only 'check:console-log, check:silent-catches, check:url-hostname-sanitization, check:xss-patterns, check:protocol-string-gates, check:log-panel-filter, check:i18n:branch'
+  skip_manifest_only 'check:console-log, check:silent-catches, check:log-ids, check:semgrep, check:url-hostname-sanitization, check:xss-patterns, check:protocol-string-gates, check:log-panel-filter, check:i18n:branch'
 fi
 pnpm run check:licenses || fail 'pnpm run check:licenses'
 

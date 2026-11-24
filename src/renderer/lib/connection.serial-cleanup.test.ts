@@ -1,8 +1,13 @@
 import type { MeshDevice } from '@meshtastic/core';
 import { TransportWebSerial } from '@meshtastic/transport-web-serial';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { closeSerialPortIfOpen, reconnectSerial, safeDisconnect } from './connection';
+import {
+  closeSerialPortIfOpen,
+  createConnection,
+  reconnectSerial,
+  safeDisconnect,
+} from './connection';
 import {
   MESHTASTIC_LATE_CONFIGURE_RETRYABLE_SWALLOW_MS,
   resetMeshtasticLateConfigureRetryableSwallowForTests,
@@ -13,8 +18,16 @@ import { SERIAL_OPEN_TIMEOUT_MS } from './serialPortRecovery';
 vi.mock('@meshtastic/transport-web-serial', () => ({
   TransportWebSerial: {
     createFromPort: vi.fn(),
+    create: vi.fn(),
   },
 }));
+
+vi.mock('./serialPortClaim', () => ({
+  releaseConflictingSerialSessions: vi.fn().mockResolvedValue(undefined),
+  logLoraSerialConnectedSnapshot: vi.fn(),
+}));
+
+import { releaseConflictingSerialSessions } from './serialPortClaim';
 
 interface MockSerialPort {
   portId?: string;
@@ -56,6 +69,19 @@ describe('connection serial cleanup', () => {
     expect(port.close).toHaveBeenCalledTimes(1);
   });
 
+  it('closeSerialPortIfOpen cancels readable and aborts writable before close', async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const abort = vi.fn().mockResolvedValue(undefined);
+    const port = makeMockSerialPort({
+      readable: { cancel } as unknown as ReadableStream,
+      writable: { abort } as unknown as WritableStream,
+    });
+    await closeSerialPortIfOpen(port as unknown as SerialPort);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(port.close).toHaveBeenCalledTimes(1);
+  });
+
   it('closeSerialPortIfOpen skips close when port is already closed', async () => {
     const port = makeMockSerialPort({ readable: null, writable: null });
     await closeSerialPortIfOpen(port as unknown as SerialPort);
@@ -72,7 +98,7 @@ describe('connection serial cleanup', () => {
     expect(port.close).toHaveBeenCalledTimes(1);
   });
 
-  it('reconnectSerial closes an open port before createFromPort', async () => {
+  it('reconnectSerial releases conflicts then closes before createFromPort', async () => {
     const port = makeMockSerialPort({ portId: 'saved-port' });
     Object.defineProperty(navigator, 'serial', {
       configurable: true,
@@ -86,7 +112,20 @@ describe('connection serial cleanup', () => {
       fromDevice: new ReadableStream(),
     } as Awaited<ReturnType<typeof TransportWebSerial.createFromPort>>);
 
-    await reconnectSerial('saved-port');
+    let releaseResolve: (() => void) | undefined;
+    const releasePending = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    vi.mocked(releaseConflictingSerialSessions).mockImplementationOnce(() => releasePending);
+
+    const reconnectPromise = reconnectSerial('saved-port');
+    await vi.waitFor(() => {
+      expect(releaseConflictingSerialSessions).toHaveBeenCalledWith('meshtastic', port);
+    });
+    expect(port.close).not.toHaveBeenCalled();
+    expect(TransportWebSerial.createFromPort).not.toHaveBeenCalled();
+    releaseResolve?.();
+    await reconnectPromise;
 
     expect(port.close).toHaveBeenCalledTimes(1);
     expect(TransportWebSerial.createFromPort).toHaveBeenCalledWith(port, 115200);
@@ -111,6 +150,38 @@ describe('connection serial cleanup', () => {
       );
       await vi.advanceTimersByTimeAsync(SERIAL_OPEN_TIMEOUT_MS);
       await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('createConnection serial does not time out while requestPort is still pending', async () => {
+    vi.useFakeTimers();
+    try {
+      const port = makeMockSerialPort({ portId: 'picked' });
+      let resolvePort: ((value: SerialPort) => void) | undefined;
+      const portPending = new Promise<SerialPort>((resolve) => {
+        resolvePort = resolve;
+      });
+      Object.defineProperty(navigator, 'serial', {
+        configurable: true,
+        value: {
+          requestPort: vi.fn().mockReturnValue(portPending),
+        },
+      });
+      vi.mocked(TransportWebSerial.create).mockImplementation(async () => {
+        await navigator.serial!.requestPort({ filters: [] });
+        return {
+          toDevice: new WritableStream(),
+          fromDevice: new ReadableStream(),
+        } as Awaited<ReturnType<typeof TransportWebSerial.create>>;
+      });
+
+      const connectPromise = createConnection('serial');
+      await vi.advanceTimersByTimeAsync(SERIAL_OPEN_TIMEOUT_MS + 5_000);
+      resolvePort?.(port as unknown as SerialPort);
+      await expect(connectPromise).resolves.toBeTruthy();
+      expect(TransportWebSerial.create).toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

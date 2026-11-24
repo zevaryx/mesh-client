@@ -5,9 +5,11 @@ import {
 } from './meshcoreRoomAutoLoginFailure';
 import {
   getMeshcoreRoomCredential,
+  meshcoreRoomHasSavedGuestCredential,
   setMeshcoreRoomCredential,
 } from './meshcoreRoomCredentialStorage';
 import {
+  meshcoreGetRoomSession,
   meshcoreIsRoomLoginAbortError,
   meshcoreRoomLoginErrorIsAuthFailure,
 } from './meshcoreRoomSession';
@@ -31,6 +33,23 @@ export function getMeshcoreRoomSavedSecretsSummary(
   };
 }
 
+/**
+ * Guest password from a Remember-password login, plus an admin password only when
+ * this login supplied one or a previous save already had one.
+ */
+export function meshcoreRoomRememberedCredential(
+  guestPassword: string,
+  suppliedAdminPassword: string,
+  existingAdminPassword: string | undefined,
+): { guestPassword: string; adminPassword?: string } {
+  const adminPassword =
+    suppliedAdminPassword.length > 0 ? suppliedAdminPassword : (existingAdminPassword ?? '');
+  return {
+    guestPassword,
+    ...(adminPassword.length > 0 ? { adminPassword } : {}),
+  };
+}
+
 /** Clears saved password and disables auto-login + periodic auto-sync for a room. */
 export async function forgetMeshcoreRoomSavedSecrets(nodeId: number): Promise<void> {
   const prev = getMeshcoreRoomSyncConfig(nodeId);
@@ -41,6 +60,24 @@ export async function forgetMeshcoreRoomSavedSecrets(nodeId: number): Promise<vo
     autoLoginOnConnect: false,
   });
   clearMeshcoreRoomAutoLoginFailure(nodeId);
+}
+
+/**
+ * Saves the logged-in session's passwords when none are saved for the room. Connect-time
+ * auto-login only runs for rooms with a saved password, so turning it on must keep one.
+ * Returns true when it saved a new credential.
+ */
+export async function saveMeshcoreRoomSessionPasswordIfUnsaved(nodeId: number): Promise<boolean> {
+  if (meshcoreRoomHasSavedGuestCredential(nodeId)) return false;
+  const session = meshcoreGetRoomSession(nodeId);
+  if (!session) return false;
+  const existing = getMeshcoreRoomCredential(nodeId);
+  const adminPassword = existing?.adminPassword || session.adminPassword;
+  await setMeshcoreRoomCredential(nodeId, {
+    guestPassword: session.guestPassword,
+    ...(adminPassword.length > 0 ? { adminPassword } : {}),
+  });
+  return true;
 }
 
 /** Keeps saved password but stops connect-time auto-login. */
@@ -90,7 +127,7 @@ export async function applyMeshcoreRoomLoginFailure(
       await disableMeshcoreRoomLoginAfterAuthFailure(nodeId);
     } catch (persistErr: unknown) {
       console.warn(
-        `[${logContext}] disable room sync after auth failure failed ` +
+        `mcL0933 [${logContext}] disable room sync after auth failure failed ` +
           errLikeToLogString(persistErr),
       );
     }

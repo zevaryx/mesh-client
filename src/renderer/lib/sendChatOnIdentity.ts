@@ -1,7 +1,6 @@
-import {
-  MESHCORE_DM_ACK_TIMEOUT_MIN_MS,
-  messageToDbRow,
-} from '../hooks/meshcore/meshcoreHookPreamble';
+import type { Connection } from '@liamcottle/meshcore.js';
+
+import { messageToDbRow } from '../hooks/meshcore/meshcoreHookPreamble';
 import { getConnection } from '../stores/connectionStore';
 import { type IdentityRecord, useIdentityStore } from '../stores/identityStore';
 import {
@@ -10,15 +9,25 @@ import {
   renameMessageId,
   updateMessageStatus,
 } from '../stores/messageStore';
-import { type NodeRecord, useNodeStore } from '../stores/nodeStore';
+import { type NodeRecord, upsertNodeRecord, useNodeStore } from '../stores/nodeStore';
 import { isMeshcoreOpenWireCompatEnabled } from './appSettingsStorage';
 import { withMeshtasticChannelIdentity } from './channelIdentity';
+import { nextChatReceivedAt } from './chatReceiveOrder';
+import { CHAT_SEND_ERROR_DEST_KEY_KEY } from './chatSendErrorI18n';
 import { connectionDriver } from './drivers/ConnectionDriver';
 import { errLikeToLogString } from './errLikeToLogString';
+import { markOutboundBlocked } from './markOutboundBlocked';
+import { meshcomCallForNodeId } from './meshcom/meshcomCallRegistry';
+import { meshcomOutboundDest } from './meshcom/meshcomChannel';
+import { meshcomTransportSupportsDmDeliveryAck } from './meshcom/meshcomDmDeliveryAck';
+import { scheduleMeshcomDmAckTimeout } from './meshcom/meshcomRoutingAckSideEffects';
 import {
   clearHeardRepeatWindowIfMessage,
   openHeardRepeatWindow,
 } from './meshcore/heardRepeatTracker';
+import { maybeRequestMeshcoreAutoOffloadForError } from './meshcore/meshcoreContactCapacityPush';
+import { resolveMeshcoreDestinationPubKeyForIdentity } from './meshcore/meshcoreDestinationPubKey';
+import { resolveMeshcoreDmDestinationPubKeyAsync } from './meshcore/meshcoreDmSend';
 import {
   isMeshcoreTcpOpenHopDeadAccepted,
   trackMeshcoreTcpUserTxSend,
@@ -26,13 +35,18 @@ import {
 import { resolveMeshcoreOutboundWireText } from './meshcoreChannelText';
 import { scheduleMeshcoreDmAckPending } from './meshcoreDmAckDelivery';
 import { nextMeshcoreMessageLocalOrder } from './meshcoreMessageOrder';
+import { isMeshcoreNotFoundError, isMeshcoreTableFullError } from './meshcoreRadioErr';
+import {
+  addMeshcoreNodeContactToRadio,
+  type MeshcoreRoomLoginPathSyncConn,
+} from './meshcoreRoomLoginPathSync';
 import { listChatMessagesFromStore } from './meshcoreStoreDedup';
 import type { SendResult } from './protocols/Protocol';
 import { useRelayCoverageStore } from './relayCoverage/relayCoverageStore';
 import { sendReticulumChatMessage } from './reticulum/sendReticulumChatMessage';
 import { tryGetMeshcoreSession } from './sessions/meshcoreSession';
 import { tryGetMeshtasticSession } from './sessions/meshtasticSession';
-import { messageRecordToChatMessage } from './storeRecordAdapters';
+import { messageRecordToChatMessage, nodeRecordToMeshNode } from './storeRecordAdapters';
 import type { IdentityId } from './types';
 
 /** The identity's known nodes; either level of the lookup can miss. */
@@ -44,7 +58,7 @@ function persistMeshcoreOutboundRow(
   record: MessageRecord,
   myNodeNum: number,
   senderName: string,
-  status: 'sending' | 'acked' | 'failed',
+  status: 'sending' | 'acked' | 'failed' | 'blocked',
   packetId?: number,
 ): void {
   const chat = messageRecordToChatMessage({ ...record, status });
@@ -55,22 +69,59 @@ function persistMeshcoreOutboundRow(
   void window.electronAPI.db
     .saveMeshcoreMessage(messageToDbRow(chat, myNodeNum))
     .catch((e: unknown) => {
-      console.warn('[useSendMessage] saveMeshcoreMessage failed ' + errLikeToLogString(e));
+      console.warn('mcL1119 [useSendMessage] saveMeshcoreMessage failed ' + errLikeToLogString(e));
     });
 }
 
-/** Companion `estTimeout` when present; otherwise the hop-ACK floor used when firmware omits one. */
-function resolveMeshcoreDmAckWaitMs(estTimeoutMs: number | undefined): number {
-  if (typeof estTimeoutMs === 'number' && Number.isFinite(estTimeoutMs) && estTimeoutMs > 0) {
-    return Math.trunc(estTimeoutMs);
-  }
-  return MESHCORE_DM_ACK_TIMEOUT_MIN_MS;
+function meshcomCallForOutboundNode(identityId: IdentityId, nodeId: number | undefined): string {
+  if (nodeId == null || nodeId === 0 || nodeId === 0xffffffff) return '';
+  const fromRegistry = meshcomCallForNodeId(nodeId);
+  if (fromRegistry) return fromRegistry;
+  const longName = nodesOf(identityId)?.[nodeId]?.longName?.trim();
+  return longName || '';
+}
+
+function persistMeshcomOutboundRow(
+  identityId: IdentityId,
+  record: MessageRecord,
+  myNodeNum: number,
+  status: 'sending' | 'acked' | 'failed',
+  msgId?: string,
+): void {
+  const fromCall =
+    meshcomCallForOutboundNode(identityId, myNodeNum) ||
+    meshcomCallForOutboundNode(identityId, record.from) ||
+    null;
+  const toCallOrGroup =
+    record.channelIndex > 0
+      ? meshcomOutboundDest({ channelIndex: record.channelIndex })
+      : record.to !== 0xffffffff
+        ? meshcomCallForOutboundNode(identityId, record.to) || null
+        : '*';
+  void window.electronAPI.db
+    .saveMeshcomMessage({
+      identity_id: identityId,
+      msg_id: msgId ?? record.id,
+      from_call: fromCall,
+      to_call_or_group: toCallOrGroup,
+      text: record.payload,
+      channel_idx: record.channelIndex,
+      // MeshCom DB only accepts rf|mqtt|both — outbound RF chat is 'rf' (not 'local').
+      received_via: 'rf',
+      timestamp: record.timestamp,
+      status,
+      received_at: record.receivedAt ?? Date.now(),
+    })
+    .catch((e: unknown) => {
+      console.warn('mcL1120 [useSendMessage] saveMeshcomMessage failed ' + errLikeToLogString(e));
+    });
 }
 
 /**
  * MeshCore DMs with an expected ACK CRC stay `sending` until event 130 or the runtime
- * hop-ACK timer. Channel floods and sends without a CRC are delivered when the companion
- * accepts the frame. Returns true when the row is waiting on that tracker.
+ * hop-ACK timer (hop-scaled floor applied in scheduleMeshcoreDmAckPendingImpl). Channel
+ * floods and sends without a CRC are delivered when the companion accepts the frame.
+ * Returns true when the row is waiting on that tracker.
  */
 function settleMeshcoreOutboundAfterCompanionAccept(opts: {
   identityId: IdentityId;
@@ -95,12 +146,13 @@ function settleMeshcoreOutboundAfterCompanionAccept(opts: {
     const scheduled = scheduleMeshcoreDmAckPending({
       identityId: opts.identityId,
       ackKeyU32: packetIdU32,
-      estTimeoutMs: resolveMeshcoreDmAckWaitMs(opts.estTimeoutMs),
+      // Runtime owns hop-scaled floor via computeMeshcoreDmAckWaitMs.
+      estTimeoutMs: opts.estTimeoutMs ?? 0,
       destNodeId: opts.destination,
     });
     if (!scheduled) {
       console.warn(
-        '[useSendMessage] MeshCore DM hop-ACK tracker is not registered; message stays pending',
+        'mcL1121 [useSendMessage] MeshCore DM hop-ACK tracker is not registered; message stays pending',
       );
     }
     return true;
@@ -129,7 +181,7 @@ function trySendViaMeshtasticSession(
   const mqttStatus = getConnection(identityId)?.mqttStatus ?? 'disconnected';
   const hasMqtt = mqttStatus === 'connected';
   if (!handle && !hasMqtt) {
-    console.warn('[useSendMessage] no handle and MQTT disconnected for', identityId);
+    console.warn('mcL1122 [useSendMessage] no handle and MQTT disconnected for', identityId);
     return { handled: true };
   }
   const replyIdNum = replyTo != null && replyTo !== '' ? Number.parseInt(replyTo, 10) : undefined;
@@ -196,7 +248,7 @@ export function sendChatOnIdentity(
   // A lookup by id can miss (identity removed mid-send), whatever the record type says.
   const identity = useIdentityStore.getState().identities[identityId] as IdentityRecord | undefined;
   if (!identity) {
-    console.warn('[useSendMessage] no identity for', identityId);
+    console.warn('mcL1123 [useSendMessage] no identity for', identityId);
     return;
   }
   // Reticulum: sidecar LXMF send (no ConnectionDriver handle).
@@ -235,7 +287,7 @@ export function sendChatOnIdentity(
       return viaSession.messageId;
     }
     if (!handle) {
-      console.warn('[useSendMessage] Meshtastic runtime not mounted and no RF handle');
+      console.warn('mcL1124 [useSendMessage] Meshtastic runtime not mounted and no RF handle');
       return;
     }
   }
@@ -243,13 +295,15 @@ export function sendChatOnIdentity(
   if (!handle) {
     // OpenHop dead bridge may still send via quiet reopen (handle recreated on open).
     if (!(identity.protocol.type === 'meshcore' && isMeshcoreTcpOpenHopDeadAccepted())) {
-      console.warn('[useSendMessage] no handle for', identityId);
+      console.warn('mcL1125 [useSendMessage] no handle for', identityId);
       return;
     }
   }
 
   const isMeshtastic = identity.protocol.type === 'meshtastic';
+  const isMeshcom = identity.protocol.type === 'meshcom';
   const isMeshcoreDm = identity.protocol.type === 'meshcore' && destination != null;
+  const isMeshcomDm = isMeshcom && destination != null;
   const { provisionalId, meshtasticTempPacketId } = allocateOutboundProvisionalId(
     isMeshtastic,
     isMeshcoreDm,
@@ -281,9 +335,12 @@ export function sendChatOnIdentity(
     ...(isMeshcore ? { senderName: meshcoreSenderName } : {}),
     to: destination ?? 0xffffffff,
     payload: resolvedOutbound.displayPayload,
-    channelIndex: isMeshcoreDm ? -1 : channelIndex,
+    channelIndex: isMeshcoreDm || isMeshcomDm ? -1 : channelIndex,
     ...(isMeshcoreDm ? { localOrder: nextMeshcoreMessageLocalOrder() } : {}),
     timestamp: Date.now(),
+    // Taken here, not by the store, so every save of this row carries the receipt the live row
+    // holds; it can run ahead of the stamp (a same-millisecond backlog, or a clock set back).
+    receivedAt: nextChatReceivedAt(),
     status: 'sending' as const,
     replyTo,
   };
@@ -323,102 +380,177 @@ export function sendChatOnIdentity(
         console.debug('[useSendMessage] saveMessage failed ' + errLikeToLogString(e));
       });
   }
+  if (isMeshcom) {
+    persistMeshcomOutboundRow(identityId, record, myNodeNum, 'sending');
+  }
 
   let destinationPubKey: Uint8Array | undefined;
   if (isMeshcoreDm) {
-    destinationPubKey = nodesOf(identityId)?.[destination]?.publicKey;
-    destinationPubKey ??= tryGetMeshcoreSession()?.getDestinationPubKey?.(destination);
+    destinationPubKey = resolveMeshcoreDestinationPubKeyForIdentity(identityId, destination);
   }
 
   const wireText = resolvedOutbound.wireText;
 
-  if (isMeshcore && isMeshcoreTcpOpenHopDeadAccepted()) {
-    void (async () => {
-      try {
-        const applyOpenHopSendResult = (res: SendResult): void => {
-          const resolvedId = res.packetId != null ? String(res.packetId >>> 0) : provisionalId;
-          if (res.packetId != null && resolvedId !== provisionalId) {
-            renameMessageId(identityId, provisionalId, resolvedId);
-          }
-          settleMeshcoreOutboundAfterCompanionAccept({
-            identityId,
-            resolvedId,
-            record,
-            myNodeNum,
-            senderName: meshcoreSenderName,
-            packetId: res.packetId,
-            estTimeoutMs: res.estTimeoutMs,
-            isDm: isMeshcoreDm,
-            destination,
-          });
-        };
-        const runTx = tryGetMeshcoreSession()?.runMeshcoreUserTxWithLiveTcp;
-        if (!runTx) {
-          await tryGetMeshcoreSession()?.ensureTcpLiveForUserTx?.();
-          const liveHandle = connectionDriver.getHandle(identityId);
-          if (!liveHandle) {
-            throw new Error('MeshCore TCP live reopen produced no handle');
-          }
-          const sendPromise = identity.protocol.sendMessage(liveHandle, {
-            text: wireText,
-            channelIndex,
-            destination,
-            destinationPubKey,
-            replyTo,
-          });
-          trackMeshcoreTcpUserTxSend(sendPromise);
-          applyOpenHopSendResult(await sendPromise);
-          return;
-        }
-        const res = await runTx(async () => {
-          const liveHandle = connectionDriver.getHandle(identityId);
-          if (!liveHandle) {
-            throw new Error('MeshCore TCP live reopen produced no handle');
-          }
-          return identity.protocol.sendMessage(liveHandle, {
-            text: wireText,
-            channelIndex,
-            destination,
-            destinationPubKey,
-            replyTo,
-          });
-        });
-        // Only after OpenHop retry loop resolves — not inside the parked op (latch-retry
-        // may re-run the send; premature acked would stick if attempt 2 failed).
-        applyOpenHopSendResult(res);
-      } catch (e: unknown) {
-        const errMsg = errLikeToLogString(e);
-        console.warn('[useSendMessage] OpenHop live reopen failed ' + errMsg);
-        updateMessageStatus(identityId, provisionalId, 'failed', errMsg);
-        persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'failed');
-        abandonMeshcoreHeardRepeat();
-      }
-    })();
-    return provisionalId;
-  }
-
-  if (!handle) {
-    console.warn('[useSendMessage] no handle for', identityId);
+  const failMeshcoreDmNoKey = (): void => {
+    console.warn('mcL1126 [useSendMessage] send blocked ' + CHAT_SEND_ERROR_DEST_KEY_KEY);
+    markOutboundBlocked(identityId, provisionalId, CHAT_SEND_ERROR_DEST_KEY_KEY);
+    persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'blocked');
     abandonMeshcoreHeardRepeat();
-    return;
-  }
+  };
 
-  // getHandle() is `unknown`; NonNullable<unknown> is `unknown & {}` and trips
-  // @typescript-eslint/no-generated-empty-object-type under typescript-eslint 8.70+.
-  const finishSend = (
+  /** Companion SendTxtMsg needs the contact on-radio; restore once on ERR_NOT_FOUND. */
+  const sendMeshcoreProtocolMessage = async (
     sendHandle: unknown,
-    opts?: { trackForOpenHopLiveWindow?: boolean },
-  ): void => {
-    const sendPromise = identity.protocol.sendMessage(sendHandle, {
+    key: Uint8Array,
+  ): Promise<SendResult> => {
+    const opts = {
       text: wireText,
       channelIndex,
       destination,
-      destinationPubKey,
+      destinationPubKey: key,
       replyTo,
-    });
-    if (opts?.trackForOpenHopLiveWindow) {
-      trackMeshcoreTcpUserTxSend(sendPromise);
+    };
+    try {
+      return await identity.protocol.sendMessage(sendHandle, opts);
+    } catch (e: unknown) {
+      if (!isMeshcoreNotFoundError(e) || destination == null) {
+        if (isMeshcoreTableFullError(e)) {
+          maybeRequestMeshcoreAutoOffloadForError(e);
+        }
+        throw e;
+      }
+      const storeRecord = nodesOf(identityId)?.[destination];
+      const nodeForRadio = storeRecord
+        ? nodeRecordToMeshNode(storeRecord)
+        : {
+            long_name: '',
+            hw_model: '',
+            last_heard: 0,
+            latitude: null as number | null,
+            longitude: null as number | null,
+          };
+      try {
+        await addMeshcoreNodeContactToRadio(
+          sendHandle as MeshcoreRoomLoginPathSyncConn,
+          key,
+          nodeForRadio,
+        );
+      } catch (restoreErr: unknown) {
+        maybeRequestMeshcoreAutoOffloadForError(
+          restoreErr instanceof Error ? restoreErr.cause : restoreErr,
+        );
+        throw restoreErr;
+      }
+      upsertNodeRecord(identityId, { nodeId: destination, onRadio: true });
+      return await identity.protocol.sendMessage(sendHandle, opts);
     }
+  };
+
+  const beginOutboundSend = (dmKey: Uint8Array | undefined): void => {
+    if (isMeshcoreDm) {
+      if (!dmKey) {
+        failMeshcoreDmNoKey();
+        return;
+      }
+      destinationPubKey = dmKey;
+    }
+
+    if (isMeshcore && isMeshcoreTcpOpenHopDeadAccepted()) {
+      void (async () => {
+        try {
+          const applyOpenHopSendResult = (res: SendResult): void => {
+            const resolvedId = res.packetId != null ? String(res.packetId >>> 0) : provisionalId;
+            if (res.packetId != null && resolvedId !== provisionalId) {
+              renameMessageId(identityId, provisionalId, resolvedId);
+            }
+            settleMeshcoreOutboundAfterCompanionAccept({
+              identityId,
+              resolvedId,
+              record,
+              myNodeNum,
+              senderName: meshcoreSenderName,
+              packetId: res.packetId,
+              estTimeoutMs: res.estTimeoutMs,
+              isDm: isMeshcoreDm,
+              destination,
+            });
+          };
+          const runTx = tryGetMeshcoreSession()?.runMeshcoreUserTxWithLiveTcp;
+          if (!runTx) {
+            await tryGetMeshcoreSession()?.ensureTcpLiveForUserTx?.();
+            const liveHandle = connectionDriver.getHandle(identityId);
+            if (!liveHandle) {
+              throw new Error('MeshCore TCP live reopen produced no handle');
+            }
+            const sendPromise =
+              isMeshcoreDm && dmKey
+                ? sendMeshcoreProtocolMessage(liveHandle, dmKey)
+                : identity.protocol.sendMessage(liveHandle, {
+                    text: wireText,
+                    channelIndex,
+                    destination,
+                    destinationPubKey: dmKey,
+                    replyTo,
+                  });
+            trackMeshcoreTcpUserTxSend(sendPromise);
+            applyOpenHopSendResult(await sendPromise);
+            return;
+          }
+          const res = await runTx(async () => {
+            const liveHandle = connectionDriver.getHandle(identityId);
+            if (!liveHandle) {
+              throw new Error('MeshCore TCP live reopen produced no handle');
+            }
+            if (isMeshcoreDm && dmKey) {
+              return sendMeshcoreProtocolMessage(liveHandle, dmKey);
+            }
+            return identity.protocol.sendMessage(liveHandle, {
+              text: wireText,
+              channelIndex,
+              destination,
+              destinationPubKey: dmKey,
+              replyTo,
+            });
+          });
+          // Only after OpenHop retry loop resolves — not inside the parked op (latch-retry
+          // may re-run the send; premature acked would stick if attempt 2 failed).
+          applyOpenHopSendResult(res);
+        } catch (e: unknown) {
+          const errMsg = errLikeToLogString(e);
+          console.warn('mcL1127 [useSendMessage] OpenHop live reopen failed ' + errMsg);
+          updateMessageStatus(identityId, provisionalId, 'failed', errMsg);
+          persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'failed');
+          abandonMeshcoreHeardRepeat();
+        }
+      })();
+      return;
+    }
+
+    // Prefer a fresh driver handle so an async DM key lookup cannot reuse a stale capture.
+    const liveHandle = connectionDriver.getHandle(identityId) ?? handle;
+    if (!liveHandle) {
+      console.warn('mcL1128 [useSendMessage] no handle for', identityId);
+      abandonMeshcoreHeardRepeat();
+      return;
+    }
+
+    finishSend(liveHandle, dmKey);
+  };
+
+  // getHandle() is `unknown`; NonNullable<unknown> is `unknown & {}` and trips
+  // @typescript-eslint/no-generated-empty-object-type under typescript-eslint 8.70+.
+  const finishSend = (sendHandle: unknown, dmKey?: Uint8Array): void => {
+    const sendPromise =
+      isMeshcoreDm && dmKey
+        ? sendMeshcoreProtocolMessage(sendHandle, dmKey)
+        : identity.protocol.sendMessage(sendHandle, {
+            text: wireText,
+            // MeshCom DM: match the store row (-1). Chat may still pass the last GRC pill.
+            channelIndex: isMeshcomDm ? -1 : channelIndex,
+            destination,
+            destinationPubKey: dmKey ?? destinationPubKey,
+            replyTo,
+          });
     void sendPromise.then(
       (res) => {
         const resolvedId = res.packetId != null ? String(res.packetId >>> 0) : provisionalId;
@@ -447,6 +579,40 @@ export function sendChatOnIdentity(
             isDm: isMeshcoreDm,
             destination,
           });
+        } else if (isMeshcom) {
+          // ALL / GRC: treat wire accept as delivered. DMs wait for OTA ACK
+          // (meshcomRoutingAckSideEffects) with a FAQ-aligned timeout.
+          if (isMeshcomDm) {
+            const meshcomTransport = getConnection(identityId)?.connectionType;
+            if (meshcomTransportSupportsDmDeliveryAck(meshcomTransport)) {
+              persistMeshcomOutboundRow(
+                identityId,
+                { ...record, id: resolvedId, status: 'sending' },
+                myNodeNum,
+                'sending',
+                resolvedId,
+              );
+              scheduleMeshcomDmAckTimeout(identityId, resolvedId);
+            } else {
+              updateMessageStatus(identityId, resolvedId, 'acked');
+              persistMeshcomOutboundRow(
+                identityId,
+                { ...record, id: resolvedId },
+                myNodeNum,
+                'acked',
+                resolvedId,
+              );
+            }
+          } else {
+            updateMessageStatus(identityId, resolvedId, 'acked');
+            persistMeshcomOutboundRow(
+              identityId,
+              { ...record, id: resolvedId },
+              myNodeNum,
+              'acked',
+              resolvedId,
+            );
+          }
         } else {
           updateMessageStatus(identityId, resolvedId, 'acked');
         }
@@ -461,10 +627,13 @@ export function sendChatOnIdentity(
       },
       (e: unknown) => {
         const errMsg = errLikeToLogString(e);
-        console.warn('[useSendMessage] send failed ' + errMsg);
+        console.warn('mcL1129 [useSendMessage] send failed ' + errMsg);
         updateMessageStatus(identityId, provisionalId, 'failed', errMsg);
         if (identity.protocol.type === 'meshcore') {
           persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'failed');
+        }
+        if (isMeshcom) {
+          persistMeshcomOutboundRow(identityId, record, myNodeNum, 'failed');
         }
         abandonMeshcoreHeardRepeat();
         if (isMeshtastic && meshtasticTempPacketId != null) {
@@ -480,6 +649,24 @@ export function sendChatOnIdentity(
     );
   };
 
-  finishSend(handle);
+  if (isMeshcoreDm && !destinationPubKey) {
+    void (async () => {
+      const lookupHandle =
+        (handle as Connection | null | undefined) ??
+        (connectionDriver.getHandle(identityId) as Connection | null | undefined);
+      const key = await resolveMeshcoreDmDestinationPubKeyAsync(
+        identityId,
+        destination,
+        nodesOf(identityId)?.[destination],
+        { conn: lookupHandle },
+      );
+      // Re-read after the async lookup so a reconnect mid-wait is not short-circuited by
+      // the earlier captured handle (beginOutboundSend also prefers a fresh getHandle).
+      beginOutboundSend(key);
+    })();
+    return provisionalId;
+  }
+
+  beginOutboundSend(destinationPubKey);
   return provisionalId;
 }

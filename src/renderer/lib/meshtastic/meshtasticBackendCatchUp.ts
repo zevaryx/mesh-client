@@ -25,7 +25,9 @@ export function subscribeMeshtasticBackendCatchUp(
     console.debug(`[meshtasticBackendCatchUp] ${String(count)} record(s) stored while away`);
     reloadRuntime();
     reloadHistories().catch((err: unknown) => {
-      console.warn('[meshtasticBackendCatchUp] history reload failed ' + errLikeToLogString(err));
+      console.warn(
+        'mcL1564 [meshtasticBackendCatchUp] history reload failed ' + errLikeToLogString(err),
+      );
     });
   });
 }

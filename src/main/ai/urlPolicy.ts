@@ -1,18 +1,11 @@
-import { Address4, Address6 } from 'ip-address';
+import { isGlobalIpLiteral } from '../../shared/ipLiteral';
+import { sanitizeLogMessage } from '../sanitize-log-message';
 
 export type EndpointClass = 'local' | 'remote';
 
 /** Host with brackets removed. Null when `host` is not an IP literal. */
 export function literalAddressIsGlobal(host: string): boolean | null {
-  const bare = host.replace(/^\[|\]$/g, '').toLowerCase();
-  if (Address4.isValid(bare)) return new Address4(bare).isGlobal();
-  if (Address6.isValid(bare)) {
-    const ip = new Address6(bare);
-    // IPv4-mapped addresses use the IPv4 global predicate.
-    if (ip.is4()) return ip.to4().isGlobal();
-    return ip.isGlobal();
-  }
-  return null;
+  return isGlobalIpLiteral(host);
 }
 
 export function classifyEndpoint(
@@ -35,8 +28,12 @@ export function classifyEndpoint(
       globalLiteral == null ? host === 'localhost' || host.endsWith('.local') : !globalLiteral;
     if (!local && url.protocol !== 'https:') return { ok: false, reason: 'insecure' };
     return { ok: true, cls: local ? 'local' : 'remote', url: url.href.replace(/\/+$/, '') };
-  } catch {
-    // catch-no-log-ok invalid user input is reported without disclosing endpoints
+  } catch (e: unknown) {
+    console.debug(
+      '[main/ai/urlPolicy] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return { ok: false, reason: 'invalid' };
   }
 }

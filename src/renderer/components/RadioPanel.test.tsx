@@ -5,6 +5,7 @@ import { axe } from 'vitest-axe';
 
 import type { MeshCoreSelfInfo } from '@/renderer/lib/meshcore/meshcoreHookTypes';
 import {
+  MESHCOM_CAPABILITIES,
   MESHCORE_CAPABILITIES,
   MESHTASTIC_CAPABILITIES,
   RETICULUM_CAPABILITIES,
@@ -16,6 +17,7 @@ import {
 } from '@/shared/meshtasticUrlEncoder';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
+import { APP_SETTINGS_STORAGE_KEY } from '../lib/appSettingsStorage';
 import RadioPanel, { ConfigNumber } from './RadioPanel';
 import { ToastProvider } from './Toast';
 
@@ -195,6 +197,63 @@ describe('RadioPanel MeshCore Device User / Identity', () => {
     expect(await axe(container)).toHaveNoViolations();
 
     expect(screen.getByLabelText('Name')).toHaveValue('TagName');
+  });
+});
+
+describe('RadioPanel MeshCom identity and device commands', () => {
+  it('shows callsign / country / device commands and hides Meshtastic LoRa', async () => {
+    const user = userEvent.setup();
+    const deviceCommands = {
+      available: true,
+      transport: 'serial' as const,
+      settings: null,
+      run: vi.fn().mockResolvedValue({ command: '--help' }),
+      settimeNow: vi.fn().mockResolvedValue({ command: '--settime' }),
+      refreshSettings: vi.fn().mockResolvedValue(null),
+    };
+    const { container } = render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          capabilities={MESHCOM_CAPABILITIES}
+          onSetOwner={vi.fn().mockResolvedValue(undefined)}
+          meshcomDeviceCommands={deviceCommands}
+        />
+      </ToastProvider>,
+    );
+
+    expect(screen.queryByRole('button', { name: /Apply LoRa/i })).not.toBeInTheDocument();
+    expect(screen.getAllByText('Country Setting (--setctry)').length).toBeGreaterThan(0);
+    expect(screen.getByText('Device Configuration')).toBeInTheDocument();
+    // ICSSW command groups render as first-class Radio sections (not a buried CLI dump).
+    expect(await screen.findByText('Display')).toBeInTheDocument();
+    expect(screen.getByText('Position & time')).toBeInTheDocument();
+    expect(screen.getByText('Network & Wi-Fi')).toBeInTheDocument();
+    expect(screen.getByText('Bluetooth')).toBeInTheDocument();
+    expect(screen.getByText('--setcall')).toBeInTheDocument();
+    expect(screen.getByText('--btcode')).toBeInTheDocument();
+    // Device setting sections start collapsed.
+    for (const title of ['Clock', 'Display', 'Position & time', 'Network & Wi-Fi', 'Bluetooth']) {
+      const details = [...document.querySelectorAll('details')].find((d) => {
+        const span = d.querySelector(':scope > summary > span');
+        return span?.textContent?.trim() === title;
+      });
+      expect(details, title).toBeDefined();
+      expect(details!.open, title).toBe(false);
+    }
+
+    const userDetails = [...document.querySelectorAll('details')].find((d) => {
+      const span = d.querySelector(':scope > summary > span');
+      return span?.textContent?.trim() === 'Device User / Identity';
+    });
+    expect(userDetails).toBeDefined();
+    await user.click(userDetails!.querySelector('summary')!);
+    expect(screen.getByLabelText(/Callsign/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Operator name/)).toBeInTheDocument();
+
+    hydrateAxeThemeColors(container);
+    expect(await axe(container)).toHaveNoViolations();
   });
 });
 
@@ -664,6 +723,7 @@ describe('RadioPanel remote target safeguards', () => {
 
 describe('RadioPanel MeshCore advert position synchronization', () => {
   it('hydrates, preserves dirty edits, and resumes syncing after a successful send', async () => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ shareMyLocation: true }));
     const user = userEvent.setup();
     const onSendPositionToDevice = vi.fn().mockResolvedValue(undefined);
     const renderPanel = (selfInfo: MeshCoreSelfInfo) => (
@@ -736,7 +796,11 @@ describe('RadioPanel apply status placement', () => {
 
     await user.click(screen.getByRole('button', { name: 'Apply Device User / Identity' }));
 
-    const statusEl = await screen.findByRole('status');
+    const statusEl = await waitFor(() => {
+      const el = userDetails!.querySelector('[role="status"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
     expect(userDetails!.contains(statusEl)).toBe(true);
   });
 
@@ -776,7 +840,11 @@ describe('RadioPanel apply status placement', () => {
     await waitFor(() => {
       expect(onCommit).toHaveBeenCalled();
     });
-    const statusEl = await screen.findByRole('status');
+    const statusEl = await waitFor(() => {
+      const el = deviceDetails!.querySelector('[role="status"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
     expect(deviceDetails!.contains(statusEl)).toBe(true);
     expect(bluetoothDetails!.contains(statusEl)).toBe(false);
     // Styling comes from the reported outcome, not from matching English message text.
@@ -816,7 +884,11 @@ describe('RadioPanel apply status placement', () => {
 
     await user.click(screen.getByRole('button', { name: 'Apply Device User / Identity' }));
 
-    const statusEl = await screen.findByRole('status');
+    const statusEl = await waitFor(() => {
+      const el = userDetails!.querySelector('[role="status"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
     expect(userDetails!.contains(statusEl)).toBe(true);
     expect(loraDetails!.contains(statusEl)).toBe(false);
   });
@@ -1180,6 +1252,53 @@ async function openChannelsSection(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('RadioPanel channel URL import/export', () => {
+  it('keeps Meshtastic Add from QR above the channel list (parity with MeshCore)', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RadioPanel {...defaultProps} isConnected channelConfigs={[primaryChannelConfig]} />
+      </ToastProvider>,
+    );
+    await openChannelsSection(user);
+
+    const qrHeading = screen.getByText('Add from QR');
+    const primaryRow = screen.getByRole('button', { name: /Primary/i });
+    const shareImport = screen.getByText('Share / import channel URL');
+    expect(
+      qrHeading.compareDocumentPosition(primaryRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      qrHeading.compareDocumentPosition(shareImport) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(document.querySelector('[data-setting-anchor="radio.channels.scanQr"]')).not.toBeNull();
+  });
+
+  it('fills the import URL when a Meshtastic channel QR is scanned at the top', async () => {
+    const user = userEvent.setup();
+    const { httpsUrl } = generateConfigUrl([primaryChannelConfig], undefined, {
+      includeAll: false,
+    });
+    render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          channelConfigs={[primaryChannelConfig]}
+          onApplyChannelSet={vi.fn().mockResolvedValue({ appliedCount: 1, skipped: [] })}
+        />
+      </ToastProvider>,
+    );
+    await openChannelsSection(user);
+
+    window.dispatchEvent(new CustomEvent('mesh-client:meshtasticChannelUrl', { detail: httpsUrl }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Paste channel URL')).toHaveValue(httpsUrl);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Replace channels')).toBeInTheDocument();
+    });
+  });
+
   it('generates export URL when connected', async () => {
     const user = userEvent.setup();
     const lora = { region: 1, modemPreset: 0, usePreset: true };
@@ -1712,11 +1831,10 @@ describe('RadioPanel MeshCore channel edit form placement', () => {
     expect(alphaRow).not.toBeNull();
     expect(alphaRow!.contains(addTitle)).toBe(false);
 
-    const pasteHints = screen.getAllByText(/You can also paste a QR image here \(Ctrl\/Cmd\+V\)\./);
-    const pasteHint = pasteHints.find((el) => el.classList.contains('mb-1'));
-    expect(pasteHint).toBeDefined();
+    // QR ingest is labeled and sits above the channel list / add form (not nested in a row).
+    const qrHeading = screen.getByText('Add from QR');
     expect(
-      pasteHint!.compareDocumentPosition(addTitle) & Node.DOCUMENT_POSITION_FOLLOWING,
+      qrHeading.compareDocumentPosition(addTitle) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(screen.getByLabelText(/Index \(0–/i)).toBeInTheDocument();
   });

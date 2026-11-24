@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { MeshProtocol } from '@/renderer/lib/types';
 import { isMeshProtocol } from '@/shared/meshProtocol';
 
+import { protocolMqttProvidesChatSend } from '../lib/chatMqttHybridSend';
 import {
   notifyChatOutboxRowsChanged,
   registerChatOutboxDrainListener,
@@ -11,7 +12,7 @@ import {
   type ChatOutboxSendFn,
   drainChatOutboxOnce,
   earliestEmergencyRetryAt,
-  isAppManagedOutboxRow,
+  isAppDrainedOutboxRow,
   outboxRetryTimerDelayMs,
 } from './useChatOutbox';
 
@@ -19,6 +20,8 @@ export interface EmergencyOutboxDrainTarget {
   protocol: MeshProtocol;
   isSendAvailable: boolean;
   sendFn: ChatOutboxSendFn;
+  /** Identity whose radio is up. Omitted keeps the legacy drain. */
+  connectedIdentityId?: string | null;
 }
 
 export interface UseEmergencyOutboxDrainOptions {
@@ -42,7 +45,7 @@ export function isChatOutboxSendAvailable(
 ): boolean {
   const operational = view.state.status === 'configured' || view.state.status === 'stale';
   if (operational) return true;
-  return view.mqttStatus === 'connected' && protocol !== 'meshcore';
+  return view.mqttStatus === 'connected' && protocolMqttProvidesChatSend(protocol);
 }
 
 interface TimerHandleRef {
@@ -81,8 +84,8 @@ function scheduleEmergencyRetryTimer(
 
 /**
  * App-level emergency outbox drain for every protocol, independent of whether ChatPanel is
- * mounted. Sends `priority: 'emergency'` rows and Incident ACK rows tagged with
- * {@link incidentAckViewKey}; other normal rows stay with ChatPanel's `useChatOutbox`. Drains
+ * mounted. Sends `priority: 'emergency'` rows, Incident ACK rows tagged with
+ * {@link incidentAckViewKey}, and scheduled sends (see `scheduledSend.ts`); other normal rows stay with ChatPanel's `useChatOutbox`. Drains
  * share {@link drainChatOutboxOnce}'s per-protocol lock with ChatPanel so a row is never sent
  * twice. Mount once from App.
  */
@@ -120,7 +123,9 @@ export function useEmergencyOutboxDrain({
           },
           isSendAvailable: () =>
             drainsRef.current.find((d) => d.protocol === protocol)?.isSendAvailable === true,
-          rowFilter: isAppManagedOutboxRow,
+          getConnectedIdentityId: () =>
+            drainsRef.current.find((d) => d.protocol === protocol)?.connectedIdentityId,
+          rowFilter: isAppDrainedOutboxRow,
           ...(reticulumReceiptTimeoutMs != null ? { reticulumReceiptTimeoutMs } : {}),
         });
         const at = earliestEmergencyRetryAt(result.rows);
@@ -129,7 +134,7 @@ export function useEmergencyOutboxDrain({
         scheduleTimer();
         if (result.attempted > 0) notifyChatOutboxRowsChanged(protocol);
       } catch (err: unknown) {
-        console.warn('[useEmergencyOutboxDrain] drain failed', protocol, err);
+        console.warn('mcL0744 [useEmergencyOutboxDrain] drain failed', protocol, err);
       }
     },
     [reticulumReceiptTimeoutMs, scheduleTimer],
@@ -154,7 +159,9 @@ export function useEmergencyOutboxDrain({
     };
   }, [protocolsKey]);
 
-  const availabilityKey = drains.map((d) => `${d.protocol}:${d.isSendAvailable ? 1 : 0}`).join(',');
+  const availabilityKey = drains
+    .map((d) => `${d.protocol}:${d.isSendAvailable ? 1 : 0}:${d.connectedIdentityId ?? ''}`)
+    .join(',');
   useEffect(() => {
     for (const d of drainsRef.current) {
       if (d.isSendAvailable) void drainProtocolRef.current(d.protocol);

@@ -64,7 +64,13 @@ export interface ReticulumLxmfPayload {
   sent_via?: string;
   delivery_status?: string;
   delivery_method?: string;
-  attachment?: { file_name?: string; mime_type?: string; data_base64?: string };
+  attachment?: {
+    file_name?: string;
+    mime_type?: string;
+    data_base64?: string;
+    /** Multi-file FIELD_FILE_ATTACHMENTS (includes first as top-level fields). */
+    attachments?: { file_name?: string; mime_type?: string; data_base64?: string }[];
+  };
   /** LXMF FIELD_AUDIO voice memo (mode AM_OPUS_OGG = 16). */
   audio?: { mode: number; data_base64: string; size_bytes?: number };
   icon_appearance?: ReticulumIconAppearanceWire | null;
@@ -239,9 +245,15 @@ export async function persistReticulumMessageToDb(
   p: ReticulumLxmfPayload,
   attachmentPath?: string | null,
   replacesMessageHash?: string | null,
+  attachmentsJson?: string | null,
 ): Promise<void> {
   if (!p.text || !p.sender_hash) return;
   const timestamp = p.timestamp ?? Date.now();
+  const messageHash =
+    p.message_hash ?? computeReticulumMessageHash(p.sender_hash, timestamp, p.text);
+  // The receipt the store kept for this message; SQLite only writes it with a new row.
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
+  const receivedAt = useMessageStore.getState().messages[identityId]?.[messageHash]?.receivedAt;
   try {
     await window.electronAPI.db.saveReticulumMessage({
       identity_id: identityId,
@@ -251,16 +263,18 @@ export async function persistReticulumMessageToDb(
       timestamp,
       to_hash: p.to_hash ?? null,
       reply_to_hash: p.reply_to_hash ?? p.reaction_target ?? null,
-      message_hash: p.message_hash ?? computeReticulumMessageHash(p.sender_hash, timestamp, p.text),
+      message_hash: messageHash,
+      received_at: receivedAt ?? null,
       ...(replacesMessageHash ? { replaces_message_hash: replacesMessageHash } : {}),
       received_via: resolvePayloadTransport(p) ?? null,
       delivery_status: resolvePersistedDeliveryStatus(p),
       delivery_method: parseReticulumDeliveryMethod(p.delivery_method) ?? null,
       attachment_path: attachmentPath ?? null,
+      ...(attachmentsJson ? { attachments_json: attachmentsJson } : {}),
       ...(p.audio?.mode != null ? { audio_mode: p.audio.mode } : {}),
     });
   } catch (e) {
-    console.warn('[reticulumIngest] save message ' + errLikeToLogString(e));
+    console.warn('mcL0852 [reticulumIngest] save message ' + errLikeToLogString(e));
   }
 }
 
@@ -302,7 +316,7 @@ export async function persistReticulumHistoryFromPayload(
       last_heard: lastHeard,
     });
   } catch (e) {
-    console.warn('[reticulumIngest] upsert history ' + errLikeToLogString(e));
+    console.warn('mcL0853 [reticulumIngest] upsert history ' + errLikeToLogString(e));
     return;
   }
 
@@ -345,7 +359,7 @@ export async function persistReticulumContactFromPayload(p: ReticulumLxmfPayload
       is_contact: true,
     });
   } catch (e) {
-    console.warn('[reticulumIngest] upsert contact ' + errLikeToLogString(e));
+    console.warn('mcL0854 [reticulumIngest] upsert contact ' + errLikeToLogString(e));
   }
 }
 
@@ -364,19 +378,28 @@ export async function persistReticulumIconFromPayload(p: ReticulumLxmfPayload): 
     });
     useReticulumPeerStore.getState().patchPeerAppearance(p.sender_hash, appearance);
   } catch (e) {
-    console.warn('[reticulumIngest] upsert icon ' + errLikeToLogString(e));
+    console.warn('mcL0855 [reticulumIngest] upsert icon ' + errLikeToLogString(e));
   }
 }
 
 export function ingestReticulumLxmfPayloadWithSideEffects(
   identityId: IdentityId,
-  p: ReticulumLxmfPayload,
+  payload: ReticulumLxmfPayload,
   ctx: ReticulumIngestMergeContext = {},
 ): boolean {
+  // The sidecar always sends `timestamp`. A payload without one gets a single time here, so the
+  // stored row and the saved row share one hash and the store's receipt.
+  const p = payload.timestamp == null ? { ...payload, timestamp: Date.now() } : payload;
   void persistReticulumIconFromPayload(p);
   const ingested = ingestReticulumLxmfPayload(identityId, p, ctx);
   if (!ingested) return false;
-  void persistReticulumMessageToDb(identityId, p, ctx.attachmentPath, ctx.replacesMessageHash);
+  void persistReticulumMessageToDb(
+    identityId,
+    p,
+    ctx.attachmentPath,
+    ctx.replacesMessageHash,
+    ctx.attachments?.length ? JSON.stringify(ctx.attachments) : null,
+  );
   // History stamp only — Contacts require explicit Save as contact.
   void persistReticulumHistoryFromPayload(p, identityId);
   return true;
@@ -417,6 +440,11 @@ export function persistReticulumOutboundRecord(
   replacesMessageHash?: string | null,
 ): void {
   const deliveryStatus = mapMessageStatusToDeliveryStatus(status);
+  // A pending row is built before addMessage stamps its receipt, so take the store's copy.
+  const receivedAt =
+    record.receivedAt ??
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
+    useMessageStore.getState().messages[identityId]?.[record.id]?.receivedAt;
   void window.electronAPI.db
     .saveReticulumMessage({
       identity_id: identityId,
@@ -424,6 +452,7 @@ export function persistReticulumOutboundRecord(
       sender_name: senderName,
       payload: record.payload,
       timestamp: record.timestamp,
+      received_at: receivedAt ?? null,
       to_hash: toHash,
       reply_to_hash: record.reticulumReplyToHash ?? null,
       message_hash: record.reticulumMessageHash ?? record.id,
@@ -438,13 +467,16 @@ export function persistReticulumOutboundRecord(
         ? { delivery_attempts: Math.trunc(record.reticulumDeliveryAttempts) }
         : {}),
       attachment_path: record.reticulumAttachmentPath ?? null,
+      ...(record.reticulumAttachments?.length
+        ? { attachments_json: JSON.stringify(record.reticulumAttachments) }
+        : {}),
       ...(record.reticulumAudioMode != null ? { audio_mode: record.reticulumAudioMode } : {}),
       ...(record.reticulumAudioDurationSec != null
         ? { audio_duration_sec: record.reticulumAudioDurationSec }
         : {}),
     })
     .catch((e: unknown) => {
-      console.warn('[reticulumIngest] save outbound ' + errLikeToLogString(e));
+      console.warn('mcL0856 [reticulumIngest] save outbound ' + errLikeToLogString(e));
     });
 }
 

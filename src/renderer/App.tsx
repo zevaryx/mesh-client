@@ -22,13 +22,14 @@ import { useTranslation } from 'react-i18next';
 
 import { MESHCORE_ROOM_MESSAGE_CHANNEL } from '@/renderer/hooks/meshcore/meshcoreHookPreamble';
 import { useAutoResend } from '@/renderer/hooks/useAutoResend';
-import type { ChatOutboxSendFn } from '@/renderer/hooks/useChatOutbox';
+import { type ChatOutboxSendFn, withOutboxIdentity } from '@/renderer/hooks/useChatOutbox';
 import {
   isChatOutboxSendAvailable,
   useEmergencyOutboxDrain,
 } from '@/renderer/hooks/useEmergencyOutboxDrain';
 import { useMecpAlertWatcher } from '@/renderer/hooks/useMecpAlertWatcher';
 import { useRetainedChannelRemapContext } from '@/renderer/hooks/useRetainedChannelRemapContext';
+import { useScheduledBroadcastScheduler } from '@/renderer/hooks/useScheduledBroadcastScheduler';
 import { isAppWindowInactive } from '@/renderer/lib/appWindowActivity';
 import {
   buildMeshcoreChannelKeyByIndex,
@@ -52,6 +53,7 @@ import {
   getSanitizedMeshtasticChatLastRead,
   getSanitizedReticulumChatLastRead,
   loadMutedViews,
+  loadPersistedLastReadInitial,
   removePersistedLastReadForChannel,
   subscribeMutedViewsChanged,
   subscribePersistedLastRead,
@@ -60,7 +62,9 @@ import {
 import {
   buildProtocolSwitcherUnreadByProtocol,
   type ChatUnreadDmOptions,
+  computeDmUnreadCounts,
   computeReticulumChatUnread,
+  partitionDmUnreadByFriends,
   totalUnreadCount,
 } from '@/renderer/lib/chatUnreadCounts';
 import {
@@ -75,11 +79,15 @@ import { setDebugSnapshotUiContext } from '@/renderer/lib/debugSnapshotUiContext
 import { sendTextWithOutboxFallback } from '@/renderer/lib/emergencySend';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { readStoredStaticGps, resolveOurPosition } from '@/renderer/lib/gpsSource';
-import type { MessageClearRefreshOptions } from '@/renderer/lib/hydrateIdentityStoresFromDb';
+import {
+  hydrateIdentityStoresFromDb,
+  type MessageClearRefreshOptions,
+} from '@/renderer/lib/hydrateIdentityStoresFromDb';
 import { ConnectIcon } from '@/renderer/lib/icons/connectIcon';
 import { MqttGlobeIcon } from '@/renderer/lib/icons/connectionIcons';
 import { ICON_MD, ICON_SM_PLUS } from '@/renderer/lib/icons/iconClass';
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
+import { markLaunchMilestone } from '@/renderer/lib/launchTimings';
 import { canTransmitLocation } from '@/renderer/lib/locationTransmit';
 import { ownSenderIdSet, resolveIncidentWithBeaconCancel } from '@/renderer/lib/mecp/beaconCancel';
 import {
@@ -88,11 +96,23 @@ import {
   incidentNeedsBeaconAck,
   resolveIncidentAckRoute,
 } from '@/renderer/lib/mecp/incidentAck';
+import { meshcomListenGroupIdsFromSnapshot } from '@/renderer/lib/meshcom/meshcomDeviceSettings';
+import {
+  buildMeshcomChatChannels,
+  formatMeshcomGrcListenList,
+  MESHCOM_GRC_MAX_SLOTS,
+  parseMeshcomGrcIdList,
+} from '@/renderer/lib/meshcom/meshcomGrcGroups';
+import {
+  getMeshcomGrcLocalChannels,
+  subscribeMeshcomGrcLocalChannels,
+} from '@/renderer/lib/meshcom/meshcomGrcLocalChannels';
 import {
   readMeshcoreAutoOffloadWhenFull,
   writeMeshcoreAutoOffloadWhenFull,
 } from '@/renderer/lib/meshcore/meshcoreContactCapacityPush';
 import { isMeshcoreTcpOpenHopDeadAccepted } from '@/renderer/lib/meshcore/meshcoreTcpInitBurst';
+import { hasMeshcoreColdStoreHydrated } from '@/renderer/lib/meshcoreColdStoreHydration';
 import { meshcoreConfiguredChannelIndexSet } from '@/renderer/lib/meshcoreConfiguredChatChannels';
 import { persistMeshcoreSelfNodeId } from '@/renderer/lib/meshcoreLastSelfNodeId';
 import { resolveMeshcoreOwnNodeIdSet } from '@/renderer/lib/meshcoreOwnNodeIds';
@@ -124,12 +144,15 @@ import {
   chatChannelsFromRuntimeChannels,
   traceRouteHopLabels,
 } from '@/renderer/lib/protocolRuntimeAdapters';
-import { remapChannelMessagesToLiveSlots } from '@/renderer/lib/remapChannelMessagesToLiveSlots';
 import { requestReticulumAdminBluetoothFocus } from '@/renderer/lib/reticulum/reticulumAdminBluetoothFocus';
 import { useReticulumRawPacketPoll } from '@/renderer/lib/reticulum/useReticulumRawPacketPoll';
 import { persistReticulumSelfLxmfHash } from '@/renderer/lib/reticulumLastSelfLxmfHash';
 import { resolveReticulumOwnNodeIdSet } from '@/renderer/lib/reticulumOwnNodeIds';
-import { resolveInactiveRrcNotification } from '@/renderer/lib/rrcInactiveNotifications';
+import { registerRoomMacroNavigator, type RoomMacroPlan } from '@/renderer/lib/roomMacros';
+import {
+  newestRrcMessagesByArrival,
+  resolveInactiveRrcNotification,
+} from '@/renderer/lib/rrcInactiveNotifications';
 import { shouldPlayRrcNotification } from '@/renderer/lib/rrcNotificationGate';
 import { rrcRoomsMatch } from '@/renderer/lib/rrcRoomName';
 import { runUpdateAction } from '@/renderer/lib/runUpdateAction';
@@ -140,6 +163,7 @@ import {
   incidentTabBadgeCount,
   useIncidentStore,
 } from '@/renderer/stores/incidentStore';
+import { useTemperatureUnitStore } from '@/renderer/stores/temperatureUnitStore';
 import type { UpdateCheckingPayload } from '@/shared/electron-api.types';
 import {
   meshtasticDeviceRoleFromConfigSlice,
@@ -148,11 +172,14 @@ import {
 import type { RrcChatMessage } from '@/shared/rrc-types';
 import { touch } from '@/shared/touch';
 
-import { AppAboutSection } from './components/AppAboutSection';
-import ConfigureNodeSelector from './components/ConfigureNodeSelector';
+import { hexToBytesExact } from '../shared/hexBytes';
+import { RadioChatSyncButton } from './components/chat/RadioChatSyncButton';
 import ErrorBoundary from './components/ErrorBoundary';
 import { FirmwareUpdateNotifier } from './components/FirmwareUpdateNotifier';
+import { FirstRunProtocolPicker } from './components/FirstRunProtocolPicker';
+import { FirstRunSetupTourBar } from './components/FirstRunSetupTourBar';
 import { GlobalInstantTooltip } from './components/GlobalInstantTooltip';
+import GlobalScanQrControl from './components/GlobalScanQrControl';
 import { HelpTooltip } from './components/HelpTooltip';
 import { InactiveProtocolNotifier } from './components/InactiveProtocolNotifier';
 import { UnseenEmergencyBanner } from './components/incident/UnseenEmergencyBanner';
@@ -161,20 +188,17 @@ import { MeshcoreFloodAdvertHeaderButton } from './components/MeshcoreFloodAdver
 import { MeshcoreWaitingMessagesHeaderIndicator } from './components/MeshcoreWaitingMessagesHeaderIndicator';
 import { ProtocolAutoConnectCoordinator } from './components/ProtocolAutoConnectCoordinator';
 import { ProtocolSwitcher } from './components/ProtocolSwitcher';
-import { RncpEnableRequestModal } from './components/remote/RncpEnableRequestModal';
 import RemoteAdminErrorNotifier from './components/RemoteAdminErrorNotifier';
-import { ReticulumVoiceOverlay } from './components/reticulum/ReticulumVoiceOverlay';
 import { ReticulumPeerDetailErrorBoundary } from './components/ReticulumPeerDetailErrorBoundary';
 import { ReticulumStackAutostartCoordinator } from './components/ReticulumStackAutostartCoordinator';
 import { ReticulumTxBufferingHeaderIndicator } from './components/ReticulumTxBufferingHeaderIndicator';
+import { RetryableLazy } from './components/RetryableLazy';
 import { ServiceAnnouncementStrip } from './components/ServiceAnnouncementStrip';
 import { AppRail } from './components/shell/AppRail';
 import { BottomNav } from './components/shell/BottomNav';
-import { PanelLauncher } from './components/shell/PanelLauncher';
 import { QuitButton } from './components/shell/QuitButton';
 import { SectionHeader } from './components/shell/SectionHeader';
 import { StatusBar, StatusBarButton } from './components/shell/StatusBar';
-import StartupLocationPrompt from './components/StartupLocationPrompt';
 import { ToastProvider, useToast } from './components/Toast';
 import UpdateStatusIndicator from './components/UpdateStatusIndicator';
 import { useAllProtocolConnectionActions } from './hooks/useAllProtocolConnectionActions';
@@ -183,16 +207,24 @@ import { useAppStartupDbPrune } from './hooks/useAppStartupDbPrune';
 import { useAppTrayUnreadSync } from './hooks/useAppTrayUnreadSync';
 import { useBotSenderDetection } from './hooks/useBotSenderDetection';
 import { useChatMacroShortcuts } from './hooks/useChatMacroShortcuts';
+import { useConnectionHistoryRecorder } from './hooks/useConnectionHistoryRecorder';
 import { useConnectionView } from './hooks/useConnectionView';
 import { useContactGroups } from './hooks/useContactGroups';
+import { useConversationMuteMqttIdentity } from './hooks/useConversationMutes';
 import { useProtocolDbRefresh } from './hooks/useDbRefresh';
+import { useDiagnosticSeverityAlerts } from './hooks/useDiagnosticSeverityAlerts';
+import { useFirstRunWizardLauncher } from './hooks/useFirstRunWizardLauncher';
+import { useHasLocalSendingMessage, useHasSendingMessage } from './hooks/useHasSendingMessage';
 import { useHeadlessSharedSession } from './hooks/useHeadlessSharedSession';
 import { useLiveChannelKeysSync } from './hooks/useLiveChannelKeysSync';
 import { useMediaQuery } from './hooks/useMediaQuery';
 import { MeshClientDeepLinkHost } from './hooks/useMeshClientDeepLink';
+import type { useMeshcomPanelActions } from './hooks/useMeshcomPanelActions';
+import { useMeshcoreChannelsDeviceSync } from './hooks/useMeshcoreChannelsDeviceSync';
 import { useMeshcoreDistanceFilterHint } from './hooks/useMeshcoreDistanceFilterHint';
 import type { useMeshcorePanelActions } from './hooks/useMeshcorePanelActions';
 import type { useMeshtasticPanelActions } from './hooks/useMeshtasticPanelActions';
+import { useMessageCount } from './hooks/useMessageCount';
 import { useMessages } from './hooks/useMessages';
 import { useNodeStatusNotifier } from './hooks/useNodeStatusNotifier';
 import { useNowMs } from './hooks/useNowMs';
@@ -203,6 +235,7 @@ import {
   usePendingSettingAnchor,
 } from './hooks/usePendingSettingAnchor';
 import { usePowerRecovery } from './hooks/usePowerRecovery';
+import { useProtocolChatMessages } from './hooks/useProtocolChatMessages';
 import { useProtocolConnect, useProtocolDisconnect } from './hooks/useProtocolConnection';
 import { useProtocolFacade } from './hooks/useProtocolFacade';
 import { useRefreshPositionOnProtocolSwitch } from './hooks/useRefreshPositionOnProtocolSwitch';
@@ -220,13 +253,25 @@ import { useTakRemoteStatus } from './hooks/useTakRemoteRelay';
 import { useTakServer } from './hooks/useTakServer';
 import { useUnseenEmergencyAlerts } from './hooks/useUnseenEmergencyAlerts';
 import { useWeatherForecastIngest } from './hooks/useWeatherForecastIngest';
-import { ChatPanel, ConnectionPanel, LogPanel, NodeListPanel } from './lazyAppPanels';
+import { ChatSurface, ConnectionPanel, LogPanel, NodeListPanel } from './lazyAppPanels';
 import { ContactGroupsModal, NodeDetailModal, ReticulumPeerDetailModal } from './lazyModals';
+import {
+  loadAppAboutSection,
+  loadConfigureNodeSelector,
+  loadGlobalMessageSearchDialog,
+  loadKeyVerificationDialog,
+  loadPanelLauncher,
+  loadReticulumVoiceOverlay,
+  loadRncpEnableRequestModal,
+  loadStartupLocationPrompt,
+  loadUnifiedInboxDialog,
+} from './lazyShellOverlays';
 import {
   AdminPanel,
   AppPanel,
   ChannelUtilizationChart,
   DiagnosticsPanel,
+  FriendsPanel,
   GamesPanel,
   IncidentPanel,
   MapPanel,
@@ -244,10 +289,14 @@ import {
   ReticulumRemotePanel,
   ReticulumTopologyPanel,
   RFHistogramsPanel,
+  RoomServersPanel,
   RoomsPanel,
   RrcPanel,
+  ScheduledBroadcastsPanel,
   SecurityPanel,
   TakServerPanel,
+  TeamContactsPanel,
+  TeamRosterPanel,
   TelemetryPanel,
 } from './lazyTabPanels';
 import { announce } from './lib/a11yAnnouncer';
@@ -257,7 +306,11 @@ import {
   resolvePanelSetOwnerHandler,
 } from './lib/appPanelHandlerSelection';
 import { protocolRecord, selectByProtocol } from './lib/appProtocolSelect';
-import { getAppSettingsRaw, isRrcUnreadAllRoomMessagesEnabled } from './lib/appSettingsStorage';
+import {
+  getAppSettingsRaw,
+  isRrcUnreadAllRoomMessagesEnabled,
+  mergeAppSetting,
+} from './lib/appSettingsStorage';
 import {
   ADMIN_PANEL_INDEX,
   APP_PANEL_INDEX,
@@ -265,6 +318,7 @@ import {
   computeTabMappings,
   DIAGNOSTICS_PANEL_INDEX,
   findFilteredTabIndexForPanel,
+  FRIENDS_PANEL_INDEX,
   GAMES_PANEL_INDEX,
   GRAPH_PANEL_INDEX,
   INCIDENT_PANEL_INDEX,
@@ -276,16 +330,22 @@ import {
   REMOTE_PANEL_INDEX,
   resolveSavedTabOnProtocolSwitch,
   RF_PANEL_INDEX,
+  ROOM_SERVERS_PANEL_INDEX,
   ROOMS_PANEL_INDEX,
   RRC_PANEL_INDEX,
+  SCHEDULED_BROADCASTS_PANEL_INDEX,
   SECURITY_PANEL_INDEX,
   SNIFFER_PANEL_INDEX,
   STATS_PANEL_INDEX,
   TAK_PANEL_INDEX,
+  TEAM_CONTACTS_PANEL_INDEX,
+  TEAM_ROSTER_PANEL_INDEX,
   TELEMETRY_PANEL_INDEX,
   TOPOLOGY_PANEL_INDEX,
 } from './lib/appTabMappings';
 import { SHELL_COMPACT_QUERY } from './lib/bottomNav';
+import { meshcoreChatMessageRoute, meshtasticChatMessageRoute } from './lib/chatMessageRoute';
+import { protocolMqttProvidesChatSend } from './lib/chatMqttHybridSend';
 import { playMessageNotification } from './lib/chatNotifications';
 import { meshcoreMessageReceptionStats } from './lib/chatSignalReport';
 import { startCoiMemorySampler } from './lib/coiMemorySampler';
@@ -300,19 +360,30 @@ import {
 } from './lib/connectionHeaderStatus';
 import { statusBarTransportLabel, takStatusBarLabels } from './lib/connectionPanelLabels';
 import { DEFAULT_APP_SETTINGS_SHARED } from './lib/defaultAppSettings';
+import { resolveDetailModalProtocol } from './lib/detailModalProtocol';
 import { connectionDriver } from './lib/drivers/ConnectionDriver';
 import {
   enabledProtocolsFrom,
   getStoredEnabledMeshProtocol,
   loadHiddenProtocols,
   newlyHiddenProtocols,
+  sanitizeHiddenProtocols,
 } from './lib/enabledProtocols';
 import {
   type FirmwareCheckResult,
+  MESHCOM_FIRMWARE_RELEASES_URL,
   MESHCORE_FIRMWARE_RELEASES_URL,
   MESHTASTIC_FIRMWARE_RELEASES_URL,
 } from './lib/firmwareCheck';
+import { hiddenProtocolsForSelection, tourProtocolsForSelection } from './lib/firstRunWizard';
+import { buildDetectedFlashDevice } from './lib/flasher/deviceFirmwareBoards';
 import { applyFontScale, loadFontScale } from './lib/fontScale';
+import {
+  chatMessageFromSearchHit,
+  type GlobalMessageSearchHit,
+  isGlobalMessageSearchShortcut,
+  type PendingMessageFocus,
+} from './lib/globalMessageSearch';
 import { latchHiddenProtocolStop, releaseHiddenProtocolStop } from './lib/hiddenProtocolStop';
 import { isWebHost } from './lib/hostKind';
 import { loadLastConnection } from './lib/lastConnectionStorage';
@@ -323,18 +394,31 @@ import type {
 } from './lib/launcherDestinations';
 import { generateLetsMeshAuthToken, readMeshcoreIdentityAsync } from './lib/letsMeshJwt';
 import { hydrateLoraBlocklists } from './lib/loraBlocklist';
-import { meshcoreChatMessagesForDisplay } from './lib/meshcoreChannelText';
-import {
-  meshcoreRoomServerIdsFromNodes,
-  repairMeshcoreHydratedMessages,
-} from './lib/meshcoreDbCacheHydration';
+import { loadMeshcomCallsignWatchlist } from './lib/meshcom/meshcomCallsignWatchlist';
+import { meshcoreRoomServerIdsFromNodes } from './lib/meshcoreDbCacheHydration';
 import { initNobleBleDualRadioStartup } from './lib/meshcoreDualNobleBleInit';
 import {
   loadMeshcoreFloodScopePresets,
   rememberMeshcoreFloodScopePreset,
   saveMeshcoreFloodScopePresets,
 } from './lib/meshcoreFloodScopePresetsStorage';
-import { syncMeshcoreDisplayReplyRepairs } from './lib/meshcoreStoreDedup';
+import {
+  type DiscoveredMeshcoreRegion,
+  discoverMeshcoreRegions,
+  isMeshcoreRegionDiscoveryStatusCurrent,
+  type MeshcoreRegionDiscoveryProgress,
+  type MeshcoreRegionDiscoveryRun,
+  selectMeshcoreRegionDiscoveryCandidates,
+  shouldPersistDiscoveredMeshcoreRegions,
+} from './lib/meshcoreRegionDiscovery';
+import {
+  loadDiscoveredMeshcoreRegions,
+  saveDiscoveredMeshcoreRegions,
+} from './lib/meshcoreRegionDiscoveryStorage';
+import {
+  buildMeshcoreRoomMembershipContext,
+  isMeshcoreRoomJoined,
+} from './lib/meshcoreRoomMembership';
 import { isMeshcoreDmExcludedHwModel, pubkeyToNodeId } from './lib/meshcoreUtils';
 import { meshNodeStubForDetailModal } from './lib/meshNodeStubForDetail';
 import {
@@ -372,10 +456,14 @@ import {
   type ProtocolVisitFlags,
   visitFlagsForProtocolCommit,
 } from './lib/protocolSwitchCommit';
+import { beginProtocolSwitchTiming } from './lib/protocolSwitchTiming';
+import {
+  getPendingProtocolSelection,
+  setPendingProtocolSelection,
+} from './lib/protocolSwitchUiStore';
 import { queueBadgeColorClass } from './lib/queueBadgeColors';
 import { useRadioProvider } from './lib/radio/providerFactory';
 import type { ReticulumRawPacketEntry } from './lib/rawPacketLogConstants';
-import { repairMeshtasticReplyPreviews } from './lib/replyPreview';
 import { buildResendArgs } from './lib/reticulum/buildResendArgs';
 import { reticulumHashToNodeId } from './lib/reticulum/destHash';
 import {
@@ -397,11 +485,7 @@ import { buildSettingSearchItems, type SettingSearchEntry } from './lib/settings
 import { loadSettingSearchEntries } from './lib/settingsSearchEntriesLoader';
 import { scheduleReticulumVacuumIfNeeded } from './lib/startupDbPrune';
 import { getStoredMeshProtocol, MESH_PROTOCOL_STORAGE_KEY } from './lib/storedMeshProtocol';
-import {
-  messageRecordsToChatMessages,
-  nodeRecordsToMeshNodeMap,
-  nodeRecordToMeshNode,
-} from './lib/storeRecordAdapters';
+import { nodeRecordsToMeshNodeMap } from './lib/storeRecordAdapters';
 import { TAB_SLOT_IDS, type TabSlotId } from './lib/tabSlotIds';
 import { applyThemeColors, consumeThemeColorResetNotice, loadThemeColors } from './lib/themeColors';
 import { applyThemeSurface, loadThemeSurfaceId } from './lib/themePresets';
@@ -413,6 +497,9 @@ import type {
   MeshProtocol,
 } from './lib/types';
 import { REGISTERED_MESH_PROTOCOLS } from './lib/types';
+import { isUnifiedInboxShortcut } from './lib/unifiedInbox';
+import { setVisibleMeshProtocol } from './lib/visibleMeshProtocolStore';
+import { isSupportedLocale } from './locales/languages';
 import {
   MOBILE_APP_SHELL_CLASS,
   MobileAppNav,
@@ -421,18 +508,25 @@ import {
   useMobileWebShell,
 } from './mobile/MobileAppChrome';
 import { ProtocolSwitcher as MobileProtocolSwitcher } from './mobile/ProtocolSwitcher';
+import { MeshcomRuntimeActive } from './runtime/MeshcomRuntimeActive';
 import {
   ProtocolRuntimeProvider,
   type RuntimeMap,
   useAllRuntimes,
   useRuntime,
 } from './runtime/ProtocolRuntimeContext';
+import { getProtocolRuntimeDisabledStub } from './runtime/protocolRuntimeDisabledStubs';
+import { useMeshcomProtocolEnabled } from './runtime/useMeshcomProtocolEnabled';
+import type { MeshcomRuntime } from './runtime/useMeshcomRuntime';
 import { useMeshcoreRuntime } from './runtime/useMeshcoreRuntime';
 import { useMeshtasticRuntime } from './runtime/useMeshtasticRuntime';
 import { useReticulumRuntime } from './runtime/useReticulumRuntime';
 import { useDiagnosticsStore } from './stores/diagnosticsStore';
-import { useIdentityStore } from './stores/identityStore';
+import { useFirstRunWizardStore } from './stores/firstRunWizardStore';
+import { useFriendsStore } from './stores/friendsStore';
+import { setActiveIdentity, useIdentityStore } from './stores/identityStore';
 import { useMapLayerStore } from './stores/mapLayerStore';
+import { useMapTraceRouteStore } from './stores/mapTraceRouteStore';
 import { useMapViewportStore } from './stores/mapViewportStore';
 import { useNodeStore } from './stores/nodeStore';
 import { useNomadPageViewerStore } from './stores/nomadPageViewerStore';
@@ -446,6 +540,7 @@ import { useReticulumVoiceMemoStore } from './stores/reticulumVoiceMemoStore';
 import { useRncpTransferStore } from './stores/rncpTransferStore';
 import { useRrcSessionStore } from './stores/rrcSessionStore';
 import { useWeatherFilterStore } from './stores/weatherFilterStore';
+import { useWordFilterStore } from './stores/wordFilterStore';
 
 // Tabs capability filtering lives in appTabMappings.ts (computeTabMappings).
 
@@ -525,14 +620,47 @@ function PanelSkeleton() {
   );
 }
 
-function DialogLazyFallback() {
+function DialogLazyFallback({ onDismiss }: { onDismiss?: () => void }) {
   const { t } = useTranslation();
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    rootRef.current?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!onDismiss) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onDismiss();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      // Loading shell has a single focusable root — keep Tab inside it.
+      e.preventDefault();
+      rootRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [onDismiss]);
+
   return (
     <div
-      className="fixed inset-0 flex items-center justify-center bg-black/40"
+      ref={rootRef}
+      className="fixed inset-0 flex items-center justify-center bg-black/40 outline-none"
       style={{ zIndex: Z_NODE_DETAIL_MODAL }}
-      role="status"
+      role={onDismiss ? 'dialog' : 'status'}
+      aria-modal={onDismiss ? true : undefined}
       aria-busy="true"
+      aria-label={onDismiss ? t('app.loadingDialog') : undefined}
+      tabIndex={-1}
     >
       <span className="sr-only">{t('app.loadingDialog')}</span>
       <div className="bg-ink-600 h-10 w-10 animate-pulse rounded-full" aria-hidden />
@@ -556,26 +684,64 @@ function HeaderMqttGlobeIcon({ variant }: { variant: ReturnType<typeof mqttHeade
   return <MqttGlobeIcon className={`${ICON_SM_PLUS} ${headerIconClass(variant)}`} />;
 }
 
+function AppProviders({ runtimeMap }: { runtimeMap: RuntimeMap }) {
+  return (
+    <ProtocolRuntimeProvider value={runtimeMap}>
+      <ToastProvider>
+        <AppContent />
+        <RetryableLazy loader={loadRncpEnableRequestModal} fallback={null} errorVariant="strip">
+          {(RncpEnableRequestModal) => <RncpEnableRequestModal />}
+        </RetryableLazy>
+        <RetryableLazy loader={loadReticulumVoiceOverlay} fallback={null} errorVariant="strip">
+          {(ReticulumVoiceOverlay) => <ReticulumVoiceOverlay />}
+        </RetryableLazy>
+      </ToastProvider>
+    </ProtocolRuntimeProvider>
+  );
+}
+
 export default function App() {
   const meshtasticRuntime = useMeshtasticRuntime();
   const meshcoreRuntime = useMeshcoreRuntime();
   const reticulumRuntime = useReticulumRuntime();
+  const meshcomEnabled = useMeshcomProtocolEnabled();
+  const meshcomStub = useMemo((): MeshcomRuntime => {
+    const stub = getProtocolRuntimeDisabledStub('meshcom');
+    if (!stub) {
+      throw new Error('meshcom disabled stub missing from PROTOCOL_RUNTIME_DISABLED_STUBS');
+    }
+    // Registry is ProtocolRuntime-typed; MeshCom adds deviceCommands on the stub.
+    return stub as MeshcomRuntime;
+  }, []);
+  const [liveMeshcomRuntime, setLiveMeshcomRuntime] = useState<MeshcomRuntime | null>(null);
+  const onMeshcomRuntime = useCallback((runtime: MeshcomRuntime) => {
+    setLiveMeshcomRuntime(runtime);
+  }, []);
+
+  // Keep AppProviders mounted across MeshCom enable/disable so hide-protocol MQTT/RF
+  // disconnect effects are not lost when default-hidden meshcom flips on.
   const runtimeMap = useMemo<RuntimeMap>(
     () => ({
       meshtastic: meshtasticRuntime,
       meshcore: meshcoreRuntime,
       reticulum: reticulumRuntime,
+      meshcom: meshcomEnabled && liveMeshcomRuntime ? liveMeshcomRuntime : meshcomStub,
     }),
-    [meshtasticRuntime, meshcoreRuntime, reticulumRuntime],
+    [
+      meshtasticRuntime,
+      meshcoreRuntime,
+      reticulumRuntime,
+      meshcomEnabled,
+      liveMeshcomRuntime,
+      meshcomStub,
+    ],
   );
+
   return (
-    <ProtocolRuntimeProvider value={runtimeMap}>
-      <ToastProvider>
-        <AppContent />
-        <RncpEnableRequestModal />
-        <ReticulumVoiceOverlay />
-      </ToastProvider>
-    </ProtocolRuntimeProvider>
+    <>
+      {meshcomEnabled ? <MeshcomRuntimeActive onRuntime={onMeshcomRuntime} /> : null}
+      <AppProviders runtimeMap={runtimeMap} />
+    </>
   );
 }
 
@@ -584,7 +750,7 @@ function AppContent() {
     initializeAi();
     return disposeAiSummaries;
   }, []);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { addToast } = useToast();
   useEffect(() => {
     const onOffer = (ev: Event) => {
@@ -601,7 +767,10 @@ function AppContent() {
 
   useEffect(() => {
     void loadNotificationSoundSettings().catch((error: unknown) => {
-      console.warn('[App] notification sounds hydrate failed ' + errLikeToLogString(error));
+      console.warn('mcL0330 [App] notification sounds hydrate failed ' + errLikeToLogString(error));
+    });
+    void loadMeshcomCallsignWatchlist().catch((error: unknown) => {
+      console.warn('mcL0331 [App] MeshCom watchlist hydrate failed ' + errLikeToLogString(error));
     });
   }, []);
 
@@ -609,6 +778,7 @@ function AppContent() {
   const meshtasticRuntime = runtimes.meshtastic;
   const meshcoreRuntime = runtimes.meshcore;
   const reticulumRuntime = runtimes.reticulum;
+  const meshcomRuntime = runtimes.meshcom;
   const [activeTab, setActiveTab] = useState(0);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [launcherPins, setLauncherPins] = useState(readLauncherPins);
@@ -680,8 +850,19 @@ function AppContent() {
       ) ?? {};
     return Boolean(s.alwaysShowMessageActions);
   });
-  const [pendingDmTarget, setPendingDmTarget] = useState<number | null>(null);
-  const [pendingChannelTarget, setPendingChannelTarget] = useState<number | null>(null);
+  /** Peer id + protocol so a cross-protocol jump cannot open the wrong ChatPanel's DM tab. */
+  const [pendingDmTarget, setPendingDmTarget] = useState<{
+    protocol: MeshProtocol;
+    peer: number;
+  } | null>(null);
+  /** Channel index + protocol so a cross-protocol jump cannot open the wrong ChatPanel. */
+  const [pendingChannelTarget, setPendingChannelTarget] = useState<{
+    protocol: MeshProtocol;
+    channel: number;
+  } | null>(null);
+  const [pendingMessageFocus, setPendingMessageFocus] = useState<PendingMessageFocus | null>(null);
+  const [globalMessageSearchOpen, setGlobalMessageSearchOpen] = useState(false);
+  const [unifiedInboxOpen, setUnifiedInboxOpen] = useState(false);
   const [pendingSettingAnchor, setPendingSettingAnchor] = useState<PendingSettingAnchor | null>(
     null,
   );
@@ -691,6 +872,7 @@ function AppContent() {
     meshtastic: 0,
     meshcore: 0,
     reticulum: 0,
+    meshcom: 0,
   });
   const [roomsLastReadRevision, setRoomsLastReadRevision] = useState(0);
   const [meshcoreMutedViewsRevision, setMeshcoreMutedViewsRevision] = useState(0);
@@ -718,31 +900,24 @@ function AppContent() {
       ),
     [t],
   );
-  const [firmwareCheckState, setFirmwareCheckState] = useState<FirmwareCheckResult>({
-    phase: 'idle',
-  });
-  const handleFirmwareResult = useCallback((r: FirmwareCheckResult) => {
-    setFirmwareCheckState(r);
+  const [firmwareCheckByProtocol, setFirmwareCheckByProtocol] = useState<
+    Partial<Record<MeshProtocol, FirmwareCheckResult>>
+  >({});
+  const handleFirmwareResult = useCallback((p: MeshProtocol, r: FirmwareCheckResult) => {
+    setFirmwareCheckByProtocol((prev) => ({ ...prev, [p]: r }));
   }, []);
   const [telemetryNoticeDismissed, setTelemetryNoticeDismissed] = useState(false);
-  const [useFahrenheit, setUseFahrenheit] = useState(
-    () => localStorage.getItem('mesh-client:useFahrenheit') === 'true',
-  );
-  const toggleFahrenheit = useCallback(() => {
-    setUseFahrenheit((prev) => {
-      const next = !prev;
-      localStorage.setItem('mesh-client:useFahrenheit', String(next));
-      return next;
-    });
-  }, []);
+  const useFahrenheit = useTemperatureUnitStore((s) => s.useFahrenheit);
+  const toggleFahrenheit = useTemperatureUnitStore((s) => s.toggleUseFahrenheit);
 
   const MESHCORE_CONTACTS_SHOW_KEYS_KEY = 'mesh-client:meshcoreContactsShowPublicKeys';
   const MESHCORE_CONTACTS_SHOW_REFRESH_KEY = 'mesh-client:meshcoreContactsShowRefreshControl';
   const [meshcoreContactsShowPublicKeys, setMeshcoreContactsShowPublicKeysState] = useState(() => {
     try {
       return localStorage.getItem(MESHCORE_CONTACTS_SHOW_KEYS_KEY) === 'true';
-    } catch {
-      // catch-no-log-ok localStorage read unavailable
+    } catch (e: unknown) {
+      console.debug('[renderer/App] catch:', e);
+
       return false;
     }
   });
@@ -750,8 +925,9 @@ function AppContent() {
     () => {
       try {
         return localStorage.getItem(MESHCORE_CONTACTS_SHOW_REFRESH_KEY) === 'true';
-      } catch {
-        // catch-no-log-ok localStorage read unavailable
+      } catch (e: unknown) {
+        console.debug('[renderer/App] catch:', e);
+
         return false;
       }
     },
@@ -763,16 +939,16 @@ function AppContent() {
     setMeshcoreContactsShowPublicKeysState(value);
     try {
       localStorage.setItem(MESHCORE_CONTACTS_SHOW_KEYS_KEY, String(value));
-    } catch {
-      // catch-no-log-ok localStorage
+    } catch (e: unknown) {
+      console.debug('[renderer/App] catch:', e);
     }
   }, []);
   const onMeshcoreContactsShowRefreshControlChange = useCallback((value: boolean) => {
     setMeshcoreContactsShowRefreshControlState(value);
     try {
       localStorage.setItem(MESHCORE_CONTACTS_SHOW_REFRESH_KEY, String(value));
-    } catch {
-      // catch-no-log-ok localStorage
+    } catch (e: unknown) {
+      console.debug('[renderer/App] catch:', e);
     }
   }, []);
   const onMeshcoreAutoOffloadWhenFullChange = useCallback((value: boolean) => {
@@ -813,6 +989,13 @@ function AppContent() {
   const handleMeshcoreFloodScopePresetsChange = useCallback((presets: string[]) => {
     setMeshcoreFloodScopePresets(saveMeshcoreFloodScopePresets(presets));
   }, []);
+  const [meshcoreDiscoveredSession, setMeshcoreDiscoveredSession] = useState<{
+    signature: string;
+    entries: DiscoveredMeshcoreRegion[];
+    readAt: number;
+  } | null>(null);
+  const meshcoreDiscoveryGenerationRef = useRef(0);
+  const meshcoreDiscoveryInFlightRef = useRef(false);
 
   // ─── Theme colors (localStorage overrides for @theme tokens) ─────
   useLayoutEffect(() => {
@@ -867,12 +1050,13 @@ function AppContent() {
 
   const [protocol, setProtocol] = useState<MeshProtocol>(() => getStoredEnabledMeshProtocol());
   const [protocolSwitchPending, startProtocolTransition] = useTransition();
-  /** Immediate rail selection while `setProtocol` is still in a transition commit. */
-  const [pendingProtocolSelection, setPendingProtocolSelection] = useState<MeshProtocol | null>(
-    null,
+  useEffect(() => {
+    setVisibleMeshProtocol(protocol);
+  }, [protocol]);
+  /** Per-protocol Chat keep-alive (like Map) — not cleared on protocol switch. */
+  const [visitedChatProtocols, setVisitedChatProtocols] = useState<ReadonlySet<MeshProtocol>>(
+    () => new Set(),
   );
-  const switcherProtocol = pendingProtocolSelection ?? protocol;
-  const [chatTabVisited, setChatTabVisited] = useState(false);
   const [roomsTabVisited, setRoomsTabVisited] = useState(false);
   const [gamesTabVisited, setGamesTabVisited] = useState(false);
   const [rrcTabVisited, setRrcTabVisited] = useState(false);
@@ -881,7 +1065,6 @@ function AppContent() {
   const [peersTabVisited, setPeersTabVisited] = useState(false);
   const [appTabVisited, setAppTabVisited] = useState(false);
   const visitFlagsRef = useRef<ProtocolVisitFlags>({
-    chat: false,
     rooms: false,
     games: false,
     rrc: false,
@@ -892,7 +1075,6 @@ function AppContent() {
   });
   useEffect(() => {
     visitFlagsRef.current = {
-      chat: chatTabVisited,
       rooms: roomsTabVisited,
       games: gamesTabVisited,
       rrc: rrcTabVisited,
@@ -903,7 +1085,6 @@ function AppContent() {
     };
   }, [
     appTabVisited,
-    chatTabVisited,
     gamesTabVisited,
     nomadTabVisited,
     peersTabVisited,
@@ -911,11 +1092,6 @@ function AppContent() {
     roomsTabVisited,
     rrcTabVisited,
   ]);
-  useEffect(() => {
-    if (pendingProtocolSelection == null || pendingProtocolSelection !== protocol) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- clear optimistic rail once protocol commits
-    setPendingProtocolSelection(null);
-  }, [protocol, pendingProtocolSelection]);
   const previousCommittedProtocolRef = useRef(protocol);
   useEffect(() => {
     const previous = previousCommittedProtocolRef.current;
@@ -931,6 +1107,7 @@ function AppContent() {
     setHiddenProtocols((prev) =>
       prev.length === hidden.length && prev.every((p) => hidden.includes(p)) ? prev : hidden,
     );
+    window.dispatchEvent(new CustomEvent('mesh-client:hidden-protocols', { detail: hidden }));
   }, []);
 
   const protocolConnect = useProtocolConnect();
@@ -939,6 +1116,7 @@ function AppContent() {
   const meshtasticConnection = allConnectionActions.meshtastic;
   const meshcoreConnection = allConnectionActions.meshcore;
   const reticulumConnection = allConnectionActions.reticulum;
+  const meshcomConnection = allConnectionActions.meshcom;
   const startReticulumStack = useCallback(
     () => reticulumConnection.connectAutomatic('http'),
     [reticulumConnection],
@@ -963,10 +1141,17 @@ function AppContent() {
         onPowerSuspend: reticulumRuntime.onPowerSuspend,
         onPowerResume: reticulumRuntime.onPowerResume,
       },
+      meshcom: {
+        onPowerSuspend: meshcomRuntime.onPowerSuspend,
+        onPowerResume: meshcomRuntime.onPowerResume,
+      },
     },
     hiddenProtocols,
   });
   useRendererHeartbeat();
+  useConnectionHistoryRecorder();
+  useFirstRunWizardLauncher();
+  useConversationMuteMqttIdentity();
   useEffect(() => startCoiMemorySampler(), []);
   useWeatherForecastIngest();
   const serviceAnnouncements = useServiceAnnouncements();
@@ -977,6 +1162,7 @@ function AppContent() {
     meshtastic: meshtasticRuntime,
     meshcore: meshcoreRuntime,
     reticulum: reticulumRuntime,
+    meshcom: meshcomRuntime,
   });
   const meshtasticPanelActions = allPanelActions.meshtastic as ReturnType<
     typeof useMeshtasticPanelActions
@@ -984,9 +1170,11 @@ function AppContent() {
   const meshcorePanelActions = allPanelActions.meshcore as ReturnType<
     typeof useMeshcorePanelActions
   >;
+  const meshcomPanelActions = allPanelActions.meshcom as ReturnType<typeof useMeshcomPanelActions>;
   const reticulumPanelActions = allPanelActions.reticulum as ReturnType<
     typeof useReticulumPanelActions
   >;
+  useScheduledBroadcastScheduler({ sendRoomPost: meshcorePanelActions.sendRoomPost });
   const activeFacade = useProtocolFacade(protocol, allPanelActions, allConnectionActions);
   const panelActions = activeFacade.panel.actions;
   const {
@@ -998,12 +1186,17 @@ function AppContent() {
   } = activeFacade;
   const meshtasticIdentityId = identityIdByProtocol.meshtastic;
   const meshcoreIdentityId = identityIdByProtocol.meshcore;
+  const meshcomIdentityId = identityIdByProtocol.meshcom;
   const meshtasticNodesById = useNodeStore((s) =>
     meshtasticIdentityId ? s.nodes[meshtasticIdentityId] : undefined,
   );
   const meshcoreNodesById = useNodeStore((s) =>
     meshcoreIdentityId ? s.nodes[meshcoreIdentityId] : undefined,
   );
+  const meshcomNodesById = useNodeStore((s) =>
+    meshcomIdentityId ? s.nodes[meshcomIdentityId] : undefined,
+  );
+  /** Raw store rows for MECP watchers (not the Chat UI pipeline). */
   const meshtasticStoreMessages = useMessages(meshtasticIdentityId);
   const meshcoreStoreMessages = useMessages(meshcoreIdentityId);
   const reticulumStoreMessages = useMessages(reticulumIdentityId);
@@ -1037,42 +1230,19 @@ function AppContent() {
     radioNodeId: meshcoreRadioNodeId,
     keyByIndex: meshcoreChannelKeyByIndex,
   });
-  const meshtasticUiMessages = useMemo(
-    () =>
-      remapChannelMessagesToLiveSlots(
-        repairMeshtasticReplyPreviews(messageRecordsToChatMessages(meshtasticStoreMessages)),
-        meshtasticRemapCtx,
-      ),
-    [meshtasticStoreMessages, meshtasticRemapCtx],
-  );
-  const meshcoreRepairedMessages = useMemo(() => {
-    const mapped = meshcoreChatMessagesForDisplay(
-      messageRecordsToChatMessages(meshcoreStoreMessages),
-    );
-    if (!meshcoreNodesById) return mapped;
-    const roomIds = meshcoreRoomServerIdsFromNodes(
-      Object.values(meshcoreNodesById).map(nodeRecordToMeshNode),
-    );
-    return repairMeshcoreHydratedMessages(mapped, roomIds, meshcoreRuntime.selfNodeId);
-  }, [meshcoreStoreMessages, meshcoreNodesById, meshcoreRuntime.selfNodeId]);
-  const meshcoreUiMessages = useMemo(
-    () => remapChannelMessagesToLiveSlots(meshcoreRepairedMessages, meshcoreRemapCtx),
-    [meshcoreRepairedMessages, meshcoreRemapCtx],
-  );
-
-  useEffect(() => {
-    if (!meshcoreIdentityId) return;
-    const timer = window.setTimeout(() => {
-      syncMeshcoreDisplayReplyRepairs(
-        meshcoreIdentityId,
-        meshcoreStoreMessages,
-        meshcoreRepairedMessages,
-      );
-    }, 500);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [meshcoreIdentityId, meshcoreStoreMessages, meshcoreRepairedMessages]);
+  useMeshcoreChannelsDeviceSync({
+    identityId: meshcoreIdentityId,
+    channels: meshcoreRuntime.channels,
+  });
+  const meshtasticUiMessages = useProtocolChatMessages('meshtastic', meshtasticIdentityId, {
+    remap: meshtasticRemapCtx,
+  });
+  const meshcoreUiMessages = useProtocolChatMessages('meshcore', meshcoreIdentityId, {
+    remap: meshcoreRemapCtx,
+    meshcoreSelfNodeId: meshcoreRuntime.selfNodeId,
+  });
+  const reticulumUiMessages = useProtocolChatMessages('reticulum', reticulumIdentityId);
+  const meshcomUiMessages = useProtocolChatMessages('meshcom', meshcomIdentityId);
   const meshtasticUiNodes = useMemo(() => {
     if (!meshtasticNodesById) return new Map<number, MeshNode>();
     return nodeRecordsToMeshNodeMap(Object.values(meshtasticNodesById));
@@ -1081,9 +1251,125 @@ function AppContent() {
     if (!meshcoreNodesById) return new Map<number, MeshNode>();
     return nodeRecordsToMeshNodeMap(Object.values(meshcoreNodesById));
   }, [meshcoreNodesById]);
-  const reticulumUiMessages = useMemo(
-    () => messageRecordsToChatMessages(reticulumStoreMessages),
-    [reticulumStoreMessages],
+  const meshcomUiNodes = useMemo(() => {
+    if (!meshcomNodesById) return new Map<number, MeshNode>();
+    return nodeRecordsToMeshNodeMap(Object.values(meshcomNodesById));
+  }, [meshcomNodesById]);
+  const meshcoreRadioSignature = useIdentityStore((s) =>
+    meshcoreIdentityId ? s.identities[meshcoreIdentityId]?.signature : undefined,
+  );
+  const meshcoreLoadedDiscoveredCache = useMemo(
+    () => loadDiscoveredMeshcoreRegions(meshcoreRadioSignature),
+    [meshcoreRadioSignature],
+  );
+  const meshcoreDiscoveredRegions = useMemo(() => {
+    if (
+      meshcoreDiscoveredSession != null &&
+      meshcoreDiscoveredSession.signature === meshcoreRadioSignature
+    ) {
+      return meshcoreDiscoveredSession.entries;
+    }
+    return meshcoreLoadedDiscoveredCache?.entries ?? [];
+  }, [meshcoreDiscoveredSession, meshcoreLoadedDiscoveredCache, meshcoreRadioSignature]);
+  const meshcoreDiscoveredRegionsReadAt = useMemo(() => {
+    if (
+      meshcoreDiscoveredSession != null &&
+      meshcoreDiscoveredSession.signature === meshcoreRadioSignature
+    ) {
+      return meshcoreDiscoveredSession.readAt;
+    }
+    return meshcoreLoadedDiscoveredCache?.readAt ?? null;
+  }, [meshcoreDiscoveredSession, meshcoreLoadedDiscoveredCache, meshcoreRadioSignature]);
+  const meshcoreDiscoveredRegionsRef = useRef(meshcoreDiscoveredRegions);
+  const meshcoreDiscoveredRegionsReadAtRef = useRef(meshcoreDiscoveredRegionsReadAt);
+  const meshcoreConnectionStatusRef = useRef(meshcoreRuntime.state.status);
+  const meshcoreIdentityIdRef = useRef(meshcoreIdentityId);
+  useEffect(() => {
+    meshcoreDiscoveredRegionsRef.current = meshcoreDiscoveredRegions;
+    meshcoreDiscoveredRegionsReadAtRef.current = meshcoreDiscoveredRegionsReadAt;
+    meshcoreConnectionStatusRef.current = meshcoreRuntime.state.status;
+    meshcoreIdentityIdRef.current = meshcoreIdentityId;
+  }, [
+    meshcoreDiscoveredRegions,
+    meshcoreDiscoveredRegionsReadAt,
+    meshcoreIdentityId,
+    meshcoreRuntime.state.status,
+  ]);
+  const discoverMeshcoreRegionsForRadio = useCallback(
+    async (
+      signal: AbortSignal,
+      onProgress: (progress: MeshcoreRegionDiscoveryProgress) => void,
+    ): Promise<
+      MeshcoreRegionDiscoveryRun & {
+        skipped: readonly { nodeId: number; reason: 'no-pubkey' }[];
+      }
+    > => {
+      if (meshcoreDiscoveryInFlightRef.current) {
+        return {
+          entries: meshcoreDiscoveredRegionsRef.current,
+          readAt: meshcoreDiscoveredRegionsReadAtRef.current ?? Date.now(),
+          truncatedSources: [],
+          skipped: [],
+          failed: [],
+          cancelled: true,
+        };
+      }
+      meshcoreDiscoveryInFlightRef.current = true;
+      const identityAtStart = meshcoreIdentityIdRef.current;
+      const signatureAtStart = meshcoreRadioSignature;
+      const generation = ++meshcoreDiscoveryGenerationRef.current;
+      const isCurrent = () =>
+        generation === meshcoreDiscoveryGenerationRef.current &&
+        meshcoreIdentityIdRef.current === identityAtStart &&
+        isMeshcoreRegionDiscoveryStatusCurrent(meshcoreConnectionStatusRef.current);
+      try {
+        const { candidates, skipped } = selectMeshcoreRegionDiscoveryCandidates(
+          meshcoreUiNodes.values(),
+          {
+            selfNodeId: meshcoreRadioNodeId > 0 ? meshcoreRadioNodeId : null,
+            resolvePublicKey: (nodeId) =>
+              hexToBytesExact(
+                meshcoreUiNodes.get(nodeId)?.public_key_hex?.replace(/\s/g, '').toLowerCase(),
+                32,
+              ) ?? null,
+          },
+        );
+        const run = await discoverMeshcoreRegions({
+          candidates,
+          query: meshcoreRuntime.queryAnonRegions,
+          isCurrent,
+          signal,
+          onProgress,
+        });
+        if (run.cancelled || !signatureAtStart || !isCurrent()) {
+          return { ...run, skipped };
+        }
+        if (!shouldPersistDiscoveredMeshcoreRegions(run)) {
+          return { ...run, skipped };
+        }
+        const nextCache = {
+          version: 1 as const,
+          readAt: run.readAt,
+          entries: [...run.entries],
+          truncatedSources: [...run.truncatedSources],
+        };
+        saveDiscoveredMeshcoreRegions(signatureAtStart, nextCache);
+        setMeshcoreDiscoveredSession({
+          signature: signatureAtStart,
+          entries: run.entries,
+          readAt: run.readAt,
+        });
+        return { ...run, skipped };
+      } finally {
+        meshcoreDiscoveryInFlightRef.current = false;
+      }
+    },
+    [
+      meshcoreRadioNodeId,
+      meshcoreRadioSignature,
+      meshcoreRuntime.queryAnonRegions,
+      meshcoreUiNodes,
+    ],
   );
   const reticulumNodesById = useNodeStore((s) =>
     reticulumIdentityId ? s.nodes[reticulumIdentityId] : undefined,
@@ -1094,25 +1380,46 @@ function AppContent() {
   }, [reticulumNodesById]);
   const reticulumPathPeerCount = useReticulumPeerStore((s) => s.peers.size);
 
+  // Prefetch MeshCom codecs when the protocol is enabled so the first CM switch
+  // does not block on the lazy chunk (same class of hitch as MC→RN sidecar warm-up).
+  useEffect(() => {
+    if (!enabledProtocols.includes('meshcom')) return;
+    void import('./lib/protocols/meshcomProtocolLoader').then(({ ensureMeshcomProtocolLoaded }) =>
+      ensureMeshcomProtocolLoaded(),
+    );
+  }, [enabledProtocols]);
+
   const meshtasticDbRefresh = useProtocolDbRefresh('meshtastic', meshtasticIdentityId);
   const meshcoreDbRefresh = useProtocolDbRefresh('meshcore', meshcoreIdentityId);
   const reticulumDbRefresh = useProtocolDbRefresh('reticulum', reticulumIdentityId);
+  const meshcomDbRefresh = useProtocolDbRefresh('meshcom', meshcomIdentityId);
   const { refreshAllFromDb: refreshMeshtasticAllFromDb } = meshtasticDbRefresh;
   const { refreshAllFromDb: refreshMeshcoreAllFromDb } = meshcoreDbRefresh;
   const { refreshAllFromDb: refreshReticulumAllFromDb } = reticulumDbRefresh;
   // Web UI: follow data and radio-link changes made in other browser tabs.
   useHeadlessSharedSession(
-    { meshtastic: meshtasticDbRefresh, meshcore: meshcoreDbRefresh, reticulum: reticulumDbRefresh },
+    {
+      meshtastic: meshtasticDbRefresh,
+      meshcore: meshcoreDbRefresh,
+      meshcom: meshcomDbRefresh,
+      reticulum: reticulumDbRefresh,
+    },
     { meshtastic: meshtasticConnection, meshcore: meshcoreConnection },
   );
 
   // Wait for startup prune before first hydrate (avoids double hydrate). Stagger active protocol first.
   const [startupPruneDone, setStartupPruneDone] = useState(false);
   const hydratedProtocolsRef = useRef(new Set<MeshProtocol>());
+  /** Active-first hydrate ordering without re-running the effect on every protocol switch. */
+  const hydrateActiveProtocolRef = useRef(protocol);
+  useEffect(() => {
+    hydrateActiveProtocolRef.current = protocol;
+  }, [protocol]);
 
   useAppStartupDbPrune(
     useCallback(() => {
       ensureOfflineProtocolIdentities();
+      markLaunchMilestone('pruneDone');
       setStartupPruneDone(true);
       scheduleReticulumVacuumIfNeeded();
     }, []),
@@ -1121,39 +1428,97 @@ function AppContent() {
   useEffect(() => {
     if (!startupPruneDone) return;
     let cancelled = false;
+    let idleId: number | undefined;
+    let idleTimeout: ReturnType<typeof setTimeout> | undefined;
     const identityByProtocol: Record<MeshProtocol, string | null | undefined> = {
       meshtastic: meshtasticIdentityId,
       meshcore: meshcoreIdentityId,
       reticulum: reticulumIdentityId,
+      meshcom: identityIdByProtocol.meshcom,
     };
     const refreshByProtocol: Record<MeshProtocol, () => Promise<void>> = {
       meshtastic: refreshMeshtasticAllFromDb,
       meshcore: refreshMeshcoreAllFromDb,
       reticulum: refreshReticulumAllFromDb,
+      meshcom: async () => {
+        const id = identityIdByProtocol.meshcom;
+        if (!id) return;
+        await hydrateIdentityStoresFromDb('meshcom', id);
+      },
     };
-    void (async () => {
-      const order: MeshProtocol[] = [
-        protocol,
-        ...REGISTERED_MESH_PROTOCOLS.filter((p) => p !== protocol),
-      ];
-      for (const p of order) {
-        if (cancelled) return;
-        if (hydratedProtocolsRef.current.has(p)) continue;
-        const id = identityByProtocol[p];
-        if (!id) continue;
+
+    const shouldSkipProtocol = (p: MeshProtocol): boolean => {
+      if (hydratedProtocolsRef.current.has(p)) return true;
+      // MeshCore mount reload is authoritative for cold identity-store hydrate.
+      if (p === 'meshcore' && hasMeshcoreColdStoreHydrated(identityByProtocol.meshcore)) {
         hydratedProtocolsRef.current.add(p);
-        await refreshByProtocol[p]();
+        return true;
       }
+      return false;
+    };
+
+    const hydrateOne = async (p: MeshProtocol): Promise<boolean> => {
+      if (cancelled || shouldSkipProtocol(p)) return false;
+      const id = identityByProtocol[p];
+      if (!id) return false;
+      hydratedProtocolsRef.current.add(p);
+      try {
+        await refreshByProtocol[p]();
+        return true;
+      } catch (e: unknown) {
+        hydratedProtocolsRef.current.delete(p);
+        console.warn(`mcL0332 [App] startup hydrate ${p} failed ` + errLikeToLogString(e));
+        return false;
+      }
+    };
+
+    const scheduleIdle = (run: () => void): void => {
+      const ric = (
+        window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(run, { timeout: 5_000 });
+        return;
+      }
+      idleTimeout = setTimeout(run, 0);
+    };
+
+    void (async () => {
+      const activeProtocol = hydrateActiveProtocolRef.current;
+      const others = REGISTERED_MESH_PROTOCOLS.filter((p) => p !== activeProtocol);
+      const didActive = await hydrateOne(activeProtocol);
+      if (cancelled) return;
+      // Only count a hydrate performed by this effect — not a prior skip/ref hit.
+      if (didActive) {
+        markLaunchMilestone('activeHydrateDone');
+      }
+      scheduleIdle(() => {
+        void (async () => {
+          for (const p of others) {
+            if (cancelled) return;
+            await hydrateOne(p);
+          }
+          if (!cancelled) markLaunchMilestone('inactiveHydrateDone');
+        })();
+      });
     })();
     return () => {
       cancelled = true;
+      if (idleId != null) {
+        (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(
+          idleId,
+        );
+      }
+      if (idleTimeout != null) clearTimeout(idleTimeout);
     };
   }, [
     startupPruneDone,
-    protocol,
     meshtasticIdentityId,
     meshcoreIdentityId,
     reticulumIdentityId,
+    identityIdByProtocol.meshcom,
     refreshMeshtasticAllFromDb,
     refreshMeshcoreAllFromDb,
     refreshReticulumAllFromDb,
@@ -1172,18 +1537,26 @@ function AppContent() {
   const meshtasticConnectionView = useConnectionView(meshtasticIdentityId);
   const meshcoreConnectionView = useConnectionView(meshcoreIdentityId);
   const reticulumConnectionView = useConnectionView(reticulumIdentityId);
+  const meshcomConnectionView = useConnectionView(meshcomIdentityId);
 
   const meshtasticCapabilities = useRadioProvider('meshtastic');
   const meshcoreCapabilities = useRadioProvider('meshcore');
   const reticulumCapabilities = useRadioProvider('reticulum');
+  const meshcomCapabilities = useRadioProvider('meshcom');
   useEffect(() => {
     if (!reticulumCapabilities.hasReticulumInterfaceConfig) {
       skipReticulumStartupAutostartGate();
     }
   }, [reticulumCapabilities.hasReticulumInterfaceConfig]);
   const capabilitiesByProtocol = useMemo(
-    () => protocolRecord(meshtasticCapabilities, meshcoreCapabilities, reticulumCapabilities),
-    [meshtasticCapabilities, meshcoreCapabilities, reticulumCapabilities],
+    () =>
+      protocolRecord(
+        meshtasticCapabilities,
+        meshcoreCapabilities,
+        reticulumCapabilities,
+        meshcomCapabilities,
+      ),
+    [meshtasticCapabilities, meshcoreCapabilities, reticulumCapabilities, meshcomCapabilities],
   );
   const tabsByProtocol = useMemo(
     () =>
@@ -1191,28 +1564,58 @@ function AppContent() {
         computeTabMappings(t, 'meshtastic', meshtasticCapabilities),
         computeTabMappings(t, 'meshcore', meshcoreCapabilities),
         computeTabMappings(t, 'reticulum', reticulumCapabilities),
+        computeTabMappings(t, 'meshcom', meshcomCapabilities),
       ),
-    [t, meshtasticCapabilities, meshcoreCapabilities, reticulumCapabilities],
+    [t, meshtasticCapabilities, meshcoreCapabilities, reticulumCapabilities, meshcomCapabilities],
   );
   const uiNodesByProtocol = useMemo(
-    () => protocolRecord(meshtasticUiNodes, meshcoreUiNodes, reticulumUiNodes),
-    [meshtasticUiNodes, meshcoreUiNodes, reticulumUiNodes],
+    () => protocolRecord(meshtasticUiNodes, meshcoreUiNodes, reticulumUiNodes, meshcomUiNodes),
+    [meshtasticUiNodes, meshcoreUiNodes, reticulumUiNodes, meshcomUiNodes],
   );
   const uiMessagesByProtocol = useMemo(
-    () => protocolRecord(meshtasticUiMessages, meshcoreUiMessages, reticulumUiMessages),
-    [meshtasticUiMessages, meshcoreUiMessages, reticulumUiMessages],
+    () =>
+      protocolRecord(
+        meshtasticUiMessages,
+        meshcoreUiMessages,
+        reticulumUiMessages,
+        meshcomUiMessages,
+      ),
+    [meshtasticUiMessages, meshcoreUiMessages, reticulumUiMessages, meshcomUiMessages],
   );
   const connectionViewByProtocol = useMemo(
-    () => protocolRecord(meshtasticConnectionView, meshcoreConnectionView, reticulumConnectionView),
-    [meshtasticConnectionView, meshcoreConnectionView, reticulumConnectionView],
+    () =>
+      protocolRecord(
+        meshtasticConnectionView,
+        meshcoreConnectionView,
+        reticulumConnectionView,
+        meshcomConnectionView,
+      ),
+    [
+      meshtasticConnectionView,
+      meshcoreConnectionView,
+      reticulumConnectionView,
+      meshcomConnectionView,
+    ],
   );
   const panelActionsByProtocol = useMemo(
-    () => protocolRecord(meshtasticPanelActions, meshcorePanelActions, reticulumPanelActions),
-    [meshtasticPanelActions, meshcorePanelActions, reticulumPanelActions],
+    () =>
+      protocolRecord(
+        meshtasticPanelActions,
+        meshcorePanelActions,
+        reticulumPanelActions,
+        meshcomPanelActions,
+      ),
+    [meshtasticPanelActions, meshcorePanelActions, reticulumPanelActions, meshcomPanelActions],
   );
   const deviceStateByProtocol = useMemo(
-    () => protocolRecord(meshtasticRuntime.state, meshcoreRuntime.state, reticulumRuntime.state),
-    [meshtasticRuntime.state, meshcoreRuntime.state, reticulumRuntime.state],
+    () =>
+      protocolRecord(
+        meshtasticRuntime.state,
+        meshcoreRuntime.state,
+        reticulumRuntime.state,
+        meshcomRuntime.state,
+      ),
+    [meshtasticRuntime.state, meshcoreRuntime.state, reticulumRuntime.state, meshcomRuntime.state],
   );
   const selfNodeIdByProtocol = useMemo(
     () =>
@@ -1220,8 +1623,14 @@ function AppContent() {
         meshtasticRuntime.selfNodeId,
         meshcoreRuntime.selfNodeId,
         typeof reticulumRuntime.selfNodeId === 'number' ? reticulumRuntime.selfNodeId : null,
+        typeof meshcomRuntime.selfNodeId === 'number' ? meshcomRuntime.selfNodeId : null,
       ),
-    [meshtasticRuntime.selfNodeId, meshcoreRuntime.selfNodeId, reticulumRuntime.selfNodeId],
+    [
+      meshtasticRuntime.selfNodeId,
+      meshcoreRuntime.selfNodeId,
+      reticulumRuntime.selfNodeId,
+      meshcomRuntime.selfNodeId,
+    ],
   );
   useBotSenderDetection(uiMessagesByProtocol, selfNodeIdByProtocol);
   const securityLocalNodeNumByProtocol = useMemo(
@@ -1256,15 +1665,23 @@ function AppContent() {
                   : 'log',
         source: d.source,
         message: d.message,
+        protocol: 'meshtastic' as const,
       })),
     [meshtasticRuntime.deviceLogs],
   );
+  const normalizedMeshcoreDeviceLogs = useMemo(
+    () => (meshcoreRuntime.deviceLogs ?? []).map((e) => ({ ...e, protocol: 'meshcore' as const })),
+    [meshcoreRuntime.deviceLogs],
+  );
   const deviceLogsByProtocol = useMemo(
-    () => protocolRecord(normalizedMeshtasticDeviceLogs, meshcoreRuntime.deviceLogs, []),
-    [normalizedMeshtasticDeviceLogs, meshcoreRuntime.deviceLogs],
+    () => protocolRecord(normalizedMeshtasticDeviceLogs, normalizedMeshcoreDeviceLogs, []),
+    [normalizedMeshtasticDeviceLogs, normalizedMeshcoreDeviceLogs],
   );
   const nodesForUi = selectByProtocol(uiNodesByProtocol, protocol);
-  const activeUiMessages = selectByProtocol(uiMessagesByProtocol, protocol);
+  const activeMessageCount = useMessageCount(focusedIdentityId);
+  const meshtasticMessageCount = useMessageCount(meshtasticIdentityId);
+  const meshcoreMessageCount = useMessageCount(meshcoreIdentityId);
+  const reticulumMessageCount = useMessageCount(reticulumIdentityId);
   const { displayTabLabels, tabSlotIds, tabIndexToPanelIndex } = selectByProtocol(
     tabsByProtocol,
     protocol,
@@ -1281,28 +1698,19 @@ function AppContent() {
   const activeQueueFromStore = activeFacade.queue;
   const myNodeNumForQueue = activeConnectionView.state.myNodeNum;
   const sendingWindowMs = 30_000;
-  const hasMeshtasticSendingRow = useMemo(
-    () =>
-      activeProtocolCapabilities.dedupeQueueBadgeForLocalSending &&
-      activeFacade.messages.some(
-        (m) => m.status === 'sending' && (myNodeNumForQueue <= 0 || m.from === myNodeNumForQueue),
-      ),
-    [
-      activeProtocolCapabilities.dedupeQueueBadgeForLocalSending,
-      activeFacade.messages,
-      myNodeNumForQueue,
-    ],
+  const hasMeshtasticSendingRow = useHasSendingMessage(
+    focusedIdentityId,
+    myNodeNumForQueue,
+    activeProtocolCapabilities.dedupeQueueBadgeForLocalSending,
   );
   const nowMs = useNowMs(hasMeshtasticSendingRow, 5_000);
-  const hasLocalSendingMessage = useMemo(() => {
-    if (!hasMeshtasticSendingRow || nowMs <= 0) return false;
-    return activeFacade.messages.some(
-      (m) =>
-        m.status === 'sending' &&
-        nowMs - m.timestamp <= sendingWindowMs &&
-        (myNodeNumForQueue <= 0 || m.from === myNodeNumForQueue),
-    );
-  }, [hasMeshtasticSendingRow, nowMs, activeFacade.messages, myNodeNumForQueue, sendingWindowMs]);
+  const hasLocalSendingMessage = useHasLocalSendingMessage(
+    focusedIdentityId,
+    myNodeNumForQueue,
+    nowMs,
+    sendingWindowMs,
+    hasMeshtasticSendingRow,
+  );
   const handleSend = useCallback(
     (text: string, channel: number, destination?: number, replyRef?: number | string) => {
       if (protocolSwitchPending) return;
@@ -1360,7 +1768,10 @@ function AppContent() {
   const activeChannelPills = asChannelIndexPills(activeRuntime.channels);
   const contactGroupsSelfId =
     typeof activeRuntime.selfNodeId === 'number' ? activeRuntime.selfNodeId : null;
-  const contactGroups = useContactGroups(contactGroupsSelfId);
+  const contactGroups = useContactGroups(
+    contactGroupsSelfId,
+    activeProtocolCapabilities.defaultContactsGroupFilterId,
+  );
   const [showGroupsModal, setShowGroupsModal] = useState(false);
   const previousDeviceStatusRef = useRef(activeConnectionView.state.status);
   const activeTabRef = useRef(activeTab);
@@ -1454,6 +1865,11 @@ function AppContent() {
       connectionMyNodeNum,
     });
   }, [meshcoreConnectionView.state.myNodeNum, meshcoreIdentityId, meshcoreRuntime.selfNodeId]);
+
+  const meshcomOwnNodeIdSet = useMemo(() => {
+    const selfId = asNumericNodeId(meshcomRuntime.selfNodeId, meshcomRuntime.state.myNodeNum);
+    return selfId > 0 ? new Set([selfId]) : new Set<number>();
+  }, [meshcomRuntime.selfNodeId, meshcomRuntime.state.myNodeNum]);
 
   const reticulumIdentity = useReticulumIdentityStore((s) => s.identity);
   useEffect(() => {
@@ -1553,11 +1969,17 @@ function AppContent() {
 
   const weatherHideInChannels = useWeatherFilterStore((s) => s.hideInChannels);
   const weatherFilterConfigs = useWeatherFilterStore((s) => s.configs);
+  const wordFilterEnabled = useWordFilterStore((s) => s.enabled);
+  const wordFilterWords = useWordFilterStore((s) => s.words);
+  const wordFilterDisabledConversations = useWordFilterStore((s) => s.disabledConversations);
 
   const meshtasticChatUnread = useMemo(() => {
     touch(lastReadRevision.meshtastic);
     touch(weatherHideInChannels);
     touch(weatherFilterConfigs);
+    touch(wordFilterEnabled);
+    touch(wordFilterWords);
+    touch(wordFilterDisabledConversations);
     const lastRead = getSanitizedMeshtasticChatLastRead(
       meshtasticUiMessages,
       meshtasticOwnNodeIdSet,
@@ -1577,6 +1999,9 @@ function AppContent() {
     meshtasticUiMessages,
     weatherHideInChannels,
     weatherFilterConfigs,
+    wordFilterEnabled,
+    wordFilterWords,
+    wordFilterDisabledConversations,
   ]);
 
   const meshcoreChatLastRead = useMemo(() => {
@@ -1602,6 +2027,9 @@ function AppContent() {
   const meshcoreChatUnread = useMemo(() => {
     touch(weatherHideInChannels);
     touch(weatherFilterConfigs);
+    touch(wordFilterEnabled);
+    touch(wordFilterWords);
+    touch(wordFilterDisabledConversations);
     return totalUnreadCount(
       meshcoreUiMessages,
       meshcoreChatLastRead,
@@ -1618,10 +2046,16 @@ function AppContent() {
     meshcoreUiMessages,
     weatherHideInChannels,
     weatherFilterConfigs,
+    wordFilterEnabled,
+    wordFilterWords,
+    wordFilterDisabledConversations,
   ]);
 
   const reticulumChatUnread = useMemo(() => {
     touch(lastReadRevision.reticulum);
+    touch(wordFilterEnabled);
+    touch(wordFilterWords);
+    touch(wordFilterDisabledConversations);
     const lastRead = getSanitizedReticulumChatLastRead(reticulumUiMessages, reticulumOwnNodeIdSet);
     return computeReticulumChatUnread(
       reticulumUiMessages,
@@ -1634,6 +2068,9 @@ function AppContent() {
     reticulumConnectionView.state.status,
     reticulumOwnNodeIdSet,
     reticulumUiMessages,
+    wordFilterEnabled,
+    wordFilterWords,
+    wordFilterDisabledConversations,
   ]);
 
   const rrcUnreadByRoom = useRrcSessionStore((s) => s.unreadByRoom);
@@ -1663,7 +2100,24 @@ function AppContent() {
     touch(roomsLastReadRevision);
     touch(meshcoreMutedViewsRevision);
     const roomsLastRead = getSanitizedMeshcoreRoomsLastRead(meshcoreUiMessages);
-    const knownRoomServerIds = meshcoreRoomServerIdsFromNodes(meshcoreUiNodes.values());
+    const membershipCtx = buildMeshcoreRoomMembershipContext({
+      nodes: meshcoreUiNodes.values(),
+      messages: meshcoreUiMessages,
+      roomsLastRead,
+    });
+    // Prefer live Room contacts; also keep engaged room ids from messages when the
+    // node map is empty (startup hydrate) or the contact briefly dropped.
+    const knownRoomServerIds = new Set(
+      [...meshcoreRoomServerIdsFromNodes(meshcoreUiNodes.values())].filter((id) =>
+        isMeshcoreRoomJoined(id, membershipCtx),
+      ),
+    );
+    for (const msg of meshcoreUiMessages) {
+      const id = msg.roomServerId;
+      if (id != null && isMeshcoreRoomJoined(id, membershipCtx)) {
+        knownRoomServerIds.add(id);
+      }
+    }
     const rawCount = totalRoomsUnreadCount(
       meshcoreUiMessages,
       roomsLastRead,
@@ -1740,14 +2194,22 @@ function AppContent() {
     capabilities.prefersDeviceOwnerLongNameInHeader ||
     capabilities.hasReticulumInterfaceConfig;
   const showConnectionFirmwareCheck = capabilities.hasFirmwareUpdateCheck;
+  // Active-protocol slice only — never show MeshCom/MeshCore/Meshtastic results on another tab.
+  const firmwareCheckState = firmwareCheckByProtocol[protocol] ?? { phase: 'idle' as const };
   const openFirmwareReleases = useCallback(() => {
+    const fallbackReleasesUrl = capabilities.hasMeshcomDeviceCommands
+      ? MESHCOM_FIRMWARE_RELEASES_URL
+      : capabilities.prefersDeviceOwnerLongNameInHeader
+        ? MESHCORE_FIRMWARE_RELEASES_URL
+        : MESHTASTIC_FIRMWARE_RELEASES_URL;
     void window.electronAPI.update.openReleases(
-      firmwareCheckState.releaseUrl ??
-        (capabilities.prefersDeviceOwnerLongNameInHeader
-          ? MESHCORE_FIRMWARE_RELEASES_URL
-          : MESHTASTIC_FIRMWARE_RELEASES_URL),
+      firmwareCheckState.releaseUrl ?? fallbackReleasesUrl,
     );
-  }, [capabilities.prefersDeviceOwnerLongNameInHeader, firmwareCheckState.releaseUrl]);
+  }, [
+    capabilities.hasMeshcomDeviceCommands,
+    capabilities.prefersDeviceOwnerLongNameInHeader,
+    firmwareCheckState.releaseUrl,
+  ]);
   const nodeCountLabel = capabilities.nodeListTabUsesContactsLabel
     ? t('common.contacts')
     : capabilities.nodeListTabUsesPeersLabel
@@ -1796,6 +2258,10 @@ function AppContent() {
     links: operationalLinks,
     settings: operationalAlertSettings,
   });
+  useDiagnosticSeverityAlerts({
+    protocol,
+    settings: operationalAlertSettings,
+  });
 
   const incidentBadgeCount = useIncidentStore(incidentTabBadgeCount);
 
@@ -1805,12 +2271,19 @@ function AppContent() {
         isChatOutboxSendAvailable('meshtastic', meshtasticConnectionView),
         isChatOutboxSendAvailable('meshcore', meshcoreConnectionView),
         isChatOutboxSendAvailable('reticulum', reticulumConnectionView),
+        isChatOutboxSendAvailable('meshcom', meshcomConnectionView),
       ),
-    [meshtasticConnectionView, meshcoreConnectionView, reticulumConnectionView],
+    [
+      meshtasticConnectionView,
+      meshcoreConnectionView,
+      reticulumConnectionView,
+      meshcomConnectionView,
+    ],
   );
   const meshtasticSendMessage = useSendMessage(meshtasticIdentityId);
   const meshcoreSendMessage = useSendMessage(meshcoreIdentityId);
   const reticulumSendMessage = useSendMessage(reticulumIdentityId);
+  const meshcomSendMessage = useSendMessage(meshcomIdentityId);
   const outboxSendFnByProtocol = useMemo(() => {
     const wrap =
       (send: typeof meshtasticSendMessage): ChatOutboxSendFn =>
@@ -1820,21 +2293,29 @@ function AppContent() {
       wrap(meshtasticSendMessage),
       wrap(meshcoreSendMessage),
       wrap(reticulumSendMessage),
+      wrap(meshcomSendMessage),
     );
-  }, [meshtasticSendMessage, meshcoreSendMessage, reticulumSendMessage]);
+  }, [meshtasticSendMessage, meshcoreSendMessage, reticulumSendMessage, meshcomSendMessage]);
   const emergencyOutboxDrains = useMemo(
     () =>
       REGISTERED_MESH_PROTOCOLS.map((p) => ({
         protocol: p,
         isSendAvailable: selectByProtocol(chatSendAvailableByProtocol, p),
         sendFn: selectByProtocol(outboxSendFnByProtocol, p),
+        connectedIdentityId: selectByProtocol(identityIdByProtocol, p) ?? null,
       })),
-    [chatSendAvailableByProtocol, outboxSendFnByProtocol],
+    [chatSendAvailableByProtocol, identityIdByProtocol, outboxSendFnByProtocol],
   );
   useEmergencyOutboxDrain({ drains: emergencyOutboxDrains });
   const autoResendSendByProtocol = useMemo(
-    () => protocolRecord(meshtasticSendMessage, meshcoreSendMessage, reticulumSendMessage),
-    [meshtasticSendMessage, meshcoreSendMessage, reticulumSendMessage],
+    () =>
+      protocolRecord(
+        meshtasticSendMessage,
+        meshcoreSendMessage,
+        reticulumSendMessage,
+        meshcomSendMessage,
+      ),
+    [meshtasticSendMessage, meshcoreSendMessage, reticulumSendMessage, meshcomSendMessage],
   );
   useAutoResend(autoResendSendByProtocol);
 
@@ -1844,19 +2325,40 @@ function AppContent() {
         ...meshtasticOwnNodeIdSet,
         ...meshcoreOwnNodeIdSet,
         ...reticulumOwnNodeIdSet,
+        ...meshcomOwnNodeIdSet,
         meshtasticRuntime.state.myNodeNum,
         meshcoreRuntime.selfNodeId,
         reticulumRuntime.state.myNodeNum,
+        asNumericNodeId(meshcomRuntime.selfNodeId, meshcomRuntime.state.myNodeNum),
       ]),
     [
       meshtasticOwnNodeIdSet,
       meshcoreOwnNodeIdSet,
       reticulumOwnNodeIdSet,
+      meshcomOwnNodeIdSet,
       meshtasticRuntime.state.myNodeNum,
       meshcoreRuntime.selfNodeId,
       reticulumRuntime.state.myNodeNum,
+      meshcomRuntime.selfNodeId,
+      meshcomRuntime.state.myNodeNum,
     ],
   );
+
+  /** Stable across App re-renders so search/inbox effects do not restart on unrelated updates. */
+  const ownNodeIdsByProtocol = useMemo(
+    () => ({
+      meshtastic: meshtasticOwnNodeIdSet,
+      meshcore: meshcoreOwnNodeIdSet,
+      reticulum: reticulumOwnNodeIdSet,
+      meshcom: meshcomOwnNodeIdSet,
+    }),
+    [meshtasticOwnNodeIdSet, meshcoreOwnNodeIdSet, reticulumOwnNodeIdSet, meshcomOwnNodeIdSet],
+  );
+
+  const ownReticulumHashes = useMemo(() => {
+    const hash = reticulumIdentity?.lxmf_hash?.trim().toLowerCase();
+    return hash ? new Set<string>([hash]) : undefined;
+  }, [reticulumIdentity?.lxmf_hash]);
 
   const handleIncidentAck = useCallback(
     (incident: EmergencyIncident) => {
@@ -1876,7 +2378,12 @@ function AppContent() {
           isSendAvailable: selectByProtocol(chatSendAvailableByProtocol, route.protocol),
           sendFn: selectByProtocol(outboxSendFnByProtocol, route.protocol),
           queueOutbox: async (entry) => {
-            const row = await window.electronAPI.chat.outbox.add(entry);
+            const row = await window.electronAPI.chat.outbox.add(
+              withOutboxIdentity(
+                entry,
+                selectByProtocol(identityIdByProtocol, route.protocol) ?? null,
+              ),
+            );
             requestChatOutboxDrain(route.protocol);
             return row;
           },
@@ -1904,7 +2411,7 @@ function AppContent() {
           );
         })
         .catch((e: unknown) => {
-          console.warn('[App] incident ACK send failed: ' + errLikeToLogString(e));
+          console.warn('mcL0333 [App] incident ACK send failed: ' + errLikeToLogString(e));
           addToast(t('incidentPanel.ackFailed'), 'error');
         });
     },
@@ -1912,6 +2419,7 @@ function AppContent() {
       protocol,
       capabilitiesByProtocol,
       chatSendAvailableByProtocol,
+      identityIdByProtocol,
       outboxSendFnByProtocol,
       addToast,
       t,
@@ -1926,7 +2434,16 @@ function AppContent() {
         {
           isSendAvailable: (p) => selectByProtocol(chatSendAvailableByProtocol, p),
           sendFn: (p) => selectByProtocol(outboxSendFnByProtocol, p),
-          queueOutbox: (entry) => window.electronAPI.chat.outbox.add(entry),
+          queueOutbox: (entry) => {
+            const protocolName = entry.protocol;
+            const identityId =
+              protocolName === 'meshtastic' ||
+              protocolName === 'meshcore' ||
+              protocolName === 'reticulum'
+                ? (selectByProtocol(identityIdByProtocol, protocolName) ?? null)
+                : null;
+            return window.electronAPI.chat.outbox.add(withOutboxIdentity(entry, identityId));
+          },
         },
         (p) => selectByProtocol(capabilitiesByProtocol, p).hasReticulumInterfaceConfig,
       )
@@ -1945,13 +2462,14 @@ function AppContent() {
           }
         })
         .catch((e: unknown) => {
-          console.warn('[App] beacon cancel failed: ' + errLikeToLogString(e));
+          console.warn('mcL0334 [App] beacon cancel failed: ' + errLikeToLogString(e));
           addToast(t('incidentPanel.beaconCancelFailed'), 'error');
         });
     },
     [
       incidentOwnSenderIds,
       chatSendAvailableByProtocol,
+      identityIdByProtocol,
       outboxSendFnByProtocol,
       capabilitiesByProtocol,
       addToast,
@@ -1960,7 +2478,7 @@ function AppContent() {
   );
 
   const chatUnreadByProtocol = useMemo(
-    () => protocolRecord(meshtasticChatUnread, meshcoreChatUnread, reticulumChatUnread),
+    () => protocolRecord(meshtasticChatUnread, meshcoreChatUnread, reticulumChatUnread, 0),
     [meshtasticChatUnread, meshcoreChatUnread, reticulumChatUnread],
   );
   const protocolSwitcherUnreadByProtocol = useMemo(
@@ -1971,6 +2489,7 @@ function AppContent() {
         reticulumChatUnread,
         rrcUnread,
         gamesUnread,
+        0,
       ),
     [meshtasticChatUnread, meshcoreChatUnread, reticulumChatUnread, rrcUnread, gamesUnread],
   );
@@ -1978,16 +2497,92 @@ function AppContent() {
     () => protocolRecord(0, meshcoreRoomsUnread, 0),
     [meshcoreRoomsUnread],
   );
-  const chatUnread = selectByProtocol(chatUnreadByProtocol, protocol);
+  const chatUnreadTotal = selectByProtocol(chatUnreadByProtocol, protocol);
   const roomsUnread = selectByProtocol(roomsUnreadByProtocol, protocol);
-  const storeMessageCountByProtocol = useMemo(
+  const friendsIdentityByProtocol = useMemo(
     () =>
       protocolRecord(
-        meshtasticStoreMessages.length,
-        meshcoreStoreMessages.length,
-        reticulumStoreMessages.length,
+        meshtasticIdentityId,
+        meshcoreIdentityId,
+        reticulumIdentityId,
+        meshcomIdentityId,
       ),
-    [meshtasticStoreMessages.length, meshcoreStoreMessages.length, reticulumStoreMessages.length],
+    [meshtasticIdentityId, meshcoreIdentityId, reticulumIdentityId, meshcomIdentityId],
+  );
+  const activeFriendsIdentityId = selectByProtocol(friendsIdentityByProtocol, protocol);
+  const friendsByIdentity = useFriendsStore((s) => s.byIdentity);
+  const activeFriendNodeIds = useMemo(() => {
+    if (!activeFriendsIdentityId) return new Set<number>();
+    return new Set(friendsByIdentity[activeFriendsIdentityId] ?? []);
+  }, [activeFriendsIdentityId, friendsByIdentity]);
+  const friendsMessagesByProtocol = useMemo(
+    () =>
+      protocolRecord(
+        meshtasticUiMessages,
+        meshcoreUiMessages,
+        reticulumUiMessages,
+        meshcomUiMessages,
+      ),
+    [meshtasticUiMessages, meshcoreUiMessages, reticulumUiMessages, meshcomUiMessages],
+  );
+  const friendsOwnNodeIdsByProtocol = useMemo(
+    () =>
+      protocolRecord(
+        meshtasticOwnNodeIdSet,
+        meshcoreOwnNodeIdSet,
+        reticulumOwnNodeIdSet,
+        meshcomOwnNodeIdSet,
+      ),
+    [meshtasticOwnNodeIdSet, meshcoreOwnNodeIdSet, reticulumOwnNodeIdSet, meshcomOwnNodeIdSet],
+  );
+  const friendsUnread = useMemo(() => {
+    if (activeFriendNodeIds.size === 0) return 0;
+    const messages = selectByProtocol(friendsMessagesByProtocol, protocol);
+    const own = selectByProtocol(friendsOwnNodeIdsByProtocol, protocol);
+    touch(lastReadRevision.meshtastic);
+    touch(lastReadRevision.meshcore);
+    touch(lastReadRevision.reticulum);
+    touch(wordFilterEnabled);
+    touch(wordFilterWords);
+    touch(wordFilterDisabledConversations);
+    const persisted =
+      protocol === 'meshtastic'
+        ? getSanitizedMeshtasticChatLastRead(meshtasticUiMessages, meshtasticOwnNodeIdSet)
+        : protocol === 'meshcore'
+          ? meshcoreChatLastRead
+          : protocol === 'meshcom'
+            ? loadPersistedLastReadInitial('meshcom')
+            : getSanitizedReticulumChatLastRead(reticulumUiMessages, reticulumOwnNodeIdSet);
+    const dm = computeDmUnreadCounts(
+      messages,
+      persisted,
+      own,
+      protocol,
+      protocol === 'meshcore' ? meshcoreChatUnreadDmOptions : undefined,
+    );
+    return partitionDmUnreadByFriends(dm, activeFriendNodeIds).friendsUnread;
+  }, [
+    activeFriendNodeIds,
+    friendsMessagesByProtocol,
+    friendsOwnNodeIdsByProtocol,
+    lastReadRevision.meshtastic,
+    lastReadRevision.meshcore,
+    lastReadRevision.reticulum,
+    meshcoreChatLastRead,
+    meshcoreChatUnreadDmOptions,
+    meshtasticOwnNodeIdSet,
+    meshtasticUiMessages,
+    protocol,
+    reticulumOwnNodeIdSet,
+    reticulumUiMessages,
+    wordFilterDisabledConversations,
+    wordFilterEnabled,
+    wordFilterWords,
+  ]);
+  const chatUnread = Math.max(0, chatUnreadTotal - friendsUnread);
+  const storeMessageCountByProtocol = useMemo(
+    () => protocolRecord(meshtasticMessageCount, meshcoreMessageCount, reticulumMessageCount),
+    [meshtasticMessageCount, meshcoreMessageCount, reticulumMessageCount],
   );
   const meshtasticOwnNodeIdsForChat = useMemo(
     () =>
@@ -2008,6 +2603,10 @@ function AppContent() {
   const reticulumOwnNodeIdsForChat = useMemo(
     () => Array.from(reticulumOwnNodeIdSet),
     [reticulumOwnNodeIdSet],
+  );
+  const meshcoreOwnNodeIdsForChat = useMemo(
+    () => Array.from(meshcoreOwnNodeIdSet),
+    [meshcoreOwnNodeIdSet],
   );
   const headerMyNodeNum = (() => {
     if (protocol !== 'reticulum') return activeConnectionView.state.myNodeNum;
@@ -2063,6 +2662,7 @@ function AppContent() {
   const navBadgeCounts = useMemo<NavBadgeCounts>(
     () => ({
       Chat: chatUnread,
+      Friends: friendsUnread,
       Rooms: roomsUnread,
       RRC: rrcUnread,
       Games: capabilities.hasLrgpGames ? gamesUnread : 0,
@@ -2071,6 +2671,7 @@ function AppContent() {
     }),
     [
       chatUnread,
+      friendsUnread,
       roomsUnread,
       rrcUnread,
       capabilities.hasLrgpGames,
@@ -2152,7 +2753,10 @@ function AppContent() {
         if (!cancelled) setSettingSearchEntries(entries);
       },
       (err: unknown) => {
-        if (!cancelled) console.warn('[App] settings search registry failed to load', err);
+        if (!cancelled)
+          console.warn(
+            'mcL0335 [App] settings search registry failed to load ' + errLikeToLogString(err),
+          );
       },
     );
     return () => {
@@ -2298,6 +2902,24 @@ function AppContent() {
   });
   useChatMacroShortcuts();
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat) return;
+      if (isUnifiedInboxShortcut(e, platform)) {
+        e.preventDefault();
+        setUnifiedInboxOpen((open) => !open);
+        return;
+      }
+      if (!isGlobalMessageSearchShortcut(e, platform)) return;
+      e.preventDefault();
+      setGlobalMessageSearchOpen((open) => !open);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [platform]);
+
   // Live wire_packet WS frames are disabled (they starved LXMF). Poll while Sniffer/Stats is open.
   useReticulumRawPacketPoll({
     pollActive:
@@ -2418,42 +3040,54 @@ function AppContent() {
       protocolChanged: boolean;
       enablePeers: boolean;
     }) => {
+      const timing = beginProtocolSwitchTiming();
       const id = beginProtocolSwitch();
       // Rail updates immediately. Visit flags, the tab, and setProtocol wait
       // until this commit is still the latest one. Storage and diagnostics
       // follow the committed protocol, not this transition id.
       setPendingProtocolSelection(input.pending);
+      timing.markUrgent();
       startProtocolTransition(() => {
         if (!isCurrentProtocolSwitch(id)) return;
-        const flags = visitFlagsForProtocolCommit(
-          visitFlagsRef.current,
-          input.destinationPanel,
-          input.protocolChanged,
-          input.enablePeers,
-        );
-        setChatTabVisited(flags.chat);
-        setRoomsTabVisited(flags.rooms);
-        setGamesTabVisited(flags.games);
-        setRrcTabVisited(flags.rrc);
-        setRemoteTabVisited(flags.remote);
-        setNomadTabVisited(flags.nomad);
-        setPeersTabVisited(flags.peers);
-        setAppTabVisited(flags.app);
-        setActiveTab(input.nextTab);
-        setProtocol(input.nextProtocol);
+        timing.markCommit(() => {
+          const flags = visitFlagsForProtocolCommit(
+            visitFlagsRef.current,
+            input.destinationPanel,
+            input.protocolChanged,
+            input.enablePeers,
+          );
+          setRoomsTabVisited(flags.rooms);
+          setGamesTabVisited(flags.games);
+          setRrcTabVisited(flags.rrc);
+          setRemoteTabVisited(flags.remote);
+          setNomadTabVisited(flags.nomad);
+          setPeersTabVisited(flags.peers);
+          setAppTabVisited(flags.app);
+          setActiveTab(input.nextTab);
+          setProtocol(input.nextProtocol);
+        });
       });
     },
     [startProtocolTransition],
   );
 
+  // Clear optimistic rail pending only after the committed protocol lands — and only when
+  // pending still matches (preserve a newer click target).
+  useEffect(() => {
+    const pending = getPendingProtocolSelection();
+    if (pending == null || pending !== protocol) return;
+    setPendingProtocolSelection(null);
+  }, [protocol]);
+
   const handleProtocolChange = useCallback(
     (newProtocol: MeshProtocol) => {
-      if (newProtocol === pendingProtocolSelection) return;
+      const pending = getPendingProtocolSelection();
+      if (newProtocol === pending) return;
 
       // Clicking the already-active protocol while a switch is in flight must
       // cancel that pending transition (otherwise it still commits later).
       if (newProtocol === protocol) {
-        if (pendingProtocolSelection == null) return;
+        if (pending == null) return;
         scheduleProtocolCommit({
           pending: null,
           nextProtocol: protocol,
@@ -2490,7 +3124,6 @@ function AppContent() {
     },
     [
       protocol,
-      pendingProtocolSelection,
       activeTab,
       activePanelIndex,
       tabsByProtocol,
@@ -2501,11 +3134,80 @@ function AppContent() {
 
   useEffect(() => {
     const fallback = enabledProtocols[0];
-    const effectiveProtocol = pendingProtocolSelection ?? protocol;
+    const effectiveProtocol = getPendingProtocolSelection() ?? protocol;
     if (!fallback || enabledProtocols.includes(effectiveProtocol)) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- drop hidden active/pending protocol onto first enabled
+
     handleProtocolChange(fallback);
-  }, [enabledProtocols, protocol, pendingProtocolSelection, handleProtocolChange]);
+  }, [enabledProtocols, protocol, handleProtocolChange]);
+
+  // ─── First-run wizard (issue #1542) ───────────────────────────────────────
+  const firstRunPickerOpen = useFirstRunWizardStore((s) => s.pickerOpen);
+  const firstRunTour = useFirstRunWizardStore((s) => s.tour);
+  const firstRunTourStep = useFirstRunWizardStore((s) => s.tourStep);
+
+  /**
+   * Shows `target`'s Connection panel, switching protocol through the same commit path as the
+   * protocol switcher so the tab lands with the protocol. When `target` has the Reticulum
+   * stack (capability-gated), its setup guide opens too.
+   */
+  const openProtocolConnectionForTour = useCallback(
+    (target: MeshProtocol) => {
+      const targetTabs = selectByProtocol(tabsByProtocol, target);
+      const connectionTab = findFilteredTabIndexForPanel(targetTabs, 0);
+      if (connectionTab < 0) return;
+      if (selectByProtocol(capabilitiesByProtocol, target).hasReticulumInterfaceConfig) {
+        useReticulumSetupGuideStore.getState().setOpen(true);
+      }
+      const effectiveProtocol = getPendingProtocolSelection() ?? protocol;
+      if (effectiveProtocol === protocol && target === protocol) {
+        setActiveTab(connectionTab);
+        return;
+      }
+      if (target !== protocol) {
+        lastTabByProtocol.current.set(protocol, activeTab);
+        lastPanelByProtocol.current.set(protocol, activePanelIndex);
+      }
+      scheduleProtocolCommit({
+        pending: target === protocol ? null : target,
+        nextProtocol: target,
+        nextTab: connectionTab,
+        destinationPanel: 0,
+        protocolChanged: target !== protocol,
+        enablePeers: selectByProtocol(capabilitiesByProtocol, target).hasReticulumPeersList,
+      });
+    },
+    [
+      protocol,
+      activeTab,
+      activePanelIndex,
+      tabsByProtocol,
+      capabilitiesByProtocol,
+      scheduleProtocolCommit,
+    ],
+  );
+
+  const handleFirstRunContinue = useCallback(
+    (selected: MeshProtocol[]) => {
+      const hidden = hiddenProtocolsForSelection(selected);
+      if (!hidden) return;
+      const next = sanitizeHiddenProtocols(hidden);
+      mergeAppSetting('hiddenProtocols', next, 'FirstRunProtocolPicker');
+      handleHiddenProtocolsChange(next);
+      useFirstRunWizardStore.getState().startTour(tourProtocolsForSelection(selected));
+    },
+    [handleHiddenProtocolsChange],
+  );
+
+  // Navigate only when the tour step changes, so a person who wanders to another tab
+  // mid-tour is not pulled back; Next takes them to the next protocol's Connection panel.
+  const openTourStepRef = useRef(openProtocolConnectionForTour);
+  useEffect(() => {
+    openTourStepRef.current = openProtocolConnectionForTour;
+  }, [openProtocolConnectionForTour]);
+  useEffect(() => {
+    const target = firstRunTour?.[firstRunTourStep];
+    if (target) openTourStepRef.current(target);
+  }, [firstRunTour, firstRunTourStep]);
 
   // Section-tab switches (e.g. RRC <-> Chat) reactivate keep-alive panels
   // whose commit can block for hundreds of ms after time away. Rendering the
@@ -2548,7 +3250,15 @@ function AppContent() {
         console.debug('[App] disconnecting meshcore MQTT: disabled in App → Protocols');
         void window.electronAPI.mqtt.disconnect('meshcore').catch((e: unknown) => {
           console.warn(
-            '[App] MQTT disconnect of disabled meshcore failed ' + errLikeToLogString(e),
+            'mcL0336 [App] MQTT disconnect of disabled meshcore failed ' + errLikeToLogString(e),
+          );
+        });
+      }
+      if (hidden === 'meshcom') {
+        console.debug('[App] disconnecting meshcom MQTT: disabled in App → Protocols');
+        void window.electronAPI.mqtt.disconnect('meshcom').catch((e: unknown) => {
+          console.warn(
+            'mcL0337 [App] MQTT disconnect of disabled meshcom failed ' + errLikeToLogString(e),
           );
         });
       }
@@ -2559,7 +3269,7 @@ function AppContent() {
         console.debug(`[App] disconnecting ${hidden} MQTT: disabled in App → Protocols`);
         void window.electronAPI.mqtt.disconnect('meshtastic').catch((e: unknown) => {
           console.warn(
-            `[App] MQTT disconnect of disabled ${hidden} failed ` + errLikeToLogString(e),
+            `mcL0338 [App] MQTT disconnect of disabled ${hidden} failed ` + errLikeToLogString(e),
           );
         });
       }
@@ -2567,7 +3277,9 @@ function AppContent() {
       if (actions.state.status === 'disconnected') continue;
       console.debug(`[App] disconnecting ${hidden}: disabled in App → Protocols`);
       void actions.disconnect().catch((e: unknown) => {
-        console.warn(`[App] disconnect of disabled ${hidden} failed ` + errLikeToLogString(e));
+        console.warn(
+          `mcL0339 [App] disconnect of disabled ${hidden} failed ` + errLikeToLogString(e),
+        );
       });
     }
   }, [hiddenProtocols, capabilitiesByProtocol, meshtasticConnectionView.mqttStatus]);
@@ -2631,16 +3343,21 @@ function AppContent() {
   ]);
 
   const refreshActiveOurPosition = useCallback(() => {
-    const refresh = capabilities.hasFullPositionConfig
-      ? meshtasticPanelActions.refreshOurPosition
-      : capabilities.prefersDeviceOwnerLongNameInHeader
-        ? meshcorePanelActions.refreshOurPosition
-        : null;
+    // Prefer protocol identity over MeshCore-like capability flags — MeshCom also sets
+    // prefersDeviceOwnerLongNameInHeader and must not call MeshCore's refresh.
+    const refresh =
+      protocol === 'meshtastic'
+        ? meshtasticPanelActions.refreshOurPosition
+        : protocol === 'meshcore'
+          ? meshcorePanelActions.refreshOurPosition
+          : protocol === 'meshcom'
+            ? meshcomPanelActions.refreshOurPosition
+            : null;
     if (!refresh) return;
     void refresh().catch((e: unknown) => {
       console.debug('[App] refreshOurPosition after location change ' + errLikeToLogString(e));
     });
-  }, [capabilities, meshtasticPanelActions, meshcorePanelActions]);
+  }, [protocol, meshtasticPanelActions, meshcorePanelActions, meshcomPanelActions]);
 
   useRefreshPositionOnProtocolSwitch(protocol, refreshActiveOurPosition);
 
@@ -2663,38 +3380,45 @@ function AppContent() {
   const isConnectedOrOperational =
     isOperational || activeConnectionView.state.status === 'connected';
 
-  const meshtasticSelfRole =
-    protocol === 'meshtastic'
-      ? resolveAppliedMeshtasticDeviceRole(
-          meshtasticDeviceRoleFromConfigSlice(meshtasticRuntime.meshtasticConfigSlices?.device),
-          nodesForUi.get(meshtasticConnectionView.state.myNodeNum)?.role ?? null,
-        )
-      : null;
-
-  let chatShareLocationResolver: (() => Promise<{ lat: number; lon: number } | null>) | undefined;
-  if (protocol === 'meshtastic') {
-    if (canTransmitLocation({ protocol: 'meshtastic', meshtasticRole: meshtasticSelfRole })) {
-      chatShareLocationResolver = async () => {
+  const meshtasticSelfRoleForChat = resolveAppliedMeshtasticDeviceRole(
+    meshtasticDeviceRoleFromConfigSlice(meshtasticRuntime.meshtasticConfigSlices?.device),
+    meshtasticUiNodes.get(meshtasticConnectionView.state.myNodeNum)?.role ?? null,
+  );
+  // Recompute each render so isShareMyLocationEnabled() / role changes apply immediately.
+  const meshtasticChatShareLocation = canTransmitLocation({
+    protocol: 'meshtastic',
+    meshtasticRole: meshtasticSelfRoleForChat,
+  })
+    ? async () => {
         const pos = await meshtasticPanelActions.refreshOurPosition();
         return pos ? { lat: pos.lat, lon: pos.lon } : null;
-      };
-    }
-  } else if (protocol === 'meshcore') {
-    if (canTransmitLocation({ protocol: 'meshcore' })) {
-      chatShareLocationResolver = async () => {
+      }
+    : undefined;
+  const meshcoreChatShareLocation = canTransmitLocation({ protocol: 'meshcore' })
+    ? async () => {
         const pos = await meshcorePanelActions.refreshOurPosition();
         return pos ? { lat: pos.lat, lon: pos.lon } : null;
-      };
-    }
-  } else if (protocol === 'reticulum') {
-    if (canTransmitLocation({ protocol: 'reticulum' })) {
-      chatShareLocationResolver = async () => {
+      }
+    : undefined;
+  const reticulumChatShareLocation = canTransmitLocation({ protocol: 'reticulum' })
+    ? async () => {
         const stored = readStoredStaticGps();
         const pos = await resolveOurPosition(undefined, undefined, stored?.lat, stored?.lon);
         return pos ? { lat: pos.lat, lon: pos.lon } : null;
-      };
-    }
-  }
+      }
+    : undefined;
+  const meshcomChatShareLocation = canTransmitLocation({ protocol: 'meshcom' })
+    ? async () => {
+        const pos = await meshcomPanelActions.refreshOurPosition();
+        return pos ? { lat: pos.lat, lon: pos.lon } : null;
+      }
+    : undefined;
+  const chatShareLocationByProtocol = protocolRecord(
+    meshtasticChatShareLocation,
+    meshcoreChatShareLocation,
+    reticulumChatShareLocation,
+    meshcomChatShareLocation,
+  );
 
   const hasLocalMeshtasticRadio =
     capabilities.hasRemoteAdmin &&
@@ -2797,35 +3521,39 @@ function AppContent() {
   const configureNodeSelector =
     capabilities.hasRemoteAdmin && hasLocalMeshtasticRadio ? (
       <div className="mb-4">
-        <ConfigureNodeSelector
-          nodes={nodesForUi}
-          myNodeNum={meshtasticConnectionView.state.myNodeNum}
-          configureTargetNodeNum={meshtasticRuntime.configureTargetNodeNum}
-          onConfigureTargetChange={meshtasticPanelActions.setConfigureTargetNodeNum}
-          remoteAdminStatus={meshtasticRuntime.remoteAdminStatus}
-          remoteAdminError={meshtasticRuntime.remoteAdminError}
-          remoteAdminSessionStatus={
-            meshtasticRuntime.configureTargetNodeNum != null
-              ? meshtasticPanelActions.getRemoteAdminSessionStatus(
-                  meshtasticRuntime.configureTargetNodeNum,
-                )
-              : 'none'
-          }
-          isLocalRadioConnected={hasLocalMeshtasticRadio}
-          getNodeName={meshtasticPanelActions.getNodeName}
-          onRefresh={
-            meshtasticRuntime.configureTargetNodeNum != null
-              ? () =>
-                  meshtasticPanelActions.refreshRemoteConfigSnapshot(
-                    meshtasticRuntime.configureTargetNodeNum!,
-                    'radio',
-                    {
-                      force: true,
-                    },
-                  )
-              : undefined
-          }
-        />
+        <RetryableLazy loader={loadConfigureNodeSelector} fallback={null} errorVariant="strip">
+          {(ConfigureNodeSelector) => (
+            <ConfigureNodeSelector
+              nodes={nodesForUi}
+              myNodeNum={meshtasticConnectionView.state.myNodeNum}
+              configureTargetNodeNum={meshtasticRuntime.configureTargetNodeNum}
+              onConfigureTargetChange={meshtasticPanelActions.setConfigureTargetNodeNum}
+              remoteAdminStatus={meshtasticRuntime.remoteAdminStatus}
+              remoteAdminError={meshtasticRuntime.remoteAdminError}
+              remoteAdminSessionStatus={
+                meshtasticRuntime.configureTargetNodeNum != null
+                  ? meshtasticPanelActions.getRemoteAdminSessionStatus(
+                      meshtasticRuntime.configureTargetNodeNum,
+                    )
+                  : 'none'
+              }
+              isLocalRadioConnected={hasLocalMeshtasticRadio}
+              getNodeName={meshtasticPanelActions.getNodeName}
+              onRefresh={
+                meshtasticRuntime.configureTargetNodeNum != null
+                  ? () =>
+                      meshtasticPanelActions.refreshRemoteConfigSnapshot(
+                        meshtasticRuntime.configureTargetNodeNum!,
+                        'radio',
+                        {
+                          force: true,
+                        },
+                      )
+                  : undefined
+              }
+            />
+          )}
+        </RetryableLazy>
       </div>
     ) : null;
 
@@ -2849,9 +3577,10 @@ function AppContent() {
   ]);
 
   const detailModalProtocol = useMemo((): MeshProtocol => {
-    if (selectedNodeId != null && meshcoreUiNodes.has(selectedNodeId)) return 'meshcore';
-    return protocol;
-  }, [selectedNodeId, protocol, meshcoreUiNodes]);
+    return resolveDetailModalProtocol(selectedNodeId, protocol, (p, nodeId) =>
+      selectByProtocol(uiNodesByProtocol, p).has(nodeId),
+    );
+  }, [selectedNodeId, protocol, uiNodesByProtocol]);
 
   const detailModalCapabilities = selectByProtocol(capabilitiesByProtocol, detailModalProtocol);
   const detailModalPanelActions = selectByProtocol(panelActionsByProtocol, detailModalProtocol);
@@ -2868,18 +3597,20 @@ function AppContent() {
     [detailIsOperational, detailConnectionView.state.status],
   );
 
-  const detailModalNodes =
-    selectedNodeId != null && meshcoreUiNodes.has(selectedNodeId) ? meshcoreUiNodes : nodesForUi;
-  const detailHomeNode = detailModalCapabilities.prefersDeviceOwnerLongNameInHeader
-    ? (meshcoreUiNodes.get(meshcoreRuntime.selfNodeId) ?? null)
-    : (nodesForUi.get(meshtasticConnectionView.state.myNodeNum) ?? null);
-  const detailMyNodeNum = detailModalCapabilities.prefersDeviceOwnerLongNameInHeader
-    ? meshcoreRuntime.selfNodeId
-    : meshtasticConnectionView.state.myNodeNum;
+  const detailModalNodes = selectByProtocol(uiNodesByProtocol, detailModalProtocol);
+  const detailMyNodeNum =
+    detailModalProtocol === 'meshcore'
+      ? meshcoreRuntime.selfNodeId
+      : detailModalProtocol === 'meshcom'
+        ? asNumericNodeId(meshcomRuntime.selfNodeId, meshcomRuntime.state.myNodeNum)
+        : detailModalProtocol === 'reticulum'
+          ? asNumericNodeId(reticulumRuntime.selfNodeId, reticulumRuntime.state.myNodeNum)
+          : meshtasticConnectionView.state.myNodeNum;
+  const detailHomeNode = detailModalNodes.get(detailMyNodeNum) ?? null;
 
   const selectedNode = useMemo(() => {
     if (selectedNodeId == null) return null;
-    const liveNode = meshcoreUiNodes.get(selectedNodeId) ?? nodesForUi.get(selectedNodeId);
+    const liveNode = detailModalNodes.get(selectedNodeId);
     if (liveNode) return liveNode;
 
     const fallback = meshNodeStubForDetailModal(selectedNodeId);
@@ -2897,7 +3628,7 @@ function AppContent() {
       longitude: latest.lon,
       last_heard: Math.max(fallback.last_heard, Math.floor(latest.t / 1000)),
     };
-  }, [selectedNodeId, nodesForUi, meshcoreUiNodes, selectedNodeHistoryPoints]);
+  }, [selectedNodeId, detailModalNodes, selectedNodeHistoryPoints]);
   const selectedNodeHistory = useMemo(() => {
     if (selectedNodeId == null || !selectedNodeHistoryPoints) return undefined;
     return new Map([[selectedNodeId, selectedNodeHistoryPoints]]);
@@ -2920,9 +3651,10 @@ function AppContent() {
 
   const traceRouteHops = useMemo(() => {
     if (!selectedNode) return undefined;
-    if (!capabilities.hasNeighborInfo) return undefined;
+    // MeshCore traceroute works without hasNeighborInfo; Meshtastic keeps the historical gate.
+    if (protocol === 'meshtastic' && !capabilities.hasNeighborInfo) return undefined;
     return traceRouteHopLabels(
-      activeRuntime.traceRouteResults.get(selectedNode.node_id),
+      asTraceRouteResultsMap(activeRuntime.traceRouteResults).get(selectedNode.node_id),
       activeConnectionView.state.myNodeNum,
       panelActions.getFullNodeLabel,
     );
@@ -2932,21 +3664,106 @@ function AppContent() {
     activeConnectionView.state.myNodeNum,
     capabilities.hasNeighborInfo,
     activeRuntime.traceRouteResults,
+    protocol,
   ]);
 
-  /** MeshCore chat: only show configured channels (key !== all zeros). */
-  const chatChannels = useMemo(
-    () =>
-      chatChannelsFromRuntimeChannels(activeRuntime.channels, {
-        hasReticulumInterfaceConfig: capabilities.hasReticulumInterfaceConfig,
-        hasCompanionContactManagementConfig: capabilities.hasCompanionContactManagementConfig,
-      }),
+  const handleShowTraceRouteOnMap = useCallback(
+    (nodeId: number) => {
+      const result = asTraceRouteResultsMap(activeRuntime.traceRouteResults).get(nodeId);
+      if (!result) return;
+      const myNum = asNumericNodeId(activeRuntime.selfNodeId, activeConnectionView.state.myNodeNum);
+      const nodeIds = [myNum, ...result.route, result.from];
+      useMapTraceRouteStore
+        .getState()
+        .setRoute(
+          nodeIds,
+          traceRouteHops && traceRouteHops.length > 0 ? traceRouteHops : undefined,
+          {
+            protocol,
+            identityId: selectByProtocol(identityIdByProtocol, protocol) ?? null,
+          },
+        );
+      // Match handleShowOnMap: close node detail when switching to Map.
+      setSelectedNodeId(null);
+      const mapTab = findTabIndexForSlot(activeTabMappings, 'Map');
+      if (mapTab >= 0) setActiveTab(mapTab);
+    },
     [
-      capabilities.hasReticulumInterfaceConfig,
-      capabilities.hasCompanionContactManagementConfig,
-      activeRuntime.channels,
+      activeRuntime.traceRouteResults,
+      activeRuntime.selfNodeId,
+      activeConnectionView.state.myNodeNum,
+      activeTabMappings,
+      traceRouteHops,
+      protocol,
+      setSelectedNodeId,
+      identityIdByProtocol,
     ],
   );
+
+  const meshcomGrcLocalEpoch = useSyncExternalStore(
+    subscribeMeshcomGrcLocalChannels,
+    () => getMeshcomGrcLocalChannels().join(';'),
+    () => '',
+  );
+
+  /** MeshCom chat: ALL (*) + device listen + local opens + history-discovered GRC ids. */
+  const meshcomChatChannels = useMemo(() => {
+    const historyIds: number[] = [];
+    const seenHist = new Set<number>();
+    for (const msg of meshcomUiMessages) {
+      const ch = msg.channel;
+      if (typeof ch !== 'number' || ch <= 0 || seenHist.has(ch)) continue;
+      seenHist.add(ch);
+      historyIds.push(ch);
+    }
+    const listenGroupIds = meshcomListenGroupIdsFromSnapshot(
+      meshcomPanelActions.deviceCommands.settings,
+    );
+    return buildMeshcomChatChannels({
+      listenGroupIds,
+      // meshcomGrcLocalEpoch is the subscribe snapshot (semicolon-joined ids).
+      localGroupIds: parseMeshcomGrcIdList(meshcomGrcLocalEpoch),
+      historyGroupIds: historyIds,
+      labelAll: t('meshcom.channelAll'),
+      labelGroup: (id) => t('meshcom.channelGroup', { id }),
+    });
+  }, [meshcomGrcLocalEpoch, meshcomPanelActions.deviceCommands.settings, meshcomUiMessages, t]);
+
+  /** MeshCore chat: only show configured channels (key !== all zeros). */
+  const chatChannelsByProtocol = useMemo(
+    () =>
+      protocolRecord(
+        chatChannelsFromRuntimeChannels(meshtasticRuntime.channels, {
+          hasReticulumInterfaceConfig: meshtasticCapabilities.hasReticulumInterfaceConfig,
+          hasCompanionContactManagementConfig:
+            meshtasticCapabilities.hasCompanionContactManagementConfig,
+        }),
+        chatChannelsFromRuntimeChannels(meshcoreRuntime.channels, {
+          hasReticulumInterfaceConfig: meshcoreCapabilities.hasReticulumInterfaceConfig,
+          hasCompanionContactManagementConfig:
+            meshcoreCapabilities.hasCompanionContactManagementConfig,
+        }),
+        chatChannelsFromRuntimeChannels(reticulumRuntime.channels, {
+          hasReticulumInterfaceConfig: reticulumCapabilities.hasReticulumInterfaceConfig,
+          hasCompanionContactManagementConfig:
+            reticulumCapabilities.hasCompanionContactManagementConfig,
+        }),
+        meshcomChatChannels,
+      ),
+    [
+      meshcomChatChannels,
+      meshtasticCapabilities.hasCompanionContactManagementConfig,
+      meshtasticCapabilities.hasReticulumInterfaceConfig,
+      meshtasticRuntime.channels,
+      meshcoreCapabilities.hasCompanionContactManagementConfig,
+      meshcoreCapabilities.hasReticulumInterfaceConfig,
+      meshcoreRuntime.channels,
+      reticulumCapabilities.hasCompanionContactManagementConfig,
+      reticulumCapabilities.hasReticulumInterfaceConfig,
+      reticulumRuntime.channels,
+    ],
+  );
+  const chatChannels = selectByProtocol(chatChannelsByProtocol, protocol);
 
   const [visitedMapProtocols, setVisitedMapProtocols] = useState<ReadonlySet<MeshProtocol>>(
     () => new Set(),
@@ -2958,11 +3775,10 @@ function AppContent() {
   }, [activePanelIndex, protocol, visitedMapProtocols]);
 
   useEffect(() => {
-    if (activePanelIndex === 1) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- track Chat tab visit for keep-alive mount
-      setChatTabVisited(true);
-    }
-  }, [activePanelIndex]);
+    if (activePanelIndex !== CHAT_PANEL_INDEX || visitedChatProtocols.has(protocol)) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- retain per-protocol Chat after a visit (not cleared on protocol switch)
+    setVisitedChatProtocols((previous) => new Set(previous).add(protocol));
+  }, [activePanelIndex, protocol, visitedChatProtocols]);
 
   useEffect(() => {
     if (capabilities.hasRoomServersPanel && activePanelIndex === ROOMS_PANEL_INDEX) {
@@ -2991,7 +3807,7 @@ function AppContent() {
           selectByProtocol(tabsByProtocol, 'reticulum'),
           GAMES_PANEL_INDEX,
         );
-        if (protocol === 'reticulum' && pendingProtocolSelection == null) {
+        if (protocol === 'reticulum' && getPendingProtocolSelection() == null) {
           if (gamesTabIndex >= 0) {
             setActiveTab(gamesTabIndex);
             setGamesTabVisited(true);
@@ -3016,7 +3832,6 @@ function AppContent() {
     [
       activePanelIndex,
       activeTab,
-      pendingProtocolSelection,
       protocol,
       reticulumCapabilities.hasLrgpGames,
       reticulumCapabilities.hasReticulumPeersList,
@@ -3051,7 +3866,7 @@ function AppContent() {
         selectByProtocol(tabsByProtocol, 'reticulum'),
         NOMAD_NETWORK_PANEL_INDEX,
       );
-      if (protocol === 'reticulum' && pendingProtocolSelection == null) {
+      if (protocol === 'reticulum' && getPendingProtocolSelection() == null) {
         if (nomadTabIndex >= 0) {
           setActiveTab(nomadTabIndex);
           setNomadTabVisited(true);
@@ -3075,7 +3890,6 @@ function AppContent() {
     [
       activePanelIndex,
       activeTab,
-      pendingProtocolSelection,
       protocol,
       reticulumCapabilities.hasNomadNetworkPanel,
       reticulumCapabilities.hasReticulumPeersList,
@@ -3109,7 +3923,7 @@ function AppContent() {
       selectByProtocol(tabsByProtocol, 'reticulum'),
       RRC_PANEL_INDEX,
     );
-    if (protocol === 'reticulum' && pendingProtocolSelection == null) {
+    if (protocol === 'reticulum' && getPendingProtocolSelection() == null) {
       if (rrcTabIndex >= 0) {
         setActiveTab(rrcTabIndex);
         setRrcTabVisited(true);
@@ -3131,7 +3945,6 @@ function AppContent() {
   }, [
     activePanelIndex,
     activeTab,
-    pendingProtocolSelection,
     protocol,
     reticulumCapabilities.hasReticulumPeersList,
     reticulumCapabilities.hasRrcPanel,
@@ -3154,10 +3967,14 @@ function AppContent() {
         selectByProtocol(tabsByProtocol, targetProtocol),
         destinationPanelIndex,
       );
-      if (protocol === targetProtocol && pendingProtocolSelection == null) {
+      if (protocol === targetProtocol && getPendingProtocolSelection() == null) {
         if (tabIndex >= 0) setActiveTab(tabIndex);
         if (target.kind === 'rrc') setRrcTabVisited(true);
-        else setChatTabVisited(true);
+        else {
+          setVisitedChatProtocols((previous) =>
+            previous.has(targetProtocol) ? previous : new Set(previous).add(targetProtocol),
+          );
+        }
       } else {
         if (protocol !== targetProtocol) {
           lastTabByProtocol.current.set(protocol, activeTab);
@@ -3176,9 +3993,9 @@ function AppContent() {
       if (target.kind === 'rrc') {
         focusRrcNotificationTarget(target, useRrcSessionStore.getState());
       } else if (target.dmPeer != null) {
-        setPendingDmTarget(target.dmPeer);
+        setPendingDmTarget({ protocol: target.protocol, peer: target.dmPeer });
       } else if (target.channel != null) {
-        setPendingChannelTarget(target.channel);
+        setPendingChannelTarget({ protocol: target.protocol, channel: target.channel });
       }
     },
     [
@@ -3186,7 +4003,6 @@ function AppContent() {
       activeTab,
       capabilitiesByProtocol,
       enabledProtocols,
-      pendingProtocolSelection,
       protocol,
       scheduleProtocolCommit,
       tabsByProtocol,
@@ -3199,6 +4015,52 @@ function AppContent() {
   const onChatNotificationClick = useCallback((target: ChatNotificationTarget) => {
     openChatFromNotificationRef.current(target);
   }, []);
+
+  const handleTeamRosterSendDm = useCallback(
+    (args: {
+      protocol: MeshProtocol;
+      destination: number;
+      reticulumHash?: string | null;
+      text: string;
+    }): boolean => {
+      if (!selectByProtocol(chatSendAvailableByProtocol, args.protocol)) {
+        console.warn('mcL0340 [App] team roster send unavailable for protocol', args.protocol);
+        return false;
+      }
+      let destination = args.destination;
+      if (args.protocol === 'reticulum' && args.reticulumHash) {
+        try {
+          destination = openReticulumDmFromHash(args.reticulumHash);
+        } catch (err) {
+          console.warn(
+            'mcL0341 [App] team roster Reticulum DM failed ' +
+              (err instanceof Error ? err.message : String(err)),
+          );
+          return false;
+        }
+      }
+      try {
+        const send = selectByProtocol(autoResendSendByProtocol, args.protocol);
+        const storeId = send(args.text, 0, destination);
+        if (storeId == null) {
+          console.warn(
+            'mcL0342 [App] team roster send returned no store id',
+            args.protocol,
+            destination,
+          );
+          return false;
+        }
+        return true;
+      } catch (err) {
+        console.warn(
+          'mcL0343 [App] team roster send threw ' +
+            (err instanceof Error ? err.message : String(err)),
+        );
+        return false;
+      }
+    },
+    [autoResendSendByProtocol, chatSendAvailableByProtocol],
+  );
 
   useEffect(() => {
     const onOpen = () => {
@@ -3256,34 +4118,36 @@ function AppContent() {
     }
   }, [activePanelIndex]);
 
-  const chatMessagesForPanel = activeUiMessages;
-  const chatNodesForPanel = nodesForUi;
-  const chatChannelsForPanel = chatChannels;
-
   // Launcher channel search, built only while the launcher is open.
   const launcherChannels = useMemo<LauncherChannelItem[]>(
     () =>
       launcherOpen
-        ? chatChannelsForPanel.map((ch) => ({
+        ? chatChannels.map((ch) => ({
             index: ch.index,
             name: ch.name,
             search: ch.name.toLowerCase(),
           }))
         : [],
-    [launcherOpen, chatChannelsForPanel],
+    [launcherOpen, chatChannels],
   );
 
   useEffect(() => {
     const liveResolvedMessageCount = selectByProtocol(storeMessageCountByProtocol, protocol);
     const rfBusy = getMeshcoreCompanionRepeaterRfBusySnapshot();
     const silentBulk = getMeshcoreSilentBulkDrainSnapshot();
+    const storedLocale = parseStoredJson<{ locale?: unknown }>(
+      getAppSettingsRaw(),
+      'debug snapshot locale',
+    )?.locale;
     setDebugSnapshotUiContext({
       activePanelIndex,
-      chatTabVisited,
+      chatTabVisited: visitedChatProtocols.has(protocol),
       chatPanelFrozen: false,
       frozenMessageCount: null,
       liveResolvedMessageCount,
       activeProtocol: protocol,
+      appLocale: i18n.language,
+      storedLocaleValid: storedLocale === undefined || isSupportedLocale(storedLocale),
       waitingMessagesSilentDrainActive: meshcoreRuntime.waitingMessagesSilentDrainActive,
       waitingMessagesDrainDeferred: meshcoreRuntime.waitingMessagesDrainDeferred,
       meshcoreDrain: {
@@ -3298,11 +4162,12 @@ function AppContent() {
     });
   }, [
     activePanelIndex,
-    chatTabVisited,
+    visitedChatProtocols,
     protocol,
     storeMessageCountByProtocol,
     meshcoreRuntime.waitingMessagesSilentDrainActive,
     meshcoreRuntime.waitingMessagesDrainDeferred,
+    i18n.language,
   ]);
 
   useEffect(() => {
@@ -3336,7 +4201,7 @@ function AppContent() {
     try {
       await syncWaitingMessages();
     } catch (err: unknown) {
-      console.warn('[App] syncWaitingMessages failed ' + errLikeToLogString(err));
+      console.warn('mcL0344 [App] syncWaitingMessages failed ' + errLikeToLogString(err));
       addToast(
         t('chatPanel.waitingMessagesSyncFailed', {
           message: err instanceof Error ? err.message : t('appPanel.unknownError'),
@@ -3375,6 +4240,45 @@ function AppContent() {
   const handleChannelTargetConsumed = useCallback(() => {
     setPendingChannelTarget(null);
   }, []);
+  const handleMessageFocusConsumed = useCallback(() => {
+    setPendingMessageFocus(null);
+  }, []);
+  const openGlobalMessageSearch = useCallback(() => {
+    setGlobalMessageSearchOpen(true);
+  }, []);
+  const handleGlobalMessageSearchHit = useCallback(
+    (hit: GlobalMessageSearchHit, query?: string) => {
+      let dmPeer = hit.dmPeer;
+      if (hit.protocol === 'reticulum' && hit.reticulumPeerHash) {
+        try {
+          dmPeer = openReticulumDmFromHash(hit.reticulumPeerHash);
+        } catch (err) {
+          console.warn(
+            'mcL0345 [App] global search open Reticulum DM failed ' + errLikeToLogString(err),
+          );
+          dmPeer = null;
+        }
+      }
+      openChatFromNotification({
+        kind: 'chat',
+        protocol: hit.protocol,
+        channel: hit.channel,
+        dmPeer,
+      });
+      const opened = dmPeer === hit.dmPeer ? hit : { ...hit, dmPeer };
+      const highlight = query?.trim() ?? '';
+      setPendingMessageFocus({
+        timestamp: hit.timestamp,
+        packetId: hit.packetId,
+        reticulumMessageHash: hit.reticulumMessageHash,
+        dbId: hit.dbId,
+        ...(highlight ? { highlightQuery: highlight } : {}),
+        focusRow: chatMessageFromSearchHit(opened),
+        protocol: hit.protocol,
+      });
+    },
+    [openChatFromNotification],
+  );
 
   const { refreshMessagesFromDb: refreshMeshtasticMessagesInStore } = meshtasticDbRefresh;
   const {
@@ -3473,7 +4377,7 @@ function AppContent() {
     if (selectByProtocol(capabilitiesByProtocol, prev).hasMqttHybrid) return;
     if (meshtasticConnectionView.mqttStatus !== 'disconnected') return;
     void tryAutoLaunchMqtt('meshtastic').catch((e: unknown) => {
-      console.warn('[App] MQTT auto-launch on tab switch failed ' + errLikeToLogString(e));
+      console.warn('mcL0346 [App] MQTT auto-launch on tab switch failed ' + errLikeToLogString(e));
     });
   }, [
     protocol,
@@ -3500,7 +4404,7 @@ function AppContent() {
         continue;
       }
       void tryAutoLaunchMqtt(prot).catch((e: unknown) => {
-        console.warn('[App] MQTT auto-launch connect failed ' + errLikeToLogString(e));
+        console.warn('mcL0347 [App] MQTT auto-launch connect failed ' + errLikeToLogString(e));
       });
     }
   }, []);
@@ -3512,13 +4416,13 @@ function AppContent() {
         try {
           const identity = await readMeshcoreIdentityAsync();
           if (!identity?.private_key || !identity?.public_key) {
-            console.warn('[App] token refresh requested but no identity available');
+            console.warn('mcL0348 [App] token refresh requested but no identity available');
             return;
           }
           const { token, expiresAt } = await generateLetsMeshAuthToken(identity, serverHost);
           await window.electronAPI.mqtt.updateMeshcoreToken(token, expiresAt);
         } catch (e) {
-          console.warn('[App] token refresh failed ' + errLikeToLogString(e));
+          console.warn('mcL0349 [App] token refresh failed ' + errLikeToLogString(e));
         }
       };
       void doRefresh();
@@ -3578,8 +4482,8 @@ function AppContent() {
   useEffect(() => {
     try {
       localStorage.removeItem(LEGACY_UPDATE_SETTINGS_KEY);
-    } catch {
-      // catch-no-log-ok quota / private mode
+    } catch (e: unknown) {
+      console.debug('[renderer/App] catch:', e);
     }
   }, []);
 
@@ -3601,7 +4505,7 @@ function AppContent() {
       void window.electronAPI.update
         .check()
         .catch((e: unknown) => {
-          console.warn('[App] update check failed ' + errLikeToLogString(e));
+          console.warn('mcL0350 [App] update check failed ' + errLikeToLogString(e));
           setUpdateState((s) => ({ ...s, phase: 'error' }));
         })
         .finally(() => {
@@ -3671,10 +4575,7 @@ function AppContent() {
       !isAppWindowInactive();
     if (count > prevMeshtasticMsgCountRef.current && !isActiveAndChatOpen) {
       const newMsgs = meshtasticMsgsRef.current.slice(prevMeshtasticMsgCountRef.current);
-      const mutedRaw = localStorage.getItem('mesh-client:mutedViews:meshtastic');
-      const mutedViews: Set<string> = mutedRaw
-        ? new Set(JSON.parse(mutedRaw) as string[])
-        : new Set();
+      const mutedViews = loadMutedViews('meshtastic');
       const notification = resolveInactiveChatNotification({
         newMessages: newMsgs,
         allMessages: meshtasticMsgsRef.current,
@@ -3790,9 +4691,8 @@ function AppContent() {
     }
     const delta = count - prevRrcMsgCountRef.current;
     prevRrcMsgCountRef.current = count;
-    // Flat map order is room-keyed, not append order — use newest by timestamp.
-    const sorted = [...rrcMsgsRef.current].sort((a, b) => a.timestamp - b.timestamp);
-    const newMsgs = sorted.slice(-delta);
+    // Flat map order is room-keyed, not append order, so take the newest by arrival.
+    const newMsgs = newestRrcMessagesByArrival(rrcMsgsRef.current, delta);
 
     const onRrcPanel =
       protocolRef.current === 'reticulum' && activePanelIndexRef.current === RRC_PANEL_INDEX;
@@ -3871,7 +4771,7 @@ function AppContent() {
           ? meshcorePanelActions.sendZeroHopAdvert
           : meshcorePanelActions.sendAdvert;
       void action().catch((e: unknown) => {
-        console.warn('[App] auto flood advert failed', e instanceof Error ? e.message : e);
+        console.warn('mcL0351 [App] auto flood advert failed', e instanceof Error ? e.message : e);
       });
     };
 
@@ -3932,6 +4832,7 @@ function AppContent() {
               activeConnection.connectAutomatic('serial', undefined, serialPortId),
             connectHttp: (httpAddress) => protocolConnect(protocol, 'http', httpAddress),
             connectTcp: (httpAddress) => protocolConnect(protocol, 'tcp', httpAddress),
+            connectUdp: (httpAddress) => protocolConnect(protocol, 'udp', httpAddress),
           })
             .catch((err: unknown) => {
               logRfReconnectFailure('[App] handleReconnect failed', err);
@@ -3953,21 +4854,46 @@ function AppContent() {
     protocolDisconnect,
   ]);
 
-  const handleMessageNode = useCallback((nodeNum: number) => {
-    setPendingDmTarget(nodeNum);
-    setActiveTab(1); // Switch to Chat tab
-  }, []);
+  const handleMessageNode = useCallback(
+    (nodeNum: number) => {
+      const messageProtocol =
+        detailModalProtocol === 'meshcore' ||
+        detailModalProtocol === 'meshtastic' ||
+        detailModalProtocol === 'meshcom'
+          ? detailModalProtocol
+          : protocol;
+      setPendingDmTarget({ protocol: messageProtocol, peer: nodeNum });
+      setActiveTab(1); // Switch to Chat tab
+    },
+    [detailModalProtocol, protocol],
+  );
+
+  const handleOpenFriendDm = useCallback(
+    (nodeNum: number) => {
+      setPendingDmTarget({ protocol, peer: nodeNum });
+      setActiveTab(1); // Switch to Chat tab
+    },
+    [protocol],
+  );
 
   const handleDeleteNode = useCallback(
     async (nodeNum: number) => {
       if (detailModalProtocol === 'meshcore') {
         await meshcorePanelActions.deleteNode(nodeNum);
+      } else if (detailModalProtocol === 'meshcom') {
+        await meshcomPanelActions.deleteNode(nodeNum);
       } else {
         await meshtasticPanelActions.deleteNode(nodeNum);
       }
       setSelectedNodeId(null);
     },
-    [detailModalProtocol, meshcorePanelActions, meshtasticPanelActions, setSelectedNodeId],
+    [
+      detailModalProtocol,
+      meshcomPanelActions,
+      meshcorePanelActions,
+      meshtasticPanelActions,
+      setSelectedNodeId,
+    ],
   );
 
   const handleOpenReticulumDmByHash = useCallback(
@@ -3977,11 +4903,10 @@ function AppContent() {
         handleMessageNode(nodeId);
       } catch (e) {
         if (e instanceof ReticulumChatMissingLxmfError) {
-          // catch-no-log-ok expected missing-lxmf; surface via toast
           addToast(t('chatPanel.reticulumChatNeedsLxmfDelivery'), 'error');
           return;
         }
-        console.warn('[App] open Reticulum DM by hash failed ' + errLikeToLogString(e));
+        console.warn('mcL0352 [App] open Reticulum DM by hash failed ' + errLikeToLogString(e));
         addToast(t('chatPanel.dmAddressInvalid'), 'error');
       }
     },
@@ -4002,6 +4927,115 @@ function AppContent() {
     [tabsByProtocol.meshcore],
   );
 
+  /**
+   * F-key / macro-bar room/channel jump. Mirrors notification navigation (protocol enable check +
+   * scheduleProtocolCommit). Missing destination tab → debug + false (do not swallow the key).
+   */
+  const openRoomMacroTarget = useCallback(
+    (plan: RoomMacroPlan): boolean => {
+      const targetProtocol = plan.protocol;
+      if (!enabledProtocols.includes(targetProtocol)) {
+        console.debug(`[App] room macro ignored: ${targetProtocol} disabled in App → Protocols`);
+        return false;
+      }
+      if (plan.kind === 'meshcore-room' || plan.kind === 'meshcore-channel') {
+        const identities = useIdentityStore.getState().identities;
+        const saved = identities[plan.identityId];
+        if (saved?.protocol.type !== 'meshcore') {
+          console.debug('[App] room macro ignored: saved MeshCore identity missing');
+          return false;
+        }
+      }
+      if (plan.kind === 'meshtastic-channel') {
+        const identities = useIdentityStore.getState().identities;
+        const saved = identities[plan.identityId];
+        if (saved?.protocol.type !== 'meshtastic') {
+          console.debug('[App] room macro ignored: saved Meshtastic identity missing');
+          return false;
+        }
+      }
+      const destinationPanelIndex =
+        plan.kind === 'meshcore-room'
+          ? ROOMS_PANEL_INDEX
+          : plan.kind === 'rrc-room'
+            ? RRC_PANEL_INDEX
+            : CHAT_PANEL_INDEX;
+      const tabIndex = findFilteredTabIndexForPanel(
+        selectByProtocol(tabsByProtocol, targetProtocol),
+        destinationPanelIndex,
+      );
+      // No destination tab for this protocol (capability gated off) — do not claim the key.
+      if (tabIndex < 0) {
+        console.debug(`[App] room macro ignored: ${targetProtocol} has no destination panel tab`);
+        return false;
+      }
+      if (
+        (plan.kind === 'meshcore-room' || plan.kind === 'meshcore-channel') &&
+        plan.identityId !== meshcoreIdentityId
+      ) {
+        setActiveIdentity(plan.identityId);
+      }
+      if (plan.kind === 'meshtastic-channel' && plan.identityId !== meshtasticIdentityId) {
+        setActiveIdentity(plan.identityId);
+      }
+      if (protocol === targetProtocol && getPendingProtocolSelection() == null) {
+        setActiveTab(tabIndex);
+        if (plan.kind === 'meshcore-room') setRoomsTabVisited(true);
+        else if (plan.kind === 'rrc-room') setRrcTabVisited(true);
+      } else {
+        if (protocol !== targetProtocol) {
+          lastTabByProtocol.current.set(protocol, activeTab);
+          lastPanelByProtocol.current.set(protocol, activePanelIndex);
+        }
+        scheduleProtocolCommit({
+          pending: protocol === targetProtocol ? null : targetProtocol,
+          nextProtocol: targetProtocol,
+          nextTab: tabIndex,
+          destinationPanel: destinationPanelIndex,
+          protocolChanged: protocol !== targetProtocol,
+          enablePeers: selectByProtocol(capabilitiesByProtocol, targetProtocol)
+            .hasReticulumPeersList,
+        });
+      }
+      if (plan.kind === 'meshcore-room') {
+        setPendingRoomTarget(plan.roomNodeId);
+      } else if (plan.kind === 'meshcore-channel' || plan.kind === 'meshtastic-channel') {
+        setPendingChannelTarget({ protocol: plan.protocol, channel: plan.channelIndex });
+      } else {
+        const hub = plan.hubDestHash;
+        const room = plan.room;
+        const rrc = useRrcSessionStore.getState();
+        focusRrcNotificationTarget({ kind: 'rrc', room, hubHash: hub }, rrc);
+        const session = rrc.sessionsByHub.get(hub.toLowerCase());
+        const joined =
+          session != null && [...session.rooms.keys()].some((name) => rrcRoomsMatch(name, room));
+        if (!joined) {
+          void window.electronAPI.reticulum.rrc
+            .join({ hub_dest_hash: hub, room })
+            .catch((err: unknown) => {
+              console.warn('mcL0353 [App] room macro RRC join failed: ' + errLikeToLogString(err));
+            });
+        }
+      }
+      return true;
+    },
+    [
+      activePanelIndex,
+      activeTab,
+      capabilitiesByProtocol,
+      enabledProtocols,
+      meshcoreIdentityId,
+      meshtasticIdentityId,
+      protocol,
+      scheduleProtocolCommit,
+      tabsByProtocol,
+    ],
+  );
+
+  useEffect(() => {
+    return registerRoomMacroNavigator((plan) => openRoomMacroTarget(plan));
+  }, [openRoomMacroTarget]);
+
   const handleOpenRepeaterOps = useCallback(
     (nodeNum: number) => {
       setPendingRepeaterFocusNodeId(nodeNum);
@@ -4015,6 +5049,16 @@ function AppContent() {
     },
     [tabsByProtocol.meshcore],
   );
+
+  const handleOpenRoomServers = useCallback(() => {
+    const filteredIndex = findFilteredTabIndexForPanel(
+      tabsByProtocol.meshcore,
+      ROOM_SERVERS_PANEL_INDEX,
+    );
+    if (filteredIndex >= 0) {
+      setActiveTab(filteredIndex);
+    }
+  }, [tabsByProtocol.meshcore]);
 
   const handleRoomTargetConsumed = useCallback(() => {
     setPendingRoomTarget(null);
@@ -4190,10 +5234,25 @@ function AppContent() {
     selectedNodeId !== null &&
     (nodeDetailPane === null || (!nodeDetailPaneFits && onNodePaneHostPanel));
   /** Node clicks on the list or the map: inline pane on a wide window, modal otherwise. */
-  const selectNodeFrom = (host: DetailPaneHost, nodeId: number) => {
-    setNodeDetailPane(nodeDetailPaneFits ? { protocol, host } : null);
-    setSelectedNodeIdState(nodeId);
-  };
+  const selectNodeFrom = useCallback(
+    (host: DetailPaneHost, nodeId: number) => {
+      setNodeDetailPane(nodeDetailPaneFits ? { protocol, host } : null);
+      setSelectedNodeIdState(nodeId);
+    },
+    [nodeDetailPaneFits, protocol],
+  );
+  const handleNodeListNodeClick = useCallback(
+    (node: { node_id: number }) => {
+      selectNodeFrom('list', node.node_id);
+    },
+    [selectNodeFrom],
+  );
+  const handleMapNodeClick = useCallback(
+    (nodeId: number) => {
+      selectNodeFrom('map', nodeId);
+    },
+    [selectNodeFrom],
+  );
 
   const onPeerPaneHostPanel =
     peerDetailPaneHost !== null &&
@@ -4264,9 +5323,17 @@ function AppContent() {
             : undefined
         }
         traceRouteHops={traceRouteHops}
+        onShowTraceRouteOnMap={handleShowTraceRouteOnMap}
         onDeleteNode={
-          detailModalProtocol === 'meshcore' || detailModalProtocol === 'meshtastic'
+          detailModalProtocol === 'meshcore' ||
+          detailModalProtocol === 'meshtastic' ||
+          detailModalProtocol === 'meshcom'
             ? handleDeleteNode
+            : undefined
+        }
+        onForgetContactAdvert={
+          detailModalCapabilities.hasCompanionContactManagementConfig
+            ? meshcorePanelActions.forgetContactAdvert
             : undefined
         }
         onMessageNode={
@@ -4276,6 +5343,30 @@ function AppContent() {
             isMeshcoreDmExcludedHwModel(selectedNode?.hw_model)
           )
             ? handleMessageNode
+            : undefined
+        }
+        isFriend={Boolean(
+          selectedNode &&
+          (() => {
+            const identityId = selectByProtocol(friendsIdentityByProtocol, detailModalProtocol);
+            return (
+              identityId != null &&
+              (friendsByIdentity[identityId] ?? []).includes(selectedNode.node_id)
+            );
+          })(),
+        )}
+        onToggleFriend={
+          selectedNode?.node_id !== detailMyNodeNum &&
+          !(
+            detailModalProtocol === 'meshcore' &&
+            isMeshcoreDmExcludedHwModel(selectedNode?.hw_model)
+          )
+            ? (nodeNum, next) => {
+                const identityId = selectByProtocol(friendsIdentityByProtocol, detailModalProtocol);
+                if (!identityId) return;
+                if (next) useFriendsStore.getState().addFriend(identityId, nodeNum);
+                else useFriendsStore.getState().removeFriend(identityId, nodeNum);
+              }
             : undefined
         }
         onOpenRoom={
@@ -4373,6 +5464,22 @@ function AppContent() {
           detailModalProtocol === 'meshcore' && selectedNode
             ? meshcoreRuntime.meshcoreNeighborErrors.get(selectedNode.node_id)
             : undefined
+        }
+        meshcoreOwnerInfo={
+          detailModalProtocol === 'meshcore' && selectedNode != null
+            ? meshcoreRuntime.meshcoreOwnerInfo.get(selectedNode.node_id)
+            : undefined
+        }
+        onRequestMeshcoreOwnerInfo={
+          detailModalProtocol === 'meshcore' ? meshcoreRuntime.requestNodeOwnerInfo : undefined
+        }
+        meshcoreAnonBasic={
+          detailModalProtocol === 'meshcore' && selectedNode != null
+            ? meshcoreRuntime.meshcoreAnonBasic.get(selectedNode.node_id)
+            : undefined
+        }
+        onRequestMeshcoreAnonBasic={
+          detailModalProtocol === 'meshcore' ? meshcoreRuntime.requestNodeAnonBasic : undefined
         }
         paxCounterData={
           detailModalCapabilities.hasPaxCounter ? meshtasticRuntime.paxCounterData : undefined
@@ -4520,9 +5627,16 @@ function AppContent() {
       {/* Global live regions written by lib/a11yAnnouncer (assertive: critical; polite: chat) */}
       <div aria-live="assertive" aria-atomic="true" className="sr-only" id="app-announcer" />
       <div aria-live="polite" aria-atomic="true" className="sr-only" id="app-announcer-polite" />
+      {firstRunPickerOpen ? (
+        <FirstRunProtocolPicker
+          onContinue={handleFirstRunContinue}
+          onSkip={useFirstRunWizardStore.getState().skip}
+        />
+      ) : null}
       {/* Passive notifications for inactive protocol activity */}
       <InactiveProtocolNotifier
         activeProtocol={protocol}
+        ownNodeIdsByProtocol={ownNodeIdsByProtocol}
         messagesByProtocol={uiMessagesByProtocol}
         enabledProtocols={enabledProtocols}
       />
@@ -4553,7 +5667,8 @@ function AppContent() {
               header={
                 enabledProtocols.length > 1 ? (
                   <ProtocolSwitcher
-                    protocol={switcherProtocol}
+                    protocol={protocol}
+                    followPendingSelection
                     protocols={enabledProtocols}
                     unreadByProtocol={protocolSwitcherUnreadByProtocol}
                     onProtocolChange={handleProtocolChange}
@@ -4592,6 +5707,13 @@ function AppContent() {
                       disabled={!isOperational}
                       onSend={meshcorePanelActions.sendAdvert}
                       onSendZeroHop={meshcorePanelActions.sendZeroHopAdvert}
+                    />
+                  ) : null}
+                  {capabilities.hasCompanionContactManagementConfig ? (
+                    <RadioChatSyncButton
+                      onSync={meshcorePanelActions.syncRadioChats}
+                      disabled={!isOperational}
+                      feedback="toast"
                     />
                   ) : null}
                   {/* On a phone the launcher opens from More, the language from App settings. */}
@@ -4637,6 +5759,14 @@ function AppContent() {
                 onDismiss={serviceAnnouncements.dismiss}
                 onOpenUrl={serviceAnnouncements.openUrl}
               />
+              {firstRunTour ? (
+                <FirstRunSetupTourBar
+                  protocols={firstRunTour}
+                  step={firstRunTourStep}
+                  onNext={useFirstRunWizardStore.getState().nextTourStep}
+                  onSkip={useFirstRunWizardStore.getState().endTour}
+                />
+              ) : null}
               {/* Telemetry disabled notice */}
               {isOperational &&
                 activeRuntime.telemetryEnabled === false &&
@@ -4659,11 +5789,19 @@ function AppContent() {
                     </button>
                   </div>
                 )}
-              <StartupLocationPrompt
-                ourPosition={activeOurPosition}
-                enabled={capabilities.hasHopCount}
-                onLocationChanged={refreshActiveOurPosition}
-              />
+              <RetryableLazy
+                loader={loadStartupLocationPrompt}
+                fallback={null}
+                errorVariant="strip"
+              >
+                {(StartupLocationPrompt) => (
+                  <StartupLocationPrompt
+                    ourPosition={activeOurPosition}
+                    enabled={capabilities.hasHopCount}
+                    onLocationChanged={refreshActiveOurPosition}
+                  />
+                )}
+              </RetryableLazy>
 
               {/* Main Viewport - scrollable panel area */}
               <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -4681,6 +5819,11 @@ function AppContent() {
                         state: meshcoreConnection.state,
                         connectAutomatic: meshcoreConnection.connectAutomatic,
                         enabled: enabledProtocols.includes('meshcore'),
+                      }}
+                      meshcom={{
+                        state: meshcomConnection.state,
+                        connectAutomatic: meshcomConnection.connectAutomatic,
+                        enabled: enabledProtocols.includes('meshcom'),
                       }}
                     />
                     {reticulumCapabilities.hasReticulumInterfaceConfig ? (
@@ -4789,241 +5932,411 @@ function AppContent() {
                           )}
                         </Suspense>
                       </div>
-                      {(activePanelIndex === 1 || chatTabVisited) && (
+                      {(activePanelIndex === CHAT_PANEL_INDEX || visitedChatProtocols.size > 0) && (
                         <div
                           id="panel-1"
                           role="tabpanel"
                           aria-labelledby="tab-1"
-                          hidden={activePanelIndex !== 1}
+                          hidden={activePanelIndex !== CHAT_PANEL_INDEX}
                           className="h-full w-full min-w-0"
                         >
                           <Suspense fallback={<PanelSkeleton />}>
-                            <ChatPanel
-                              key={protocol}
-                              messages={chatMessagesForPanel}
-                              getReceptionStats={
-                                capabilities.hasCompanionContactManagementConfig
-                                  ? (message) =>
-                                      meshcoreMessageReceptionStats(
-                                        message,
-                                        meshcoreRuntime.rawPackets,
-                                        meshcoreRuntime.channels,
-                                      )
-                                  : undefined
-                              }
-                              messagesForUnread={activeUiMessages}
-                              channels={chatChannelsForPanel}
-                              meshcoreChannelSources={
-                                capabilities.hasCompanionContactManagementConfig
-                                  ? meshcoreRuntime.channels
-                                  : undefined
-                              }
-                              onSetMeshcoreChannel={
-                                capabilities.hasCompanionContactManagementConfig
-                                  ? meshcorePanelActions.meshcoreSetChannel
-                                  : undefined
-                              }
-                              onDeleteMeshcoreChannel={
-                                capabilities.hasCompanionContactManagementConfig
-                                  ? meshcorePanelActions.meshcoreDeleteChannel
-                                  : undefined
-                              }
-                              onClearChannelMessages={
-                                capabilities.hasCompanionContactManagementConfig
-                                  ? clearMeshcoreChatChannelMessages
-                                  : undefined
-                              }
-                              meshcoreChannelManagementDisabled={!isOperational}
-                              myNodeNum={activeSelfNodeNum}
-                              ownNodeIds={
-                                protocol === 'reticulum'
-                                  ? reticulumOwnNodeIdsForChat
-                                  : capabilities.hasMqttHybrid
-                                    ? meshtasticOwnNodeIdsForChat
-                                    : Array.from(meshcoreOwnNodeIdSet)
-                              }
-                              onSend={handleSend}
-                              composerDisabled={protocolSwitchPending}
-                              onReact={selectByProtocol(sendReactionByProtocol, protocol)}
-                              onResend={handleResend}
-                              onNodeClick={setSelectedNodeId}
-                              onPeerClick={setSelectedPeerHash}
-                              isConnected={
-                                isOperational || activeConnectionView.mqttStatus === 'connected'
-                              }
-                              isMqttOnly={
-                                !isOperational && activeConnectionView.mqttStatus === 'connected'
-                              }
-                              connectionType={activeConnectionView.state.connectionType}
-                              nodes={chatNodesForPanel}
-                              initialDmTarget={pendingDmTarget}
-                              onDmTargetConsumed={handleDmTargetConsumed}
-                              initialChannelTarget={pendingChannelTarget}
-                              onChannelTargetConsumed={handleChannelTargetConsumed}
-                              isActive={activePanelIndex === 1}
-                              protocol={protocol}
-                              identityId={focusedIdentityId}
-                              dmOnlyChat={capabilities.hasReticulumInterfaceConfig}
-                              hasRncpTransfer={capabilities.hasRncpTransfer}
-                              hasLxstVoice={capabilities.hasLxstVoice}
-                              hasReticulumVoiceMemo={capabilities.hasReticulumVoiceMemo}
-                              onVoiceMemo={
-                                capabilities.hasReticulumVoiceMemo && reticulumIdentityId
-                                  ? (destination: number) => {
-                                      const phase = useReticulumVoiceMemoStore.getState().phase;
-                                      if (
-                                        phase === 'sending' ||
-                                        phase === 'starting' ||
-                                        phase === 'stopping'
-                                      ) {
-                                        return;
-                                      }
-                                      if (phase === 'recording' || phase === 'ready') {
-                                        sendReticulumVoiceMemo({
-                                          identityId: reticulumIdentityId,
-                                          destination,
-                                          onOversize: () => {
-                                            addToast(
-                                              t('chatPanel.voiceMemo.tooLargeForWire'),
-                                              'warning',
+                            {REGISTERED_MESH_PROTOCOLS.filter((chatProtocol) => {
+                              if (!enabledProtocols.includes(chatProtocol)) return false;
+                              if (visitedChatProtocols.has(chatProtocol)) return true;
+                              // First Chat paint before the visit effect: keep the active protocol mounted.
+                              return (
+                                activePanelIndex === CHAT_PANEL_INDEX && chatProtocol === protocol
+                              );
+                            }).map((chatProtocol) => {
+                              const chatCapabilities = selectByProtocol(
+                                capabilitiesByProtocol,
+                                chatProtocol,
+                              );
+                              const chatNodes = selectByProtocol(uiNodesByProtocol, chatProtocol);
+                              const chatIdentityId = selectByProtocol(
+                                identityIdByProtocol,
+                                chatProtocol,
+                              );
+                              const chatChannelsForProtocol = selectByProtocol(
+                                chatChannelsByProtocol,
+                                chatProtocol,
+                              );
+
+                              const meshtasticChannelSecurityByIndex = (() => {
+                                if (!chatCapabilities.hasChannelConfig) return undefined;
+                                const map = new Map<
+                                  number,
+                                  {
+                                    psk: Uint8Array;
+                                    uplinkEnabled: boolean;
+                                    positionPrecision: number;
+                                  }
+                                >();
+                                for (const cfg of meshtasticRuntime.channelConfigs ?? []) {
+                                  map.set(cfg.index, {
+                                    psk: cfg.psk,
+                                    uplinkEnabled: cfg.uplinkEnabled,
+                                    positionPrecision: cfg.positionPrecision,
+                                  });
+                                }
+                                return map;
+                              })();
+
+                              const chatConnectionView = selectByProtocol(
+                                connectionViewByProtocol,
+                                chatProtocol,
+                              );
+                              const chatRuntime = runtimes[chatProtocol];
+                              const chatSelfNodeNum = asNumericNodeId(
+                                chatRuntime.selfNodeId,
+                                chatRuntime.state.myNodeNum,
+                              );
+                              const chatOperational =
+                                chatConnectionView.state.status === 'configured' ||
+                                chatConnectionView.state.status === 'stale';
+                              const chatActive =
+                                activePanelIndex === CHAT_PANEL_INDEX && protocol === chatProtocol;
+                              const chatShareLocation = selectByProtocol(
+                                chatShareLocationByProtocol,
+                                chatProtocol,
+                              );
+                              return (
+                                <div
+                                  key={chatProtocol}
+                                  hidden={!chatActive}
+                                  className="h-full w-full min-w-0"
+                                >
+                                  <ChatSurface
+                                    protocol={chatProtocol}
+                                    identityId={chatIdentityId}
+                                    messages={selectByProtocol(uiMessagesByProtocol, chatProtocol)}
+                                    getReceptionStats={
+                                      chatProtocol === 'meshcore'
+                                        ? (message) =>
+                                            meshcoreMessageReceptionStats(
+                                              message,
+                                              meshcoreRuntime.rawPackets,
+                                              meshcoreRuntime.channels,
+                                            )
+                                        : undefined
+                                    }
+                                    getMessageRoute={
+                                      chatProtocol === 'meshcore' &&
+                                      chatCapabilities.messageRouteDetail === 'floodPath'
+                                        ? (message) =>
+                                            meshcoreChatMessageRoute(
+                                              message,
+                                              meshcoreRuntime.rawPackets,
+                                              meshcoreRuntime.channels,
+                                            )
+                                        : chatProtocol === 'meshtastic' &&
+                                            chatCapabilities.messageRouteDetail === 'lastRelay'
+                                          ? (message) =>
+                                              meshtasticChatMessageRoute(
+                                                message,
+                                                meshtasticRuntime.rawPackets,
+                                              )
+                                          : undefined
+                                    }
+                                    channels={chatChannelsForProtocol}
+                                    channelSecurityByIndex={meshtasticChannelSecurityByIndex}
+                                    meshcoreChannelSources={
+                                      chatCapabilities.hasCompanionContactManagementConfig
+                                        ? meshcoreRuntime.channels
+                                        : undefined
+                                    }
+                                    onSetMeshcoreChannel={
+                                      chatCapabilities.hasCompanionContactManagementConfig
+                                        ? meshcorePanelActions.meshcoreSetChannel
+                                        : undefined
+                                    }
+                                    onDeleteMeshcoreChannel={
+                                      chatCapabilities.hasCompanionContactManagementConfig
+                                        ? meshcorePanelActions.meshcoreDeleteChannel
+                                        : undefined
+                                    }
+                                    meshcomGrcListenIds={
+                                      chatProtocol === 'meshcom'
+                                        ? meshcomListenGroupIdsFromSnapshot(
+                                            meshcomPanelActions.deviceCommands.settings,
+                                          )
+                                        : undefined
+                                    }
+                                    meshcomGrcCanApplyToDevice={
+                                      chatProtocol === 'meshcom' &&
+                                      meshcomPanelActions.deviceCommands.available
+                                    }
+                                    onMeshcomBookGrc={
+                                      chatProtocol === 'meshcom' &&
+                                      meshcomPanelActions.deviceCommands.available
+                                        ? async (ids) => {
+                                            const arg = formatMeshcomGrcListenList(
+                                              ids.slice(0, MESHCOM_GRC_MAX_SLOTS),
                                             );
-                                          },
-                                          onNoPropagationNode: () => {
-                                            addToast(
-                                              t('chatPanel.reticulumNoPropagationNode'),
-                                              'error',
-                                            );
-                                          },
-                                          onTooLargeForPropagation: () => {
-                                            addToast(
-                                              t('chatPanel.voiceMemo.tooLargeForPropagation'),
-                                              'info',
-                                            );
-                                          },
-                                          onMissingLxmfDelivery: () => {
-                                            addToast(
-                                              t('chatPanel.reticulumChatNeedsLxmfDelivery'),
-                                              'error',
-                                            );
-                                          },
-                                        });
-                                        return;
-                                      }
-                                      void startReticulumVoiceMemo()
-                                        .then((ok) => {
-                                          if (!ok) {
-                                            const err =
-                                              useReticulumVoiceMemoStore.getState().lastError;
-                                            if (err === 'call_busy') {
-                                              addToast(
-                                                t('chatPanel.voiceMemo.callBusy'),
-                                                'warning',
-                                              );
-                                            } else if (err === 'mic_denied') {
-                                              addToast(t('chatPanel.voiceMemo.micDenied'), 'error');
-                                            } else if (
-                                              err === 'sidecar_unavailable' ||
-                                              err === 'start_failed' ||
-                                              err
-                                            ) {
-                                              useReticulumVoiceMemoStore.getState().reset();
-                                              addToast(
-                                                t('chatPanel.voiceMemo.startFailed'),
-                                                'error',
-                                              );
-                                            }
+                                            const line = arg ? `--setgrc ${arg}` : '--setgrc';
+                                            await meshcomPanelActions.deviceCommands.run(line);
+                                            await meshcomPanelActions.deviceCommands.refreshSettings();
                                           }
-                                        })
-                                        .catch((e: unknown) => {
-                                          console.warn(
-                                            '[App] startReticulumVoiceMemo rejected:',
-                                            errLikeToLogString(e),
-                                          );
-                                          useReticulumVoiceMemoStore.getState().reset();
-                                          addToast(t('chatPanel.voiceMemo.startFailed'), 'error');
-                                        });
+                                        : undefined
                                     }
-                                  : undefined
-                              }
-                              hasLrgpGames={capabilities.hasLrgpGames}
-                              hasLxmfPaper={capabilities.hasLxmfPaper}
-                              showLxmfDeliveryStatus={capabilities.hasLxmfDeliveryStatus}
-                              showLxmfAttachmentLine={capabilities.hasReticulumInterfaceConfig}
-                              composerPayloadLimit={capabilities.lxmfPayloadLimit}
-                              lxmfReplyHashReplies={capabilities.hasLxmfDeliveryStatus}
-                              scrollToTopRef={scrollToTopChatRef}
-                              outerScrollMetricsRootRef={mainViewportRef}
-                              compactMode={chatCompactMode}
-                              alwaysShowMessageActions={alwaysShowMessageActions}
-                              meshcoreFloodScopeHashtag={
-                                capabilities.modulesTabUsesRepeatersLabel
-                                  ? meshcoreFloodScopeHashtag
-                                  : undefined
-                              }
-                              meshcoreFloodScopePresets={
-                                capabilities.modulesTabUsesRepeatersLabel
-                                  ? meshcoreFloodScopePresets
-                                  : undefined
-                              }
-                              onRememberMeshcoreFloodScopePreset={
-                                capabilities.modulesTabUsesRepeatersLabel
-                                  ? (hashtag: string) => {
-                                      setMeshcoreFloodScopePresets((prev) =>
-                                        rememberMeshcoreFloodScopePreset(prev, hashtag),
-                                      );
+                                    onImportContactFromQr={
+                                      chatCapabilities.hasContactImportExport
+                                        ? meshcorePanelActions.importContactFromQr
+                                        : undefined
                                     }
-                                  : undefined
-                              }
-                              applyMeshcoreFloodScopeHashtag={
-                                capabilities.modulesTabUsesRepeatersLabel
-                                  ? meshcorePanelActions.applyMeshcoreFloodScopeHashtag
-                                  : undefined
-                              }
-                              onFetchStoreForwardHistory={
-                                capabilities.hasStoreForward
-                                  ? () =>
-                                      meshtasticPanelActions.requestStoreForwardHistory({
-                                        manual: true,
-                                      })
-                                  : undefined
-                              }
-                              onOpenPropagationSettings={
-                                protocol === 'reticulum'
-                                  ? handleOpenReticulumPropagationSettings
-                                  : undefined
-                              }
-                              reticulumStackLive={
-                                protocol === 'reticulum' &&
-                                (reticulumConnectionView.state.status === 'configured' ||
-                                  reticulumConnectionView.state.status === 'connected' ||
-                                  reticulumConnectionView.state.status === 'stale')
-                              }
-                              resolveShareLocation={chatShareLocationResolver}
-                              onSendLocationWaypoint={
-                                protocol === 'meshtastic' && chatShareLocationResolver
-                                  ? async (lat, lon, channel) => {
-                                      const id =
-                                        crypto.getRandomValues(new Uint32Array(1))[0] >>> 0 || 1;
-                                      await meshtasticPanelActions.sendWaypoint(
-                                        {
-                                          id,
-                                          latitude: lat,
-                                          longitude: lon,
-                                          name: t('chatPanel.shareLocationLabel'),
-                                          description: '',
-                                          expire: 0,
-                                          lockedTo: 0,
-                                        },
-                                        0xffffffff,
-                                        channel,
-                                      );
+                                    onClearChannelMessages={
+                                      chatCapabilities.hasCompanionContactManagementConfig
+                                        ? clearMeshcoreChatChannelMessages
+                                        : undefined
                                     }
-                                  : undefined
-                              }
-                            />
+                                    meshcoreChannelManagementDisabled={!chatOperational}
+                                    myNodeNum={chatSelfNodeNum}
+                                    ownNodeIds={
+                                      chatProtocol === 'reticulum'
+                                        ? reticulumOwnNodeIdsForChat
+                                        : chatProtocol === 'meshcom'
+                                          ? chatSelfNodeNum > 0
+                                            ? [chatSelfNodeNum]
+                                            : []
+                                          : chatCapabilities.hasMqttHybrid
+                                            ? meshtasticOwnNodeIdsForChat
+                                            : meshcoreOwnNodeIdsForChat
+                                    }
+                                    onSend={handleSend}
+                                    composerDisabled={protocolSwitchPending || !chatActive}
+                                    onReact={selectByProtocol(sendReactionByProtocol, chatProtocol)}
+                                    onResend={handleResend}
+                                    onCancelPendingDmAck={
+                                      chatCapabilities.hasCompanionCli
+                                        ? meshcorePanelActions.cancelPendingDmAck
+                                        : undefined
+                                    }
+                                    onNodeClick={setSelectedNodeId}
+                                    onOpenRoom={
+                                      chatProtocol === 'meshcore' ? handleOpenRoom : undefined
+                                    }
+                                    onPeerClick={setSelectedPeerHash}
+                                    isConnected={
+                                      chatOperational ||
+                                      (chatConnectionView.mqttStatus === 'connected' &&
+                                        protocolMqttProvidesChatSend(chatProtocol))
+                                    }
+                                    isMqttOnly={
+                                      !chatOperational &&
+                                      chatConnectionView.mqttStatus === 'connected' &&
+                                      protocolMqttProvidesChatSend(chatProtocol)
+                                    }
+                                    connectionType={chatConnectionView.state.connectionType}
+                                    nodes={chatNodes}
+                                    initialDmTarget={
+                                      chatActive && pendingDmTarget?.protocol === chatProtocol
+                                        ? pendingDmTarget.peer
+                                        : null
+                                    }
+                                    onDmTargetConsumed={
+                                      chatActive ? handleDmTargetConsumed : undefined
+                                    }
+                                    initialChannelTarget={
+                                      chatActive && pendingChannelTarget?.protocol === chatProtocol
+                                        ? pendingChannelTarget.channel
+                                        : null
+                                    }
+                                    onChannelTargetConsumed={
+                                      chatActive && pendingChannelTarget?.protocol === chatProtocol
+                                        ? handleChannelTargetConsumed
+                                        : undefined
+                                    }
+                                    initialMessageFocus={
+                                      chatActive && pendingMessageFocus?.protocol === chatProtocol
+                                        ? pendingMessageFocus
+                                        : null
+                                    }
+                                    onMessageFocusConsumed={
+                                      chatActive && pendingMessageFocus?.protocol === chatProtocol
+                                        ? handleMessageFocusConsumed
+                                        : undefined
+                                    }
+                                    onOpenGlobalMessageSearch={openGlobalMessageSearch}
+                                    isActive={chatActive}
+                                    dmOnlyChat={chatCapabilities.hasReticulumInterfaceConfig}
+                                    hasRncpTransfer={chatCapabilities.hasRncpTransfer}
+                                    hasLxstVoice={chatCapabilities.hasLxstVoice}
+                                    hasReticulumVoiceMemo={chatCapabilities.hasReticulumVoiceMemo}
+                                    hasReticulumFileAttachments={
+                                      chatCapabilities.hasReticulumFileAttachments
+                                    }
+                                    onVoiceMemo={
+                                      chatCapabilities.hasReticulumVoiceMemo && reticulumIdentityId
+                                        ? (destination: number) => {
+                                            const phase =
+                                              useReticulumVoiceMemoStore.getState().phase;
+                                            if (
+                                              phase === 'sending' ||
+                                              phase === 'starting' ||
+                                              phase === 'stopping'
+                                            ) {
+                                              return;
+                                            }
+                                            if (phase === 'recording' || phase === 'ready') {
+                                              sendReticulumVoiceMemo({
+                                                identityId: reticulumIdentityId,
+                                                destination,
+                                                onOversize: () => {
+                                                  addToast(
+                                                    t('chatPanel.voiceMemo.tooLargeForWire'),
+                                                    'warning',
+                                                  );
+                                                },
+                                                onNoPropagationNode: () => {
+                                                  addToast(
+                                                    t('chatPanel.reticulumNoPropagationNode'),
+                                                    'error',
+                                                  );
+                                                },
+                                                onTooLargeForPropagation: () => {
+                                                  addToast(
+                                                    t('chatPanel.voiceMemo.tooLargeForPropagation'),
+                                                    'info',
+                                                  );
+                                                },
+                                                onMissingLxmfDelivery: () => {
+                                                  addToast(
+                                                    t('chatPanel.reticulumChatNeedsLxmfDelivery'),
+                                                    'error',
+                                                  );
+                                                },
+                                              });
+                                              return;
+                                            }
+                                            void startReticulumVoiceMemo()
+                                              .then((ok) => {
+                                                if (!ok) {
+                                                  const err =
+                                                    useReticulumVoiceMemoStore.getState().lastError;
+                                                  if (err === 'call_busy') {
+                                                    addToast(
+                                                      t('chatPanel.voiceMemo.callBusy'),
+                                                      'warning',
+                                                    );
+                                                  } else if (err === 'mic_denied') {
+                                                    addToast(
+                                                      t('chatPanel.voiceMemo.micDenied'),
+                                                      'error',
+                                                    );
+                                                  } else if (
+                                                    err === 'sidecar_unavailable' ||
+                                                    err === 'start_failed' ||
+                                                    err
+                                                  ) {
+                                                    useReticulumVoiceMemoStore.getState().reset();
+                                                    addToast(
+                                                      t('chatPanel.voiceMemo.startFailed'),
+                                                      'error',
+                                                    );
+                                                  }
+                                                }
+                                              })
+                                              .catch((e: unknown) => {
+                                                console.warn(
+                                                  'mcL0354 [App] startReticulumVoiceMemo rejected:',
+                                                  errLikeToLogString(e),
+                                                );
+                                                useReticulumVoiceMemoStore.getState().reset();
+                                                addToast(
+                                                  t('chatPanel.voiceMemo.startFailed'),
+                                                  'error',
+                                                );
+                                              });
+                                          }
+                                        : undefined
+                                    }
+                                    hasLrgpGames={chatCapabilities.hasLrgpGames}
+                                    hasLxmfPaper={chatCapabilities.hasLxmfPaper}
+                                    showLxmfDeliveryStatus={chatCapabilities.hasLxmfDeliveryStatus}
+                                    showLxmfAttachmentLine={
+                                      chatCapabilities.hasReticulumInterfaceConfig
+                                    }
+                                    composerPayloadLimit={chatCapabilities.lxmfPayloadLimit}
+                                    lxmfReplyHashReplies={chatCapabilities.hasLxmfDeliveryStatus}
+                                    scrollToTopRef={chatActive ? scrollToTopChatRef : undefined}
+                                    outerScrollMetricsRootRef={mainViewportRef}
+                                    compactMode={chatCompactMode}
+                                    alwaysShowMessageActions={alwaysShowMessageActions}
+                                    meshcoreFloodScopeHashtag={
+                                      chatCapabilities.modulesTabUsesRepeatersLabel
+                                        ? meshcoreFloodScopeHashtag
+                                        : undefined
+                                    }
+                                    meshcoreFloodScopePresets={
+                                      chatCapabilities.modulesTabUsesRepeatersLabel
+                                        ? meshcoreFloodScopePresets
+                                        : undefined
+                                    }
+                                    onRememberMeshcoreFloodScopePreset={
+                                      chatCapabilities.modulesTabUsesRepeatersLabel
+                                        ? (hashtag: string) => {
+                                            setMeshcoreFloodScopePresets((prev) =>
+                                              rememberMeshcoreFloodScopePreset(prev, hashtag),
+                                            );
+                                          }
+                                        : undefined
+                                    }
+                                    applyMeshcoreFloodScopeHashtag={
+                                      chatCapabilities.modulesTabUsesRepeatersLabel
+                                        ? meshcorePanelActions.applyMeshcoreFloodScopeHashtag
+                                        : undefined
+                                    }
+                                    onFetchStoreForwardHistory={
+                                      chatCapabilities.hasStoreForward
+                                        ? () =>
+                                            meshtasticPanelActions.requestStoreForwardHistory({
+                                              manual: true,
+                                            })
+                                        : undefined
+                                    }
+                                    onOpenPropagationSettings={
+                                      chatProtocol === 'reticulum'
+                                        ? handleOpenReticulumPropagationSettings
+                                        : undefined
+                                    }
+                                    reticulumStackLive={
+                                      chatProtocol === 'reticulum' &&
+                                      (reticulumConnectionView.state.status === 'configured' ||
+                                        reticulumConnectionView.state.status === 'connected' ||
+                                        reticulumConnectionView.state.status === 'stale')
+                                    }
+                                    resolveShareLocation={chatShareLocation}
+                                    onSendLocationWaypoint={
+                                      chatProtocol === 'meshtastic' && chatShareLocation
+                                        ? async (lat, lon, channel) => {
+                                            const id =
+                                              crypto.getRandomValues(new Uint32Array(1))[0] >>> 0 ||
+                                              1;
+                                            await meshtasticPanelActions.sendWaypoint(
+                                              {
+                                                id,
+                                                latitude: lat,
+                                                longitude: lon,
+                                                name: t('chatPanel.shareLocationLabel'),
+                                                description: '',
+                                                expire: 0,
+                                                lockedTo: 0,
+                                              },
+                                              0xffffffff,
+                                              channel,
+                                            );
+                                          }
+                                        : undefined
+                                    }
+                                  />
+                                </div>
+                              );
+                            })}
                           </Suspense>
                         </div>
                       )}
+
                       <div
                         id={`panel-${GAMES_PANEL_INDEX}`}
                         role="tabpanel"
@@ -5204,16 +6517,27 @@ function AppContent() {
                                     <NodeListPanel
                                       nodes={nodesForUi}
                                       myNodeNum={activeSelfNodeNum}
-                                      onNodeClick={(node) => {
-                                        selectNodeFrom('list', node.node_id);
-                                      }}
+                                      active={activePanelIndex === NODES_PANEL_INDEX}
+                                      onNodeClick={handleNodeListNodeClick}
                                       selectedNodeId={nodeDetailPaneOnList ? selectedNodeId : null}
                                       mqttConnected={
                                         activeConnectionView.mqttStatus === 'connected'
                                       }
                                       radioConnected={isConnectedOrOperational}
                                       locationFilter={locationFilter}
-                                      onToggleFavorite={panelActions.setNodeFavorited}
+                                      onToggleFavorite={
+                                        // Prefer the protocol-scoped panel bundle (MeshCom must not
+                                        // fall through to MeshCore/Meshtastic no-op stubs).
+                                        selectByProtocol(
+                                          {
+                                            meshtastic: meshtasticPanelActions.setNodeFavorited,
+                                            meshcore: meshcorePanelActions.setNodeFavorited,
+                                            reticulum: reticulumPanelActions.setNodeFavorited,
+                                            meshcom: meshcomPanelActions.setNodeFavorited,
+                                          },
+                                          protocol,
+                                        )
+                                      }
                                       mode={protocol}
                                       groups={contactGroups.groups}
                                       selectedGroupId={contactGroups.selectedGroupId}
@@ -5232,6 +6556,11 @@ function AppContent() {
                                       onImportContacts={
                                         capabilities.hasContactImportExport
                                           ? meshcorePanelActions.importContacts
+                                          : undefined
+                                      }
+                                      onImportContactFromQr={
+                                        capabilities.hasContactImportExport
+                                          ? meshcorePanelActions.importContactFromQr
                                           : undefined
                                       }
                                       meshcoreShowRefreshControl={
@@ -5312,87 +6641,135 @@ function AppContent() {
                                       }}
                                     />
                                   ) : null}
-                                  {(['meshtastic', 'meshcore'] as const).map((mapProtocol) => {
-                                    const mapCapabilities = selectByProtocol(
-                                      capabilitiesByProtocol,
-                                      mapProtocol,
-                                    );
-                                    const active =
-                                      activePanelIndex === MAP_TAB_PANEL_INDEX &&
-                                      protocol === mapProtocol;
-                                    if (
-                                      !enabledProtocols.includes(mapProtocol) ||
-                                      (!active && !visitedMapProtocols.has(mapProtocol)) ||
-                                      !(
-                                        mapCapabilities.hasFullPositionConfig ||
-                                        mapCapabilities.nodeListTabUsesContactsLabel
+                                  {(['meshtastic', 'meshcore', 'meshcom'] as const).map(
+                                    (mapProtocol) => {
+                                      const mapCapabilities = selectByProtocol(
+                                        capabilitiesByProtocol,
+                                        mapProtocol,
+                                      );
+                                      const active =
+                                        activePanelIndex === MAP_TAB_PANEL_INDEX &&
+                                        protocol === mapProtocol;
+                                      if (
+                                        !enabledProtocols.includes(mapProtocol) ||
+                                        (!active && !visitedMapProtocols.has(mapProtocol)) ||
+                                        !(
+                                          mapCapabilities.hasFullPositionConfig ||
+                                          mapCapabilities.nodeListTabUsesContactsLabel
+                                        )
                                       )
-                                    )
-                                      return null;
-                                    const mapRuntime = runtimes[mapProtocol];
-                                    return (
-                                      <MapPanel
-                                        key={mapProtocol}
-                                        active={active}
-                                        isCurrentProtocol={protocol === mapProtocol}
-                                        nodes={selectByProtocol(uiNodesByProtocol, mapProtocol)}
-                                        myNodeNum={asNumericNodeId(
-                                          mapRuntime.selfNodeId,
-                                          mapRuntime.state.myNodeNum,
-                                        )}
-                                        meshcorePackets={
-                                          mapCapabilities.nodeListTabUsesContactsLabel
-                                            ? meshcoreRuntime.rawPackets
-                                            : undefined
-                                        }
-                                        meshtasticPackets={
-                                          mapCapabilities.hasFullPositionConfig
-                                            ? meshtasticRuntime.rawPackets
-                                            : undefined
-                                        }
-                                        pubKeyByNodeId={
-                                          mapCapabilities.nodeListTabUsesContactsLabel
-                                            ? meshcoreSnifferPubKeyByNodeId
-                                            : undefined
-                                        }
-                                        locationFilter={locationFilter}
-                                        ourPosition={asOurPosition(mapRuntime.ourPosition)}
-                                        onLocateMe={
-                                          mapCapabilities.hasFullPositionConfig
-                                            ? () =>
-                                                meshtasticPanelActions
-                                                  .refreshOurPosition()
-                                                  .then((p) =>
+                                        return null;
+                                      const mapRuntime = runtimes[mapProtocol];
+                                      const mapPanelActions = selectByProtocol(
+                                        panelActionsByProtocol,
+                                        mapProtocol,
+                                      ) as {
+                                        refreshOurPosition?: () => Promise<{
+                                          lat: number;
+                                          lon: number;
+                                        } | null>;
+                                      };
+                                      return (
+                                        <MapPanel
+                                          key={mapProtocol}
+                                          active={active}
+                                          isCurrentProtocol={protocol === mapProtocol}
+                                          nodes={selectByProtocol(uiNodesByProtocol, mapProtocol)}
+                                          myNodeNum={asNumericNodeId(
+                                            mapRuntime.selfNodeId,
+                                            mapRuntime.state.myNodeNum,
+                                          )}
+                                          meshcorePackets={
+                                            mapProtocol === 'meshcore'
+                                              ? meshcoreRuntime.rawPackets
+                                              : undefined
+                                          }
+                                          meshtasticPackets={
+                                            mapProtocol === 'meshtastic'
+                                              ? meshtasticRuntime.rawPackets
+                                              : undefined
+                                          }
+                                          pubKeyByNodeId={
+                                            mapProtocol === 'meshcore'
+                                              ? meshcoreSnifferPubKeyByNodeId
+                                              : undefined
+                                          }
+                                          locationFilter={locationFilter}
+                                          ourPosition={asOurPosition(mapRuntime.ourPosition)}
+                                          onLocateMe={
+                                            mapPanelActions.refreshOurPosition
+                                              ? () =>
+                                                  mapPanelActions.refreshOurPosition!().then((p) =>
                                                     p ? { lat: p.lat, lon: p.lon } : null,
                                                   )
-                                            : undefined
-                                        }
-                                        waypoints={asWaypointMap(mapRuntime.waypoints)}
-                                        onSendWaypoint={
-                                          mapCapabilities.hasFullPositionConfig
-                                            ? meshtasticPanelActions.sendWaypoint
-                                            : undefined
-                                        }
-                                        onDeleteWaypoint={
-                                          mapCapabilities.hasFullPositionConfig
-                                            ? meshtasticPanelActions.deleteWaypoint
-                                            : undefined
-                                        }
-                                        onNodeClick={(nodeId) => {
-                                          selectNodeFrom('map', nodeId);
-                                        }}
-                                        onForecastSenderClick={(senderProtocol, senderId) => {
-                                          if (
-                                            senderProtocol === mapProtocol ||
-                                            meshcoreUiNodes.has(senderId)
-                                          )
-                                            selectNodeFrom('map', senderId);
-                                        }}
-                                        protocol={mapProtocol}
-                                        useFahrenheit={useFahrenheit}
-                                      />
-                                    );
-                                  })}
+                                              : undefined
+                                          }
+                                          waypoints={asWaypointMap(mapRuntime.waypoints)}
+                                          onSendWaypoint={
+                                            mapCapabilities.hasFullPositionConfig
+                                              ? meshtasticPanelActions.sendWaypoint
+                                              : undefined
+                                          }
+                                          onDeleteWaypoint={
+                                            mapCapabilities.hasFullPositionConfig
+                                              ? meshtasticPanelActions.deleteWaypoint
+                                              : undefined
+                                          }
+                                          onNodeClick={handleMapNodeClick}
+                                          onForecastSenderClick={(senderProtocol, senderId) => {
+                                            if (
+                                              senderProtocol === mapProtocol ||
+                                              meshcoreUiNodes.has(senderId)
+                                            )
+                                              selectNodeFrom('map', senderId);
+                                          }}
+                                          onLiveWindowNodeClick={(nodeId) => {
+                                            // The modal shows on any panel; the map pane would stay
+                                            // hidden until the Map tab was opened again.
+                                            if (mapProtocol === protocol) {
+                                              setSelectedNodeId(nodeId);
+                                              return;
+                                            }
+                                            // Details and their actions (Message opens this protocol's
+                                            // Chat) follow the active protocol, so switch to the window's
+                                            // protocol first. Selecting in the same transition commits
+                                            // both together.
+                                            handleProtocolChange(mapProtocol);
+                                            startProtocolTransition(() => {
+                                              setSelectedNodeId(nodeId);
+                                            });
+                                          }}
+                                          protocol={mapProtocol}
+                                          useFahrenheit={useFahrenheit}
+                                          onSendPositionOnAir={
+                                            mapProtocol === 'meshcom' &&
+                                            meshcomPanelActions.deviceCommands.available &&
+                                            canTransmitLocation({ protocol: 'meshcom' })
+                                              ? async () => {
+                                                  const pos = asOurPosition(
+                                                    meshcomRuntime.ourPosition,
+                                                  );
+                                                  if (
+                                                    pos &&
+                                                    Number.isFinite(pos.lat) &&
+                                                    Number.isFinite(pos.lon)
+                                                  ) {
+                                                    await meshcomPanelActions.sendPositionToDevice(
+                                                      pos.lat,
+                                                      pos.lon,
+                                                      pos.altitudeMeters,
+                                                    );
+                                                  }
+                                                  await meshcomPanelActions.deviceCommands.run(
+                                                    '--sendpos',
+                                                  );
+                                                }
+                                              : undefined
+                                          }
+                                        />
+                                      );
+                                    },
+                                  )}
                                 </div>
                                 {nodeDetailPaneOnMap && renderNodeDetail('pane')}
                                 {peerDetailPaneOnMap && renderPeerDetail('pane')}
@@ -5488,12 +6865,14 @@ function AppContent() {
                                       capabilities,
                                       meshtasticPanelActions.sendPositionToDevice,
                                       meshcorePanelActions.sendPositionToDevice,
+                                      meshcomPanelActions.sendPositionToDevice,
                                     )}
                                     deviceOwner={effectiveDeviceOwner}
                                     onSetOwner={resolvePanelSetOwnerHandler(
                                       capabilities,
                                       meshtasticPanelActions.setOwner,
                                       meshcorePanelActions.setOwner,
+                                      meshcomPanelActions.setOwner,
                                     )}
                                     capabilities={capabilities}
                                     onSendLockdownAuth={
@@ -5520,6 +6899,11 @@ function AppContent() {
                                         ? meshcorePanelActions.meshcoreDeleteChannel
                                         : undefined
                                     }
+                                    onImportContactFromQr={
+                                      capabilities.hasContactImportExport
+                                        ? meshcorePanelActions.importContactFromQr
+                                        : undefined
+                                    }
                                     onApplyLoraParams={
                                       capabilities.hasCompanionContactManagementConfig
                                         ? meshcorePanelActions.setRadioParams
@@ -5544,6 +6928,11 @@ function AppContent() {
                                     meshcoreCompanionCli={
                                       capabilities.hasCompanionCli
                                         ? meshcorePanelActions.companionCli
+                                        : undefined
+                                    }
+                                    meshcomDeviceCommands={
+                                      capabilities.hasMeshcomDeviceCommands
+                                        ? meshcomPanelActions.deviceCommands
                                         : undefined
                                     }
                                     meshcoreAutoadd={
@@ -5625,6 +7014,21 @@ function AppContent() {
                                     onMeshcoreFloodScopePresetsChange={
                                       capabilities.hasContactImportExport
                                         ? handleMeshcoreFloodScopePresetsChange
+                                        : undefined
+                                    }
+                                    meshcoreDiscoveredRegions={
+                                      capabilities.hasContactImportExport
+                                        ? meshcoreDiscoveredRegions
+                                        : []
+                                    }
+                                    meshcoreDiscoveredRegionsReadAt={
+                                      capabilities.hasContactImportExport
+                                        ? meshcoreDiscoveredRegionsReadAt
+                                        : null
+                                    }
+                                    onDiscoverMeshcoreRegions={
+                                      capabilities.hasContactImportExport
+                                        ? discoverMeshcoreRegionsForRadio
                                         : undefined
                                     }
                                     onXmodemUpload={
@@ -5843,8 +7247,58 @@ function AppContent() {
                                       ? meshtasticPanelActions.factoryResetConfig
                                       : undefined
                                   }
+                                  firmwareFlashDevice={buildDetectedFlashDevice(protocol, {
+                                    isConnected: isOperational,
+                                    state: activeConnectionView.state,
+                                    meshtasticHwModel: meshtasticUiNodes.get(
+                                      meshtasticConnectionView.state.myNodeNum,
+                                    )?.hw_model,
+                                  })}
                                 />
                               )}
+                            </Suspense>
+                          </ErrorBoundary>
+                        ) : null}
+                      </div>
+                      <div
+                        id={`panel-${FRIENDS_PANEL_INDEX}`}
+                        role="tabpanel"
+                        aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), FRIENDS_PANEL_INDEX))}`}
+                        hidden={activePanelIndex !== FRIENDS_PANEL_INDEX}
+                        className="h-full w-full min-w-0"
+                      >
+                        {activePanelIndex === FRIENDS_PANEL_INDEX ? (
+                          <ErrorBoundary>
+                            <Suspense fallback={<PanelSkeleton />}>
+                              <FriendsPanel
+                                protocol={protocol}
+                                identityId={activeFriendsIdentityId}
+                                nodes={nodesForUi}
+                                messages={selectByProtocol(friendsMessagesByProtocol, protocol)}
+                                ownNodeIds={selectByProtocol(friendsOwnNodeIdsByProtocol, protocol)}
+                                persistedLastRead={
+                                  protocol === 'meshtastic'
+                                    ? getSanitizedMeshtasticChatLastRead(
+                                        meshtasticUiMessages,
+                                        meshtasticOwnNodeIdSet,
+                                      )
+                                    : protocol === 'meshcore'
+                                      ? meshcoreChatLastRead
+                                      : protocol === 'meshcom'
+                                        ? loadPersistedLastReadInitial('meshcom')
+                                        : getSanitizedReticulumChatLastRead(
+                                            reticulumUiMessages,
+                                            reticulumOwnNodeIdSet,
+                                          )
+                                }
+                                excludeDmPeer={
+                                  protocol === 'meshcore'
+                                    ? meshcoreChatUnreadDmOptions.excludeDmPeer
+                                    : undefined
+                                }
+                                onOpenDm={handleOpenFriendDm}
+                                isActive={activePanelIndex === FRIENDS_PANEL_INDEX}
+                              />
                             </Suspense>
                           </ErrorBoundary>
                         ) : null}
@@ -5873,6 +7327,7 @@ function AppContent() {
                                   isActive={activePanelIndex === ROOMS_PANEL_INDEX}
                                   initialRoomTarget={pendingRoomTarget}
                                   onInitialRoomConsumed={handleRoomTargetConsumed}
+                                  onSyncRadioChats={meshcorePanelActions.syncRadioChats}
                                   onLoginRoom={meshcorePanelActions.loginRoom}
                                   onLoginAllSaved={meshcorePanelActions.loginAllSavedRooms}
                                   onCancelRoomLogin={meshcorePanelActions.cancelRoomLogin}
@@ -5880,6 +7335,7 @@ function AppContent() {
                                   onSendRoomPost={meshcorePanelActions.sendRoomPost}
                                   onSendRoomAdminCli={meshcorePanelActions.sendRoomAdminCliCommand}
                                   onOpenRepeaterOps={handleOpenRepeaterOps}
+                                  onOpenRoomServers={handleOpenRoomServers}
                                   onMessageNode={handleMessageNode}
                                   onToggleFavorite={meshcorePanelActions.setNodeFavorited}
                                   scrollToTopRef={scrollToTopRoomsRef}
@@ -5888,6 +7344,28 @@ function AppContent() {
                                   alwaysShowMessageActions={alwaysShowMessageActions}
                                 />
                               </div>
+                            </Suspense>
+                          </ErrorBoundary>
+                        ) : null}
+                      </div>
+                      <div
+                        id={`panel-${ROOM_SERVERS_PANEL_INDEX}`}
+                        role="tabpanel"
+                        aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), ROOM_SERVERS_PANEL_INDEX))}`}
+                        hidden={activePanelIndex !== ROOM_SERVERS_PANEL_INDEX}
+                        className="h-full w-full min-w-0"
+                      >
+                        {activePanelIndex === ROOM_SERVERS_PANEL_INDEX &&
+                        capabilities.hasRoomServersPanel ? (
+                          <ErrorBoundary>
+                            <Suspense fallback={<PanelSkeleton />}>
+                              <RoomServersPanel
+                                nodes={meshcoreUiNodes}
+                                messages={meshcoreUiMessages}
+                                onOpenRoom={handleOpenRoom}
+                                onToggleFavorite={meshcorePanelActions.setNodeFavorited}
+                                isActive={activePanelIndex === ROOM_SERVERS_PANEL_INDEX}
+                              />
                             </Suspense>
                           </ErrorBoundary>
                         ) : null}
@@ -5911,6 +7389,13 @@ function AppContent() {
                                 onRefresh={panelActions.requestRefresh}
                                 isConnected={isOperational}
                                 capabilities={capabilities}
+                                myNodeNum={activeConnectionView.state.myNodeNum}
+                                nodesById={nodesForUi}
+                                onRequestSensorTelemetry={
+                                  capabilities.hasRepeaterStatus
+                                    ? meshcorePanelActions.requestTelemetry
+                                    : undefined
+                                }
                                 meshcorePacketStats={
                                   capabilities.hasRepeaterStatus
                                     ? meshcoreRuntime.meshcoreLocalStats
@@ -6006,6 +7491,59 @@ function AppContent() {
                         ) : null}
                       </div>
                       <div
+                        id={`panel-${SCHEDULED_BROADCASTS_PANEL_INDEX}`}
+                        role="tabpanel"
+                        aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), SCHEDULED_BROADCASTS_PANEL_INDEX))}`}
+                        hidden={activePanelIndex !== SCHEDULED_BROADCASTS_PANEL_INDEX}
+                        className="h-full w-full min-w-0"
+                      >
+                        {activePanelIndex === SCHEDULED_BROADCASTS_PANEL_INDEX ? (
+                          <ErrorBoundary>
+                            <Suspense fallback={<PanelSkeleton />}>
+                              <ScheduledBroadcastsPanel />
+                            </Suspense>
+                          </ErrorBoundary>
+                        ) : null}
+                      </div>
+                      <div
+                        id={`panel-${TEAM_CONTACTS_PANEL_INDEX}`}
+                        role="tabpanel"
+                        aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), TEAM_CONTACTS_PANEL_INDEX))}`}
+                        hidden={activePanelIndex !== TEAM_CONTACTS_PANEL_INDEX}
+                        className="h-full w-full min-w-0"
+                      >
+                        {activePanelIndex === TEAM_CONTACTS_PANEL_INDEX ? (
+                          <ErrorBoundary>
+                            <Suspense fallback={<PanelSkeleton />}>
+                              <TeamContactsPanel
+                                messagesByProtocol={uiMessagesByProtocol}
+                                onOpenChat={openChatFromNotification}
+                                onSendDm={handleTeamRosterSendDm}
+                              />
+                            </Suspense>
+                          </ErrorBoundary>
+                        ) : null}
+                      </div>
+                      <div
+                        id={`panel-${TEAM_ROSTER_PANEL_INDEX}`}
+                        role="tabpanel"
+                        aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), TEAM_ROSTER_PANEL_INDEX))}`}
+                        hidden={activePanelIndex !== TEAM_ROSTER_PANEL_INDEX}
+                        className="h-full w-full min-w-0"
+                      >
+                        {activePanelIndex === TEAM_ROSTER_PANEL_INDEX ? (
+                          <ErrorBoundary>
+                            <Suspense fallback={<PanelSkeleton />}>
+                              <TeamRosterPanel
+                                messagesByProtocol={uiMessagesByProtocol}
+                                onOpenChat={openChatFromNotification}
+                                onSendDm={handleTeamRosterSendDm}
+                              />
+                            </Suspense>
+                          </ErrorBoundary>
+                        ) : null}
+                      </div>
+                      <div
                         id={`panel-${INCIDENT_PANEL_INDEX}`}
                         role="tabpanel"
                         aria-labelledby={`tab-${Math.max(0, findFilteredTabIndexForPanel(selectByProtocol(tabsByProtocol, protocol), INCIDENT_PANEL_INDEX))}`}
@@ -6057,16 +7595,18 @@ function AppContent() {
                                   }}
                                   nodeCount={nodesForUi.size}
                                   myNodeNum={activeRuntime.state.myNodeNum}
-                                  messageCount={activeUiMessages.length}
+                                  messageCount={activeMessageCount}
                                   channels={activeChannelPills}
                                   onLocationFilterChange={handleLocationFilterChange}
                                   ourPosition={activeOurPosition}
                                   onRefreshGps={
-                                    capabilities.hasFullPositionConfig
+                                    protocol === 'meshtastic'
                                       ? meshtasticPanelActions.refreshOurPosition
-                                      : capabilities.prefersDeviceOwnerLongNameInHeader
+                                      : protocol === 'meshcore'
                                         ? meshcorePanelActions.refreshOurPosition
-                                        : undefined
+                                        : protocol === 'meshcom'
+                                          ? meshcomPanelActions.refreshOurPosition
+                                          : undefined
                                   }
                                   onLocationChanged={refreshActiveOurPosition}
                                   gpsLoading={activeRuntime.gpsLoading}
@@ -6078,6 +7618,11 @@ function AppContent() {
                                   onClearMeshcoreRepeaters={
                                     capabilities.modulesTabUsesRepeatersLabel
                                       ? meshcorePanelActions.clearAllRepeaters
+                                      : undefined
+                                  }
+                                  onClearMeshcoreRooms={
+                                    capabilities.hasRoomServersPanel
+                                      ? meshcorePanelActions.clearAllRooms
                                       : undefined
                                   }
                                   onAutoFloodAdvertIntervalChange={setAutoFloodAdvertIntervalHours}
@@ -6092,7 +7637,13 @@ function AppContent() {
                                     reticulumRuntime.state.status !== 'disconnected'
                                   }
                                 />
-                                <AppAboutSection />
+                                <RetryableLazy
+                                  loader={loadAppAboutSection}
+                                  fallback={null}
+                                  errorVariant="strip"
+                                >
+                                  {(AppAboutSection) => <AppAboutSection />}
+                                </RetryableLazy>
                               </div>
                             </Suspense>
                           </ErrorBoundary>
@@ -6254,7 +7805,7 @@ function AppContent() {
                         {activePanelIndex === RF_PANEL_INDEX ? (
                           <ErrorBoundary>
                             <Suspense fallback={<PanelSkeleton />}>
-                              <RFHistogramsPanel nodes={nodesForUi} />
+                              <RFHistogramsPanel nodes={nodesForUi} myNodeId={activeSelfNodeNum} />
                             </Suspense>
                           </ErrorBoundary>
                         ) : null}
@@ -6275,6 +7826,8 @@ function AppContent() {
                               <PeerGraphPanel
                                 nodes={nodesForUi}
                                 myNodeId={activeSelfNodeNum}
+                                hopLimitMax={capabilities.hopLimitRange[1]}
+                                protocol={protocol}
                                 onNodeClick={setSelectedNodeId}
                               />
                             </Suspense>
@@ -6328,20 +7881,20 @@ function AppContent() {
             stats={t('app.footerStats', {
               nodeCount: footerNodeCount,
               nodeLabel: nodeCountLabel,
-              messageCount: activeUiMessages.length,
+              messageCount: activeMessageCount,
             })}
             update={
               <UpdateStatusIndicator
                 updateState={updateState}
                 onCheck={() => {
                   void window.electronAPI.update.check().catch((e: unknown) => {
-                    console.warn('[App] update check failed ' + errLikeToLogString(e));
+                    console.warn('mcL0355 [App] update check failed ' + errLikeToLogString(e));
                     setUpdateState((s) => ({ ...s, phase: 'error' }));
                   });
                 }}
                 onDownload={() => {
                   void window.electronAPI.update.download().catch((e: unknown) => {
-                    console.warn('[App] update download failed ' + errLikeToLogString(e));
+                    console.warn('mcL0356 [App] update download failed ' + errLikeToLogString(e));
                     setUpdateState((s) => ({
                       ...s,
                       phase: 'error',
@@ -6360,7 +7913,7 @@ function AppContent() {
                   void window.electronAPI.update
                     .openReleases(updateState.releaseUrl)
                     .catch((e: unknown) => {
-                      console.warn('[App] open release failed ' + errLikeToLogString(e));
+                      console.warn('mcL0357 [App] open release failed ' + errLikeToLogString(e));
                       setUpdateState((s) => ({
                         ...s,
                         phase: 'error',
@@ -6397,45 +7950,71 @@ function AppContent() {
       </div>
 
       {launcherOpen && (
-        <PanelLauncher
-          sections={navSections}
-          badgeCounts={navBadgeCounts}
-          pins={launcherPins}
-          platform={platform}
-          onTogglePin={handleToggleLauncherPin}
-          onOpenTab={openTabFromLauncher}
-          onClose={closeLauncher}
-          variant={shellCompact ? 'sheet' : 'dialog'}
-          channels={tabSlotIds.includes('Chat') ? launcherChannels : undefined}
-          contacts={tabSlotIds.includes('Nodes') ? launcherContacts : undefined}
-          contactsLabel={displayTabLabels[tabSlotIds.indexOf('Nodes')]}
-          onOpenChannel={(index) => {
-            setPendingChannelTarget(index);
-            openTabFromLauncher(tabSlotIds.indexOf('Chat'));
-          }}
-          onOpenContact={(id) => {
-            openTabFromLauncher(tabSlotIds.indexOf('Nodes'));
-            if (capabilities.hasReticulumPeersList) selectPeerFrom('list', id);
-            else selectNodeFrom('list', Number(id));
-          }}
-          settings={launcherSnapshot.settings}
-          onOpenSetting={openSettingFromLauncher}
-          header={
-            shellCompact && enabledProtocols.length > 1 ? (
-              <ProtocolSwitcher
-                orientation="horizontal"
-                protocol={switcherProtocol}
-                protocols={enabledProtocols}
-                unreadByProtocol={protocolSwitcherUnreadByProtocol}
-                onProtocolChange={handleProtocolChange}
-              />
-            ) : undefined
-          }
-        />
+        <RetryableLazy
+          loader={loadPanelLauncher}
+          fallback={<DialogLazyFallback onDismiss={closeLauncher} />}
+        >
+          {(PanelLauncher) => (
+            <PanelLauncher
+              sections={navSections}
+              badgeCounts={navBadgeCounts}
+              pins={launcherPins}
+              platform={platform}
+              onTogglePin={handleToggleLauncherPin}
+              onOpenTab={openTabFromLauncher}
+              onClose={closeLauncher}
+              variant={shellCompact ? 'sheet' : 'dialog'}
+              channels={tabSlotIds.includes('Chat') ? launcherChannels : undefined}
+              contacts={tabSlotIds.includes('Nodes') ? launcherContacts : undefined}
+              contactsLabel={displayTabLabels[tabSlotIds.indexOf('Nodes')]}
+              onOpenChannel={(index) => {
+                setPendingChannelTarget({ protocol, channel: index });
+                openTabFromLauncher(tabSlotIds.indexOf('Chat'));
+              }}
+              onOpenContact={(id) => {
+                openTabFromLauncher(tabSlotIds.indexOf('Nodes'));
+                if (capabilities.hasReticulumPeersList) selectPeerFrom('list', id);
+                else selectNodeFrom('list', Number(id));
+              }}
+              settings={launcherSnapshot.settings}
+              onOpenSetting={openSettingFromLauncher}
+              scanControl={
+                <GlobalScanQrControl
+                  importMeshcoreContactFromQr={
+                    capabilities.hasContactImportExport
+                      ? meshcorePanelActions.importContactFromQr
+                      : undefined
+                  }
+                  onHandled={closeLauncher}
+                />
+              }
+              header={
+                shellCompact && enabledProtocols.length > 1 ? (
+                  <ProtocolSwitcher
+                    orientation="horizontal"
+                    protocol={protocol}
+                    followPendingSelection
+                    protocols={enabledProtocols}
+                    unreadByProtocol={protocolSwitcherUnreadByProtocol}
+                    onProtocolChange={handleProtocolChange}
+                  />
+                ) : undefined
+              }
+            />
+          )}
+        </RetryableLazy>
       )}
 
       {logPanelVisible && (
-        <Suspense fallback={<DialogLazyFallback />}>
+        <Suspense
+          fallback={
+            <DialogLazyFallback
+              onDismiss={() => {
+                setLogPanelVisible(false);
+              }}
+            />
+          }
+        >
           <LogPanel
             protocol={protocol}
             deviceLogs={selectByProtocol(deviceLogsByProtocol, protocol)}
@@ -6454,7 +8033,15 @@ function AppContent() {
 
       {/* Contact Groups Modal */}
       {showGroupsModal && capabilities.hasUserManagedContactGroups && (
-        <Suspense fallback={<DialogLazyFallback />}>
+        <Suspense
+          fallback={
+            <DialogLazyFallback
+              onDismiss={() => {
+                setShowGroupsModal(false);
+              }}
+            />
+          }
+        >
           <ContactGroupsModal
             groups={contactGroups.groups}
             contacts={nodesForUi}
@@ -6478,6 +8065,70 @@ function AppContent() {
       {nodeDetailModalOpen && renderNodeDetail('modal')}
 
       {peerDetailModalOpen && renderPeerDetail('modal')}
+
+      {/* Meshtastic-only: renders nothing unless a key-verification handshake is active. */}
+      <RetryableLazy loader={loadKeyVerificationDialog} fallback={null} errorVariant="strip">
+        {(KeyVerificationDialog) => <KeyVerificationDialog />}
+      </RetryableLazy>
+
+      {globalMessageSearchOpen ? (
+        <RetryableLazy
+          loader={loadGlobalMessageSearchDialog}
+          fallback={
+            <DialogLazyFallback
+              onDismiss={() => {
+                setGlobalMessageSearchOpen(false);
+              }}
+            />
+          }
+        >
+          {(GlobalMessageSearchDialog) => (
+            <GlobalMessageSearchDialog
+              open
+              onClose={() => {
+                setGlobalMessageSearchOpen(false);
+              }}
+              enabledProtocols={enabledProtocols}
+              reticulumIdentityId={reticulumIdentityId}
+              ownNodeIdsByProtocol={ownNodeIdsByProtocol}
+              ownReticulumHashes={ownReticulumHashes}
+              onSelectHit={handleGlobalMessageSearchHit}
+              onOpenInbox={() => {
+                setGlobalMessageSearchOpen(false);
+                setUnifiedInboxOpen(true);
+              }}
+            />
+          )}
+        </RetryableLazy>
+      ) : null}
+
+      {unifiedInboxOpen ? (
+        <RetryableLazy
+          loader={loadUnifiedInboxDialog}
+          fallback={
+            <DialogLazyFallback
+              onDismiss={() => {
+                setUnifiedInboxOpen(false);
+              }}
+            />
+          }
+        >
+          {(UnifiedInboxDialog) => (
+            <UnifiedInboxDialog
+              open
+              onClose={() => {
+                setUnifiedInboxOpen(false);
+              }}
+              enabledProtocols={enabledProtocols}
+              messagesByProtocol={uiMessagesByProtocol}
+              ownNodeIdsByProtocol={ownNodeIdsByProtocol}
+              ownReticulumHashes={ownReticulumHashes}
+              reticulumIdentityId={reticulumIdentityId}
+              onSelectItem={handleGlobalMessageSearchHit}
+            />
+          )}
+        </RetryableLazy>
+      ) : null}
     </>
   );
 }

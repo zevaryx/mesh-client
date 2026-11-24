@@ -11,6 +11,7 @@ import {
 import type { SupportBundleMode } from '../shared/support-bundle.types';
 import { exportDatabase } from './database';
 import { flushLogBeforeQuit, getLogPath } from './log-service';
+import { resolveOsReleaseObservation } from './osReleaseTag';
 import { readUtf8FileBounded } from './reticulum-config-read';
 import { sanitizeLogMessage } from './sanitize-log-message';
 
@@ -47,8 +48,12 @@ export function redactMnemonicFromStackJson(raw: string): string {
       }
     }
     return JSON.stringify(parsed, null, 2);
-  } catch {
-    // catch-no-log-ok invalid stack JSON — fail closed; never return raw mnemonic-bearing text
+  } catch (e: unknown) {
+    console.debug(
+      '[main/support-bundle] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return JSON.stringify({ error: 'stack_json_redaction_failed' });
   }
 }
@@ -67,7 +72,6 @@ export function readReticulumDeveloperArtifacts(): ReticulumDeveloperArtifacts {
     try {
       artifacts.config = Buffer.from(readUtf8FileBounded(configPath), 'utf8');
     } catch (e) {
-      // catch-no-log-ok skip oversized or unreadable rnsd config — debug for triage
       const detail = e instanceof Error ? e.message : String(e);
       console.debug(`[support-bundle] skip rnsd config: ${sanitizeLogMessage(detail)}`);
     }
@@ -79,7 +83,6 @@ export function readReticulumDeveloperArtifacts(): ReticulumDeveloperArtifacts {
       const redacted = redactMnemonicFromStackJson(readUtf8FileBounded(stackPath));
       artifacts.stackJson = Buffer.from(redacted, 'utf8');
     } catch (e) {
-      // catch-no-log-ok skip oversized or unreadable stack state — debug for triage
       const detail = e instanceof Error ? e.message : String(e);
       console.debug(`[support-bundle] skip stack state: ${sanitizeLogMessage(detail)}`);
     }
@@ -107,6 +110,7 @@ export function validateDebugSnapshotJson(debugSnapshotJson: string): Record<str
 function buildManifest(mode: SupportBundleMode): Record<string, unknown> {
   const kind = mode === 'github' ? 'mesh-client-github-report' : 'mesh-client-developer-bundle';
   const stamped = buildInfoForManifest(getBuildInfo());
+  const osObservation = resolveOsReleaseObservation();
   const manifest: Record<string, unknown> = {
     kind,
     bundleVersion: 1,
@@ -117,10 +121,14 @@ function buildManifest(mode: SupportBundleMode): Record<string, unknown> {
     buildChannel: stamped.buildChannel,
     platform: process.platform,
     arch: process.arch,
+    os: osObservation.tag,
     packaged:
       typeof app !== 'undefined' && typeof app.isPackaged === 'boolean' ? app.isPackaged : false,
     capturedAt: new Date().toISOString(),
   };
+  if (osObservation.ubr != null) {
+    manifest.osUpdateRevision = osObservation.ubr;
+  }
   if (stamped.buildInfo) {
     manifest.buildInfo = stamped.buildInfo;
   }
@@ -152,14 +160,14 @@ This zip is safe to attach to public GitHub issues.
 ${buildChannelReadmeLine()}
 
 Contents:
-  debug-snapshot.json  — UI/session state for triage (Meshtastic, MeshCore, Reticulum sidecar)
+  debug-snapshot.json  — UI/session state (Meshtastic, MeshCore, MeshCom, Reticulum)
   mesh-client.log      — Application log (current session)
   mesh-client.log.1    — Prior session log (preserved on restart) or size-rotated backup
   manifest.json        — App version, buildChannel, and platform metadata
   README.txt           — This file
 
 Reticulum sidecar health, interface audit, and identity hashes are in debug-snapshot.json
-when the stack was running at export time. [ReticulumSidecar] lines appear in the logs.
+when the stack was running at export time. [ReticulumSidecar] / MeshCom tags appear in logs.
 
 For deeper triage that requires your local database or rnsd config, a maintainer may ask you to
 export "Export for Developer" separately and share it via a private channel only.
@@ -178,7 +186,7 @@ maintainers via a private channel (email, Discord DM, etc.) when they request it
 ${buildChannelReadmeLine()}
 
 Contents:
-  debug-snapshot.json           — UI/session state for triage (includes Reticulum sidecar snapshot)
+  debug-snapshot.json           — UI/session state (Meshtastic, MeshCore, MeshCom, Reticulum)
   mesh-client.db                — SQLite database backup (contains secrets)
   reticulum/config              — rnsd interface config (if present)
   reticulum/mesh_client_stack.json — Sidecar stack state, mnemonic redacted (if present)
@@ -251,8 +259,12 @@ export function extractLxmfOutboundLogSlice(...logChunks: Buffer[]): Buffer {
 async function readFileOrEmpty(filePath: string): Promise<Buffer> {
   try {
     return await fs.promises.readFile(filePath);
-  } catch {
-    // catch-no-log-ok missing log file returns empty buffer for bundle export
+  } catch (e: unknown) {
+    console.debug(
+      '[main/support-bundle] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return Buffer.alloc(0);
   }
 }
@@ -273,8 +285,12 @@ async function readFileTailOrEmpty(filePath: string, maxBytes: number): Promise<
     } finally {
       await fh.close();
     }
-  } catch {
-    // catch-no-log-ok missing/unreadable backup returns empty buffer for bundle export
+  } catch (e: unknown) {
+    console.debug(
+      '[main/support-bundle] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return Buffer.alloc(0);
   }
 }
@@ -290,8 +306,11 @@ async function atomicWriteFile(destPath: string, data: Buffer): Promise<void> {
   } catch (err) {
     try {
       await fs.promises.rm(tmpPath, { force: true });
-    } catch {
-      // catch-no-log-ok best-effort cleanup after failed rename
+    } catch (e: unknown) {
+      console.debug(
+        '[main/support-bundle] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
     throw err;
   }

@@ -22,11 +22,45 @@ export function resolveDevExitCode(code, signal) {
 }
 
 export function buildDevConcurrentlyArgs() {
-  const mainBuild = `esbuild src/main/index.ts --bundle --platform=node --outfile=dist-electron/main/index.js ${mainEsbuildExternalArgs().join(' ')} --format=cjs --watch`;
+  const mainBuild = `esbuild src/main/index.ts --bundle --platform=node --outfile=dist-electron/main/index.js ${mainEsbuildExternalArgs().join(' ')} --format=cjs --define:process.env.VITEST=undefined --watch`;
   const preloadBuild =
     'esbuild src/preload/index.ts --bundle --platform=node --outfile=dist-electron/preload/index.js --external:electron --format=cjs --watch';
   const translationBuild =
     'esbuild src/main/translation/bergamotWorkerEntry.ts --bundle --platform=node --outfile=dist-electron/main/translation-worker.js --format=cjs --watch';
+  const summaryPromptBuild =
+    'esbuild src/shared/aiSummaryPrompt.ts --bundle --platform=node --outfile=dist-electron/main/ai-summary-prompt.js --format=cjs --watch';
+  const followUpPromptBuild =
+    'esbuild src/shared/aiFollowUpPrompt.ts --bundle --platform=node --outfile=dist-electron/main/ai-follow-up-prompt.js --format=cjs --watch';
+  const localModelsBuild =
+    'esbuild src/main/ai/local/modelCatalogData.ts --bundle --platform=node --outfile=dist-electron/main/ai-local-models.js --format=cjs --watch';
+  const nativeAiRuntimeBuild =
+    'esbuild src/main/ai/nativeRuntime.ts --bundle --platform=node --outfile=dist-electron/main/ai-native-runtime.js --format=cjs --watch';
+  const identityHydrationBuild =
+    'esbuild src/main/identityHydrationSnapshot.ts --bundle --platform=node --outfile=dist-electron/main/identity-hydration.js --format=cjs --watch';
+  const teamRosterBuild =
+    'esbuild src/main/ipc/team-roster-handlers.ts --bundle --platform=node --outfile=dist-electron/main/team-roster-handlers.js --format=cjs --watch';
+  const teamRosterFallbackBuild =
+    'esbuild src/main/ipc/team-roster-handlers-fallback.ts --bundle --platform=node --outfile=dist-electron/main/team-roster-handlers-fallback.js --format=cjs --watch';
+  const environmentTelemetryBuild =
+    'esbuild src/main/ipc/environment-telemetry-handlers.ts --bundle --platform=node --outfile=dist-electron/main/environment-telemetry-handlers.js --external:electron --format=cjs --watch';
+  const environmentTelemetryFallbackBuild =
+    'esbuild src/main/ipc/environment-telemetry-handlers-fallback.ts --bundle --platform=node --outfile=dist-electron/main/environment-telemetry-handlers-fallback.js --external:electron --format=cjs --watch';
+  const trayUnreadDotBuild =
+    'esbuild src/main/trayUnreadDot.ts --bundle --platform=node --outfile=dist-electron/main/tray-unread-dot.js --format=cjs --watch';
+  const scheduledBroadcastsRebuildBuild =
+    'esbuild src/main/scheduledBroadcastsIntervalRebuild.ts --bundle --platform=node --outfile=dist-electron/main/scheduled-broadcasts-interval-rebuild.js --format=cjs --watch';
+  const mqttWaypointValidationBuild =
+    'esbuild src/main/mqttPublishWaypointValidation.ts --bundle --platform=node --outfile=dist-electron/main/mqtt-publish-waypoint-validation.js --format=cjs --watch';
+  const notificationSoundPlayWavBuild =
+    'esbuild src/main/notificationSoundPlayWav.ts --bundle --platform=node --outfile=dist-electron/main/notification-sound-play-wav.js --format=cjs --watch';
+  const nodeUpsertBuild =
+    'esbuild src/main/nodeUpsert.ts --bundle --platform=node --outfile=dist-electron/main/node-upsert.js --external:electron --format=cjs --watch';
+  const meshcomDbBuild =
+    'esbuild src/main/ipc/meshcom-db-handlers.ts --bundle --platform=node --outfile=dist-electron/main/meshcom-db-handlers.js --external:electron --format=cjs --watch';
+  const meshcomDbFallbackBuild =
+    'esbuild src/main/ipc/meshcom-db-handlers-fallback.ts --bundle --platform=node --outfile=dist-electron/main/meshcom-db-handlers-fallback.js --external:electron --format=cjs --watch';
+  const udpBridgeBuild =
+    'esbuild src/main/ipc/udp-bridge.ts --bundle --platform=node --outfile=dist-electron/main/udp-bridge.js --external:electron --format=cjs --watch';
   const electronLaunch =
     'node scripts/wait-for-dev.mjs && VITE_DEV_SERVER_URL=http://localhost:5173 ELECTRON_ENABLE_SECURITY_WARNINGS=1 electron .';
 
@@ -35,10 +69,27 @@ export function buildDevConcurrentlyArgs() {
     '-s',
     'command-electron',
     '--names',
-    'main,preload,translation,vite,electron',
+    'main,preload,translation,summary,followup,models,nativeai,identity,teamroster,rosterfb,envtel,envtelfb,traydot,schedbc,mqttwp,notifwav,nodeupsert,meshcomdb,meshcomdbfb,udpbridge,vite,electron',
     mainBuild,
     preloadBuild,
     translationBuild,
+    summaryPromptBuild,
+    followUpPromptBuild,
+    localModelsBuild,
+    nativeAiRuntimeBuild,
+    identityHydrationBuild,
+    teamRosterBuild,
+    teamRosterFallbackBuild,
+    environmentTelemetryBuild,
+    environmentTelemetryFallbackBuild,
+    trayUnreadDotBuild,
+    scheduledBroadcastsRebuildBuild,
+    mqttWaypointValidationBuild,
+    notificationSoundPlayWavBuild,
+    nodeUpsertBuild,
+    meshcomDbBuild,
+    meshcomDbFallbackBuild,
+    udpBridgeBuild,
     'vite',
     electronLaunch,
   ];

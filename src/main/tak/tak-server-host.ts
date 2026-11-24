@@ -10,7 +10,6 @@ import path from 'path';
 import { type TAKServerStatus, type TAKSettings } from '../../shared/tak-types';
 import { sanitizeLogMessage } from '../log-service';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { errorMessageText } from '../sanitize-log-message';
 import { type TakServerManager } from '../tak-server-manager';
 import { canAutoConnectTakRemote, loadTakRemoteSettings } from './remote-settings';
 
@@ -105,12 +104,18 @@ export function createTakServerHost(deps: TakServerHostDeps): TakServerHost {
           void ensureTakServerManager()
             .then((m) => m.start(saved))
             .catch((e: unknown) => {
-              console.error('[TAK] Auto-start failed:', sanitizeLogMessage(errorMessageText(e)));
+              console.error(
+                'mcL0144 [TAK] Auto-start failed:',
+                sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+              );
             });
         }
       }
     } catch (e: unknown) {
-      console.warn('[TAK] Settings restore failed:', sanitizeLogMessage(errorMessageText(e)));
+      console.warn(
+        'mcL0145 [TAK] Settings restore failed:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
 
     // Reconnect the remote TAK relay when it was saved with autoConnect. An unverified or
@@ -123,15 +128,15 @@ export function createTakServerHost(deps: TakServerHostDeps): TakServerHost {
           .then((m) => m.startRemote(remoteSettings))
           .catch((e: unknown) => {
             console.error(
-              '[TAK] Remote relay auto-connect failed:',
-              sanitizeLogMessage(errorMessageText(e)),
+              'mcL0146 [TAK] Remote relay auto-connect failed:',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
             );
           });
       }
     } catch (e: unknown) {
       console.warn(
-        '[TAK] Remote relay settings restore failed:',
-        sanitizeLogMessage(errorMessageText(e)),
+        'mcL0147 [TAK] Remote relay settings restore failed:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
       );
     }
   }

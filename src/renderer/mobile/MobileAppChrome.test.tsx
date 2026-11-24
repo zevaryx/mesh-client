@@ -93,7 +93,7 @@ describe('mobile web shell', () => {
     const { nav } = renderNav({ badgeCounts: { Incident: 2, Diagnostics: 3 } });
     expect(
       within(nav).getByRole('button', {
-        name: 'Incident, 2 open MAYDAY or URGENT incidents',
+        name: 'Incident, 2 open incidents',
       }),
     ).toHaveTextContent('2');
     expect(within(nav).getByRole('button', { name: /^More/ })).toHaveTextContent('3');
@@ -134,7 +134,8 @@ describe('mobile web shell', () => {
     expect(contexts).toEqual({
       meshtastic: { radioName: 'Base station', connected: true, unreadCount: 2 },
       meshcore: { radioName: 'No radio', connected: false, unreadCount: 0 },
-      // Not enabled: never asked for, shown as no radio.
+      // Not enabled (MeshCom and Reticulum here): never asked for, shown as no radio.
+      meshcom: { radioName: 'No radio', connected: false, unreadCount: 0 },
       reticulum: { radioName: 'No radio', connected: false, unreadCount: 0 },
     });
   });

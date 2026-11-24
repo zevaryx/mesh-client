@@ -80,14 +80,12 @@ describe('privileged workflow boundaries', () => {
     }
   });
 
-  it('pins docs Python to a version with wheels for the hash-locked requirements', () => {
-    // pyyaml==6.0.3 (docs/requirements.txt, --only-binary=:all:) has no cp315
-    // wheel; unpinned 3.x intermittently resolves to 3.15 and the pip install
-    // fails with "No matching distribution found for pyyaml==6.0.3".
+  it('uses a current CPython for the hash-locked docs requirements', () => {
+    // pyyaml==6.0.4 ships cp315 wheels, so unpinned 3.x is safe with --only-binary=:all:.
     const workflow = yaml.load(read('.github/workflows/docs.yml'));
     for (const job of [workflow.jobs.build, workflow.jobs.deploy]) {
       const setupPython = job.steps.find((step) => step.uses?.startsWith('actions/setup-python@'));
-      expect(setupPython.with['python-version']).toBe('3.14');
+      expect(setupPython.with['python-version']).toBe('3.x');
     }
   });
 
@@ -128,19 +126,31 @@ describe('privileged workflow boundaries', () => {
     expect(source).not.toContain('github.token');
   });
 
-  it('makes release repair explicit, main-only, and protected', () => {
+  it('auto-repairs on publish and keeps dispatch behind release-repair', () => {
     const workflow = loadWorkflow('repair-published-release-tag');
     const source = read('.github/workflows/repair-published-release-tag.yaml');
-    expect(workflow.on.release).toBeUndefined();
+    expect(workflow.on.release.types).toEqual(['published']);
     expect(workflow.on.workflow_dispatch.inputs.release_tag.required).toBe(true);
-    expect(workflow.jobs.repair.if).toBe("github.ref == 'refs/heads/main'");
+    expect(workflow.jobs['repair-on-publish'].if).toBe("github.event_name == 'release'");
+    expect(workflow.jobs['repair-on-publish'].environment).toBeUndefined();
+    expect(workflow.jobs['repair-on-publish'].steps[0].with).toMatchObject({
+      ref: 'main',
+      'persist-credentials': false,
+    });
+    expect(workflow.jobs.repair.if).toBe(
+      "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+    );
     expect(workflow.jobs.repair.environment).toBe('release-repair');
     expect(workflow.jobs.repair.steps[0].with).toMatchObject({
       ref: 'main',
       'persist-credentials': false,
     });
-    expect(source).not.toContain('github.event.release');
+    expect(source).toContain('github.event.release.tag_name');
+    expect(source).toContain('github.event.release.name');
+    expect(source).toContain('--from-event');
     expect(source).not.toContain('RELEASE_PUSH_TOKEN');
+    expect(source).not.toContain('RELEASE_CUT_TOKEN');
+    expect(workflow.permissions).toEqual({ contents: 'write' });
   });
 
   it('protects only the privileged Flatpak publish phase', () => {
@@ -156,10 +166,11 @@ describe('privileged workflow boundaries', () => {
     );
   });
 
-  it('labels PRs from the trusted base ref only', () => {
+  it('labels same-repo PRs from the trusted base ref only', () => {
     const workflow = loadWorkflow('labeler');
     const source = read('.github/workflows/labeler.yaml');
-    expect(workflow.on.pull_request_target.types).toEqual([
+    expect(workflow.on.pull_request_target).toBeUndefined();
+    expect(workflow.on.pull_request.types).toEqual([
       'opened',
       'edited',
       'reopened',
@@ -170,6 +181,9 @@ describe('privileged workflow boundaries', () => {
       contents: 'read',
       'pull-requests': 'write',
     });
+    expect(workflow.jobs.label.if).toBe(
+      'github.event.pull_request.head.repo.full_name == github.repository',
+    );
     const checkout = workflow.jobs.label.steps.find((step) =>
       step.uses?.startsWith('actions/checkout@'),
     );
@@ -177,7 +191,6 @@ describe('privileged workflow boundaries', () => {
       ref: '${{ github.event.pull_request.base.sha }}',
       'persist-credentials': false,
     });
-    expect(source).not.toContain('github.event.pull_request.head');
     expect(source).not.toContain('pull_request.head.sha');
   });
 
@@ -201,6 +214,15 @@ describe('privileged workflow boundaries', () => {
     expect(ruleset.bypass_actors).toEqual([
       { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' },
     ]);
+  });
+
+  it('does not run Semgrep in GitHub Actions workflows', () => {
+    for (const name of ['ci', 'e2e', 'tests', 'cut-release']) {
+      const source = read(`.github/workflows/${name}.yaml`);
+      expect(source, name).not.toMatch(/requirements-semgrep|check:semgrep|Install Semgrep/i);
+    }
+    const toolchain = read('.github/actions/setup-release-toolchain/action.yaml');
+    expect(toolchain).not.toMatch(/requirements-semgrep|Install Semgrep/i);
   });
 
   it('records an active main merge queue ruleset with admin bypass', () => {

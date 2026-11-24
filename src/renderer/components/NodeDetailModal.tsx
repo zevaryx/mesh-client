@@ -13,6 +13,7 @@ import {
   isValidMeshtasticAdminKeyBase64,
   normalizeMeshtasticAdminKeyInput,
 } from '@/renderer/lib/meshtasticRemoteAdminKeyStorage';
+import type { TeamLinkCandidate } from '@/renderer/lib/teamRoster/durableKey';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { formatIsoDateTime } from '@/shared/formatIsoDate';
 import { buildMeshcoreContactAddUri, type MeshcoreContactType } from '@/shared/meshClientDeepLink';
@@ -21,17 +22,24 @@ import { isDeleteActiveMqttIdentityError } from '@/shared/meshtasticDeleteNodeEr
 import { formatMeshtasticNodeId } from '@/shared/nodeNameUtils';
 import { touch } from '@/shared/touch';
 
-import { MESHCORE_NEIGHBORS_MAX_RECOMMENDED_HOPS } from '../hooks/meshcore/meshcoreHookPreamble';
+import {
+  MESHCORE_NEIGHBORS_MAX_RECOMMENDED_HOPS,
+  meshcoreFullPubKeyBytesFromContactDbHex,
+} from '../hooks/meshcore/meshcoreHookPreamble';
 import type { MeshcoreCompanionRemoteActions } from '../hooks/meshcore/useMeshcoreCompanionRemote';
 import type { MeshcoreTelemetryPushActions } from '../hooks/meshcore/useMeshcoreTelemetryPush';
+import { useMeshcoreNoiseFloorTrend } from '../hooks/useMeshcoreNoiseFloorTrend';
 import { useMeshcoreRepeaterRemoteAuth } from '../hooks/useMeshcoreRepeaterRemoteAuth';
 import { formatCoordPair } from '../lib/coordUtils';
 import { downloadBlob } from '../lib/downloadBlob';
 import { meshtasticHwModelDisplay } from '../lib/hardwareModels';
+import { meshcomHwDisplay } from '../lib/meshcom/meshcomHwIds';
 import {
   getMeshcoreRadioMaxContacts,
   subscribeMeshcoreRadioMaxContacts,
 } from '../lib/meshcore/meshcoreContactCapacityPush';
+import { resolveMeshcoreDestinationPubKeyHexSync } from '../lib/meshcore/meshcoreDestinationPubKey';
+import { meshcoreFloodSendPercent } from '../lib/meshcore/meshcoreFloodSendPercent';
 import type {
   MeshCoreNeighborResult,
   MeshCoreNodeTelemetry,
@@ -40,6 +48,15 @@ import type {
   MeshcoreTraceResultEntry,
 } from '../lib/meshcore/meshcoreHookTypes';
 import { translateMeshcoreUserMessage } from '../lib/meshcore/meshcoreMessageI18n';
+import {
+  type MeshcoreAnonBasicEntry,
+  meshcoreAnonClockSkewSeconds,
+} from '../lib/meshcoreAnonBasic';
+import {
+  type MeshcoreOwnerInfoEntry,
+  meshcoreOwnerInfoLines,
+  meshcoreOwnerInfoSupported,
+} from '../lib/meshcoreOwnerInfo';
 import {
   buildMeshcorePathChainSegments,
   buildMeshcorePathResolutionFromNodes,
@@ -54,8 +71,11 @@ import {
   MESHCORE_CHAT_STUB_ID_MIN,
   meshcoreContactThresholds,
   meshcoreContactTypeFromHwModel,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
   meshcoreTracePathLenToHops,
+  pubkeyToNodeId,
 } from '../lib/meshcoreUtils';
+import { meshtasticFirmwareSupportsKeyVerification } from '../lib/meshtastic/meshtasticKeyVerification';
 import {
   bytesToHex,
   computeRangeTestLossRate,
@@ -71,12 +91,18 @@ import { nodeBearingRange } from '../lib/nodeBearingRange';
 import { getNodeStatus } from '../lib/nodeStatus';
 import { useRadioProvider } from '../lib/radio/providerFactory';
 import type { CliHistoryEntry } from '../lib/repeaterCommandService';
-import { MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS } from '../lib/timeConstants';
+import {
+  MESHCORE_OWNER_INFO_FETCH_DEBOUNCE_MS,
+  MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
+} from '../lib/timeConstants';
+import { formatMeshcoreTraceRoute } from '../lib/traceRouteCopyText';
 import type { MeshCoreLocalStats, MeshNode, MeshProtocol, NeighborInfoRecord } from '../lib/types';
 import { useBlockStore } from '../stores/blockStore';
 import { useIsBotSender } from '../stores/botSendersStore';
+import { useConnectionStore } from '../stores/connectionStore';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
+import { initiateKeyVerification } from '../stores/keyVerificationStore';
 import { useNodeStore } from '../stores/nodeStore';
 import { usePathHistoryStore } from '../stores/pathHistoryStore';
 import { useTimeFormatStore } from '../stores/timeFormatStore';
@@ -88,13 +114,17 @@ import { MeshcoreRepeaterPasswordControls } from './MeshcoreRepeaterPasswordCont
 import { MeshcoreRouteChain } from './MeshcoreRouteChain';
 import MeshcoreTelemetryPushSection from './MeshcoreTelemetryPushSection';
 import NodeInfoBody, { formatSecondsAgo } from './NodeInfoBody';
+import { NoiseFloorTrendChart } from './NoiseFloorTrendChart';
 import QrCodeImage from './QrCodeImage';
 import SnrIndicator from './SnrIndicator';
+import { SuggestToTeamContactModalLazy } from './teamRoster/SuggestToTeamContactModalLazy';
+import { useToast } from './Toast';
 import { Button, buttonClassName } from './ui/Button';
+import { CopyButton } from './ui/CopyButton';
 import { INPUT_BOX_SM_CLASS, NOTICE_CLASS, TEXTAREA_BOX_SM_CLASS } from './ui/formClasses';
 import { Switch } from './ui/Switch';
 
-const TRACE_ROUTE_UI_TIMEOUT_MS = 120_000;
+const TRACE_ROUTE_UI_TIMEOUT_MS = 30_000;
 const POSITION_HISTORY_MAX_ROWS = 100;
 
 interface NodeDetailModalProps {
@@ -111,9 +141,14 @@ interface NodeDetailModalProps {
   onTraceRoute?: (nodeNum: number) => Promise<boolean | undefined>;
   traceRouteHops?: string[];
   onDeleteNode?: (nodeNum: number) => Promise<void>;
+  /** MeshCore: clear last advert timestamp in DB/UI (and radio contact when connected). */
+  onForgetContactAdvert?: (nodeNum: number) => Promise<void>;
   onMessageNode?: (nodeNum: number) => void;
   /** MeshCore room server: open Rooms tab for BBS posts (not DM). */
   onOpenRoom?: (nodeNum: number) => void;
+  /** When set, show Add/Remove Friends for DM-capable peers. */
+  isFriend?: boolean;
+  onToggleFriend?: (nodeNum: number, next: boolean) => void;
   onToggleFavorite: (nodeId: number, favorited: boolean) => void;
   isConnected: boolean;
   mqttConnected?: boolean;
@@ -154,6 +189,8 @@ interface NodeDetailModalProps {
   /** GPS position history (tracking path) for mobile nodes */
   positionHistory?: Map<number, { t: number; lat: number; lon: number }[]>;
   onShowOnMap?: (nodeId: number, lat: number, lon: number) => void;
+  /** Show the latest traceroute for this node on the Map tab. */
+  onShowTraceRouteOnMap?: (nodeId: number) => void;
   /** Meshtastic PKC: base64 admin public key saved for this node (one per node). */
   remoteAdminKey?: string;
   /** Persist admin key for remote admin (base64, 32-byte public key). */
@@ -170,6 +207,18 @@ interface NodeDetailModalProps {
   };
   /** Companion CLI capability: telemetry push subscriptions on v1.18+ sensors. */
   meshcoreTelemetryPush?: MeshcoreTelemetryPushActions;
+  /** MeshCore Repeater/Room/Sensor owner info (`get owner.info` or ANON OWNER), read on demand. */
+  meshcoreOwnerInfo?: MeshcoreOwnerInfoEntry;
+  onRequestMeshcoreOwnerInfo?: (
+    nodeId: number,
+    opts?: { force?: boolean },
+  ) => Promise<MeshcoreOwnerInfoEntry | null>;
+  /** MeshCore ANON BASIC (remote clock + feature flags), read on demand. */
+  meshcoreAnonBasic?: MeshcoreAnonBasicEntry;
+  onRequestMeshcoreAnonBasic?: (
+    nodeId: number,
+    opts?: { force?: boolean },
+  ) => Promise<MeshcoreAnonBasicEntry | null>;
 }
 
 function meshcorePublicKeyToHex(publicKey: Uint8Array): string {
@@ -247,8 +296,11 @@ export default function NodeDetailModal({
   onTraceRoute,
   traceRouteHops,
   onDeleteNode,
+  onForgetContactAdvert,
   onMessageNode,
   onOpenRoom,
+  isFriend = false,
+  onToggleFriend,
   onToggleFavorite,
   isConnected,
   mqttConnected = false,
@@ -279,26 +331,51 @@ export default function NodeDetailModal({
   meshcoreManufacturerModel,
   positionHistory,
   onShowOnMap,
+  onShowTraceRouteOnMap,
   remoteAdminKey,
   onSaveRemoteAdminKey,
   onConfigureRemotely,
   hasRemoteAdminKey,
   meshcoreRemoteCli,
   meshcoreTelemetryPush,
+  meshcoreOwnerInfo,
+  onRequestMeshcoreOwnerInfo,
+  meshcoreAnonBasic,
+  onRequestMeshcoreAnonBasic,
 }: NodeDetailModalProps) {
   const { t, i18n } = useTranslation();
+  const { addToast } = useToast();
   const parentIconTrigger = useParentIconTrigger();
   const use24HourTime = useTimeFormatStore((s) => s.use24HourTime);
+  const [suggestTeam, setSuggestTeam] = useState<{
+    candidate: TeamLinkCandidate;
+    preferSelf: boolean;
+  } | null>(null);
   const { ensureRepeaterAuth, promptRepeaterPassword, RemoteAuthModal } =
     useMeshcoreRepeaterRemoteAuth();
   const [repeaterSecretsEpoch, setRepeaterSecretsEpoch] = useState(0);
   const refreshRepeaterSecrets = useCallback(() => {
     setRepeaterSecretsEpoch((n) => n + 1);
   }, []);
+  const [ownerInfoRefreshing, setOwnerInfoRefreshing] = useState(false);
+  /** Debounce key for an in-flight scheduled fetch (cleared if the timer is cancelled). */
+  const ownerInfoScheduledKeyRef = useRef<string | null>(null);
+  /** Connection-scoped dedupe for completed reads (preserved for cached non-error results). */
+  const ownerInfoCompletedKeyRef = useRef<string | null>(null);
+  const [anonBasicRefreshing, setAnonBasicRefreshing] = useState(false);
+  const anonBasicScheduledKeyRef = useRef<string | null>(null);
+  const anonBasicCompletedKeyRef = useRef<string | null>(null);
+  const ownerInfoSecretsEpochRef = useRef(repeaterSecretsEpoch);
+  /** True when a deferred request returned null (e.g. Room login busy) — show Refresh, not spinner. */
+  const [ownerInfoDeferred, setOwnerInfoDeferred] = useState(false);
   const meshcoreIdentityId = protocol === 'meshcore' ? getIdentityIdForProtocol('meshcore') : null;
   const storeContactPublicKey = useNodeStore((s) => {
     if (!meshcoreIdentityId || node == null) return undefined;
     return s.nodes[meshcoreIdentityId]?.[node.node_id]?.publicKey;
+  });
+  const storeContactPublicKeyHex = useNodeStore((s) => {
+    if (!meshcoreIdentityId || node == null) return undefined;
+    return s.nodes[meshcoreIdentityId]?.[node.node_id]?.publicKeyHex;
   });
 
   const pathHistoryRecordsForNode = usePathHistoryStore((s) =>
@@ -350,6 +427,8 @@ export default function NodeDetailModal({
   const [adminKeyError, setAdminKeyError] = useState<string | null>(null);
   const [repeaterStatusPending, setRepeaterStatusPending] = useState(false);
   const [showRepeaterStats, setShowRepeaterStats] = useState(false);
+  /** Explicit Request Status / Hide — background polls must not flip visibility. */
+  const repeaterStatsWantedRef = useRef(false);
   const [positionRequestedAt, setPositionRequestedAt] = useState<number | null>(null);
   const [traceRoutePending, setTraceRoutePending] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -407,7 +486,7 @@ export default function NodeDetailModal({
         if (!cancelled) setNodeNote(note ?? '');
       })
       .catch((e: unknown) => {
-        console.warn('[NodeDetailModal] getNodeNote failed ' + errLikeToLogString(e));
+        console.warn('mcL0471 [NodeDetailModal] getNodeNote failed ' + errLikeToLogString(e));
       });
     return () => {
       cancelled = true;
@@ -420,15 +499,17 @@ export default function NodeDetailModal({
       pendingNoteRef.current = null;
       if (pending !== null) {
         void window.electronAPI.db.setNodeNote(nodeId, pending).catch((e: unknown) => {
-          console.warn('[NodeDetailModal] setNodeNote (unmount) failed ' + errLikeToLogString(e));
+          console.warn(
+            'mcL0472 [NodeDetailModal] setNodeNote (unmount) failed ' + errLikeToLogString(e),
+          );
         });
       }
     };
   }, [node?.node_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Close on Escape (modal only)
+  // Close on Escape (modal only). Skip while suggest overlay owns Escape.
   useEffect(() => {
-    if (variant === 'pane') return;
+    if (variant === 'pane' || suggestTeam != null) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -436,7 +517,7 @@ export default function NodeDetailModal({
     return () => {
       document.removeEventListener('keydown', handleKey);
     };
-  }, [onClose, variant]);
+  }, [onClose, variant, suggestTeam]);
 
   // Reset all state when node changes
   useEffect(() => {
@@ -448,6 +529,7 @@ export default function NodeDetailModal({
     setShowDeleteConfirm(false);
     setRepeaterStatusPending(false);
     setShowRepeaterStats(false);
+    repeaterStatsWantedRef.current = false;
     setTelemetryPending(false);
     setShowTelemetry(false);
     setNeighborsPending(false);
@@ -476,11 +558,11 @@ export default function NodeDetailModal({
     };
   }, [positionRequestedAt, t]);
 
-  // Auto-show repeater stats when they arrive
+  // Clear pending when status arrives; only show if the user explicitly requested it.
   useEffect(() => {
     if (meshcoreRepeaterStatus) {
       setRepeaterStatusPending(false);
-      setShowRepeaterStats(true);
+      if (repeaterStatsWantedRef.current) setShowRepeaterStats(true);
     }
   }, [meshcoreRepeaterStatus]);
 
@@ -515,7 +597,17 @@ export default function NodeDetailModal({
     nodeStaleThresholdMs,
     nodeOfflineThresholdMs,
     protocol: activeProtocol,
+    hasKeyVerification,
+    hasRepeaterStatus,
+    showsNodeNumHexId,
   } = useRadioProvider(protocol ?? 'meshtastic');
+  const meshtasticIdentityId =
+    protocol === 'meshtastic' ? getIdentityIdForProtocol('meshtastic') : null;
+  const meshtasticFirmwareVersion = useConnectionStore((s) =>
+    meshtasticIdentityId ? (s.connections[meshtasticIdentityId]?.firmwareVersion ?? null) : null,
+  );
+  const keyVerificationFirmwareOk =
+    meshtasticFirmwareSupportsKeyVerification(meshtasticFirmwareVersion);
   const isMeshcoreProtocol = activeProtocol === 'meshcore';
   const nodeIsBot = useIsBotSender(activeProtocol, node?.node_id);
 
@@ -529,8 +621,9 @@ export default function NodeDetailModal({
         publicKeyHex: contactPubkey,
         type,
       });
-    } catch {
-      // catch-no-log-ok Invalid pubkey simply hides the share QR.
+    } catch (e: unknown) {
+      console.debug('[renderer/components/NodeDetailModal] catch:', e);
+
       return null;
     }
   }, [isMeshcoreProtocol, contactPubkey, node]);
@@ -566,6 +659,160 @@ export default function NodeDetailModal({
     [ensureRepeaterAuth, node?.long_name, refreshRepeaterSecrets, t],
   );
 
+  const ownerInfoSupported =
+    protocol === 'meshcore' &&
+    node != null &&
+    node.node_id !== homeNode?.node_id &&
+    meshcoreOwnerInfoSupported(node.hw_model);
+
+  useEffect(() => {
+    if (!isConnected) {
+      // Reset connection-scoped dedupe on disconnect; preserve nothing across sessions.
+      ownerInfoScheduledKeyRef.current = null;
+      ownerInfoCompletedKeyRef.current = null;
+      setOwnerInfoDeferred(false);
+      return;
+    }
+    if (!ownerInfoSupported || !onRequestMeshcoreOwnerInfo || node == null) return;
+    const secretsChanged = ownerInfoSecretsEpochRef.current !== repeaterSecretsEpoch;
+    ownerInfoSecretsEpochRef.current = repeaterSecretsEpoch;
+
+    const key = `${node.node_id}:${repeaterSecretsEpoch}`;
+    if (ownerInfoScheduledKeyRef.current === key) return;
+    if (ownerInfoCompletedKeyRef.current === key && !secretsChanged) return;
+    if (!secretsChanged && meshcoreOwnerInfo && meshcoreOwnerInfo.status !== 'error') {
+      ownerInfoCompletedKeyRef.current = key;
+      setOwnerInfoDeferred(false);
+      return;
+    }
+    ownerInfoScheduledKeyRef.current = key;
+    setOwnerInfoDeferred(false);
+
+    const timer = setTimeout(() => {
+      void onRequestMeshcoreOwnerInfo(node.node_id, { force: secretsChanged })
+        .then((entry) => {
+          if (ownerInfoScheduledKeyRef.current !== key) return;
+          ownerInfoScheduledKeyRef.current = null;
+          if (entry == null) {
+            // Deferred (e.g. Room login queued): leave completed unset so Refresh can retry.
+            setOwnerInfoDeferred(true);
+            return;
+          }
+          ownerInfoCompletedKeyRef.current = key;
+          setOwnerInfoDeferred(false);
+        })
+        .catch((e: unknown) => {
+          console.debug('[renderer/components/NodeDetailModal] catch:', e);
+          if (ownerInfoScheduledKeyRef.current === key) {
+            ownerInfoScheduledKeyRef.current = null;
+            ownerInfoCompletedKeyRef.current = key;
+          }
+        });
+    }, MESHCORE_OWNER_INFO_FETCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      // Cancelled before fire — allow a later effect to reschedule the same key.
+      if (ownerInfoScheduledKeyRef.current === key) {
+        ownerInfoScheduledKeyRef.current = null;
+      }
+    };
+  }, [
+    ownerInfoSupported,
+    isConnected,
+    node,
+    repeaterSecretsEpoch,
+    meshcoreOwnerInfo,
+    onRequestMeshcoreOwnerInfo,
+  ]);
+
+  const refreshOwnerInfo = () => {
+    if (!onRequestMeshcoreOwnerInfo || node == null) return;
+    setOwnerInfoRefreshing(true);
+    setOwnerInfoDeferred(false);
+    ownerInfoScheduledKeyRef.current = null;
+    void onRequestMeshcoreOwnerInfo(node.node_id, { force: true })
+      .then((entry) => {
+        if (entry == null) {
+          setOwnerInfoDeferred(true);
+          return;
+        }
+        ownerInfoCompletedKeyRef.current = `${node.node_id}:${repeaterSecretsEpoch}`;
+        setOwnerInfoDeferred(false);
+      })
+      .catch((e: unknown) => {
+        console.debug('[renderer/components/NodeDetailModal] catch:', e);
+      })
+      .finally(() => {
+        setOwnerInfoRefreshing(false);
+      });
+  };
+
+  useEffect(() => {
+    if (!isConnected) {
+      anonBasicScheduledKeyRef.current = null;
+      anonBasicCompletedKeyRef.current = null;
+      return;
+    }
+    if (!ownerInfoSupported || !onRequestMeshcoreAnonBasic || node == null) return;
+    // Wait until owner fetch settled so we can reuse its clock when present.
+    if (meshcoreOwnerInfo == null && onRequestMeshcoreOwnerInfo) return;
+
+    const key = `${node.node_id}:anon-basic`;
+    if (anonBasicScheduledKeyRef.current === key) return;
+    if (anonBasicCompletedKeyRef.current === key) return;
+    if (meshcoreAnonBasic?.status === 'ok') {
+      anonBasicCompletedKeyRef.current = key;
+      return;
+    }
+    // Owner ANON already carried a clock — runtime reuses it; still request once so cache fills.
+    anonBasicScheduledKeyRef.current = key;
+    const timer = setTimeout(() => {
+      void onRequestMeshcoreAnonBasic(node.node_id)
+        .then(() => {
+          if (anonBasicScheduledKeyRef.current !== key) return;
+          anonBasicScheduledKeyRef.current = null;
+          anonBasicCompletedKeyRef.current = key;
+        })
+        .catch((e: unknown) => {
+          console.debug('[renderer/components/NodeDetailModal] catch:', e);
+          if (anonBasicScheduledKeyRef.current === key) {
+            anonBasicScheduledKeyRef.current = null;
+            anonBasicCompletedKeyRef.current = key;
+          }
+        });
+    }, MESHCORE_OWNER_INFO_FETCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      if (anonBasicScheduledKeyRef.current === key) {
+        anonBasicScheduledKeyRef.current = null;
+      }
+    };
+  }, [
+    ownerInfoSupported,
+    isConnected,
+    node,
+    meshcoreOwnerInfo,
+    meshcoreAnonBasic,
+    onRequestMeshcoreAnonBasic,
+    onRequestMeshcoreOwnerInfo,
+  ]);
+
+  const refreshAnonBasic = () => {
+    if (!onRequestMeshcoreAnonBasic || node == null) return;
+    setAnonBasicRefreshing(true);
+    anonBasicScheduledKeyRef.current = null;
+    void onRequestMeshcoreAnonBasic(node.node_id, { force: true })
+      .then(() => {
+        anonBasicCompletedKeyRef.current = `${node.node_id}:anon-basic`;
+      })
+      .catch((e: unknown) => {
+        console.debug('[renderer/components/NodeDetailModal] catch:', e);
+      })
+      .finally(() => {
+        setAnonBasicRefreshing(false);
+      });
+  };
+
   useEffect(() => {
     if (protocol !== 'meshcore' || !node) {
       setContactOnRadio(null);
@@ -574,8 +821,11 @@ export default function NodeDetailModal({
       return;
     }
     let cancelled = false;
-    const storeHex =
-      storeContactPublicKey?.length === 32 ? meshcorePublicKeyToHex(storeContactPublicKey) : null;
+    const syncHex = resolveMeshcoreDestinationPubKeyHexSync(node.node_id, {
+      storePublicKey: storeContactPublicKey,
+      storePublicKeyHex: storeContactPublicKeyHex,
+      meshNodePublicKeyHex: node.public_key_hex,
+    });
     const fetchStatus = async () => {
       try {
         const contact = await window.electronAPI.db.getMeshcoreContactById(node.node_id);
@@ -583,17 +833,24 @@ export default function NodeDetailModal({
           if (contact && 'on_radio' in contact) {
             // on_radio: 1 = on radio, 0 = only in DB, null = treat as on radio (legacy data)
             setContactOnRadio(contact.on_radio !== 0);
-            setContactPubkey(contact.public_key ?? storeHex ?? null);
           } else {
             setContactOnRadio(true);
-            setContactPubkey(storeHex ?? null);
           }
+          let dbHex: string | null = null;
+          if (contact?.public_key) {
+            const fromDb = meshcoreFullPubKeyBytesFromContactDbHex(contact.public_key);
+            if (fromDb && pubkeyToNodeId(fromDb) === node.node_id) {
+              dbHex = meshcorePublicKeyToHex(fromDb);
+            }
+          }
+          setContactPubkey(syncHex ?? dbHex);
         }
-      } catch {
-        // catch-no-log-ok handle gracefully - show as unknown
+      } catch (e: unknown) {
+        console.debug('[renderer/components/NodeDetailModal] catch:', e);
+
         if (!cancelled) {
           setContactOnRadio(null);
-          setContactPubkey(storeHex ?? null);
+          setContactPubkey(syncHex);
         }
       }
       try {
@@ -601,8 +858,9 @@ export default function NodeDetailModal({
         if (!cancelled) {
           setRadioContactCount(count);
         }
-      } catch {
-        // catch-no-log-ok handle gracefully - show as unknown
+      } catch (e: unknown) {
+        console.debug('[renderer/components/NodeDetailModal] catch:', e);
+
         if (!cancelled) setRadioContactCount(null);
       }
     };
@@ -610,7 +868,7 @@ export default function NodeDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [protocol, node, storeContactPublicKey]);
+  }, [protocol, node, storeContactPublicKey, storeContactPublicKeyHex]);
 
   // Align with MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS (queue + tracePath in useMeshcoreRuntime)
   useEffect(() => {
@@ -627,6 +885,31 @@ export default function NodeDetailModal({
     };
   }, [traceRoutePending, t]);
 
+  const noiseFloorTrendNodeId = node?.node_id;
+  const noiseFloorTrendIsOurNode =
+    noiseFloorTrendNodeId != null && noiseFloorTrendNodeId === homeNode?.node_id;
+  const noiseFloorTrendReading = noiseFloorTrendIsOurNode
+    ? meshcoreLocalStats?.noiseFloor
+    : meshcoreRepeaterStatus?.noiseFloor;
+  const noiseFloorTrendObservedAt = noiseFloorTrendIsOurNode
+    ? meshcoreLocalStats?.fetchedAt
+    : meshcoreRepeaterStatus?.fetchedAt;
+  useMeshcoreNoiseFloorTrend({
+    enabled: isMeshcoreProtocol && noiseFloorTrendNodeId != null,
+    nodeId: noiseFloorTrendNodeId,
+    noiseFloor: noiseFloorTrendReading,
+    observedAt: noiseFloorTrendObservedAt,
+    pollRemote:
+      isMeshcoreProtocol &&
+      !noiseFloorTrendIsOurNode &&
+      isConnected &&
+      showRepeaterStats &&
+      meshcoreRepeaterStatus != null &&
+      hasRepeaterStatus &&
+      typeof onRequestRepeaterStatus === 'function',
+    onRequestRepeaterStatus,
+  });
+
   if (!node) return null;
 
   const hexId = formatMeshtasticNodeId(node.node_id);
@@ -635,7 +918,9 @@ export default function NodeDetailModal({
   const displayName =
     protocol === 'meshcore'
       ? meshcoreContactDisplayName(node.node_id, node.long_name)
-      : node.short_name || node.long_name || hexId;
+      : protocol === 'meshcom'
+        ? node.long_name || node.short_name || hexId
+        : node.short_name || node.long_name || hexId;
   const isOurNode = node.node_id === homeNode?.node_id;
   const bearingRange = isOurNode
     ? null
@@ -669,9 +954,11 @@ export default function NodeDetailModal({
   const headerHardwareSubtitle =
     protocol === 'meshtastic'
       ? meshtasticHwModelDisplay(node.hw_model)
-      : protocol === 'meshcore' && isOurNode && meshcoreManufacturerModel
-        ? meshcoreManufacturerModel
-        : node.hw_model?.trim() || null;
+      : protocol === 'meshcom'
+        ? meshcomHwDisplay(node.hw_model)
+        : protocol === 'meshcore' && isOurNode && meshcoreManufacturerModel
+          ? meshcoreManufacturerModel
+          : node.hw_model?.trim() || null;
 
   const headerHopsDisplay =
     protocol === 'meshcore' && meshcoreTraceResult != null
@@ -684,7 +971,7 @@ export default function NodeDetailModal({
     try {
       await onRequestPosition?.(node.node_id);
     } catch (e) {
-      console.warn('[NodeDetailModal] request position failed ' + errLikeToLogString(e));
+      console.warn('mcL0473 [NodeDetailModal] request position failed ' + errLikeToLogString(e));
       setPositionRequestedAt(null);
       setActionStatus(t('nodeDetailModal.positionRequestFailed'));
     }
@@ -753,6 +1040,7 @@ export default function NodeDetailModal({
           type="button"
           onClick={async () => {
             if (!(await ensureRemoteRpcAccess(node.node_id, node.hw_model, 'admin'))) return;
+            repeaterStatsWantedRef.current = true;
             setRepeaterStatusPending(true);
             setActionStatus(t('nodeDetailModal.requestingStatus'));
             try {
@@ -760,7 +1048,7 @@ export default function NodeDetailModal({
               setActionStatus(null);
             } catch (e) {
               console.warn(
-                '[NodeDetailModal] requestRepeaterStatus failed ' + errLikeToLogString(e),
+                'mcL0474 [NodeDetailModal] requestRepeaterStatus failed ' + errLikeToLogString(e),
               );
               setActionStatus(
                 e instanceof Error ? e.message : t('nodeDetailModal.statusRequestFailed'),
@@ -790,7 +1078,9 @@ export default function NodeDetailModal({
               await onRequestTelemetry(node.node_id);
               setActionStatus(null);
             } catch (e) {
-              console.warn('[NodeDetailModal] requestTelemetry failed ' + errLikeToLogString(e));
+              console.warn(
+                'mcL0475 [NodeDetailModal] requestTelemetry failed ' + errLikeToLogString(e),
+              );
               setActionStatus(
                 e instanceof Error
                   ? e.message
@@ -827,7 +1117,9 @@ export default function NodeDetailModal({
                 await onRequestNeighbors(node.node_id);
                 setActionStatus(null);
               } catch (e) {
-                console.warn('[NodeDetailModal] requestNeighbors failed ' + errLikeToLogString(e));
+                console.warn(
+                  'mcL0476 [NodeDetailModal] requestNeighbors failed ' + errLikeToLogString(e),
+                );
                 setActionStatus(
                   e instanceof Error
                     ? e.message
@@ -899,6 +1191,28 @@ export default function NodeDetailModal({
             {t('nodeDetailModal.messageButton')}
           </button>
         )}
+      {onToggleFriend &&
+        onMessageNode &&
+        !(protocol === 'meshcore' && isMeshcoreDmExcludedHwModel(node.hw_model)) && (
+          <button
+            type="button"
+            onClick={() => {
+              onToggleFriend(node.node_id, !isFriend);
+            }}
+            aria-label={
+              isFriend
+                ? t('friends.removeAria', {
+                    name: node.long_name || node.short_name || String(node.node_id),
+                  })
+                : t('friends.addAria', {
+                    name: node.long_name || node.short_name || String(node.node_id),
+                  })
+            }
+            className={buttonClassName('secondary', 'md', variant === 'pane' ? 'basis-full' : '')}
+          >
+            {isFriend ? t('friends.removeFromFriends') : t('friends.add')}
+          </button>
+        )}
       {protocol === 'meshcore' && onExportContact && (
         <button
           type="button"
@@ -918,7 +1232,9 @@ export default function NodeDetailModal({
                 setActionStatus(t('nodeDetailModal.noPublicKeyAvailable'));
               }
             } catch (e) {
-              console.warn('[NodeDetailModal] exportContact failed ' + errLikeToLogString(e));
+              console.warn(
+                'mcL0477 [NodeDetailModal] exportContact failed ' + errLikeToLogString(e),
+              );
               setActionStatus(e instanceof Error ? e.message : t('nodeDetailModal.exportFailed'));
             } finally {
               setExportContactPending(false);
@@ -945,7 +1261,9 @@ export default function NodeDetailModal({
                 success ? t('nodeDetailModal.shareContactSent') : t('nodeDetailModal.shareFailed'),
               );
             } catch (e) {
-              console.warn('[NodeDetailModal] shareContact failed ' + errLikeToLogString(e));
+              console.warn(
+                'mcL0478 [NodeDetailModal] shareContact failed ' + errLikeToLogString(e),
+              );
               setActionStatus(e instanceof Error ? e.message : t('nodeDetailModal.shareFailed'));
             } finally {
               setShareContactPending(false);
@@ -999,7 +1317,7 @@ export default function NodeDetailModal({
               setRadioContactCount(count);
               setActionStatus(null);
             } catch (e) {
-              console.warn('[NodeDetailModal] addToRadio failed ' + errLikeToLogString(e));
+              console.warn('mcL0479 [NodeDetailModal] addToRadio failed ' + errLikeToLogString(e));
               setActionStatus(
                 e instanceof Error ? e.message : t('nodeDetailModal.addToRadioFailed'),
               );
@@ -1031,7 +1349,9 @@ export default function NodeDetailModal({
               setRadioContactCount(count);
               setActionStatus(null);
             } catch (e) {
-              console.warn('[NodeDetailModal] removeFromRadio failed ' + errLikeToLogString(e));
+              console.warn(
+                'mcL0480 [NodeDetailModal] removeFromRadio failed ' + errLikeToLogString(e),
+              );
               setActionStatus(
                 e instanceof Error ? e.message : t('nodeDetailModal.removeFromRadioFailed'),
               );
@@ -1049,6 +1369,62 @@ export default function NodeDetailModal({
       )}
     </div>
   );
+  // Contact Cards linking stays available for the local radio node (RF actions above do not).
+  const teamSuggestRow =
+    protocol === 'meshtastic' || protocol === 'meshcore' ? (
+      <div
+        className={`border-ink-800 flex flex-wrap items-center gap-2 px-5 py-3 ${
+          variant === 'pane' ? 'border-b' : actionsRow ? '' : 'border-t'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            const loraProtocol = protocol === 'meshcore' ? 'meshcore' : 'meshtastic';
+            const pubkeyHex =
+              contactPubkey ??
+              node.public_key_hex ??
+              (storeContactPublicKey ? meshcorePublicKeyToHex(storeContactPublicKey) : null);
+            void import('@/renderer/lib/teamRoster/durableKey')
+              .then(({ teamLinkFromLoraNode }) => {
+                const candidate = teamLinkFromLoraNode({
+                  protocol: loraProtocol,
+                  nodeId: node.node_id,
+                  longName: node.long_name,
+                  shortName: node.short_name,
+                  publicKeyHex: pubkeyHex,
+                  identityId: getIdentityIdForProtocol(loraProtocol),
+                });
+                if (!candidate) {
+                  addToast(t('teamRoster.linkFailed'), 'error');
+                  return;
+                }
+                setSuggestTeam({ candidate, preferSelf: isOurNode });
+              })
+              .catch((e: unknown) => {
+                console.warn(
+                  'mcL0481 [NodeDetailModal] team link helper failed ' + errLikeToLogString(e),
+                );
+                addToast(t('teamRoster.linkFailed'), 'error');
+              });
+          }}
+          className={buttonClassName('secondary', 'md', 'min-w-[8rem] flex-1')}
+          aria-label={t('teamRoster.suggestButton')}
+        >
+          {t('teamRoster.suggestButton')}
+        </button>
+      </div>
+    ) : null;
+  const suggestTeamContactModal =
+    suggestTeam != null ? (
+      <SuggestToTeamContactModalLazy
+        candidate={suggestTeam.candidate}
+        preferSelf={suggestTeam.preferSelf}
+        onClose={() => {
+          setSuggestTeam(null);
+        }}
+      />
+    ) : null;
   const detailContent = (
     <>
       {/* Header */}
@@ -1074,9 +1450,7 @@ export default function NodeDetailModal({
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-2">
-            {protocol !== 'meshcore' && (
-              <span className="text-muted font-mono text-xs">{hexId}</span>
-            )}
+            {showsNodeNumHexId && <span className="text-muted font-mono text-xs">{hexId}</span>}
             {headerHopsDisplay != null && (
               <span
                 className={`text-xs ${headerHopsDisplay === 0 ? 'text-bright-green' : 'text-ink-400'}`}
@@ -1146,6 +1520,7 @@ export default function NodeDetailModal({
             )}
             {protocol === 'meshcore' &&
               radioContactCount !== null &&
+              !meshcoreReportedMaxContactsIsProtocolCeiling(radioContactThresholds.max) &&
               radioContactCount >= radioContactThresholds.critical && (
                 <span
                   className="text-2xs shrink-0 rounded border border-red-500/30 bg-red-500/20 px-1.5 py-0.5 font-medium text-red-300"
@@ -1188,7 +1563,9 @@ export default function NodeDetailModal({
                       setActionStatus(t('nodeDetailModal.publicKeyCopied'));
                     })
                     .catch((e: unknown) => {
-                      console.warn('[NodeDetailModal] copy pubkey failed ' + errLikeToLogString(e));
+                      console.warn(
+                        'mcL0482 [NodeDetailModal] copy pubkey failed ' + errLikeToLogString(e),
+                      );
                     });
                 }}
                 className="text-muted hover:text-ink-200 shrink-0 rounded p-0.5"
@@ -1253,6 +1630,7 @@ export default function NodeDetailModal({
 
       {/* Pane: actions right under the header, where Message and Trace are expected (Option B). */}
       {variant === 'pane' && actionsRow}
+      {variant === 'pane' && teamSuggestRow}
 
       {/* Body + footer actions — single scroll region so remote admin and controls stay reachable */}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -1261,6 +1639,13 @@ export default function NodeDetailModal({
             node={node}
             homeNode={homeNode}
             traceRouteHops={isOurNode ? undefined : traceRouteHops}
+            onShowTraceRouteOnMap={
+              isOurNode || !onShowTraceRouteOnMap
+                ? undefined
+                : () => {
+                    onShowTraceRouteOnMap(node.node_id);
+                  }
+            }
             nodes={nodes}
             useFahrenheit={useFahrenheit}
             protocol={protocol}
@@ -1272,16 +1657,135 @@ export default function NodeDetailModal({
             radioConnected={radioConnected}
           />
 
-          {protocol === 'meshcore' && !isOurNode && node.hw_model === 'Repeater' && (
-            <MeshcoreRepeaterPasswordControls
-              nodeId={node.node_id}
-              nodeName={node.long_name}
-              secretsEpoch={repeaterSecretsEpoch}
-              onPromptPassword={promptRepeaterPassword}
-              onSecretsChanged={refreshRepeaterSecrets}
-              onStatusMessage={setActionStatus}
-            />
+          {ownerInfoSupported && (
+            <section className="border-ink-700 bg-ink-950/40 mt-3 space-y-2 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-ink-300 text-xs font-semibold">
+                  {t('nodeDetailModal.ownerInfoHeading')}
+                </h4>
+                <button
+                  type="button"
+                  disabled={!isConnected || ownerInfoRefreshing}
+                  onClick={refreshOwnerInfo}
+                  aria-label={t('nodeDetailModal.ownerInfoRefresh')}
+                  className="border-ink-600 bg-ink-800 text-ink-200 hover:bg-ink-700 rounded border px-2 py-1 text-xs disabled:opacity-50"
+                >
+                  {t('nodeDetailModal.ownerInfoRefresh')}
+                </button>
+              </div>
+              {meshcoreOwnerInfo == null ? (
+                <p className="text-muted text-xs">
+                  {ownerInfoDeferred
+                    ? t('nodeDetailModal.ownerInfoDeferred')
+                    : t('nodeDetailModal.ownerInfoLoading')}
+                </p>
+              ) : meshcoreOwnerInfo.status === 'ok' && meshcoreOwnerInfo.text != null ? (
+                <div className="space-y-1">
+                  {meshcoreOwnerInfoLines(meshcoreOwnerInfo.text).map((line, index) => (
+                    <span
+                      key={`${index}:${line}`}
+                      className="text-ink-200 block text-xs wrap-anywhere whitespace-pre-wrap"
+                    >
+                      {line}
+                    </span>
+                  ))}
+                  <p className="text-muted text-xs">
+                    {t('nodeDetailModal.ownerInfoReadAt', {
+                      time: formatDisplayTime(meshcoreOwnerInfo.fetchedAt, {
+                        use24Hour: use24HourTime,
+                      }),
+                    })}
+                  </p>
+                </div>
+              ) : meshcoreOwnerInfo.status === 'empty' ? (
+                <p className="text-muted text-xs">{t('nodeDetailModal.ownerInfoEmpty')}</p>
+              ) : meshcoreOwnerInfo.status === 'unsupported' ? (
+                <p className="text-muted text-xs">{t('nodeDetailModal.ownerInfoUnsupported')}</p>
+              ) : meshcoreOwnerInfo.status === 'needs-password' ? (
+                <p className="text-muted text-xs">
+                  {node.hw_model === 'Room'
+                    ? t('nodeDetailModal.ownerInfoNeedsRoomPassword')
+                    : t('nodeDetailModal.ownerInfoNeedsPassword')}
+                </p>
+              ) : (
+                <p className="text-muted text-xs" title={meshcoreOwnerInfo.reason}>
+                  {t('nodeDetailModal.ownerInfoReadFailed')}
+                </p>
+              )}
+              {(meshcoreAnonBasic != null || onRequestMeshcoreAnonBasic) && (
+                <div className="border-ink-700 space-y-1 border-t pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h5 className="text-ink-300 text-xs font-semibold">
+                      {t('nodeDetailModal.anonBasicHeading')}
+                    </h5>
+                    {onRequestMeshcoreAnonBasic && (
+                      <button
+                        type="button"
+                        disabled={!isConnected || anonBasicRefreshing}
+                        onClick={refreshAnonBasic}
+                        aria-label={t('nodeDetailModal.anonBasicRefresh')}
+                        className="border-ink-600 bg-ink-800 text-ink-200 hover:bg-ink-700 rounded border px-2 py-1 text-xs disabled:opacity-50"
+                      >
+                        {t('nodeDetailModal.anonBasicRefresh')}
+                      </button>
+                    )}
+                  </div>
+                  {meshcoreAnonBasic == null ? (
+                    <p className="text-muted text-xs">{t('nodeDetailModal.anonBasicLoading')}</p>
+                  ) : meshcoreAnonBasic.status === 'ok' && meshcoreAnonBasic.clock != null ? (
+                    <div className="space-y-1">
+                      <p className="text-ink-200 text-xs">
+                        {t('nodeDetailModal.anonBasicClock', {
+                          time: formatDisplayTime(meshcoreAnonBasic.clock * 1000, {
+                            use24Hour: use24HourTime,
+                          }),
+                          skew: meshcoreAnonClockSkewSeconds(
+                            meshcoreAnonBasic.clock,
+                            meshcoreAnonBasic.fetchedAt,
+                          ),
+                        })}
+                      </p>
+                      {meshcoreAnonBasic.forwardingDisabled === true ? (
+                        <p className="text-xs text-orange-400">
+                          {t('nodeDetailModal.anonBasicForwardingDisabled')}
+                        </p>
+                      ) : null}
+                      {meshcoreAnonBasic.bridgeKind === 'uart' ? (
+                        <p className="text-muted text-xs">
+                          {t('nodeDetailModal.anonBasicBridgeUart')}
+                        </p>
+                      ) : meshcoreAnonBasic.bridgeKind === 'espnow' ? (
+                        <p className="text-muted text-xs">
+                          {t('nodeDetailModal.anonBasicBridgeEspNow')}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : meshcoreAnonBasic.status === 'error' ? (
+                    <p className="text-muted text-xs" title={meshcoreAnonBasic.reason}>
+                      {t('nodeDetailModal.anonBasicReadFailed')}
+                    </p>
+                  ) : (
+                    <p className="text-muted text-xs">
+                      {t('nodeDetailModal.anonBasicUnsupported')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
           )}
+
+          {protocol === 'meshcore' &&
+            !isOurNode &&
+            (node.hw_model === 'Repeater' || node.hw_model === 'Sensor') && (
+              <MeshcoreRepeaterPasswordControls
+                nodeId={node.node_id}
+                nodeName={node.long_name}
+                secretsEpoch={repeaterSecretsEpoch}
+                onPromptPassword={promptRepeaterPassword}
+                onSecretsChanged={refreshRepeaterSecrets}
+                onStatusMessage={setActionStatus}
+              />
+            )}
 
           {protocol === 'meshcore' &&
             !isOurNode &&
@@ -1328,9 +1832,23 @@ export default function NodeDetailModal({
           {/* MeshCore: trace path result */}
           {protocol === 'meshcore' && !isOurNode && meshcoreTraceResult && (
             <div className="mt-3 space-y-1">
-              <h4 className="text-ink-300 text-xs font-semibold">
-                {t('nodeDetailModal.pathTraceHeading')}
-              </h4>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-ink-300 text-xs font-semibold">
+                  {t('nodeDetailModal.pathTraceHeading')}
+                </h4>
+                <CopyButton
+                  size="sm"
+                  label={t('common.copyRoute')}
+                  text={() =>
+                    formatMeshcoreTraceRoute({
+                      hops: traceHopRows,
+                      destLabel: node.long_name || t('nodeDetailModal.destLabel'),
+                      lastSnr: meshcoreTraceResult.lastSnr,
+                      hopFallbackLabel: (n) => t('nodeDetailModal.hopNLabel', { n }),
+                    })
+                  }
+                />
+              </div>
               <div className="text-ink-400 text-xs">
                 {t('nodeDetailModal.hopsLabel')}{' '}
                 <span className="text-ink-200 font-mono">
@@ -1556,7 +2074,7 @@ export default function NodeDetailModal({
                             setActionStatus(null);
                           } catch (e) {
                             console.warn(
-                              '[NodeDetailModal] requestNeighbors load more failed ' +
+                              'mcL0483 [NodeDetailModal] requestNeighbors load more failed ' +
                                 errLikeToLogString(e),
                             );
                             setActionStatus(
@@ -1698,6 +2216,7 @@ export default function NodeDetailModal({
                 <button
                   type="button"
                   onClick={() => {
+                    repeaterStatsWantedRef.current = false;
                     setShowRepeaterStats(false);
                   }}
                   className="text-muted hover:text-ink-300 text-xs"
@@ -1736,9 +2255,24 @@ export default function NodeDetailModal({
                 <div className="text-ink-200 font-mono">
                   {meshcoreRepeaterStatus.currTxQueueLen}
                 </div>
-                <div className="text-muted">{t('nodeDetailModal.floodDirectSentLabel')}</div>
+                <div className="text-muted inline-flex items-center gap-1">
+                  <span>{t('nodeDetailModal.floodDirectSentLabel')}</span>
+                  <HelpTooltip
+                    text={t('nodeDetailModal.floodSendPercentHint')}
+                    ariaLabel={t('nodeDetailModal.floodSendPercentHintAria')}
+                  />
+                </div>
                 <div className="text-ink-200 font-mono">
                   {meshcoreRepeaterStatus.nSentFlood} / {meshcoreRepeaterStatus.nSentDirect}
+                  {(() => {
+                    const floodPct = meshcoreFloodSendPercent(
+                      meshcoreRepeaterStatus.nSentFlood,
+                      meshcoreRepeaterStatus.nSentDirect,
+                    );
+                    return floodPct === null
+                      ? null
+                      : ` (${t('nodeDetailModal.floodSendPercentValue', { percent: floodPct })})`;
+                  })()}
                 </div>
                 <div className="text-muted">{t('nodeDetailModal.floodDirectRecvLabel')}</div>
                 <div className="text-ink-200 font-mono">
@@ -1751,6 +2285,7 @@ export default function NodeDetailModal({
                   {meshcoreRepeaterStatus.nDirectDups} / {meshcoreRepeaterStatus.nFloodDups}
                 </div>
               </div>
+              <NoiseFloorTrendChart nodeId={node.node_id} />
             </div>
           )}
 
@@ -1814,14 +2349,30 @@ export default function NodeDetailModal({
                   {Math.floor((meshcoreLocalStats.uptimeSecs % 3600) / 60)}m
                 </div>
               </div>
+              <NoiseFloorTrendChart nodeId={node.node_id} />
 
               <h4 className="text-ink-300 text-xs font-semibold">
                 {t('nodeDetailModal.packetsLocalHeading')}
               </h4>
               <div className="bg-secondary-dark grid grid-cols-2 gap-x-4 gap-y-1 rounded p-2 text-xs">
-                <div className="text-muted">{t('nodeDetailModal.sentFloodDirectLabel')}</div>
+                <div className="text-muted inline-flex items-center gap-1">
+                  <span>{t('nodeDetailModal.sentFloodDirectLabel')}</span>
+                  <HelpTooltip
+                    text={t('nodeDetailModal.floodSendPercentHint')}
+                    ariaLabel={t('nodeDetailModal.floodSendPercentHintAria')}
+                  />
+                </div>
                 <div className="text-ink-200 font-mono">
                   {meshcoreLocalStats.nSentFlood} / {meshcoreLocalStats.nSentDirect}
+                  {(() => {
+                    const floodPct = meshcoreFloodSendPercent(
+                      meshcoreLocalStats.nSentFlood,
+                      meshcoreLocalStats.nSentDirect,
+                    );
+                    return floodPct === null
+                      ? null
+                      : ` (${t('nodeDetailModal.floodSendPercentValue', { percent: floodPct })})`;
+                  })()}
                 </div>
                 <div className="text-muted">{t('nodeDetailModal.recvFloodDirectLabel')}</div>
                 <div className="text-ink-200 font-mono">
@@ -2182,6 +2733,50 @@ export default function NodeDetailModal({
               </div>
             )}
 
+          {protocol === 'meshtastic' && hasKeyVerification && !isOurNode && (
+            <div className="border-ink-700 mt-4 space-y-2 rounded-lg border px-3 py-2 text-sm">
+              <p className="text-ink-200 text-xs font-medium">
+                {t('keyVerification.sectionTitle')}
+              </p>
+              {radioConnected && !keyVerificationFirmwareOk ? (
+                <p className={NOTICE_CLASS.warn} role="status">
+                  {t('keyVerification.unsupportedFirmware')}
+                </p>
+              ) : node.public_key_hex?.length !== 64 ? (
+                <p className={NOTICE_CLASS.info}>{t('keyVerification.noPublicKey')}</p>
+              ) : (
+                <Button
+                  size="sm"
+                  disabled={
+                    !radioConnected ||
+                    !keyVerificationFirmwareOk ||
+                    !meshtasticIdentityId ||
+                    node.key_manually_verified === true
+                  }
+                  aria-label={t('keyVerification.verifyButton')}
+                  onClick={() => {
+                    if (!meshtasticIdentityId) return;
+                    void initiateKeyVerification(
+                      meshtasticIdentityId,
+                      node.node_id,
+                      node.long_name || node.short_name || hexId,
+                    );
+                  }}
+                >
+                  {t('keyVerification.verifyButton')}
+                </Button>
+              )}
+              <details className="text-muted text-xs">
+                <summary className="cursor-pointer">{t('keyVerification.trustModelTitle')}</summary>
+                <div className="mt-1 space-y-1">
+                  <p>{t('keyVerification.trustModelManual')}</p>
+                  <p>{t('keyVerification.trustModelXeddsa')}</p>
+                  <p>{t('keyVerification.trustModelAdvice')}</p>
+                </div>
+              </details>
+            </div>
+          )}
+
           {protocol === 'meshtastic' && onSaveRemoteAdminKey && !isOurNode && (
             <div className="mt-4 space-y-2 rounded-lg border border-indigo-700/40 bg-indigo-900/20 px-3 py-2 text-sm text-indigo-100">
               <p className="text-xs font-medium text-indigo-300">
@@ -2235,7 +2830,9 @@ export default function NodeDetailModal({
                         setAdminKeyError(null);
                       } catch (e: unknown) {
                         const msg = e instanceof Error ? e.message : String(e);
-                        console.warn('[NodeDetailModal] save remote admin key failed ' + msg);
+                        console.warn(
+                          'mcL0484 [NodeDetailModal] save remote admin key failed ' + msg,
+                        );
                         setAdminKeyError(
                           msg.startsWith('remoteAdmin.errors.')
                             ? t(msg)
@@ -2261,7 +2858,9 @@ export default function NodeDetailModal({
                           setAdminKeyError(null);
                         } catch (e: unknown) {
                           const msg = e instanceof Error ? e.message : String(e);
-                          console.warn('[NodeDetailModal] clear remote admin key failed ' + msg);
+                          console.warn(
+                            'mcL0485 [NodeDetailModal] clear remote admin key failed ' + msg,
+                          );
                           setAdminKeyError(
                             msg.startsWith('remoteAdmin.errors.')
                               ? t(msg)
@@ -2303,6 +2902,7 @@ export default function NodeDetailModal({
 
         {/* Footer actions (modal). The pane shows them under the header instead (Option B). */}
         {variant !== 'pane' && actionsRow}
+        {variant !== 'pane' && teamSuggestRow}
 
         {/* MQTT Ignore toggle */}
         <div className="border-ink-800 shrink-0 border-t px-5 py-3">
@@ -2351,7 +2951,9 @@ export default function NodeDetailModal({
                 if (!noteSaveAllowedRef.current) return;
                 pendingNoteRef.current = null;
                 void window.electronAPI.db.setNodeNote(node.node_id, val).catch((e: unknown) => {
-                  console.warn('[NodeDetailModal] setNodeNote failed ' + errLikeToLogString(e));
+                  console.warn(
+                    'mcL0486 [NodeDetailModal] setNodeNote failed ' + errLikeToLogString(e),
+                  );
                 });
               }, 600);
             }}
@@ -2360,53 +2962,80 @@ export default function NodeDetailModal({
 
         {/* Delete node */}
         <div className="shrink-0 px-5 pb-4">
-          {!showDeleteConfirm ? (
+          {onForgetContactAdvert && !isOurNode ? (
             <Button
-              variant="danger"
+              variant="secondary"
               size="sm"
-              className="mt-2"
+              className="mt-2 mr-2"
+              aria-label={t('nodeDetailModal.forgetAdvertAria')}
               onClick={() => {
-                setShowDeleteConfirm(true);
+                void onForgetContactAdvert(node.node_id)
+                  .then(() => {
+                    setActionStatus(t('nodeDetailModal.forgetAdvertDone'));
+                  })
+                  .catch((e: unknown) => {
+                    console.warn(
+                      'mcL0487 [NodeDetailModal] forgetContactAdvert failed ' +
+                        errLikeToLogString(e),
+                    );
+                    setActionStatus(
+                      e instanceof Error ? e.message : t('nodeDetailModal.forgetAdvertFailed'),
+                    );
+                  });
               }}
             >
-              {t('nodeDetailModal.deleteNode')}
+              {t('nodeDetailModal.forgetAdvert')}
             </Button>
-          ) : (
-            <div className={`mt-2 ${NOTICE_CLASS.error}`}>
-              <p className="mb-2">{t('nodeDetailModal.deleteNodeConfirm')}</p>
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setShowDeleteConfirm(false);
-                  }}
-                >
-                  {t('nodeDetailModal.cancel')}
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  onClick={() => {
-                    onDeleteNode?.(node.node_id)
-                      .then(onClose)
-                      .catch((e: unknown) => {
-                        setActionStatusIsDeleteMqttError(isDeleteActiveMqttIdentityError(e));
-                        setActionStatus(
-                          isDeleteActiveMqttIdentityError(e)
-                            ? t('nodeDetailModal.deleteFailedMqtt')
-                            : e instanceof Error
-                              ? e.message
-                              : t('nodeDetailModal.deleteFailedMqtt'),
-                        );
-                        setShowDeleteConfirm(false);
-                      });
-                  }}
-                >
-                  {t('nodeDetailModal.confirmDelete')}
-                </Button>
+          ) : null}
+          {onDeleteNode ? (
+            !showDeleteConfirm ? (
+              <Button
+                variant="danger"
+                size="sm"
+                className="mt-2"
+                onClick={() => {
+                  setShowDeleteConfirm(true);
+                }}
+              >
+                {t('nodeDetailModal.deleteNode')}
+              </Button>
+            ) : (
+              <div className={`mt-2 ${NOTICE_CLASS.error}`}>
+                <p className="mb-2">{t('nodeDetailModal.deleteNodeConfirm')}</p>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setShowDeleteConfirm(false);
+                    }}
+                  >
+                    {t('nodeDetailModal.cancel')}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={() => {
+                      void onDeleteNode(node.node_id)
+                        .then(onClose)
+                        .catch((e: unknown) => {
+                          setActionStatusIsDeleteMqttError(isDeleteActiveMqttIdentityError(e));
+                          setActionStatus(
+                            isDeleteActiveMqttIdentityError(e)
+                              ? t('nodeDetailModal.deleteFailedMqtt')
+                              : e instanceof Error
+                                ? e.message
+                                : t('nodeDetailModal.deleteFailedMqtt'),
+                          );
+                          setShowDeleteConfirm(false);
+                        });
+                    }}
+                  >
+                    {t('nodeDetailModal.confirmDelete')}
+                  </Button>
+                </div>
               </div>
-            </div>
-          )}
+            )
+          ) : null}
         </div>
       </div>
     </>
@@ -2422,6 +3051,7 @@ export default function NodeDetailModal({
           {detailContent}
         </aside>
         {RemoteAuthModal}
+        {suggestTeamContactModal}
       </>
     );
   }
@@ -2446,6 +3076,7 @@ export default function NodeDetailModal({
         >
           {detailContent}
         </div>
+        {suggestTeamContactModal}
       </div>
       {RemoteAuthModal}
     </>

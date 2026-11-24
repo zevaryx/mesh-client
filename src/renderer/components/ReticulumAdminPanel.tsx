@@ -103,14 +103,14 @@ export function ReticulumAdminPanel({ connecting, onStartStack }: ReticulumAdmin
       );
     } catch (e) {
       addToast(t('radioPanel.actionFailed', { message: errLikeToLogString(e) }), 'error');
-      console.warn('[ReticulumAdminPanel] factory reset ' + errLikeToLogString(e));
+      console.warn('mcL0542 [ReticulumAdminPanel] factory reset ' + errLikeToLogString(e));
     } finally {
       setResetInFlight(false);
     }
   };
 
   return (
-    <div className="w-full space-y-4">
+    <div data-panel-anchor="Admin" className="w-full space-y-4">
       <h2 className="text-xl font-semibold text-red-400">{t('tabs.admin')}</h2>
 
       {!sidecarUiRunning && capabilities.hasRNodeFlasher ? (

@@ -1,28 +1,77 @@
 import {
   CHAT_COMPACT_CONTINUATION_TIME_GAP_MS,
+  CHAT_RECEIPT_SEED_MAX_LEAD_MS,
   MS_PER_DAY,
   MS_PER_HOUR,
   MS_PER_MINUTE,
   MS_PER_SECOND,
+  RENDERER_MEMORY_AUTO_SAMPLE_INTERVAL_MS,
+  RENDERER_MEMORY_CHART_GAP_MS,
 } from '../../shared/timeConstants';
 
 export {
   CHAT_COMPACT_CONTINUATION_TIME_GAP_MS,
+  CHAT_RECEIPT_SEED_MAX_LEAD_MS,
   MS_PER_DAY,
   MS_PER_HOUR,
   MS_PER_MINUTE,
   MS_PER_SECOND,
+  RENDERER_MEMORY_AUTO_SAMPLE_INTERVAL_MS,
+  RENDERER_MEMORY_CHART_GAP_MS,
 };
-
-/** Visible-window renderer memory sampling cadence, jittered by 20% either way. */
-export const COI_MEMORY_SAMPLE_INTERVAL_MS = 5 * MS_PER_MINUTE;
 
 /** Bounded wait for a COI analysis-worker reply before rejecting the pending request. */
 export const ANALYSIS_WORKER_REQUEST_TIMEOUT_MS = 60 * MS_PER_SECOND;
 
-/** MeshCore Ping (`tracePath`) end-to-end cap (queue wait + radio); see `MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS`. */
-export const MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS = 180_000;
-/** Max wait for admin RPCs while a same-node ping RPC (incl. 0-hop direct retry) is still running. */
+/**
+ * Debounce before auto-reading MeshCore `owner.info` when the node detail modal opens,
+ * so clicking through the contact list does not burst RF CLI traffic.
+ */
+export const MESHCORE_OWNER_INFO_FETCH_DEBOUNCE_MS = 800;
+
+/** Collect Serial `--info` console lines after MeshCom connect before parsing settings. */
+export const MESHCOM_SERIAL_INFO_COLLECT_MS = 2500;
+
+/** Collect Serial `--wx` weather lines (and BLE TYP W settle) for Telemetry. */
+export const MESHCOM_SERIAL_WX_COLLECT_MS = 1500;
+
+/**
+ * Wait for BLE companion `CONFFIN` (or fall back to `--info`) after MeshCom connect.
+ * Firmware holds the config burst ~3s after `{HELLO}`, then drains TYP JSON at ~300ms
+ * each (plus MH list) before `CONFFIN` — 5s was often too short.
+ */
+export const MESHCOM_BLE_SETTINGS_WAIT_MS = 15 * MS_PER_SECOND;
+
+/**
+ * TracePath / ping TraceData wait after SENT (radio estimate for 1–2 hops is a few seconds).
+ * Kept here with the end-to-end ping cap so UI copy and settle budgets cannot drift.
+ */
+export const MESHCORE_TRACE_TIMEOUT_MS = 30 * MS_PER_SECOND;
+/**
+ * Wait past the radio's own estimate for a ping's direct try at a node the radio has no route
+ * to, before the ping falls back to its planned route (same budget as a zero-hop first try).
+ */
+export const MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS = 8 * MS_PER_SECOND;
+/**
+ * Outer `withTimeout` ceiling for each MeshCore Ping TRACE attempt in `traceRoute`
+ * (direct-first prefix, full-key retry, or planned-route TraceData wait). Stages are not
+ * combined into one wall-clock budget — each attempt arms its own wait — so a late planned
+ * route is not starved by earlier direct tries. Derived as
+ * `2 × direct-first extra + TraceData wait + 10s slack` for toast copy; must stay in sync with
+ * {@link MESHCORE_TRACE_TIMEOUT_MS} / {@link MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS}.
+ * `runMeshcoreRepeaterRpcOnce` does not impose a separate deadline.
+ */
+export const MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS =
+  2 * MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS + MESHCORE_TRACE_TIMEOUT_MS + 10 * MS_PER_SECOND;
+/**
+ * Soft same-node ping settle before Status/Telemetry/Neighbors/CLI.
+ * If the ping is still active after this budget, admin proceeds (does not throw).
+ */
+export const MESHCORE_REPEATER_PING_SETTLE_SOFT_MS = 10_000;
+/**
+ * Legacy hard ceiling for same-node ping settle (2× ping cap). Prefer
+ * {@link MESHCORE_REPEATER_PING_SETTLE_SOFT_MS}; kept for UI budget copy / i18n.
+ */
 export const MESHCORE_REPEATER_PING_SETTLE_MAX_MS = 2 * MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS;
 /** Delay after a CLI `reboot` before re-querying Status, so the repeater has finished booting. */
 export const MESHCORE_REPEATER_POST_REBOOT_STATUS_DELAY_MS = 30 * MS_PER_SECOND;
@@ -32,6 +81,24 @@ export const MESHCORE_REPEATER_POST_REBOOT_STATUS_DELAY_MS = 30 * MS_PER_SECOND;
  * multiplex must reject so `runSerialized` does not stall and pending tags are cleared.
  */
 export const MESHCORE_TRACE_SENT_WAIT_TIMEOUT_MS = 45_000;
+
+/** SENT wait for Status / Telemetry / Neighbors / login / CLI (trace keeps the longer default). */
+export const MESHCORE_REPEATER_ADMIN_SENT_WAIT_MS = 10_000;
+
+/** TraceData idle wait inside admin `beforeSend` (shorter than the full ping end-to-end cap). */
+export const MESHCORE_REPEATER_ADMIN_RF_IDLE_MS = 15_000;
+
+/** Grace added to companion `estTimeout` when arming admin reply waits. */
+export const MESHCORE_REPEATER_REPLY_GRACE_MS = 5_000;
+
+/** Floor for receipt-derived admin reply waits. */
+export const MESHCORE_REPEATER_REPLY_FLOOR_MS = 15_000;
+
+/** Hard cap for receipt-derived admin reply waits (also exported as flat status/telemetry/neighbors timeout). */
+export const MESHCORE_REPEATER_REPLY_CAP_MS = 60_000;
+
+/** Per-node cooldown after a flood route escalation so spam clicks do not flood repeatedly. */
+export const MESHCORE_REPEATER_ROUTE_ESCALATION_COOLDOWN_MS = 30_000;
 
 /** Extra wait after SENT for room server login over RF (multi-hop); meshcore.js adds this to estTimeout. */
 export const MESHCORE_ROOM_LOGIN_EXTRA_TIMEOUT_MS = 45_000;
@@ -47,6 +114,33 @@ export const MESHCORE_ROOM_LOGIN_HOP_BASE_MS = 3_000;
 
 /** Per-hop increment for post-SENT extra wait; each relay adds airtime and queueing on the path. */
 export const MESHCORE_ROOM_LOGIN_HOP_INCREMENT_MS = 2_500;
+
+/**
+ * Firmware `estTimeout` is sometimes only a few seconds; multi-hop / repeater paths often exceed
+ * that before event 130. Wait at least this long before marking outbound DM as failed.
+ */
+export const MESHCORE_DM_ACK_TIMEOUT_MIN_MS = 45_000;
+
+/**
+ * Effective wait before an outbound MeshCore DM is marked failed.
+ * Firmware `estTimeout` under-estimates multi-hop paths, so floor it at a
+ * hop-scaled estimate and at {@link MESHCORE_DM_ACK_TIMEOUT_MIN_MS}.
+ */
+export function computeMeshcoreDmAckWaitMs(
+  estTimeoutMs: number | undefined,
+  hopsAway: number | null | undefined,
+): number {
+  const firmware =
+    typeof estTimeoutMs === 'number' && Number.isFinite(estTimeoutMs) && estTimeoutMs > 0
+      ? Math.trunc(estTimeoutMs)
+      : 0;
+  const hops =
+    typeof hopsAway === 'number' && Number.isFinite(hopsAway) && hopsAway > 0
+      ? Math.trunc(hopsAway)
+      : 0;
+  const hopScaled = MESHCORE_ROOM_LOGIN_HOP_BASE_MS + hops * MESHCORE_ROOM_LOGIN_HOP_INCREMENT_MS;
+  return Math.max(firmware, hopScaled, MESHCORE_DM_ACK_TIMEOUT_MIN_MS);
+}
 
 /**
  * Minimum LoginSuccess/LoginFail wait for 1+ hop paths in `computeRoomLoginResponseWaitMs`.
@@ -192,10 +286,22 @@ export const MESHCORE_ROOM_SYNC_TICK_MS = 60_000;
 /** Periodic poll for local radio stats while connected (useMeshcoreRuntime). */
 export const MESHCORE_STATS_POLL_MS = 30_000;
 
+/**
+ * Remote Status refresh for MeshCore noise-floor trend while a node detail panel is open
+ * and visible (not a global always-on poll).
+ */
+export const MESHCORE_NOISE_FLOOR_TREND_POLL_MS = 60_000;
+
 /** Safety-net poll for queued waiting messages when event 131 may have been missed. */
 export const MESHCORE_WAITING_MESSAGES_POLL_MS = 5 * MS_PER_MINUTE;
 /** Chat screen-reader announcements: at most one per window; bursts collapse to a count. */
 export const CHAT_SR_ANNOUNCE_WINDOW_MS = MS_PER_SECOND;
+/**
+ * Seed limit: a saved chat receipt or read mark at most this far ahead of the clock (inclusive)
+ * resumes the receipt clock after a restart (this clock was set back since). Further ahead it is
+ * treated as broken and ignored (`chatReceiveOrder.ts`). New receipts still count up from the
+ * seed, so they can run a little more than this past the clock.
+ */
 /** Debounce repeated companion CONTACTS_FULL (0x90) alarm toasts. */
 export const MESHCORE_CONTACTS_FULL_ALARM_DEBOUNCE_MS = 60 * MS_PER_SECOND;
 /** When silent-bulk circuit is open, stretch scheduled drain / poll intervals by this factor. */
@@ -241,7 +347,10 @@ export const MESHCORE_ROOM_SYNC_MIN_INTERVAL_MINUTES = 60;
 /** Max wait for scheduler background route resolve (contacts only, no trace). */
 export const MESHCORE_ROOM_SYNC_ROUTE_RESOLVE_FAST_MS = 15_000;
 
-/** Optional post-connect self telemetry on TCP — altitude only; must not block MsgWaiting drain. */
+/**
+ * Optional post-connect companion self telemetry (4-byte CMD_SEND_TELEMETRY_REQ).
+ * Yields Cayenne LPP including GPS when the radio has a fix; must not block MsgWaiting drain.
+ */
 export const MESHCORE_POST_CONNECT_SELF_TELEMETRY_TIMEOUT_MS = 15 * MS_PER_SECOND;
 
 /** Max wait for proactive MsgWaiting drain before post-connect self telemetry runs. */
@@ -327,7 +436,7 @@ export const MESHCORE_REPEATER_RPC_TIMEOUT_CAP_MS = 90_000;
 
 /**
  * Timeout for serialized repeater RPCs (status, telemetry, neighbors) scaled by hop count.
- * Trace/ping keeps separate longer caps.
+ * Trace/ping keeps separate longer caps. Used as the no-`est` fallback for reply waits.
  */
 export function meshcoreRepeaterRpcTimeoutMs(hopsAway?: number | null): number {
   const hops =
@@ -335,6 +444,31 @@ export function meshcoreRepeaterRpcTimeoutMs(hopsAway?: number | null): number {
   const scaled =
     MESHCORE_REPEATER_RPC_TIMEOUT_BASE_MS + hops * MESHCORE_REPEATER_RPC_TIMEOUT_PER_HOP_MS;
   return Math.min(MESHCORE_REPEATER_RPC_TIMEOUT_CAP_MS, scaled);
+}
+
+/**
+ * Receipt-derived admin reply wait: `clamp(est + grace, floor, cap)`.
+ * When `est` is missing/0, use hop-scaled {@link meshcoreRepeaterRpcTimeoutMs} then clamp to the cap.
+ */
+export function meshcoreRepeaterReplyWaitMs(opts: {
+  estTimeoutMs?: number | null;
+  hopsAway?: number | null;
+}): number {
+  const est =
+    opts.estTimeoutMs != null && Number.isFinite(opts.estTimeoutMs) && opts.estTimeoutMs > 0
+      ? Math.trunc(opts.estTimeoutMs)
+      : 0;
+  if (est > 0) {
+    return Math.min(
+      MESHCORE_REPEATER_REPLY_CAP_MS,
+      Math.max(MESHCORE_REPEATER_REPLY_FLOOR_MS, est + MESHCORE_REPEATER_REPLY_GRACE_MS),
+    );
+  }
+  const planned = meshcoreRepeaterRpcTimeoutMs(opts.hopsAway);
+  return Math.min(
+    MESHCORE_REPEATER_REPLY_CAP_MS,
+    Math.max(MESHCORE_REPEATER_REPLY_FLOOR_MS, planned),
+  );
 }
 
 /** Brief settle before one-shot Nomad page re-fetch after a transient path/link error. */
@@ -391,3 +525,9 @@ export const PICKER_RSSI_REORDER_DEBOUNCE_MS = MS_PER_SECOND;
 
 /** TAK map contacts: drop contacts past their CoT stale time between main's update batches. */
 export const TAK_CONTACT_LOCAL_PRUNE_MS = 30 * MS_PER_SECOND;
+
+/**
+ * Max age for a queued room-macro text apply before peek/take discard it.
+ * Covers tab switch + destination composer mount; stale applies must not fire later.
+ */
+export const ROOM_MACRO_TEXT_APPLY_TTL_MS = 30 * MS_PER_SECOND;

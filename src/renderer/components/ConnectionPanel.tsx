@@ -1,6 +1,14 @@
 /* eslint-disable react-hooks/set-state-in-effect, react-hooks/refs */
 import { PARENT_HOVER_ATTR, Unplug } from 'lucide-react-motion';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { Trans, useTranslation } from 'react-i18next';
 
@@ -17,8 +25,18 @@ import { cancelProtocolRfAutoConnect } from '@/renderer/lib/protocolRfAutoConnec
 import { useRadioProvider } from '@/renderer/lib/radio/providerFactory';
 import { removeRendererStorageItem, setRendererStorageItem } from '@/renderer/lib/rendererStorage';
 import type { RfConnectAutomaticFn, RfConnectFn } from '@/renderer/lib/rfConnectionTypes';
+import {
+  cancelAllLoraRfAutoConnect,
+  listInAppSerialHolders,
+  peekLastSerialClaimPort,
+} from '@/renderer/lib/serialPortClaim';
 import { isPairingRelatedError } from '@/shared/blePairingError';
-import { troubleshootingDocsUrl } from '@/shared/docsSite';
+import {
+  LETSMESH_MQTT_AUTH_DOCS_URL,
+  MESHCORE_DOCS_URL,
+  MESHTASTIC_DOCS_URL,
+  troubleshootingDocsUrl,
+} from '@/shared/docsSite';
 import {
   clampMqttMaxRetries,
   MQTT_DEFAULT_RECONNECT_ATTEMPTS,
@@ -29,12 +47,15 @@ import { formatMeshtasticNodeId } from '@/shared/nodeNameUtils';
 import {
   bleIdsMatch,
   type BlePickerIdentity,
+  isTwelveHexBleMac,
+  normalizeBleMac,
   resolveBlePickerIdentity,
 } from '@/shared/normalizeBleMac';
 import { clampTcpPort, parseTcpPortFromString } from '@/shared/tcpPort';
 
 import { useActiveMeshIdentity } from '../hooks/useActiveMeshIdentity';
 import { useHostLinkMeter } from '../hooks/useHostLinkMeter';
+import { useNowMs } from '../hooks/useNowMs';
 import {
   flushPendingMqttSave,
   getMqttSettingsStorageKey,
@@ -49,6 +70,15 @@ import {
 } from '../lib/bleDeviceMacCache';
 import { reconnectBleWithScan, startGattScanningWithRetry } from '../lib/bleReconnectHelper';
 import { deviceHeaderVariant } from '../lib/connectionHeaderStatus';
+import {
+  connectionHistoryIdentityKey,
+  deleteConnectionHistory,
+  isConnectionHistoryProtocol,
+  loadConnectionHistory,
+  type SavedConnection,
+  savedConnectionPrimaryLabel,
+  upsertConnectionHistory,
+} from '../lib/connectionHistoryStorage';
 import {
   humanizeBleError,
   humanizeHttpError,
@@ -67,7 +97,10 @@ import {
 import type { FirmwareCheckResult } from '../lib/firmwareCheck';
 import {
   BLE_SELECTION_CLEARED_EVENT,
-  clearStoredBleSelection as clearStoredBleSelectionForProtocol,
+  type BleSelectionClearedDetail,
+  clearLastConnection,
+  resolveLastSerialPortId,
+  resolveMeshcomKissReconnectAddress,
 } from '../lib/lastConnectionStorage';
 import {
   letsMeshPresetConfigurationDeviation,
@@ -87,6 +120,13 @@ import {
   readMeshcoreIdentity,
   readMeshcoreIdentityAsync,
 } from '../lib/letsMeshJwt';
+import { parseBluetoothctlPairedState } from '../lib/linuxBlePairingInfo';
+import { looksLikeRnodeBleName, meshcomBlePickerDisplayName } from '../lib/meshcom/meshcomBleName';
+import {
+  getMeshcomNetworkTime,
+  subscribeMeshcomNetworkTime,
+} from '../lib/meshcom/meshcomNetworkTime';
+import { MESHCOM_MQTT_SETTINGS_KEY } from '../lib/meshcomMqttSettingsStorage';
 import { translateMeshcoreUserMessage } from '../lib/meshcore/meshcoreMessageI18n';
 import {
   applyMeshcoreMqttPreset,
@@ -177,6 +217,7 @@ import ConnectionBatteryGauge from './ConnectionBatteryGauge';
 import ConnectionLinkMeter from './ConnectionLinkMeter';
 import FirmwareStatusIndicator from './FirmwareStatusIndicator';
 import { HelpTooltip } from './HelpTooltip';
+import { MeshComConnectionHints } from './MeshComConnectionHints';
 import { MqttNetworkPresetSelect } from './MqttNetworkPresetSelect';
 import { MqttProfileControls } from './MqttProfileControls';
 import { PickerSortControls } from './PickerSortControls';
@@ -185,6 +226,7 @@ import { ReticulumStackPanel } from './ReticulumStackPanel';
 import SignalBars from './SignalBars';
 import { Button } from './ui/Button';
 import { CopyField } from './ui/CopyField';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import {
   CHECKBOX_CLASS,
   chipClass,
@@ -207,6 +249,8 @@ interface LastConnection {
   bleDeviceName?: string;
   /** Formatted BLE MAC when known (macOS UUID deviceId + CoreBluetoothCache address). */
   bleMac?: string;
+  /** Last known BLE host RSSI (dBm) for Connection panel seed after reconnect. */
+  bleRssi?: number;
   serialPortId?: string;
 }
 
@@ -232,14 +276,6 @@ function shouldShowLinuxRePairFromBleError(err: unknown, bleErrMsg: string): boo
     /not be properly paired/i.test(bleErrMsg) ||
     /pairing issue/i.test(rawMessage)
   );
-}
-
-/** Parse `bluetoothctl info <mac>` output for bond state (Linux / BlueZ). */
-function parseBluetoothctlPairedState(info: string): 'yes' | 'no' | 'unknown' {
-  const s = info.toLowerCase();
-  if (/paired:\s*yes\b/.test(s)) return 'yes';
-  if (/paired:\s*no\b/.test(s)) return 'no';
-  return 'unknown';
 }
 
 const STAGE_LINUX_UNPAIRED = 'connectionPanel.stageLinuxUnpaired';
@@ -284,7 +320,7 @@ function meshcorePresetDeviationText(
   }
 }
 
-/** BLE pairing PIN: 1–6 digits (bluetoothctl; MeshCore may show shorter codes). */
+/** BLE pairing PIN: 1–6 digits (BlueZ / WinRT; MeshCore may show shorter codes). */
 function normalizePairingPin(raw: string): string | null {
   const digits = raw.replace(/\D/g, '');
   return /^\d{1,6}$/.test(digits) ? digits : null;
@@ -305,14 +341,6 @@ function saveLastConnection(p: MeshProtocol, c: LastConnection) {
   }
 }
 
-function clearLastConnection(p: MeshProtocol) {
-  try {
-    removeRendererStorageItem(lastConnectionKey(p));
-  } catch (e) {
-    console.debug('[ConnectionPanel] clearLastConnection ' + errLikeToLogString(e));
-  }
-}
-
 function loadLastBleDevice(protocol: MeshProtocol): string | null {
   try {
     return localStorage.getItem(lastBleDeviceKey(protocol));
@@ -330,12 +358,11 @@ function saveLastBleDevice(protocol: MeshProtocol, id: string) {
   }
 }
 
-function loadLastSerialPort(): string | null {
+function clearLastBleDevice(protocol: MeshProtocol) {
   try {
-    return localStorage.getItem(LAST_SERIAL_PORT_KEY);
+    removeRendererStorageItem(lastBleDeviceKey(protocol));
   } catch (e) {
-    console.debug('[ConnectionPanel] loadLastSerialPort ' + errLikeToLogString(e));
-    return null;
+    console.debug('[ConnectionPanel] clearLastBleDevice ' + errLikeToLogString(e));
   }
 }
 
@@ -360,7 +387,9 @@ function resolveLastBleIdentity(
   last: LastConnection | null,
   protocol: MeshProtocol,
 ): BlePickerIdentity | null {
-  const deviceId = last?.bleDeviceId ?? loadLastBleDevice(protocol) ?? '';
+  // Do not borrow another row's remembered BLE id when this record only has a MAC.
+  const deviceId =
+    last?.bleDeviceId?.trim() || (last == null ? (loadLastBleDevice(protocol) ?? '') : '');
   if (!deviceId && !last?.bleMac) return null;
   const identity = resolveBlePickerIdentity({
     deviceId,
@@ -368,6 +397,24 @@ function resolveLastBleIdentity(
     cachedMac: deviceId ? getBleDeviceMac(deviceId) : null,
   });
   return identity.display ? identity : null;
+}
+
+/** BLE reconnect id from the row itself — never another row's remembered device. */
+function resolveSavedBleConnectId(target: LastConnection): string | null {
+  const deviceId = target.bleDeviceId?.trim();
+  if (deviceId) return deviceId;
+  const mac = target.bleMac?.trim();
+  if (mac && isTwelveHexBleMac(mac)) return normalizeBleMac(mac);
+  return null;
+}
+
+/** Accessible name for saved-device actions; append BLE identity only when it adds information. */
+function savedDeviceActionName(primary: string, bleIdentity: BlePickerIdentity | null): string {
+  const identity = bleIdentity?.display?.trim();
+  if (!identity) return primary;
+  if (primary === identity) return primary;
+  if (primary.toLowerCase().includes(identity.toLowerCase())) return primary;
+  return `${primary} (${identity})`;
 }
 
 const LETS_MESH_USERNAME_SYNC_DEBOUNCE_MS = 100;
@@ -378,6 +425,10 @@ function loadMqttSettings(): MQTTSettings {
 
 function loadMeshcoreMqttSettings(): MQTTSettings {
   return loadProtocolMqttSettings('meshcore');
+}
+
+function loadMeshcomMqttSettings(): MQTTSettings {
+  return loadProtocolMqttSettings('meshcom');
 }
 
 interface Props {
@@ -449,15 +500,25 @@ export default function ConnectionPanel({
   const [connectionType, setConnectionType] = useState<ConnectionType>('ble');
   const [httpAddress, setHttpAddress] = useState(() => {
     const last = loadLastConnection(protocol);
-    return last?.type === 'http' && last.httpAddress ? last.httpAddress : 'meshtastic.local';
+    if (last?.httpAddress && (last.type === 'http' || last.type === 'udp')) {
+      return last.httpAddress;
+    }
+    if (protocol === 'meshcom') return '127.0.0.1:8001';
+    return 'meshtastic.local';
   });
   const [tcpAddress, setTcpAddress] = useState(() => {
+    // Meshtastic native TCP only — MeshCom KISS uses httpAddress / host:port fields.
+    if (protocol !== 'meshtastic') return 'meshtastic.local:4403';
     const last = loadLastConnection(protocol);
     return last?.type === 'tcp' && last.httpAddress ? last.httpAddress : 'meshtastic.local:4403';
   });
   const [tcpHost, setTcpHost] = useState(() => {
     const last = loadLastConnection(protocol);
-    if (last?.type === 'http' && last.httpAddress && protocol === 'meshcore') {
+    if (
+      last?.httpAddress &&
+      (protocol === 'meshcore' || protocol === 'meshcom') &&
+      (last.type === 'http' || last.type === 'tcp' || last.type === 'udp')
+    ) {
       return parseTcpAddress(last.httpAddress).host;
     }
     return 'localhost';
@@ -467,9 +528,16 @@ export default function ConnectionPanel({
     if (last?.type === 'http' && last.httpAddress && protocol === 'meshcore') {
       return String(parseTcpAddress(last.httpAddress).port);
     }
-    return '5000';
+    if (
+      last?.httpAddress &&
+      protocol === 'meshcom' &&
+      (last.type === 'http' || last.type === 'udp')
+    ) {
+      return String(parseTcpAddress(last.httpAddress).port);
+    }
+    return protocol === 'meshcom' ? '8001' : '5000';
   });
-  const tcpPort = parseTcpPortFromString(tcpPortStr, 5000);
+  const tcpPort = parseTcpPortFromString(tcpPortStr, protocol === 'meshcom' ? 8001 : 5000);
   const [error, setError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectionStage, setConnectionStage] = useState('');
@@ -480,43 +548,40 @@ export default function ConnectionPanel({
   const activeHostAddress =
     protocol === 'meshcore'
       ? `${tcpHost}:${tcpPort}`
-      : connectionType === 'tcp' || state.connectionType === 'tcp'
-        ? tcpAddress
-        : httpAddress;
-  const hostLinkMeter = useHostLinkMeter({
-    protocol,
-    connectionType: state.connectionType,
-    status: state.status,
-    hostAddress:
-      state.connectionType === 'tcp'
-        ? tcpAddress
-        : state.connectionType === 'http'
-          ? protocol === 'meshcore'
-            ? `${tcpHost}:${tcpPort}`
-            : httpAddress
-          : activeHostAddress,
-    platform: window.electronAPI.getPlatform() as NodeJS.Platform,
-  });
-
+      : protocol === 'meshcom'
+        ? httpAddress
+        : connectionType === 'tcp' || state.connectionType === 'tcp'
+          ? tcpAddress
+          : httpAddress;
   // ─── MQTT settings state ───────────────────────────────────────
   const [mqttSettings, setMqttSettings] = useState<MQTTSettings>(loadMqttSettings);
   const [meshcoreMqttSettings, setMeshcoreMqttSettings] =
     useState<MQTTSettings>(loadMeshcoreMqttSettings);
+  const [meshcomMqttSettings, setMeshcomMqttSettings] =
+    useState<MQTTSettings>(loadMeshcomMqttSettings);
   const [showMqttPassword, setShowMqttPassword] = useState(false);
   const [mqttError, setMqttError] = useState<string | null>(null);
   const [mqttWarning, setMqttWarning] = useState<string | null>(null);
   const [channelPskWarn, setChannelPskWarn] = useState<string | null>(null);
   const [channelPskDraft, setChannelPskDraft] = useState(() =>
     formatChannelPskInput(
-      (protocol === 'meshcore' ? loadMeshcoreMqttSettings() : loadMqttSettings()).channelPsks,
+      (protocol === 'meshcore'
+        ? loadMeshcoreMqttSettings()
+        : protocol === 'meshcom'
+          ? loadMeshcomMqttSettings()
+          : loadMqttSettings()
+      ).channelPsks,
     ),
   );
   const mqttSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const meshcoreMqttSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const meshcomMqttSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mqttSettingsRef = useRef(mqttSettings);
   mqttSettingsRef.current = mqttSettings;
   const meshcoreMqttSettingsRef = useRef(meshcoreMqttSettings);
   meshcoreMqttSettingsRef.current = meshcoreMqttSettings;
+  const meshcomMqttSettingsRef = useRef(meshcomMqttSettings);
+  meshcomMqttSettingsRef.current = meshcomMqttSettings;
   const [meshcorePreset, setMeshcorePreset] = useState<MeshcoreMqttPreset>(() =>
     readStoredMeshcoreMqttPreset(),
   );
@@ -533,32 +598,66 @@ export default function ConnectionPanel({
       return 'custom';
     },
   );
-  const [mqttProfiles, setMqttProfiles] = useState<MqttProfile[]>(loadMqttProfiles);
+  const [mqttProfiles, setMqttProfiles] = useState<MqttProfile[]>(() =>
+    loadMqttProfiles('meshtastic'),
+  );
   const mqttProfilesRef = useRef(mqttProfiles);
   mqttProfilesRef.current = mqttProfiles;
   const persistedMqttProfilesRef = useRef(mqttProfiles);
   const mqttProfileSaveRequestRef = useRef(0);
+  const [meshcomMqttProfiles, setMeshcomMqttProfiles] = useState<MqttProfile[]>(() =>
+    loadMqttProfiles('meshcom'),
+  );
+  const meshcomMqttProfilesRef = useRef(meshcomMqttProfiles);
+  meshcomMqttProfilesRef.current = meshcomMqttProfiles;
+  const persistedMeshcomMqttProfilesRef = useRef(meshcomMqttProfiles);
+  const meshcomMqttProfileSaveRequestRef = useRef(0);
   // Profile chosen while connected whose broker/credentials differ; applied once MQTT disconnects
   // so the live session's settings and matched profile stay accurate.
   const [pendingMqttProfile, setPendingMqttProfile] = useState<MqttProfile | null>(null);
   const activeMqttProfile = useMemo(
-    () => matchMqttProfile(mqttProfiles, mqttSettings),
-    [mqttProfiles, mqttSettings],
+    () =>
+      protocol === 'meshcom'
+        ? matchMqttProfile(meshcomMqttProfiles, meshcomMqttSettings)
+        : matchMqttProfile(mqttProfiles, mqttSettings),
+    [protocol, meshcomMqttProfiles, meshcomMqttSettings, mqttProfiles, mqttSettings],
   );
   const updateMqttProfiles = (next: MqttProfile[]) => {
     const requestId = ++mqttProfileSaveRequestRef.current;
     mqttProfilesRef.current = next;
     setMqttProfiles(next);
-    void saveMqttProfiles(next)
+    void saveMqttProfiles(next, 'meshtastic')
       .then(() => {
         persistedMqttProfilesRef.current = next;
       })
       .catch((e: unknown) => {
-        console.warn('[ConnectionPanel] MQTT profile persistence failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL0398 [ConnectionPanel] MQTT profile persistence failed ' + errLikeToLogString(e),
+        );
         if (mqttProfileSaveRequestRef.current === requestId) {
           const persisted = persistedMqttProfilesRef.current;
           mqttProfilesRef.current = persisted;
           setMqttProfiles(persisted);
+        }
+      });
+  };
+  const updateMeshcomMqttProfiles = (next: MqttProfile[]) => {
+    const requestId = ++meshcomMqttProfileSaveRequestRef.current;
+    meshcomMqttProfilesRef.current = next;
+    setMeshcomMqttProfiles(next);
+    void saveMqttProfiles(next, 'meshcom')
+      .then(() => {
+        persistedMeshcomMqttProfilesRef.current = next;
+      })
+      .catch((e: unknown) => {
+        console.warn(
+          'mcL0399 [ConnectionPanel] MeshCom MQTT profile persistence failed ' +
+            errLikeToLogString(e),
+        );
+        if (meshcomMqttProfileSaveRequestRef.current === requestId) {
+          const persisted = persistedMeshcomMqttProfilesRef.current;
+          meshcomMqttProfilesRef.current = persisted;
+          setMeshcomMqttProfiles(persisted);
         }
       });
   };
@@ -583,7 +682,9 @@ export default function ConnectionPanel({
     if (mqttStatus === 'connected' && effect === 'topicPrefix') {
       const topicPrefix = normalizeLiveTopicPrefix(next.topicPrefix);
       if (topicPrefix == null) {
-        console.warn('[ConnectionPanel] MQTT profile topic prefix rejected for live session');
+        console.warn(
+          'mcL0400 [ConnectionPanel] MQTT profile topic prefix rejected for live session',
+        );
         return;
       }
       // Settings follow the live subscription only once main accepts the new prefix.
@@ -601,7 +702,9 @@ export default function ConnectionPanel({
           setMqttSettings((prev) => ({ ...applyMqttProfile(prev, profile), topicPrefix }));
         })
         .catch((e: unknown) => {
-          console.warn('[ConnectionPanel] mqtt.updateTopicPrefix failed ' + errLikeToLogString(e));
+          console.warn(
+            'mcL0401 [ConnectionPanel] mqtt.updateTopicPrefix failed ' + errLikeToLogString(e),
+          );
         });
       return;
     }
@@ -612,10 +715,27 @@ export default function ConnectionPanel({
 
   useEffect(() => {
     if (mqttStatus !== 'disconnected' || !pendingMqttProfile) return;
-    setMeshtasticPreset('custom');
-    setMqttSettings((prev) => applyMqttProfile(prev, pendingMqttProfile));
+    if (protocol === 'meshcom') {
+      setMeshcomMqttSettings((prev) => applyMqttProfile(prev, pendingMqttProfile));
+    } else {
+      setMeshtasticPreset('custom');
+      setMqttSettings((prev) => applyMqttProfile(prev, pendingMqttProfile));
+    }
     setPendingMqttProfile(null);
-  }, [mqttStatus, pendingMqttProfile]);
+  }, [mqttStatus, pendingMqttProfile, protocol]);
+
+  const applyMeshcomMqttProfile = (profile: MqttProfile) => {
+    if (mqttStatus === 'connecting') return;
+    const next = applyMqttProfile(meshcomMqttSettings, profile);
+    const effect = mqttProfileApplyEffect(meshcomMqttSettings, next);
+    // MeshCom has no live topicPrefix IPC — any live change needs reconnect.
+    if (mqttStatus === 'connected' && effect !== 'none') {
+      setPendingMqttProfile(profile);
+      return;
+    }
+    setPendingMqttProfile(null);
+    setMeshcomMqttSettings(next);
+  };
 
   // Persist Meshtastic MQTT settings with debounce
   useEffect(() => {
@@ -693,6 +813,40 @@ export default function ConnectionPanel({
     };
   }, []);
 
+  // Persist MeshCom MQTT settings with debounce
+  useEffect(() => {
+    if (meshcomMqttSaveTimerRef.current) clearTimeout(meshcomMqttSaveTimerRef.current);
+    meshcomMqttSaveTimerRef.current = setTimeout(() => {
+      persistMqttSettingsIfChanged(MESHCOM_MQTT_SETTINGS_KEY, meshcomMqttSettingsRef.current);
+      meshcomMqttSaveTimerRef.current = null;
+    }, 300);
+    return () => {
+      if (meshcomMqttSaveTimerRef.current) {
+        clearTimeout(meshcomMqttSaveTimerRef.current);
+        meshcomMqttSaveTimerRef.current = null;
+      }
+    };
+  }, [meshcomMqttSettings]);
+
+  useEffect(() => {
+    const flushMeshcomMqtt = () => {
+      flushPendingMqttSave(
+        meshcomMqttSaveTimerRef,
+        MESHCOM_MQTT_SETTINGS_KEY,
+        meshcomMqttSettingsRef.current,
+      );
+    };
+    window.addEventListener('beforeunload', flushMeshcomMqtt);
+    return () => {
+      window.removeEventListener('beforeunload', flushMeshcomMqtt);
+      flushPendingMqttSave(
+        meshcomMqttSaveTimerRef,
+        MESHCOM_MQTT_SETTINGS_KEY,
+        meshcomMqttSettingsRef.current,
+      );
+    };
+  }, []);
+
   // Listen for MQTT events from main process (dual-mode: only errors for the active protocol)
   useEffect(() => {
     return window.electronAPI.mqtt.onError(({ error, protocol: mqttProtocol }) => {
@@ -700,7 +854,9 @@ export default function ConnectionPanel({
       setMqttError(
         protocol === 'meshcore'
           ? translateMeshcoreUserMessage(t, meshcoreMqttUserFacingHint(error))
-          : meshtasticMqttErrorUserHint(error, t),
+          : protocol === 'meshcom'
+            ? error
+            : meshtasticMqttErrorUserHint(error, t),
       );
     });
   }, [protocol, t]);
@@ -766,8 +922,18 @@ export default function ConnectionPanel({
     };
   }, []);
 
-  const activeMqttSettings = protocol === 'meshcore' ? meshcoreMqttSettings : mqttSettings;
-  const setActiveMqttSettings = protocol === 'meshcore' ? setMeshcoreMqttSettings : setMqttSettings;
+  const activeMqttSettings =
+    protocol === 'meshcore'
+      ? meshcoreMqttSettings
+      : protocol === 'meshcom'
+        ? meshcomMqttSettings
+        : mqttSettings;
+  const setActiveMqttSettings =
+    protocol === 'meshcore'
+      ? setMeshcoreMqttSettings
+      : protocol === 'meshcom'
+        ? setMeshcomMqttSettings
+        : setMqttSettings;
   const activeMqttTls = mqttUsesTls(activeMqttSettings);
   const { focusedIdentityId } = useActiveMeshIdentity(protocol);
   const radioModuleConfigs = useDeviceStore((s) =>
@@ -795,7 +961,7 @@ export default function ConnectionPanel({
     if (affectsPreset) {
       if (protocol === 'meshcore') {
         setMeshcorePreset('custom');
-      } else {
+      } else if (protocol === 'meshtastic') {
         setMeshtasticPreset('custom');
       }
     }
@@ -856,13 +1022,19 @@ export default function ConnectionPanel({
     return cache;
   }, [bleDevices]);
   const getBlePickerName = useCallback(
-    (device: GattBleDevice) =>
-      blePickerDisplayName(
-        device.deviceId,
-        device.deviceName,
-        bleDeviceNamesCache[device.deviceId],
-      ),
-    [bleDeviceNamesCache],
+    (device: GattBleDevice) => {
+      const cached = bleDeviceNamesCache[device.deviceId];
+      if (protocol === 'meshcom') {
+        return meshcomBlePickerDisplayName(
+          device.deviceId,
+          device.deviceName,
+          cached,
+          blePickerDisplayName,
+        );
+      }
+      return blePickerDisplayName(device.deviceId, device.deviceName, cached);
+    },
+    [bleDeviceNamesCache, protocol],
   );
   const getBlePickerId = useCallback((device: GattBleDevice) => device.deviceId, []);
   const getBlePickerRssi = useCallback((device: GattBleDevice) => device.rssi, []);
@@ -872,6 +1044,12 @@ export default function ConnectionPanel({
     blePickerSort.dir,
     { getName: getBlePickerName, getId: getBlePickerId, getRssi: getBlePickerRssi },
   );
+  // MeshCom reuses MeshCore NUS scan (unfiltered) — hide obvious RNode adverts so users
+  // do not GATT-connect a Reticulum radio and get a silent HELLO (no MeshCom TYP JSON).
+  const visibleBleDevices = useMemo(() => {
+    if (protocol !== 'meshcom') return sortedBleDevices;
+    return sortedBleDevices.filter((d) => !looksLikeRnodeBleName(d.deviceName));
+  }, [protocol, sortedBleDevices]);
   const isLinux = window.electronAPI.getPlatform() === 'linux';
   const isWindows = window.electronAPI.getPlatform() === 'win32';
 
@@ -903,6 +1081,46 @@ export default function ConnectionPanel({
   const [lastConnection, setLastConnection] = useState<LastConnection | null>(() =>
     loadLastConnection(protocol),
   );
+  /** In-flight BLE reconnect target — UI/RSSI only until configure promotes to MRU. */
+  const [pendingBleReconnect, setPendingBleReconnect] = useState<LastConnection | null>(null);
+  const [connectionHistory, setConnectionHistory] = useState<SavedConnection[]>(() =>
+    loadConnectionHistory(protocol),
+  );
+  const bleHostSeedRssi = useMemo(() => {
+    if (state.connectionType !== 'ble' && !(connecting && connectionType === 'ble')) {
+      return null;
+    }
+    const id = lastConnection?.bleDeviceId ?? loadLastBleDevice(protocol);
+    if (id) {
+      const found = bleDevices.find((d) => d.deviceId === id);
+      if (found?.rssi != null && Number.isFinite(found.rssi)) return found.rssi;
+    }
+    const stored = lastConnection?.bleRssi;
+    return stored != null && Number.isFinite(stored) ? stored : null;
+  }, [
+    bleDevices,
+    connecting,
+    connectionType,
+    lastConnection?.bleDeviceId,
+    lastConnection?.bleRssi,
+    protocol,
+    state.connectionType,
+  ]);
+  const hostLinkMeter = useHostLinkMeter({
+    protocol,
+    connectionType: state.connectionType,
+    status: state.status,
+    hostAddress:
+      state.connectionType === 'tcp'
+        ? tcpAddress
+        : state.connectionType === 'http'
+          ? protocol === 'meshcore'
+            ? `${tcpHost}:${tcpPort}`
+            : httpAddress
+          : activeHostAddress,
+    platform: window.electronAPI.getPlatform() as NodeJS.Platform,
+    bleSeedRssi: bleHostSeedRssi,
+  });
   const autoConnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAutoConnectingRef = useRef(false);
   const [isAutoConnecting, setIsAutoConnecting] = useState(false);
@@ -914,11 +1132,16 @@ export default function ConnectionPanel({
   // Tracks BLE device MAC for potential re-pairing on Linux
   const lastSelectedBleMacRef = useRef<string | null>(null);
   /**
-   * Linux (bluetoothctl) / Windows (WinRT in-app) pairing completes before opening the
+   * Linux (BlueZ D-Bus) / Windows (WinRT in-app) pairing completes before opening the
    * sidecar GATT session.
    */
   const pendingPairBleDeviceRef = useRef<{ deviceId: string } | null>(null);
   const windowsReconnectAttemptRef = useRef<object | null>(null);
+  /** Saved-devices row id chosen for reconnect — configure updates that row instead of duplicating. */
+  const pendingHistoryRowIdRef = useRef<string | null>(null);
+  const clearPendingHistoryReplace = useCallback(() => {
+    pendingHistoryRowIdRef.current = null;
+  }, []);
   const manualBleScanActiveRef = useRef(false);
   const lastConnectionBleDeviceNameFallbackRef = useRef(lastConnection?.bleDeviceName);
   lastConnectionBleDeviceNameFallbackRef.current = lastConnection?.bleDeviceName;
@@ -931,14 +1154,65 @@ export default function ConnectionPanel({
   deviceStateRef.current = state;
   const lastConnectionRef = useRef(lastConnection);
   lastConnectionRef.current = lastConnection;
+  /** Track displayed protocol so MeshCore-only storage clears skip when the panel switched away. */
+  const displayedProtocolRef = useRef(protocol);
+  displayedProtocolRef.current = protocol;
 
   const clearMeshcoreBleSelectionOnMissingServices = useCallback(
-    (err: unknown) => {
+    (err: unknown, failedEndpoint?: LastConnection | null) => {
       if (protocol !== 'meshcore' || !shouldClearMeshcoreBleSelectionForError(err)) return;
-      clearStoredBleSelectionForProtocol('meshcore');
-      setLastConnection(null);
+      const endpoint = failedEndpoint ?? pendingBleReconnect ?? lastConnectionRef.current;
+      if (endpoint?.type !== 'ble') return;
+      const failedKey = connectionHistoryIdentityKey(endpoint, 'meshcore');
+      if (!failedKey) return;
+
+      // Clear remembered BLE id only when it belongs to the failed endpoint — keep MRU
+      // for a different transport/device (deleteConnectionHistory updates MRU if needed).
+      const storedBleId = loadLastBleDevice('meshcore');
+      if (storedBleId) {
+        const storedKey = connectionHistoryIdentityKey(
+          { type: 'ble', bleDeviceId: storedBleId },
+          'meshcore',
+        );
+        if (storedKey === failedKey) clearLastBleDevice('meshcore');
+      }
+
+      let next = loadConnectionHistory('meshcore');
+      for (const entry of [...next]) {
+        if (connectionHistoryIdentityKey(entry, 'meshcore') === failedKey) {
+          const deleted = deleteConnectionHistory('meshcore', entry.id);
+          if (deleted) next = deleted;
+        }
+      }
+
+      // MRU may still match the failed endpoint when no history row shared its identity key
+      // (e.g. MAC-only MRU vs UUID history). Promote/clear like deleteConnectionHistory.
+      const mru = loadLastConnection('meshcore');
+      const mruKey = mru ? connectionHistoryIdentityKey(mru, 'meshcore') : null;
+      if (mruKey === failedKey) {
+        const promoted = next.at(0);
+        if (!promoted) {
+          clearLastConnection('meshcore');
+        } else {
+          saveLastConnection('meshcore', {
+            type: promoted.type,
+            httpAddress: promoted.httpAddress,
+            bleDeviceId: promoted.bleDeviceId,
+            bleDeviceName: promoted.bleDeviceName,
+            bleMac: promoted.bleMac,
+            bleRssi: promoted.bleRssi,
+            serialPortId: promoted.serialPortId,
+          });
+        }
+      }
+
+      // Panel may have switched protocols while this MeshCore attempt was in flight.
+      if (displayedProtocolRef.current !== 'meshcore') return;
+      setConnectionHistory(next);
+      setLastConnection(loadLastConnection('meshcore'));
+      setPendingBleReconnect(null);
     },
-    [protocol, setLastConnection],
+    [protocol, pendingBleReconnect, setLastConnection, setConnectionHistory],
   );
   const connectionTypeRef = useRef(connectionType);
   connectionTypeRef.current = connectionType;
@@ -948,9 +1222,13 @@ export default function ConnectionPanel({
   // Reload last connection + host fields when protocol switches (one panel instance for all protocols).
   // Without rehydrating tcpHost/httpAddress/tcpAddress, a Meshtastic-first mount leaves MeshCore
   // TCP at default localhost and a later configured-save overwrites the real stored IP.
+  // MeshCom must not inherit Meshtastic's native TCP selection (`meshtastic.local:4403`).
   useEffect(() => {
     const loaded = loadLastConnection(protocol);
     setLastConnection(loaded);
+    setConnectionHistory(loadConnectionHistory(protocol));
+    setPendingBleReconnect(null);
+    pendingHistoryRowIdRef.current = null;
     if (protocol === 'meshcore') {
       if (loaded?.type === 'http' && loaded.httpAddress) {
         const { host, port } = parseTcpAddress(loaded.httpAddress);
@@ -961,6 +1239,22 @@ export default function ConnectionPanel({
         setConnectionType(loaded.type);
       } else {
         setConnectionType('ble');
+      }
+    } else if (protocol === 'meshcom') {
+      // KISS is stored as `http`; mistyped tcp with a usable address rehydrates as http.
+      // Meshtastic-only tcp bleed is ignored.
+      const kissAddr = loaded ? resolveMeshcomKissReconnectAddress(loaded) : null;
+      if (kissAddr) {
+        setHttpAddress(kissAddr);
+        setConnectionType('http');
+      } else if (loaded?.type === 'udp' && loaded.httpAddress) {
+        setHttpAddress(loaded.httpAddress);
+        setConnectionType('udp');
+      } else if (loaded?.type === 'ble' || loaded?.type === 'serial') {
+        setConnectionType(loaded.type);
+      } else {
+        setConnectionType('ble');
+        setHttpAddress('127.0.0.1:8001');
       }
     } else if (protocol === 'meshtastic') {
       if (loaded?.type === 'http' && loaded.httpAddress) {
@@ -981,15 +1275,37 @@ export default function ConnectionPanel({
 
   useEffect(() => {
     const handleBleSelectionCleared = (event: Event) => {
-      const detail = (event as CustomEvent<{ protocol: MeshProtocol }>).detail;
-      if (detail?.protocol !== protocol) return;
-      setLastConnection(null);
+      const detail = (event as CustomEvent<BleSelectionClearedDetail>).detail;
+      if (!detail?.protocol || !isConnectionHistoryProtocol(detail.protocol)) return;
+      // Always remove the failed endpoint from that protocol's history (even if the panel
+      // is showing a different protocol). Refresh the visible list only when it matches.
+      const endpoint: LastConnection = {
+        type: 'ble',
+        bleDeviceId: detail.bleDeviceId,
+        bleMac: detail.bleMac,
+      };
+      const key = connectionHistoryIdentityKey(endpoint, detail.protocol);
+      if (key) {
+        let next = loadConnectionHistory(detail.protocol);
+        for (const entry of [...next]) {
+          if (connectionHistoryIdentityKey(entry, detail.protocol) === key) {
+            const deleted = deleteConnectionHistory(detail.protocol, entry.id);
+            if (deleted) next = deleted;
+          }
+        }
+        if (detail.protocol === protocol) {
+          setConnectionHistory(next);
+          setLastConnection(loadLastConnection(protocol));
+        }
+      } else if (detail.protocol === protocol) {
+        setConnectionHistory(loadConnectionHistory(protocol));
+      }
     };
     window.addEventListener(BLE_SELECTION_CLEARED_EVENT, handleBleSelectionCleared);
     return () => {
       window.removeEventListener(BLE_SELECTION_CLEARED_EVENT, handleBleSelectionCleared);
     };
-  }, [protocol]);
+  }, [protocol, setLastConnection, setConnectionHistory]);
 
   useEffect(() => {
     // ConnectionPanel is one instance for every protocol. A Windows Reconnect that is
@@ -1039,15 +1355,26 @@ export default function ConnectionPanel({
       // must not rewrite lastConnection with a stale tcpHost/httpAddress.
       const becameConfigured = prevStoreStatusRef.current !== 'configured';
       if (state.connectionType && becameConfigured && !protocolChanged) {
-        const conn: LastConnection = { type: state.connectionType };
-        if (state.connectionType === 'http' || state.connectionType === 'tcp') {
+        setPendingBleReconnect(null);
+        // MeshCom KISS UI is `http` (`meshcomConnectionType`); never persist native `tcp`.
+        const storedType: ConnectionType =
+          protocol === 'meshcom' && state.connectionType === 'tcp' ? 'http' : state.connectionType;
+        const conn: LastConnection = { type: storedType };
+        if (
+          state.connectionType === 'http' ||
+          state.connectionType === 'tcp' ||
+          state.connectionType === 'udp'
+        ) {
           // Prefer the address field for the configured transport (not UI radio selection).
+          // MeshCom KISS/EXTUDP never use Meshtastic native TCP (`tcpAddress` / :4403).
           conn.httpAddress =
             protocol === 'meshcore'
               ? `${tcpHost}:${tcpPort}`
-              : state.connectionType === 'tcp'
-                ? tcpAddress
-                : httpAddress;
+              : protocol === 'meshcom'
+                ? httpAddress
+                : state.connectionType === 'tcp'
+                  ? tcpAddress
+                  : httpAddress;
         } else if (state.connectionType === 'ble') {
           const prev = lastConnectionRef.current;
           const bleId = loadLastBleDevice(protocol) ?? prev?.bleDeviceId;
@@ -1064,13 +1391,41 @@ export default function ConnectionPanel({
               cachedMac: getBleDeviceMac(bleId) ?? lastConnectionBleMacFallbackRef.current,
             });
             if (bleIdentity.isMac) conn.bleMac = bleIdentity.display;
+            const scanned = bleDevices.find((d) => d.deviceId === bleId)?.rssi;
+            const rssiSeed =
+              scanned != null && Number.isFinite(scanned)
+                ? scanned
+                : hostLinkMeter.rssi != null && Number.isFinite(hostLinkMeter.rssi)
+                  ? hostLinkMeter.rssi
+                  : prev?.bleRssi;
+            if (rssiSeed != null && Number.isFinite(rssiSeed)) conn.bleRssi = rssiSeed;
           }
         } else if (state.connectionType === 'serial') {
-          const serialId = loadLastSerialPort();
+          const serialId =
+            lastConnectionRef.current?.serialPortId?.trim() || resolveLastSerialPortId(protocol);
           if (serialId) conn.serialPortId = serialId;
         }
         saveLastConnection(protocol, conn);
         setLastConnection(conn);
+        // Auto-save into multi-device history (all transports); MRU stays in lastConnection.
+        const replaceEntryId = pendingHistoryRowIdRef.current ?? undefined;
+        pendingHistoryRowIdRef.current = null;
+        const nextHistory = upsertConnectionHistory(
+          protocol,
+          conn,
+          Date.now(),
+          crypto.randomUUID(),
+          {
+            replaceEntryId,
+          },
+        );
+        if (nextHistory) {
+          setConnectionHistory(nextHistory);
+        } else {
+          console.warn(
+            'mcL1498 [ConnectionPanel] connection history upsert failed after configure',
+          );
+        }
       }
     } else if (state.status === 'disconnected') {
       const prevStatus = prevStoreStatusRef.current;
@@ -1108,6 +1463,71 @@ export default function ConnectionPanel({
     connectionType,
     connecting,
     protocol,
+    bleDevices,
+    hostLinkMeter.rssi,
+  ]);
+
+  // Recorder upserts localStorage without updating this panel's React state (e.g. mount
+  // while already configured). Refresh Saved devices whenever we are configured or idle.
+  useEffect(() => {
+    if (protocol !== 'meshtastic' && protocol !== 'meshcore' && protocol !== 'meshcom') return;
+    if (state.status !== 'configured' && state.status !== 'disconnected') return;
+    setConnectionHistory(loadConnectionHistory(protocol));
+    if (state.status === 'disconnected') {
+      setLastConnection(loadLastConnection(protocol));
+    }
+  }, [protocol, state.status, setLastConnection, setConnectionHistory]);
+
+  // Persist live / scan BLE RSSI onto lastConnection so reconnect can seed the host meter.
+  // Pending reconnect RSSI stays in UI state only — do not promote to MRU before configure.
+  useEffect(() => {
+    if (state.connectionType !== 'ble' && !(connecting && connectionType === 'ble')) return;
+    if (pendingBleReconnect?.type === 'ble') {
+      const pendingTarget = pendingBleReconnect;
+      const pendingId = resolveSavedBleConnectId(pendingTarget);
+      if (!pendingId) return;
+      const scanned = bleDevices.find((d) => d.deviceId === pendingId)?.rssi;
+      const next =
+        scanned != null && Number.isFinite(scanned)
+          ? scanned
+          : hostLinkMeter.rssi != null && Number.isFinite(hostLinkMeter.rssi)
+            ? hostLinkMeter.rssi
+            : null;
+      if (next == null || pendingTarget.bleRssi === next) return;
+      setPendingBleReconnect((current) => {
+        if (current !== pendingTarget || current?.type !== 'ble') return current;
+        return { ...current, bleRssi: next };
+      });
+      return;
+    }
+    const id = lastConnection?.bleDeviceId ?? loadLastBleDevice(protocol);
+    if (!id) return;
+    const scanned = bleDevices.find((d) => d.deviceId === id)?.rssi;
+    const next =
+      scanned != null && Number.isFinite(scanned)
+        ? scanned
+        : hostLinkMeter.rssi != null && Number.isFinite(hostLinkMeter.rssi)
+          ? hostLinkMeter.rssi
+          : null;
+    if (next == null) return;
+    if (lastConnection?.bleRssi === next) return;
+    const updated: LastConnection = {
+      ...(lastConnection ?? { type: 'ble', bleDeviceId: id }),
+      type: 'ble',
+      bleDeviceId: id,
+      bleRssi: next,
+    };
+    saveLastConnection(protocol, updated);
+    setLastConnection(updated);
+  }, [
+    bleDevices,
+    connecting,
+    connectionType,
+    hostLinkMeter.rssi,
+    lastConnection,
+    pendingBleReconnect,
+    protocol,
+    state.connectionType,
   ]);
 
   // Listen for sidecar GATT discovery events.
@@ -1189,7 +1609,7 @@ export default function ConnectionPanel({
         await onConnect('ble', undefined, deviceId);
       } catch (err) {
         console.warn(
-          '[ConnectionPanel] BLE connect after selection failed ' + errLikeToLogString(err),
+          'mcL0402 [ConnectionPanel] BLE connect after selection failed ' + errLikeToLogString(err),
         );
         clearMeshcoreBleSelectionOnMissingServices(err);
         const bleErrMsg = humanizeBleError(err, t);
@@ -1300,6 +1720,7 @@ export default function ConnectionPanel({
         setConnectionStage('connectionPanel.stagePairingWindows');
         await pairWindowsBle(deviceId, pin);
         if (pendingPairBleDeviceRef.current !== pendingDevice) return;
+        saveLastBleDevice(protocol, deviceId);
         pendingPairBleDeviceRef.current = null;
         setShowPinPrompt(false);
         setPinInputValue('');
@@ -1308,7 +1729,9 @@ export default function ConnectionPanel({
         await connectSelectedBleDevice(deviceId);
       } catch (err) {
         if (pendingPairBleDeviceRef.current !== pendingDevice) return;
-        console.warn('[ConnectionPanel] Windows in-app pairing failed: ' + errLikeToLogString(err));
+        console.warn(
+          'mcL0403 [ConnectionPanel] Windows in-app pairing failed: ' + errLikeToLogString(err),
+        );
         setError(windowsPairingFailureMessage(err, t));
         setManualPairingFallback(false);
         setShowPinPrompt(true);
@@ -1316,7 +1739,7 @@ export default function ConnectionPanel({
         setConnecting(false);
       }
     },
-    [connectSelectedBleDevice, t],
+    [connectSelectedBleDevice, protocol, t],
   );
 
   // Handle PIN submission for pairing
@@ -1349,8 +1772,8 @@ export default function ConnectionPanel({
         await window.electronAPI.bluetoothPair(pendingDevice.deviceId, normalizedPin);
         try {
           await window.electronAPI.bluetoothGetInfo(pendingDevice.deviceId);
-        } catch {
-          // catch-no-log-ok -- diagnostics only
+        } catch (e: unknown) {
+          console.debug('[renderer/components/ConnectionPanel] catch:', e);
         }
         if (pendingPairBleDeviceRef.current !== pendingDevice) return;
         pendingPairBleDeviceRef.current = null;
@@ -1361,7 +1784,9 @@ export default function ConnectionPanel({
       } catch (err) {
         if (pendingPairBleDeviceRef.current !== pendingDevice) return;
         const msg = err instanceof Error ? err.message : String(err);
-        console.warn('[ConnectionPanel] BLE pre-connect pair failed: ' + errLikeToLogString(err));
+        console.warn(
+          'mcL0404 [ConnectionPanel] BLE pre-connect pair failed: ' + errLikeToLogString(err),
+        );
         setError(t('connectionPanel.error.pairingFailed', { msg }));
         setConnectionStage('connectionPanel.stageEnterPin');
         setConnecting(false);
@@ -1380,21 +1805,23 @@ export default function ConnectionPanel({
         await window.electronAPI.bluetoothUnpair(manualMac);
         try {
           await window.electronAPI.bluetoothUntrust(manualMac);
-        } catch {
-          // catch-no-log-ok -- untrust is best-effort, ignore all failures
+        } catch (e: unknown) {
+          console.debug('[renderer/components/ConnectionPanel] catch:', e);
         }
         try {
           await window.electronAPI.bluetoothStartScan();
           scanStarted = true;
         } catch (e) {
-          console.warn('[ConnectionPanel] bluetoothStartScan warning: ' + errLikeToLogString(e));
+          console.warn(
+            'mcL0405 [ConnectionPanel] bluetoothStartScan warning: ' + errLikeToLogString(e),
+          );
         }
         setConnectionStage('connectionPanel.stagePairingPin');
         await window.electronAPI.bluetoothPair(manualMac, normalizedPin);
         try {
           await window.electronAPI.bluetoothGetInfo(manualMac);
-        } catch {
-          // catch-no-log-ok -- diagnostics only
+        } catch (e: unknown) {
+          console.debug('[renderer/components/ConnectionPanel] catch:', e);
         }
         setPinInputValue('');
         setManualPairingFallback(false);
@@ -1405,7 +1832,7 @@ export default function ConnectionPanel({
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.warn('[ConnectionPanel] manual pair failed: ' + errLikeToLogString(err));
+        console.warn('mcL0406 [ConnectionPanel] manual pair failed: ' + errLikeToLogString(err));
         setError(t('connectionPanel.error.pinPairingFailed', { msg }));
         setShowRePairButton(true);
         setConnecting(false);
@@ -1415,8 +1842,8 @@ export default function ConnectionPanel({
         if (scanStarted) {
           try {
             await window.electronAPI.bluetoothStopScan();
-          } catch {
-            // catch-no-log-ok -- stop scan is best-effort
+          } catch (e: unknown) {
+            console.debug('[renderer/components/ConnectionPanel] catch:', e);
           }
         }
       }
@@ -1449,7 +1876,10 @@ export default function ConnectionPanel({
     return window.electronAPI.onSerialPortsDiscovered((ports) => {
       setSerialPorts(ports);
       if (isAutoConnecting) {
-        const lastId = lastConnection?.serialPortId ?? loadLastSerialPort();
+        // MeshCom: only match this protocol's remembered port — never the shared last-serial key
+        // (that belongs to Meshtastic/MeshCore and would open the wrong USB radio).
+        const lastId =
+          lastConnectionRef.current?.serialPortId?.trim() || resolveLastSerialPortId(protocol);
         if (lastId) {
           const match = ports.find((p) => p.portId === lastId);
           if (match) {
@@ -1466,13 +1896,20 @@ export default function ConnectionPanel({
       setShowSerialPicker(true);
       setConnectionStage('connectionPanel.stageSelectSerial');
     });
-  }, [isAutoConnecting, lastConnection]);
+  }, [isAutoConnecting, lastConnection, protocol]);
 
   const handleConnect = useCallback(async () => {
+    clearPendingHistoryReplace();
     // Cancel deferred dual-Noble BLE auto-connect so it cannot race prepareRfConnect against
     // a manual TCP/serial/HTTP connect (orphan TCP socket + connectType flip).
     // Mount auto-connect lives in ProtocolAutoConnectCoordinator — cancel that gate too.
-    cancelProtocolRfAutoConnect(protocol);
+    // Serial: cancel every LoRa protocol so a background Meshtastic serial auto-connect cannot
+    // re-grab the port while the MeshCore/MeshCom picker is open.
+    if (connectionType === 'serial') {
+      cancelAllLoraRfAutoConnect();
+    } else {
+      cancelProtocolRfAutoConnect(protocol);
+    }
     if (isAutoConnectingRef.current) {
       console.debug('[ConnectionPanel] cancelling in-flight BLE auto-connect for manual connect');
     }
@@ -1502,7 +1939,10 @@ export default function ConnectionPanel({
         await startGattScanningWithRetry(protocol);
       } catch (err) {
         manualBleScanActiveRef.current = false;
-        console.warn('[ConnectionPanel] startGattScanning failed: ' + errLikeToLogString(err));
+        clearPendingHistoryReplace();
+        console.warn(
+          'mcL0407 [ConnectionPanel] startGattScanning failed: ' + errLikeToLogString(err),
+        );
         const bleErrMsg = humanizeBleError(err, t);
         if (bleErrMsg) setError(bleErrMsg);
         setConnecting(false);
@@ -1517,15 +1957,24 @@ export default function ConnectionPanel({
         await onConnect('http', activeHostAddress);
       } else if (connectionType === 'tcp') {
         await onConnect('tcp', activeHostAddress);
+      } else if (connectionType === 'udp') {
+        await onConnect('udp', activeHostAddress);
       } else {
         await onConnect('serial');
       }
     } catch (err) {
-      console.warn('[ConnectionPanel] handleConnect failed ' + errLikeToLogString(err));
+      clearPendingHistoryReplace();
+      console.warn('mcL0408 [ConnectionPanel] handleConnect failed ' + errLikeToLogString(err));
       let errorMsg: string;
       if (connectionType === 'serial') {
-        errorMsg = humanizeSerialError(err, t);
-      } else if (connectionType === 'http' || connectionType === 'tcp') {
+        errorMsg = humanizeSerialError(err, t, {
+          inAppHolders: listInAppSerialHolders(protocol, peekLastSerialClaimPort(protocol)),
+        });
+      } else if (
+        connectionType === 'http' ||
+        connectionType === 'tcp' ||
+        connectionType === 'udp'
+      ) {
         errorMsg = humanizeHttpError(activeHostAddress, err, t);
       } else {
         errorMsg = err instanceof Error ? err.message : t('connectionPanel.error.connectionFailed');
@@ -1535,12 +1984,14 @@ export default function ConnectionPanel({
       setConnecting(false);
       setConnectionStage('');
     }
-  }, [connectionType, activeHostAddress, onConnect, protocol, t]);
+  }, [clearPendingHistoryReplace, connectionType, activeHostAddress, onConnect, protocol, t]);
 
   const handleCancelConnection = useCallback(() => {
     cancelProtocolRfAutoConnect(protocol);
     isAutoConnectingRef.current = false;
     setIsAutoConnecting(false);
+    windowsReconnectAttemptRef.current = null;
+    setPendingBleReconnect(null);
     if (autoConnectTimeoutRef.current) {
       clearTimeout(autoConnectTimeoutRef.current);
       autoConnectTimeoutRef.current = null;
@@ -1593,6 +2044,24 @@ export default function ConnectionPanel({
       } else {
         lastSelectedBleAddressRef.current = getBleDeviceMac(deviceId);
       }
+      // Persist scan RSSI immediately — CoreBluetooth rarely provides live GATT RSSI, and
+      // reconnect clears bleDevices before the host meter can read the picker list.
+      {
+        const bleIdentity = resolveBlePickerIdentity({
+          deviceId,
+          address: lastSelectedBleAddressRef.current,
+          cachedMac: getBleDeviceMac(deviceId) ?? lastConnectionBleMacFallbackRef.current,
+        });
+        const selected: LastConnection = {
+          type: 'ble',
+          bleDeviceId: deviceId,
+          bleDeviceName: found?.deviceName ?? lastConnectionBleDeviceNameFallbackRef.current,
+          ...(bleIdentity.isMac ? { bleMac: bleIdentity.display } : {}),
+          ...(found?.rssi != null && Number.isFinite(found.rssi) ? { bleRssi: found.rssi } : {}),
+        };
+        saveLastConnection(protocol, selected);
+        setLastConnection(selected);
+      }
       // Store MAC address for potential re-pairing on Linux
       lastSelectedBleMacRef.current = deviceId;
       setShowBlePicker(false);
@@ -1604,7 +2073,7 @@ export default function ConnectionPanel({
         });
       }
       if (isLinux) {
-        // OS-specific: BlueZ pairing uses bluetoothctl with the PIN entered in this panel.
+        // OS-specific: BlueZ D-Bus pairing uses the PIN entered in this panel.
         const pendingDevice = { deviceId };
         pendingPairBleDeviceRef.current = pendingDevice;
         setConnectionStage('connectionPanel.stageCheckingPairing');
@@ -1662,15 +2131,25 @@ export default function ConnectionPanel({
       showWindowsPairStateBlocked,
       protocol,
       capabilities.hasGattBleScanning,
+      setLastConnection,
     ],
   );
 
-  const handleSelectSerialPort = useCallback((portId: string) => {
-    saveLastSerialPort(portId);
-    window.electronAPI.selectSerialPort(portId);
-    setShowSerialPicker(false);
-    setConnectionStage('connectionPanel.stageConnecting');
-  }, []);
+  const handleSelectSerialPort = useCallback(
+    (portId: string) => {
+      // Keep the shared key for Meshtastic/MeshCore reconnect UX; MeshCom only stores per-protocol.
+      if (protocol !== 'meshcom') {
+        saveLastSerialPort(portId);
+      }
+      const conn: LastConnection = { type: 'serial', serialPortId: portId };
+      saveLastConnection(protocol, conn);
+      setLastConnection(conn);
+      window.electronAPI.selectSerialPort(portId);
+      setShowSerialPicker(false);
+      setConnectionStage('connectionPanel.stageConnecting');
+    },
+    [protocol, setLastConnection],
+  );
 
   // Cold-start RF auto-connect (serial/BLE/TCP/HTTP) is owned by
   // ProtocolAutoConnectCoordinator / useProtocolRfAutoConnect — not this panel.
@@ -1683,180 +2162,334 @@ export default function ConnectionPanel({
     [],
   );
 
-  const handleReconnect = useCallback(() => {
-    if (!lastConnection) return;
-    // Same cancel as handleConnect — Reconnect must not race deferred ProtocolAutoConnectCoordinator
-    // BLE/serial auto-connect (orphan socket / connectType flip).
-    cancelProtocolRfAutoConnect(protocol);
-    if (isAutoConnectingRef.current) {
-      console.debug('[ConnectionPanel] cancelling in-flight BLE auto-connect for reconnect');
-    }
-    isAutoConnectingRef.current = false;
-    setIsAutoConnecting(false);
-    setAutoConnectBleTarget(null);
-    if (autoConnectTimeoutRef.current) {
-      clearTimeout(autoConnectTimeoutRef.current);
-      autoConnectTimeoutRef.current = null;
-    }
-    setError(null);
+  const reconnectFromSaved = useCallback(
+    (target: LastConnection) => {
+      // Same cancel as handleConnect — Reconnect must not race deferred ProtocolAutoConnectCoordinator
+      // BLE/serial auto-connect (orphan socket / connectType flip).
+      if (target.type === 'serial') {
+        cancelAllLoraRfAutoConnect();
+      } else {
+        cancelProtocolRfAutoConnect(protocol);
+      }
+      if (isAutoConnectingRef.current) {
+        console.debug('[ConnectionPanel] cancelling in-flight BLE auto-connect for reconnect');
+      }
+      isAutoConnectingRef.current = false;
+      setIsAutoConnecting(false);
+      setAutoConnectBleTarget(null);
+      if (autoConnectTimeoutRef.current) {
+        clearTimeout(autoConnectTimeoutRef.current);
+        autoConnectTimeoutRef.current = null;
+      }
+      setError(null);
+      // Discard stale pairing UI for any transport before branching — a new BLE attempt may set its own.
+      pendingPairBleDeviceRef.current = null;
+      setShowPinPrompt(false);
+      setPinInputValue('');
+      setManualPairingFallback(false);
+      pendingHistoryRowIdRef.current =
+        'id' in target && typeof (target as SavedConnection).id === 'string'
+          ? (target as SavedConnection).id
+          : null;
+      // BLE reconnect stays pending until configure — do not overwrite persisted MRU early.
+      if (target.type === 'ble') {
+        setPendingBleReconnect(target);
+      } else {
+        setPendingBleReconnect(null);
+        setLastConnection(target);
+      }
 
-    if (lastConnection.type === 'ble') {
-      void (async () => {
-        if (!lastConnection.bleDeviceId) return;
-        setConnectionType('ble');
-        setBleDevices([]);
-        setShowBlePicker(false);
-        manualBleScanActiveRef.current = false;
-        pendingPairBleDeviceRef.current = null;
-        isAutoConnectingRef.current = true;
-        setIsAutoConnecting(true);
-        setConnecting(true);
-        const bleDeviceId = lastConnection.bleDeviceId;
-        const matchIds = [bleDeviceId, lastConnection.bleMac].filter(
-          (id): id is string => typeof id === 'string' && id.trim().length > 0,
-        );
-        lastSelectedBleMacRef.current = bleDeviceId;
-        if (isWindows && capabilities.hasGattBleScanning) {
-          // OS-specific: skip a doomed WinRT connect (wedges for ~41s) when the bond is gone.
-          setConnectionStage('connectionPanel.stageCheckingPairing');
+      if (target.type === 'ble') {
+        void (async () => {
+          const bleConnectId = resolveSavedBleConnectId(target);
+          if (!bleConnectId) {
+            setPendingBleReconnect(null);
+            return;
+          }
+          setConnectionType('ble');
+          setBleDevices([]);
+          setShowBlePicker(false);
+          manualBleScanActiveRef.current = false;
+          isAutoConnectingRef.current = true;
+          setIsAutoConnecting(true);
+          setConnecting(true);
+          const matchIds = [bleConnectId, target.bleDeviceId, target.bleMac].filter(
+            (id): id is string => typeof id === 'string' && id.trim().length > 0,
+          );
+          // Seed metadata from this row only — never reuse another attempt's MAC/address.
+          lastSelectedBleNameRef.current = target.bleDeviceName ?? null;
+          const knownMac =
+            target.bleMac?.trim() && isTwelveHexBleMac(target.bleMac)
+              ? normalizeBleMac(target.bleMac)
+              : null;
+          lastSelectedBleAddressRef.current = knownMac;
+          lastSelectedBleMacRef.current = bleConnectId;
           const attempt = {};
           windowsReconnectAttemptRef.current = attempt;
-          const pairState = await getWindowsBlePairState(bleDeviceId);
-          // Cancel, manual connect, protocol change, or a newer Reconnect superseded this attempt.
-          if (windowsReconnectAttemptRef.current !== attempt || !isAutoConnectingRef.current) {
-            // Flags were set just before this await. A newer Reconnect or a manual scan
-            // already owns them; clearing would stick that attempt. Otherwise this
-            // return left Connecting on (the panel is not remounted on protocol change).
-            const supersededByNewerReconnect =
-              isAutoConnectingRef.current &&
-              windowsReconnectAttemptRef.current !== null &&
-              windowsReconnectAttemptRef.current !== attempt;
-            if (!supersededByNewerReconnect && !manualBleScanActiveRef.current) {
+          if (isWindows && capabilities.hasGattBleScanning) {
+            // OS-specific: skip a doomed WinRT connect (wedges for ~41s) when the bond is gone.
+            setConnectionStage('connectionPanel.stageCheckingPairing');
+            const pairState = await getWindowsBlePairState(bleConnectId);
+            // Cancel, manual connect, protocol change, or a newer Reconnect superseded this attempt.
+            if (windowsReconnectAttemptRef.current !== attempt || !isAutoConnectingRef.current) {
+              // Flags were set just before this await. A newer Reconnect or a manual scan
+              // already owns them; clearing would stick that attempt. Otherwise this
+              // return left Connecting on (the panel is not remounted on protocol change).
+              const supersededByNewerReconnect =
+                isAutoConnectingRef.current &&
+                windowsReconnectAttemptRef.current !== null &&
+                windowsReconnectAttemptRef.current !== attempt;
+              if (!supersededByNewerReconnect && !manualBleScanActiveRef.current) {
+                isAutoConnectingRef.current = false;
+                setIsAutoConnecting(false);
+                setConnecting(false);
+                setConnectionStage('');
+                setPendingBleReconnect(null);
+                clearPendingHistoryReplace();
+              }
+              return;
+            }
+            if (pairState === 'unpaired') {
+              windowsReconnectAttemptRef.current = null;
+              isAutoConnectingRef.current = false;
+              setIsAutoConnecting(false);
+              setPendingBleReconnect(null);
+              clearPendingHistoryReplace();
+              promptWindowsPairing(bleConnectId);
+              return;
+            }
+            if (pairState === 'blocked') {
+              windowsReconnectAttemptRef.current = null;
+              setPendingBleReconnect(null);
+              clearPendingHistoryReplace();
+              showWindowsPairStateBlocked(bleConnectId);
+              return;
+            }
+          }
+          setConnectionStage('connectionPanel.stageConnecting');
+          try {
+            await reconnectBleWithScan(
+              protocol,
+              bleConnectId,
+              (resolvedId) => {
+                if (
+                  windowsReconnectAttemptRef.current !== attempt ||
+                  !isAutoConnectingRef.current
+                ) {
+                  return Promise.resolve();
+                }
+                const connectId = resolvedId ?? bleConnectId;
+                lastSelectedBleMacRef.current = connectId;
+                const discoveredMac = getBleDeviceMac(connectId);
+                if (discoveredMac) {
+                  lastSelectedBleAddressRef.current = discoveredMac;
+                } else if (!knownMac) {
+                  lastSelectedBleAddressRef.current = null;
+                }
+                saveLastBleDevice(protocol, connectId);
+                return onConnect('ble', undefined, connectId);
+              },
+              { matchIds },
+            );
+            if (windowsReconnectAttemptRef.current === attempt && !manualBleScanActiveRef.current) {
+              windowsReconnectAttemptRef.current = null;
               isAutoConnectingRef.current = false;
               setIsAutoConnecting(false);
               setConnecting(false);
               setConnectionStage('');
             }
-            return;
-          }
-          windowsReconnectAttemptRef.current = null;
-          if (pairState === 'unpaired') {
+          } catch (err: unknown) {
+            console.debug('[renderer/components/ConnectionPanel] catch:', err);
+
+            if (windowsReconnectAttemptRef.current !== attempt) return;
+            clearPendingHistoryReplace();
+            windowsReconnectAttemptRef.current = null;
             isAutoConnectingRef.current = false;
             setIsAutoConnecting(false);
-            promptWindowsPairing(bleDeviceId);
-            return;
+            clearMeshcoreBleSelectionOnMissingServices(err, target);
+            setPendingBleReconnect(null);
+            const bleErrMsg = humanizeBleError(err, t);
+            if (bleErrMsg) setError(bleErrMsg);
+            const isPairingRelatedError = isWindows
+              ? shouldOfferWindowsRePair(err)
+              : shouldShowLinuxRePairFromBleError(err, bleErrMsg);
+            if ((isLinux || isWindows) && isPairingRelatedError) {
+              setShowRePairButton(true);
+              setShowBlePicker(false);
+              setConnectionStage('connectionPanel.stagePairingFailed');
+              setConnecting(false);
+            } else {
+              setConnecting(false);
+              setConnectionStage('');
+            }
           }
-          if (pairState === 'blocked') {
-            showWindowsPairStateBlocked(bleDeviceId);
-            return;
-          }
+        })();
+      } else if (target.type === 'http' || target.type === 'udp') {
+        const fallbackAddress = protocol === 'meshcore' ? tcpHost : httpAddress;
+        const addr = target.httpAddress ?? fallbackAddress;
+        if (protocol === 'meshcore') {
+          const { host, port } = parseTcpAddress(addr);
+          setTcpHost(host);
+          setTcpPortStr(String(port));
+        } else {
+          setHttpAddress(addr);
         }
-        setConnectionStage('connectionPanel.stageConnecting');
-        try {
-          await reconnectBleWithScan(
-            protocol,
-            bleDeviceId,
-            (resolvedId) => onConnect('ble', undefined, resolvedId ?? bleDeviceId),
-            { matchIds },
-          );
-          isAutoConnectingRef.current = false;
-          setIsAutoConnecting(false);
+        setConnectionType(target.type);
+        setConnecting(true);
+        setBleDevices([]);
+        setSerialPorts([]);
+        setShowBlePicker(false);
+        setShowSerialPicker(false);
+        setConnectionStage('connectionPanel.stagePleaseWait');
+        onConnect(target.type, addr).catch((err: unknown) => {
+          console.debug('[renderer/components/ConnectionPanel] catch:', err);
+          clearPendingHistoryReplace();
+          // Empty humanize = MeshCore setup AbortError (supersede/cancel); do not setError('').
+          const httpErr = humanizeHttpError(addr, err, t);
+          if (httpErr) setError(httpErr);
           setConnecting(false);
           setConnectionStage('');
-        } catch (err: unknown) {
-          // catch-no-log-ok reconnect errors surfaced via setError/humanizeBleError
-          isAutoConnectingRef.current = false;
-          setIsAutoConnecting(false);
-          clearMeshcoreBleSelectionOnMissingServices(err);
-          const bleErrMsg = humanizeBleError(err, t);
-          if (bleErrMsg) setError(bleErrMsg);
-          const isPairingRelatedError = isWindows
-            ? shouldOfferWindowsRePair(err)
-            : shouldShowLinuxRePairFromBleError(err, bleErrMsg);
-          if ((isLinux || isWindows) && isPairingRelatedError) {
-            setShowRePairButton(true);
-            setShowBlePicker(false);
-            setConnectionStage('connectionPanel.stagePairingFailed');
-            setConnecting(false);
-          } else {
+        });
+      } else if (target.type === 'tcp') {
+        // MeshCom KISS is stored as `http`. Mistyped tcp with a usable address reconnects
+        // as http; Meshtastic-only tcp bleed is cleared.
+        if (protocol === 'meshcom') {
+          const kissAddr = resolveMeshcomKissReconnectAddress(target);
+          if (!kissAddr) {
+            const savedId =
+              'id' in target && typeof (target as SavedConnection).id === 'string'
+                ? (target as SavedConnection).id
+                : null;
+            if (savedId) {
+              const next = deleteConnectionHistory(protocol, savedId);
+              if (next) {
+                setConnectionHistory(next);
+                setLastConnection(loadLastConnection(protocol));
+              }
+            }
+            return;
+          }
+          // Do not promote MRU until configure succeeds — only drive the connect attempt.
+          setHttpAddress(kissAddr);
+          setConnectionType('http');
+          setConnecting(true);
+          setBleDevices([]);
+          setSerialPorts([]);
+          setShowBlePicker(false);
+          setShowSerialPicker(false);
+          setConnectionStage('connectionPanel.stagePleaseWait');
+          onConnect('http', kissAddr).catch((err: unknown) => {
+            console.debug('[renderer/components/ConnectionPanel] catch:', err);
+            const httpErr = humanizeHttpError(kissAddr, err, t);
+            if (httpErr) setError(httpErr);
             setConnecting(false);
             setConnectionStage('');
+            clearPendingHistoryReplace();
+          });
+          return;
+        }
+        const addr = target.httpAddress ?? tcpAddress;
+        setTcpAddress(addr);
+        setConnectionType('tcp');
+        setConnecting(true);
+        setBleDevices([]);
+        setSerialPorts([]);
+        setShowBlePicker(false);
+        setShowSerialPicker(false);
+        setConnectionStage('connectionPanel.stagePleaseWait');
+        onConnect('tcp', addr).catch((err: unknown) => {
+          console.debug('[renderer/components/ConnectionPanel] catch:', err);
+          clearPendingHistoryReplace();
+          // Empty humanize = MeshCore setup AbortError (supersede/cancel); do not setError('').
+          const tcpErr = humanizeHttpError(addr, err, t);
+          if (tcpErr) setError(tcpErr);
+          setConnecting(false);
+          setConnectionStage('');
+        });
+      } else if (target.type === 'serial') {
+        isAutoConnectingRef.current = true;
+        setIsAutoConnecting(true);
+        setConnectionType('serial');
+        setConnecting(true);
+        setConnectionStage('connectionPanel.stagePleaseWait');
+        onAutoConnect('serial', undefined, target.serialPortId).catch((err: unknown) => {
+          isAutoConnectingRef.current = false;
+          setIsAutoConnecting(false);
+          clearPendingHistoryReplace();
+          setError(
+            humanizeSerialError(err, t, {
+              inAppHolders: listInAppSerialHolders(protocol, peekLastSerialClaimPort(protocol)),
+            }),
+          );
+          setConnecting(false);
+          setConnectionStage('');
+        });
+      }
+    },
+    [
+      clearPendingHistoryReplace,
+      setLastConnection,
+      onConnect,
+      onAutoConnect,
+      httpAddress,
+      tcpAddress,
+      protocol,
+      tcpHost,
+      isLinux,
+      isWindows,
+      capabilities.hasGattBleScanning,
+      promptWindowsPairing,
+      showWindowsPairStateBlocked,
+      clearMeshcoreBleSelectionOnMissingServices,
+      t,
+    ],
+  );
+
+  const handleDeleteSavedConnection = useCallback(
+    (id: string) => {
+      const removed = connectionHistory.find((entry) => entry.id === id);
+      const next = deleteConnectionHistory(protocol, id);
+      if (!next) return;
+      setConnectionHistory(next);
+      setLastConnection(loadLastConnection(protocol));
+      if (removed?.type === 'ble') {
+        const storedBleId = loadLastBleDevice(protocol);
+        if (storedBleId) {
+          const removedKey = connectionHistoryIdentityKey(removed, protocol);
+          const storedKey = connectionHistoryIdentityKey(
+            { type: 'ble', bleDeviceId: storedBleId },
+            protocol,
+          );
+          if (removedKey && storedKey && removedKey === storedKey) {
+            clearLastBleDevice(protocol);
           }
         }
-      })();
-    } else if (lastConnection.type === 'http') {
-      const fallbackAddress = protocol === 'meshcore' ? tcpHost : httpAddress;
-      const addr = lastConnection.httpAddress ?? fallbackAddress;
-      if (protocol === 'meshcore') {
-        const { host, port } = parseTcpAddress(addr);
-        setTcpHost(host);
-        setTcpPortStr(String(port));
-      } else {
-        setHttpAddress(addr);
       }
-      setConnectionType('http');
-      setConnecting(true);
-      setBleDevices([]);
-      setSerialPorts([]);
-      setShowBlePicker(false);
-      setShowSerialPicker(false);
-      setConnectionStage('connectionPanel.stagePleaseWait');
-      onConnect('http', addr).catch((err: unknown) => {
-        // catch-no-log-ok reconnect errors surfaced via setError/humanizeHttpError
-        // Empty humanize = MeshCore setup AbortError (supersede/cancel); do not setError('').
-        const httpErr = humanizeHttpError(addr, err, t);
-        if (httpErr) setError(httpErr);
-        setConnecting(false);
-        setConnectionStage('');
-      });
-    } else if (lastConnection.type === 'tcp') {
-      const addr = lastConnection.httpAddress ?? tcpAddress;
-      setTcpAddress(addr);
-      setConnectionType('tcp');
-      setConnecting(true);
-      setBleDevices([]);
-      setSerialPorts([]);
-      setShowBlePicker(false);
-      setShowSerialPicker(false);
-      setConnectionStage('connectionPanel.stagePleaseWait');
-      onConnect('tcp', addr).catch((err: unknown) => {
-        // catch-no-log-ok reconnect errors surfaced via setError/humanizeHttpError
-        // Empty humanize = MeshCore setup AbortError (supersede/cancel); do not setError('').
-        const tcpErr = humanizeHttpError(addr, err, t);
-        if (tcpErr) setError(tcpErr);
-        setConnecting(false);
-        setConnectionStage('');
-      });
-    } else if (lastConnection.type === 'serial') {
-      isAutoConnectingRef.current = true;
-      setIsAutoConnecting(true);
-      setConnectionType('serial');
-      setConnecting(true);
-      setConnectionStage('connectionPanel.stagePleaseWait');
-      onAutoConnect('serial', undefined, lastConnection.serialPortId).catch((err: unknown) => {
-        isAutoConnectingRef.current = false;
-        setIsAutoConnecting(false);
-        setError(humanizeSerialError(err, t));
-        setConnecting(false);
-        setConnectionStage('');
-      });
+    },
+    [protocol, connectionHistory, setLastConnection, setConnectionHistory],
+  );
+
+  /** Tear down radio and reset connect UI so Saved devices / transport picker reappear. */
+  const disconnectRadio = useCallback(() => {
+    cancelProtocolRfAutoConnect(protocol);
+    isAutoConnectingRef.current = false;
+    setIsAutoConnecting(false);
+    windowsReconnectAttemptRef.current = null;
+    setPendingBleReconnect(null);
+    setAutoConnectBleTarget(null);
+    if (autoConnectTimeoutRef.current) {
+      clearTimeout(autoConnectTimeoutRef.current);
+      autoConnectTimeoutRef.current = null;
     }
-  }, [
-    lastConnection,
-    onConnect,
-    onAutoConnect,
-    httpAddress,
-    tcpAddress,
-    protocol,
-    tcpHost,
-    isLinux,
-    isWindows,
-    capabilities.hasGattBleScanning,
-    promptWindowsPairing,
-    showWindowsPairStateBlocked,
-    clearMeshcoreBleSelectionOnMissingServices,
-    t,
-  ]);
+    setConnecting(false);
+    setConnectionStage('');
+    setShowBlePicker(false);
+    setShowSerialPicker(false);
+    manualBleScanActiveRef.current = false;
+    onDisconnect().catch((err: unknown) => {
+      console.warn('mcL0415 [ConnectionPanel] radio disconnect failed: ' + errLikeToLogString(err));
+    });
+  }, [protocol, onDisconnect]);
 
   const isConnected =
     state.status === 'connected' ||
@@ -1940,9 +2573,16 @@ export default function ConnectionPanel({
             </p>
             <p className="text-muted/80 mt-1 text-xs">{t('connectionPanel.stayOnTab')}</p>
             {(() => {
+              const pendingId = pendingBleReconnect
+                ? resolveSavedBleConnectId(pendingBleReconnect)
+                : null;
               const targetId =
-                lastConnection?.bleDeviceId ?? loadLastBleDevice(protocol) ?? undefined;
+                pendingId ??
+                lastConnection?.bleDeviceId ??
+                loadLastBleDevice(protocol) ??
+                undefined;
               const targetRssi =
+                pendingBleReconnect?.bleRssi ??
                 (targetId ? bleDevices.find((d) => d.deviceId === targetId)?.rssi : undefined) ??
                 bleDevices.find((d) => d.deviceName === autoConnectBleTarget)?.rssi ??
                 null;
@@ -1969,9 +2609,9 @@ export default function ConnectionPanel({
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-ink-300 text-xs" aria-live="polite">
-                  {t('connectionPanel.devicesFound', { count: bleDevices.length })}
+                  {t('connectionPanel.devicesFound', { count: visibleBleDevices.length })}
                 </span>
-                {bleDevices.length > 0 ? (
+                {visibleBleDevices.length > 0 ? (
                   <PickerSortControls
                     mode="ble"
                     sortKey={blePickerSort.key}
@@ -1984,15 +2624,20 @@ export default function ConnectionPanel({
               </div>
             </div>
             <div className="max-h-60 overflow-y-auto">
-              {bleDevices.length === 0 ? (
+              {visibleBleDevices.length === 0 ? (
                 <div className="text-muted px-4 py-6 text-center text-sm">
                   <SpinnerIcon className="text-muted mx-auto mb-2 h-5 w-5" />
                   {t('connectionPanel.scanningDevices', {
-                    protocol: protocol === 'meshcore' ? 'MeshCore' : 'Meshtastic',
+                    protocol:
+                      protocol === 'meshcore'
+                        ? 'MeshCore'
+                        : protocol === 'meshcom'
+                          ? 'MeshCom'
+                          : 'Meshtastic',
                   })}
                 </div>
               ) : (
-                sortedBleDevices.map((device) => {
+                visibleBleDevices.map((device) => {
                   const displayName = getBlePickerName(device);
                   const identity = resolveBlePickerIdentity({
                     deviceId: device.deviceId,
@@ -2161,31 +2806,43 @@ export default function ConnectionPanel({
   // ─── Shared MQTT section ────────────────────────────────────────
   const disconnectMqtt = (reason: string) => {
     markMqttUserDisconnect();
-    window.electronAPI.mqtt
-      .disconnect(protocol === 'meshcore' ? 'meshcore' : 'meshtastic')
-      .catch((err: unknown) => {
-        console.warn(
-          `[ConnectionPanel] mqtt.disconnect (${reason}) failed: ` + errLikeToLogString(err),
-        );
-      });
+    const mqttProtocol =
+      protocol === 'meshcore' ? 'meshcore' : protocol === 'meshcom' ? 'meshcom' : 'meshtastic';
+    window.electronAPI.mqtt.disconnect(mqttProtocol).catch((err: unknown) => {
+      console.warn(
+        `mcL0409 [ConnectionPanel] mqtt.disconnect (${reason}) failed: ` + errLikeToLogString(err),
+      );
+    });
   };
+
+  const mqttAuthDocsLink =
+    protocol === 'meshcore' ? (
+      <DocsSiteLink
+        href={LETSMESH_MQTT_AUTH_DOCS_URL}
+        labelKey="connectionPanel.mqttAuthDocsLink"
+        className="hover:text-bright-green text-muted text-xs transition-colors"
+      />
+    ) : null;
 
   const mqttSection =
     mqttStatus === 'connected' ? (
       <Panel
         title={t('connectionPanel.mqttConnection')}
         actions={
-          <Button
-            data-setting-anchor="connection.mqtt.disconnect"
-            variant="danger"
-            size="sm"
-            icon={<Unplug aria-hidden className={ICON_MD} size={16} />}
-            onClick={() => {
-              disconnectMqtt('panel');
-            }}
-          >
-            {t('connectionPanel.disconnectMqtt')}
-          </Button>
+          <>
+            {mqttAuthDocsLink}
+            <Button
+              data-setting-anchor="connection.mqtt.disconnect"
+              variant="danger"
+              size="sm"
+              icon={<Unplug aria-hidden className={ICON_MD} size={16} />}
+              onClick={() => {
+                disconnectMqtt('panel');
+              }}
+            >
+              {t('connectionPanel.disconnectMqtt')}
+            </Button>
+          </>
         }
       >
         <div className="space-y-5">
@@ -2217,7 +2874,7 @@ export default function ConnectionPanel({
               #
             </LabelValue>
           </LabelValueGrid>
-          {protocol !== 'meshcore' && mqttProfiles.length > 0 ? (
+          {protocol === 'meshtastic' && mqttProfiles.length > 0 ? (
             <div data-setting-anchor="connection.mqtt.switchProfile" className="space-y-1">
               <p id="conn-meshtastic-live-profile" className="text-muted text-xs">
                 {t('mqttProfiles.switchLabel')}
@@ -2248,6 +2905,37 @@ export default function ConnectionPanel({
               ) : null}
             </div>
           ) : null}
+          {protocol === 'meshcom' && meshcomMqttProfiles.length > 0 ? (
+            <div data-setting-anchor="connection.mqtt.meshcomSwitchProfile" className="space-y-1">
+              <p id="conn-meshcom-live-profile" className="text-muted text-xs">
+                {t('mqttProfiles.switchLabel')}
+              </p>
+              <MqttNetworkPresetSelect
+                id="conn-meshcom-live-profile-select"
+                labelledById="conn-meshcom-live-profile"
+                value={activeMqttProfile ? mqttProfileSelectValue(activeMqttProfile.id) : ''}
+                options={[
+                  ...(activeMqttProfile
+                    ? []
+                    : [{ value: '', label: t('mqttProfiles.noneSelected') }]),
+                  ...meshcomMqttProfiles.map((p) => ({
+                    value: mqttProfileSelectValue(p.id),
+                    label: p.name,
+                  })),
+                ]}
+                onSelect={(value) => {
+                  const profileId = mqttProfileIdFromSelectValue(value);
+                  const profile = meshcomMqttProfiles.find((p) => p.id === profileId);
+                  if (profile) applyMeshcomMqttProfile(profile);
+                }}
+              />
+              {pendingMqttProfile ? (
+                <p className="text-xs text-orange-400" role="status">
+                  {t('mqttProfiles.reconnectNeeded')}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
           <Stepper
             id="mqtt-max-retries-when-connected"
             label={t('connectionPanel.maxReconnectAttempts')}
@@ -2262,22 +2950,26 @@ export default function ConnectionPanel({
                 ? t('connectionPanel.maxRetriesHelpConnected.meshcore', {
                     max: MQTT_MAX_RECONNECT_ATTEMPTS,
                   })
-                : t('connectionPanel.maxRetriesHelpConnected.meshtastic', {
-                    max: MQTT_MAX_RECONNECT_ATTEMPTS,
-                  })
+                : protocol === 'meshcom'
+                  ? t('connectionPanel.maxRetriesHelpConnected.meshcom', {
+                      max: MQTT_MAX_RECONNECT_ATTEMPTS,
+                    })
+                  : t('connectionPanel.maxRetriesHelpConnected.meshtastic', {
+                      max: MQTT_MAX_RECONNECT_ATTEMPTS,
+                    })
             }
           />
         </div>
       </Panel>
     ) : (
-      <Panel title={t('connectionPanel.mqttConnection')}>
+      <Panel title={t('connectionPanel.mqttConnection')} actions={mqttAuthDocsLink}>
         <div className="max-w-3xl space-y-4">
           {mqttError && (
             <div role="alert" className={NOTICE_CLASS.error}>
               {mqttError}
             </div>
           )}
-          {protocol !== 'meshcore' && (
+          {protocol === 'meshtastic' && (
             <div data-setting-anchor="connection.mqtt.meshtasticPreset" className="space-y-1">
               <p id="conn-meshtastic-network-preset" className="text-muted text-xs">
                 {t('connectionPanel.networkPreset')}
@@ -2340,6 +3032,50 @@ export default function ConnectionPanel({
                 }}
                 onDelete={(id) => {
                   updateMqttProfiles(deleteMqttProfile(mqttProfiles, id));
+                }}
+              />
+            </div>
+          )}
+          {protocol === 'meshcom' && (
+            <div data-setting-anchor="connection.mqtt.meshcomProfiles" className="space-y-1">
+              <p id="conn-meshcom-saved-profiles" className="text-muted text-xs">
+                {t('mqttProfiles.listLabel')}
+              </p>
+              {meshcomMqttProfiles.length > 0 ? (
+                <MqttNetworkPresetSelect
+                  id="conn-meshcom-saved-profiles-select"
+                  labelledById="conn-meshcom-saved-profiles"
+                  disabled={mqttStatus === 'connecting'}
+                  value={activeMqttProfile ? mqttProfileSelectValue(activeMqttProfile.id) : ''}
+                  options={[
+                    ...(activeMqttProfile
+                      ? []
+                      : [{ value: '', label: t('mqttProfiles.noneSelected') }]),
+                    ...meshcomMqttProfiles.map((p) => ({
+                      value: mqttProfileSelectValue(p.id),
+                      label: t('mqttProfiles.optionLabel', { name: p.name }),
+                    })),
+                  ]}
+                  onSelect={(value) => {
+                    const profileId = mqttProfileIdFromSelectValue(value);
+                    if (profileId == null) return;
+                    const profile = meshcomMqttProfiles.find((p) => p.id === profileId);
+                    if (profile) applyMeshcomMqttProfile(profile);
+                  }}
+                />
+              ) : null}
+              <MqttProfileControls
+                activeProfile={activeMqttProfile}
+                onSave={(name) => {
+                  updateMeshcomMqttProfiles(
+                    createMqttProfile(meshcomMqttProfiles, name, meshcomMqttSettings),
+                  );
+                }}
+                onRename={(id, name) => {
+                  updateMeshcomMqttProfiles(renameMqttProfile(meshcomMqttProfiles, id, name));
+                }}
+                onDelete={(id) => {
+                  updateMeshcomMqttProfiles(deleteMqttProfile(meshcomMqttProfiles, id));
                 }}
               />
             </div>
@@ -2690,10 +3426,12 @@ export default function ConnectionPanel({
                 text={
                   protocol === 'meshtastic'
                     ? t('connectionPanel.topicPrefixHelp.meshtastic')
-                    : isDeviceSigningMeshcorePreset(meshcorePreset) ||
-                        isIataScopedMeshcoreMqtt(meshcorePreset, activeMqttSettings)
-                      ? t('connectionPanel.topicPrefixHelp.meshcoreLetsmesh')
-                      : t('connectionPanel.topicPrefixHelp.meshcoreDefault')
+                    : protocol === 'meshcom'
+                      ? t('connectionPanel.topicPrefixHelp.meshcom')
+                      : isDeviceSigningMeshcorePreset(meshcorePreset) ||
+                          isIataScopedMeshcoreMqtt(meshcorePreset, activeMqttSettings)
+                        ? t('connectionPanel.topicPrefixHelp.meshcoreLetsmesh')
+                        : t('connectionPanel.topicPrefixHelp.meshcoreDefault')
                 }
               />
             </div>
@@ -2749,13 +3487,17 @@ export default function ConnectionPanel({
               hint={
                 protocol === 'meshcore'
                   ? t('connectionPanel.maxRetriesHelp.meshcore')
-                  : t('connectionPanel.maxRetriesHelp.meshtastic', {
-                      max: MQTT_MAX_RECONNECT_ATTEMPTS,
-                    })
+                  : protocol === 'meshcom'
+                    ? t('connectionPanel.maxRetriesHelp.meshcom', {
+                        max: MQTT_MAX_RECONNECT_ATTEMPTS,
+                      })
+                    : t('connectionPanel.maxRetriesHelp.meshtastic', {
+                        max: MQTT_MAX_RECONNECT_ATTEMPTS,
+                      })
               }
             />
           </div>
-          {protocol !== 'meshcore' && (
+          {protocol === 'meshtastic' && (
             <div data-setting-anchor="connection.mqtt.channelPsks" className="space-y-1">
               <div className="flex items-center gap-1.5">
                 <label htmlFor="mqtt-channel-psks" className="text-muted text-xs">
@@ -2819,8 +3561,16 @@ export default function ConnectionPanel({
                 const committedPsks = commitChannelPskDraft();
                 const settings: Parameters<typeof window.electronAPI.mqtt.connect>[0] = {
                   ...activeMqttSettings,
-                  channelPsks: committedPsks.length > 0 ? committedPsks : undefined,
-                  mqttTransportProtocol: protocol === 'meshcore' ? 'meshcore' : 'meshtastic',
+                  channelPsks:
+                    protocol === 'meshtastic' && committedPsks.length > 0
+                      ? committedPsks
+                      : undefined,
+                  mqttTransportProtocol:
+                    protocol === 'meshcore'
+                      ? 'meshcore'
+                      : protocol === 'meshcom'
+                        ? 'meshcom'
+                        : 'meshtastic',
                 };
                 if (protocol === 'meshcore') {
                   const iataPrepared = prepareMeshcoreIataMqttTopicPrefix(meshcorePreset, settings);
@@ -2868,7 +3618,7 @@ export default function ConnectionPanel({
                       const msg = e instanceof Error ? e.message : String(e);
                       setMqttError(t('connectionPanel.authTokenFailed', { message: msg }));
                       console.warn(
-                        '[ConnectionPanel] LetsMesh auth token generation failed ' +
+                        'mcL0410 [ConnectionPanel] LetsMesh auth token generation failed ' +
                           errLikeToLogString(e),
                       );
                       return;
@@ -2887,7 +3637,9 @@ export default function ConnectionPanel({
                 window.electronAPI.mqtt.connect(settings).catch((err: unknown) => {
                   const msg = err instanceof Error ? err.message : String(err);
                   setMqttError(msg);
-                  console.warn('[ConnectionPanel] mqtt.connect failed: ' + errLikeToLogString(err));
+                  console.warn(
+                    'mcL0411 [ConnectionPanel] mqtt.connect failed: ' + errLikeToLogString(err),
+                  );
                 });
               }}
               disabled={
@@ -2930,7 +3682,7 @@ export default function ConnectionPanel({
               if (meshcoreMqttSettingsRef.current.autoLaunch) {
                 void tryAutoLaunchMqtt('meshcore').catch((err: unknown) => {
                   console.warn(
-                    '[ConnectionPanel] MQTT auto-launch after Colorado stay failed: ' +
+                    'mcL0412 [ConnectionPanel] MQTT auto-launch after Colorado stay failed: ' +
                       errLikeToLogString(err),
                   );
                 });
@@ -2955,7 +3707,7 @@ export default function ConnectionPanel({
                     await window.electronAPI.mqtt.disconnect('meshcore');
                   } catch (err: unknown) {
                     console.warn(
-                      '[ConnectionPanel] mqtt.disconnect after Colorado switch failed: ' +
+                      'mcL0413 [ConnectionPanel] mqtt.disconnect after Colorado switch failed: ' +
                         errLikeToLogString(err),
                     );
                   }
@@ -2965,7 +3717,7 @@ export default function ConnectionPanel({
                     await tryAutoLaunchMqtt('meshcore');
                   } catch (err: unknown) {
                     console.warn(
-                      '[ConnectionPanel] MQTT auto-launch after Colorado switch failed: ' +
+                      'mcL0414 [ConnectionPanel] MQTT auto-launch after Colorado switch failed: ' +
                         errLikeToLogString(err),
                     );
                   }
@@ -2978,16 +3730,46 @@ export default function ConnectionPanel({
       : null;
 
   const connectingRadio = connecting && !isConnected;
+  const meshcomNetworkTime = useSyncExternalStore(
+    subscribeMeshcomNetworkTime,
+    getMeshcomNetworkTime,
+    getMeshcomNetworkTime,
+  );
+  const meshcomNetworkNowMs = useNowMs(
+    capabilities.hasMeshcomNetworkTime && meshcomNetworkTime != null,
+  );
+  const meshcomNetworkTimeDetail =
+    capabilities.hasMeshcomNetworkTime && meshcomNetworkTime && meshcomNetworkNowMs > 0
+      ? (() => {
+          const ageMs = Math.max(0, meshcomNetworkNowMs - meshcomNetworkTime.heardAtMs);
+          const age =
+            ageMs < 60_000
+              ? t('connectionPanel.tiles.meshcomNetworkTimeJustNow')
+              : t('connectionPanel.tiles.meshcomNetworkTimeAgeMinutes', {
+                  count: Math.max(1, Math.round(ageMs / 60_000)),
+                });
+          return t('connectionPanel.tiles.meshcomNetworkTime', {
+            time: meshcomNetworkTime.text,
+            age,
+          });
+        })()
+      : null;
   const radioTileDetail = isConnected
     ? [
         state.connectionType
           ? connectionPanelConnectionTypeLabel(t, state.connectionType, protocol)
           : null,
-        state.myNodeNum > 0 ? (myNodeLabel ?? formatMeshtasticNodeId(state.myNodeNum)) : null,
+        state.myNodeNum > 0
+          ? (myNodeLabel ??
+            (protocol === 'meshtastic'
+              ? formatMeshtasticNodeId(state.myNodeNum)
+              : String(state.myNodeNum)))
+          : null,
+        meshcomNetworkTimeDetail,
       ]
         .filter((part): part is string => !!part)
         .join(' · ')
-    : '';
+    : (meshcomNetworkTimeDetail ?? '');
   const statusTiles = (
     <ConnectionStatusTiles
       link={{
@@ -3017,20 +3799,26 @@ export default function ConnectionPanel({
     />
   );
 
+  const docsLinkClass = 'hover:text-bright-green text-muted text-xs transition-colors';
+  const protocolGuideUrl = protocol === 'meshcore' ? MESHCORE_DOCS_URL : MESHTASTIC_DOCS_URL;
   const docsLink = (
-    <a
-      href={troubleshootingDocsUrl(protocol)}
-      target="_blank"
-      rel="noreferrer"
-      className="hover:text-bright-green text-muted text-xs transition-colors"
-    >
-      {t('diagnosticsPanel.docsLink')}
-    </a>
+    <>
+      <DocsSiteLink
+        href={troubleshootingDocsUrl(protocol)}
+        labelKey="diagnosticsPanel.docsLink"
+        className={docsLinkClass}
+      />
+      <DocsSiteLink
+        href={protocolGuideUrl}
+        labelKey="connectionPanel.protocolGuideLink"
+        className={docsLinkClass}
+      />
+    </>
   );
 
   if (connectingProgressView) {
     return (
-      <div className="w-full space-y-4">
+      <div data-panel-anchor="Connection" className="w-full space-y-4">
         {statusTiles}
         {connectingProgressView}
         {mqttSection}
@@ -3041,7 +3829,7 @@ export default function ConnectionPanel({
 
   if (capabilities.hasReticulumInterfaceConfig) {
     return (
-      <div className="w-full space-y-4">
+      <div data-panel-anchor="Connection" className="w-full space-y-4">
         <ReticulumStackPanel
           tak={tak}
           connecting={state.status === 'connecting'}
@@ -3068,14 +3856,85 @@ export default function ConnectionPanel({
     );
   }
 
+  // Saved devices: show whenever we have history, including while connected (manage /
+  // switch endpoints). Hide only during an in-progress local connect on the
+  // disconnected view so Reconnect is not duplicated under the spinner.
+  const showSavedDevices =
+    connectionHistory.length > 0 && (isConnected || (!connecting && !isAutoConnecting));
+  const savedDevicesSection = showSavedDevices ? (
+    <div
+      data-setting-anchor="connection.savedDevices"
+      className="bg-deep-black border-ink-800 space-y-3 rounded-xl border px-4.5 py-4"
+    >
+      <p className="text-muted text-xs">{t('connectionPanel.savedDevicesLabel')}</p>
+      <ul className="space-y-2">
+        {connectionHistory.map((entry) => {
+          const primary =
+            savedConnectionPrimaryLabel(entry) ??
+            (entry.type === 'ble'
+              ? t('connectionPanel.bluetoothDevice')
+              : entry.type === 'serial'
+                ? t('connectionPanel.serialDevice')
+                : t('connectionPanel.wifiDevice'));
+          const bleIdentity = entry.type === 'ble' ? resolveLastBleIdentity(entry, protocol) : null;
+          const actionName = savedDeviceActionName(primary, bleIdentity);
+          const canReconnectBle = entry.type !== 'ble' || resolveSavedBleConnectId(entry) != null;
+          return (
+            <li
+              key={entry.id}
+              className="border-ink-800 bg-ink-900 rounded-control flex flex-wrap items-center gap-3 border px-3 py-2.5"
+            >
+              <span className="bg-sidebar-active-bg text-ink-300 flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]">
+                <ConnectionIcon type={entry.type} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-ink-200 truncate text-sm font-semibold">{primary}</p>
+                {bleIdentity ? (
+                  <p className="text-muted font-mono text-xs">{bleIdentity.display}</p>
+                ) : (
+                  <p className="text-muted text-xs">
+                    {connectionPanelConnectionTypeLabel(t, entry.type, protocol)}
+                  </p>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {canReconnectBle ? (
+                  <Button
+                    data-setting-anchor="connection.savedDevices.connect"
+                    variant="primary"
+                    size="sm"
+                    aria-label={t('connectionPanel.savedDevicesConnectAria', {
+                      name: actionName,
+                    })}
+                    onClick={() => {
+                      reconnectFromSaved(entry);
+                    }}
+                  >
+                    {t('connectionPanel.reconnect')}
+                  </Button>
+                ) : null}
+                <Button
+                  data-setting-anchor="connection.savedDevices.delete"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t('connectionPanel.savedDevicesDeleteAria', { name: actionName })}
+                  onClick={() => {
+                    handleDeleteSavedConnection(entry.id);
+                  }}
+                >
+                  {t('common.delete')}
+                </Button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  ) : null;
+
   // ─── Connected View ────────────────────────────────────────────
   if (isConnected) {
     const mqttActive = mqttStatus === 'connected' || mqttStatus === 'connecting';
-    const disconnectRadio = () => {
-      onDisconnect().catch((err: unknown) => {
-        console.warn('[ConnectionPanel] radio disconnect failed: ' + errLikeToLogString(err));
-      });
-    };
     const radioDisconnectEntries: MenuEntry[] = [
       {
         id: 'disconnect-all',
@@ -3088,9 +3947,11 @@ export default function ConnectionPanel({
     ];
     const unplugIcon = <Unplug aria-hidden className={ICON_MD} size={16} />;
     return (
-      <div className="w-full space-y-4">
+      <div data-panel-anchor="Connection" className="w-full space-y-4">
         {statusTiles}
         {renderAutoReconnectBanner()}
+        {protocol === 'meshcom' ? <MeshComConnectionHints /> : null}
+        {savedDevicesSection}
 
         {/* Radio and MQTT side by side on wide windows (Option B), stacked below xl. */}
         <div className="grid items-start gap-4 xl:grid-cols-2">
@@ -3139,7 +4000,10 @@ export default function ConnectionPanel({
                 ) : null}
                 {state.myNodeNum > 0 && (
                   <LabelValue label={t('connectionPanel.myNode')} mono>
-                    {myNodeLabel ?? formatMeshtasticNodeId(state.myNodeNum)}
+                    {myNodeLabel ??
+                      (protocol === 'meshtastic'
+                        ? formatMeshtasticNodeId(state.myNodeNum)
+                        : String(state.myNodeNum))}
                   </LabelValue>
                 )}
                 {state.myNodeNum > 0 && state.batteryPercent !== undefined && (
@@ -3185,7 +4049,7 @@ export default function ConnectionPanel({
                     onChange={(next) => {
                       onToggleManualContacts(next).catch((err: unknown) => {
                         console.warn(
-                          '[ConnectionPanel] manual contact approval toggle failed: ' +
+                          'mcL0416 [ConnectionPanel] manual contact approval toggle failed: ' +
                             errLikeToLogString(err),
                         );
                       });
@@ -3206,66 +4070,23 @@ export default function ConnectionPanel({
   }
 
   // ─── Disconnected View ─────────────────────────────────────────
-  const showLastConnection = lastConnection !== null && !connecting;
   const connectionTypeOptions: SegmentedOption<ConnectionType>[] = (
     protocol === 'meshtastic'
       ? (['ble', 'serial', 'http', 'tcp'] as const)
-      : (['ble', 'serial', 'http'] as const)
+      : protocol === 'meshcom'
+        ? (['udp', 'http', 'ble', 'serial'] as const) // http UI = MeshCom KISS/TCP :8001
+        : (['ble', 'serial', 'http'] as const)
   ).map((type) => ({
     value: type,
     label: connectionPanelConnectionTypeLabel(t, type, protocol),
     icon: <ConnectionIcon type={type} />,
   }));
   return (
-    <div className="w-full space-y-4">
+    <div data-panel-anchor="Connection" className="w-full space-y-4">
       {statusTiles}
       {renderAutoReconnectBanner()}
-
-      {/* Last Connection — one-click reconnect card */}
-      {showLastConnection && (
-        <div className="bg-deep-black border-ink-800 flex flex-wrap items-center gap-3 rounded-xl border px-4.5 py-4">
-          <span className="bg-sidebar-active-bg text-ink-300 flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px]">
-            <ConnectionIcon type={lastConnection.type} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="text-muted text-xs">{t('connectionPanel.lastConnectionLabel')}</p>
-            <p className="text-ink-200 truncate text-sm font-semibold">
-              {lastConnection.type === 'ble'
-                ? (lastConnection.bleDeviceName ?? t('connectionPanel.bluetoothDevice'))
-                : lastConnection.type === 'serial'
-                  ? t('connectionPanel.serialDevice')
-                  : (lastConnection.httpAddress ?? t('connectionPanel.wifiDevice'))}
-            </p>
-            {lastConnection.type === 'ble' && lastBleIdentity ? (
-              <p className="text-muted font-mono text-xs">{lastBleIdentity.display}</p>
-            ) : (
-              <p className="text-muted text-xs">
-                {connectionPanelConnectionTypeLabel(t, lastConnection.type, protocol)}
-              </p>
-            )}
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              data-setting-anchor="connection.lastConnection.forget"
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                clearLastConnection(protocol);
-                setLastConnection(null);
-              }}
-            >
-              {t('connectionPanel.forgetDevice')}
-            </Button>
-            <Button
-              data-setting-anchor="connection.lastConnection.reconnect"
-              variant="primary"
-              onClick={handleReconnect}
-            >
-              {t('connectionPanel.reconnect')}
-            </Button>
-          </div>
-        </div>
-      )}
+      {protocol === 'meshcom' ? <MeshComConnectionHints /> : null}
+      {savedDevicesSection}
 
       {/* Radio and MQTT side by side on wide windows (Option B), stacked below xl. */}
       <div className="grid items-start gap-4 xl:grid-cols-2">
@@ -3400,6 +4221,32 @@ export default function ConnectionPanel({
                 <p className="text-muted text-xs">{t('connectionPanel.meshcoreHostHint')}</p>
               </div>
             )}
+            {(connectionType === 'udp' ||
+              (connectionType === 'http' && protocol === 'meshcom')) && (
+              <div
+                data-setting-anchor="connection.radio.meshcomHost"
+                className="max-w-md space-y-1"
+              >
+                <label htmlFor="connection-meshcom-host" className="text-muted text-xs">
+                  {t('connectionPanel.deviceAddress')}
+                </label>
+                <input
+                  id="connection-meshcom-host"
+                  type="text"
+                  value={httpAddress}
+                  onChange={(e) => {
+                    setHttpAddress(e.target.value);
+                  }}
+                  placeholder={connectionType === 'udp' ? '192.168.1.x' : '192.168.1.x:8001'}
+                  className={INPUT_CLASS}
+                  autoComplete="off"
+                  aria-label={t('connectionPanel.deviceAddress')}
+                />
+                <p className="text-muted text-xs">
+                  {connectionType === 'udp' ? t('meshcom.extUdpHint') : t('meshcom.kissTcpHint')}
+                </p>
+              </div>
+            )}
 
             {/* Connection hints */}
             <div className={`space-y-1 ${NOTICE_CLASS.info}`}>
@@ -3448,12 +4295,14 @@ export default function ConnectionPanel({
             <div className="pt-1">
               <Button
                 data-setting-anchor="connection.radio.connect"
-                variant={showLastConnection ? 'secondary' : 'primary'}
+                variant={showSavedDevices ? 'secondary' : 'primary'}
                 onClick={handleConnect}
                 disabled={
                   connecting ||
                   state.status === 'connecting' ||
-                  ((connectionType === 'http' || connectionType === 'tcp') &&
+                  ((connectionType === 'http' ||
+                    connectionType === 'tcp' ||
+                    connectionType === 'udp') &&
                     !activeHostAddress.trim())
                 }
               >

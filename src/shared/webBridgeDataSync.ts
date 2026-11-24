@@ -48,6 +48,11 @@ const CHANGE_BY_CHANNEL: Readonly<Record<string, WebBridgeDataChange>> = {
   'db:updateMeshcoreContactType': { protocol: 'meshcore', kind: 'nodes' },
   'db:clearMeshcoreContacts': { protocol: 'meshcore', kind: 'nodes' },
 
+  'db:saveMeshcomMessage': { protocol: 'meshcom', kind: 'messages' },
+  'db:updateMeshcomMessageStatus': { protocol: 'meshcom', kind: 'messages' },
+  'db:saveMeshcomContact': { protocol: 'meshcom', kind: 'nodes' },
+  'db:deleteMeshcomContact': { protocol: 'meshcom', kind: 'nodes' },
+
   'db:saveReticulumMessage': { protocol: 'reticulum', kind: 'messages' },
   'db:deleteReticulumMessage': { protocol: 'reticulum', kind: 'messages' },
   'db:clearReticulumMessages': { protocol: 'reticulum', kind: 'messages' },
@@ -70,7 +75,10 @@ export function isWebBridgeDataChange(value: unknown): value is WebBridgeDataCha
   if (typeof value !== 'object' || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    (v.protocol === 'meshtastic' || v.protocol === 'meshcore' || v.protocol === 'reticulum') &&
+    (v.protocol === 'meshtastic' ||
+      v.protocol === 'meshcore' ||
+      v.protocol === 'meshcom' ||
+      v.protocol === 'reticulum') &&
     (v.kind === 'messages' || v.kind === 'nodes')
   );
 }

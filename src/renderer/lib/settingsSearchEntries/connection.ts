@@ -10,15 +10,19 @@ const hasLoraConnection = (ctx: SettingsSearchContext) =>
 const hasMqtt = (ctx: SettingsSearchContext) => ctx.capabilities.hasMqttConnectionPanel;
 const hasMeshtasticMqtt = (ctx: SettingsSearchContext) => ctx.capabilities.hasMqttHybrid;
 const hasMeshcoreMqtt = (ctx: SettingsSearchContext) =>
-  ctx.capabilities.hasMqttConnectionPanel && !ctx.capabilities.hasMqttHybrid;
+  ctx.capabilities.protocol === 'meshcore' && ctx.capabilities.hasMqttConnectionPanel;
+const hasMeshcomMqtt = (ctx: SettingsSearchContext) =>
+  ctx.capabilities.protocol === 'meshcom' && ctx.capabilities.hasMqttConnectionPanel;
 // HTTP/TCP host fields: Meshtastic nodes on Wi-Fi vs MeshCore companion TCP.
 const hasNetworkNodeAddress = (ctx: SettingsSearchContext) => ctx.capabilities.hasWifiConfig;
 const hasCompanionTcpHost = (ctx: SettingsSearchContext) =>
   hasLoraConnection(ctx) && !ctx.capabilities.hasWifiConfig;
+const hasMeshcomHost = (ctx: SettingsSearchContext) =>
+  hasLoraConnection(ctx) && ctx.capabilities.hasMeshcomDeviceCommands;
 
 const RADIO = 'connectionPanel.radioConnection';
 const MQTT = 'connectionPanel.mqttConnection';
-const LAST = 'connectionPanel.lastConnectionLabel';
+const SAVED = 'connectionPanel.savedDevicesLabel';
 
 const connectionEntries: readonly SettingSearchEntry[] = [
   {
@@ -62,6 +66,14 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     visible: hasCompanionTcpHost,
   },
   {
+    id: 'connection.radio.meshcomHost',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.deviceAddress',
+    sectionKey: RADIO,
+    keywords: ['meshcom', 'udp', 'extudp', 'kiss', 'tcp', 'host', '1799', '8001'],
+    visible: hasMeshcomHost,
+  },
+  {
     id: 'connection.radio.connect',
     slot: 'Connection',
     labelKey: 'connectionPanel.connectButton',
@@ -70,19 +82,27 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     visible: hasLoraConnection,
   },
   {
-    id: 'connection.lastConnection.reconnect',
+    id: 'connection.savedDevices',
     slot: 'Connection',
-    labelKey: 'connectionPanel.reconnect',
-    sectionKey: LAST,
-    keywords: ['last device', 'reconnect', 'recent'],
+    labelKey: 'connectionPanel.savedDevicesLabel',
+    sectionKey: SAVED,
+    keywords: ['saved device', 'history', 'recent', 'last connection', 'tcp', 'ip'],
     visible: hasLoraConnection,
   },
   {
-    id: 'connection.lastConnection.forget',
+    id: 'connection.savedDevices.connect',
     slot: 'Connection',
-    labelKey: 'connectionPanel.forgetDevice',
-    sectionKey: LAST,
-    keywords: ['last device', 'remove', 'clear'],
+    labelKey: 'connectionPanel.reconnect',
+    sectionKey: SAVED,
+    keywords: ['saved device', 'reconnect', 'connect', 'history'],
+    visible: hasLoraConnection,
+  },
+  {
+    id: 'connection.savedDevices.delete',
+    slot: 'Connection',
+    labelKey: 'common.delete',
+    sectionKey: SAVED,
+    keywords: ['saved device', 'remove', 'forget', 'delete', 'history'],
     visible: hasLoraConnection,
   },
   {
@@ -108,6 +128,22 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     sectionKey: MQTT,
     keywords: ['mqtt', 'profile', 'switch'],
     visible: hasMeshtasticMqtt,
+  },
+  {
+    id: 'connection.mqtt.meshcomSwitchProfile',
+    slot: 'Connection',
+    labelKey: 'mqttProfiles.switchLabel',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'profile', 'switch', 'custom'],
+    visible: hasMeshcomMqtt,
+  },
+  {
+    id: 'connection.mqtt.meshcomProfiles',
+    slot: 'Connection',
+    labelKey: 'mqttProfiles.listLabel',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'profile', 'custom', 'broker', 'saved'],
+    visible: hasMeshcomMqtt,
   },
   {
     id: 'connection.mqtt.meshcoreCaBroker',
@@ -243,6 +279,8 @@ export const connectionSurface: SettingsSearchSurface = {
   entries: connectionEntries,
   files: [{ path: 'src/renderer/components/ConnectionPanel.tsx', sweepAllKeys: true }],
   exempt: {
+    'meshcom.extUdpHint': 'help text under the indexed MeshCom host field',
+    'meshcom.kissTcpHint': 'help text under the indexed MeshCom host field',
     'connectionPanel.*Hint': 'help text under a control; the control is indexed',
     'connectionPanel.*Placeholder': 'placeholder of an indexed field',
     'connectionPanel.*Warning': 'warning text, not a control',
@@ -269,9 +307,10 @@ export const connectionSurface: SettingsSearchSurface = {
     'connectionPanel.pairWithDevice': 'BLE pairing PIN prompt heading',
     'connectionPanel.submit': 'BLE pairing PIN submit button',
     'connectionPanel.rePairDevice': 'pairing recovery button shown only after a BLE error',
-    'connectionPanel.bluetoothDevice': 'device name fallback in the indexed last-connection card',
-    'connectionPanel.serialDevice': 'device name fallback in the indexed last-connection card',
-    'connectionPanel.wifiDevice': 'device name fallback in the indexed last-connection card',
+    'connectionPanel.bluetoothDevice': 'device name fallback in the indexed saved-devices list',
+    'connectionPanel.serialDevice': 'device name fallback in the indexed saved-devices list',
+    'connectionPanel.wifiDevice': 'device name fallback in the indexed saved-devices list',
+    'connectionPanel.savedDevices*Aria': 'accessible-name variant of a saved-devices row action',
     'connectionPanel.battery': 'read-only connected-radio value',
     'connectionPanel.firmware': 'read-only connected-radio value',
     'connectionPanel.lastData': 'read-only connected-radio value',
@@ -304,6 +343,5 @@ export const connectionSurface: SettingsSearchSurface = {
     'mqttProfiles.noneSelected': 'option label of the indexed saved-profile select',
     'mqttProfiles.optionLabel': 'option label of the indexed network preset select',
     'mqttProfiles.reconnectNeeded': 'status text after switching profiles',
-    'diagnosticsPanel.docsLink': 'external troubleshooting docs link',
   },
 };

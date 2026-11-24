@@ -10,6 +10,7 @@ import { ProtocolSwitcher, type ProtocolSwitcherProps } from './ProtocolSwitcher
 const contexts: ProtocolSwitcherProps['contexts'] = {
   meshtastic: { radioName: 'Trail radio', connected: true, unreadCount: 0 },
   meshcore: { radioName: 'Basecamp radio', connected: false, unreadCount: 3 },
+  meshcom: { radioName: 'Club node', connected: true, unreadCount: 0 },
   reticulum: { radioName: 'Field RNode', connected: true, unreadCount: 1 },
 };
 

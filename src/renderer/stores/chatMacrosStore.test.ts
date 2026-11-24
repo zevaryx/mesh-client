@@ -5,6 +5,7 @@ import {
   CHAT_MACRO_SLOT_COUNT,
   CHAT_MACRO_TEXT_MAX,
   CHAT_MACROS_STORAGE_KEY,
+  isChatMacroSlotEmpty,
   resetChatMacrosStoreForTests,
   resolveChatMacroSize,
   sanitizeChatMacrosPersisted,
@@ -37,9 +38,9 @@ describe('chatMacrosStore', () => {
     else Reflect.deleteProperty(window, 'matchMedia');
   });
 
-  it('starts collapsed with 12 empty slots, insert mode and pointer-based size', () => {
+  it('starts expanded with 12 empty slots, insert mode and pointer-based size', () => {
     const s = useChatMacrosStore.getState();
-    expect(s.collapsed).toBe(true);
+    expect(s.collapsed).toBe(false);
     expect(s.slots).toHaveLength(CHAT_MACRO_SLOT_COUNT);
     expect(s.slots.every((slot) => slot.label === '' && slot.text === '')).toBe(true);
     expect(s.sendMode).toBe('insert');
@@ -92,12 +93,12 @@ describe('chatMacrosStore', () => {
       collapsed: 'no',
     });
     expect(out.slots).toHaveLength(CHAT_MACRO_SLOT_COUNT);
-    expect(out.slots[0]).toEqual({ label: '', text: 'ok' });
-    expect(out.slots[1]).toEqual({ label: '', text: '' });
+    expect(out.slots[0]).toEqual({ label: '', text: 'ok', action: 'text' });
+    expect(out.slots[1]).toEqual({ label: '', text: '', action: 'text' });
     expect(out.size).toBeNull();
     expect(out.sendMode).toBe('insert');
-    expect(out.collapsed).toBe(true);
-    expect(sanitizeChatMacrosPersisted(undefined).collapsed).toBe(true);
+    expect(out.collapsed).toBe(false);
+    expect(sanitizeChatMacrosPersisted(undefined).collapsed).toBe(false);
   });
 
   it('rehydrates sanitized data from localStorage', async () => {
@@ -112,7 +113,129 @@ describe('chatMacrosStore', () => {
     const s = useChatMacrosStore.getState();
     expect(s.collapsed).toBe(false);
     expect(s.size).toBe('large');
-    expect(s.slots[0]).toEqual({ label: 'Yes', text: 'Yes' });
+    expect(s.slots[0]).toEqual({ label: 'Yes', text: 'Yes', action: 'text' });
     expect(s.slots).toHaveLength(CHAT_MACRO_SLOT_COUNT);
+  });
+
+  it('treats v1 label/text-only slots as text actions', () => {
+    const out = sanitizeChatMacrosPersisted({
+      slots: [{ label: 'Hi', text: 'Hello' }],
+    });
+    expect(out.slots[0]).toEqual({ label: 'Hi', text: 'Hello', action: 'text' });
+  });
+
+  it('falls back to text when room target is malformed', () => {
+    const out = sanitizeChatMacrosPersisted({
+      slots: [
+        {
+          label: 'R',
+          text: '',
+          action: 'room',
+          room: { kind: 'meshcore-room', roomPubKeyHex: 'bad' },
+        },
+        { label: 'R2', text: '', action: 'room', room: null },
+        { label: 'R3', text: '', action: 'room', room: 'nope' },
+      ],
+    });
+    expect(out.slots[0]?.action).toBe('text');
+    expect(out.slots[0]?.room).toBeUndefined();
+    expect(out.slots[1]?.action).toBe('text');
+    expect(out.slots[2]?.action).toBe('text');
+  });
+
+  it('round-trips a valid room slot through sanitize', () => {
+    const room = {
+      kind: 'meshcore-room' as const,
+      identityId: 'mc1',
+      roomPubKeyHex: 'ab'.repeat(32),
+      label: 'Weather',
+    };
+    const out = sanitizeChatMacrosPersisted({
+      slots: [{ label: 'Wx', text: 'kept', action: 'room', room }],
+    });
+    expect(out.slots[0]).toEqual({
+      label: 'Wx',
+      text: 'kept',
+      action: 'room',
+      room: { ...room, roomPubKeyHex: room.roomPubKeyHex.toLowerCase() },
+    });
+  });
+
+  it('keeps a dormant room under Message so Jump to room can restore it', () => {
+    const room = {
+      kind: 'meshcore-room' as const,
+      identityId: 'mc1',
+      roomPubKeyHex: 'cd'.repeat(32),
+      label: 'Ops',
+    };
+    const { setSlotRoom, setSlotAction } = useChatMacrosStore.getState();
+    setSlotRoom(0, room);
+    expect(useChatMacrosStore.getState().slots[0]?.action).toBe('room');
+    expect(useChatMacrosStore.getState().slots[0]?.room).toEqual(room);
+
+    setSlotAction(0, 'text');
+    expect(useChatMacrosStore.getState().slots[0]?.action).toBe('text');
+    expect(useChatMacrosStore.getState().slots[0]?.room).toEqual(room);
+
+    setSlotAction(0, 'room');
+    expect(useChatMacrosStore.getState().slots[0]?.action).toBe('room');
+    expect(useChatMacrosStore.getState().slots[0]?.room).toEqual(room);
+  });
+
+  it('clears the room target only via setSlotRoom(null)', () => {
+    const room = {
+      kind: 'rrc-room' as const,
+      hubDestHash: 'aabbccdd',
+      room: '#weather',
+      label: 'weather',
+    };
+    const { setSlotRoom, setSlotAction } = useChatMacrosStore.getState();
+    setSlotRoom(0, room);
+    setSlotAction(0, 'text');
+    expect(useChatMacrosStore.getState().slots[0]?.room).toEqual(room);
+
+    setSlotRoom(0, null);
+    const slot = useChatMacrosStore.getState().slots[0];
+    expect(slot?.room).toBeUndefined();
+    expect(slot?.action).toBe('text');
+  });
+
+  it('preserves a dormant room under text action through sanitize', () => {
+    const room = {
+      kind: 'meshtastic-channel' as const,
+      identityId: 'mt1',
+      channelIndex: 1,
+      channelKey: 'deadbeef',
+      label: '#LongFast',
+    };
+    const out = sanitizeChatMacrosPersisted({
+      slots: [{ label: 'LF', text: 'ping', action: 'text', room }],
+    });
+    expect(out.slots[0]).toEqual({
+      label: 'LF',
+      text: 'ping',
+      action: 'text',
+      room,
+    });
+  });
+
+  it('isChatMacroSlotEmpty handles room vs text slots', () => {
+    expect(isChatMacroSlotEmpty(undefined)).toBe(true);
+    expect(isChatMacroSlotEmpty({ label: '', text: '', action: 'text' })).toBe(true);
+    expect(isChatMacroSlotEmpty({ label: '', text: 'hi', action: 'text' })).toBe(false);
+    expect(isChatMacroSlotEmpty({ label: '', text: '', action: 'room' })).toBe(true);
+    expect(
+      isChatMacroSlotEmpty({
+        label: '',
+        text: '',
+        action: 'room',
+        room: {
+          kind: 'rrc-room',
+          hubDestHash: 'aabb',
+          room: '#weather',
+          label: 'weather',
+        },
+      }),
+    ).toBe(false);
   });
 });

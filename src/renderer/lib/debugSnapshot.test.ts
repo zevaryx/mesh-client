@@ -41,6 +41,7 @@ import {
 } from './debugSnapshotUiContext';
 import {
   ensureOfflineProtocolIdentities,
+  OFFLINE_MESHCOM_IDENTITY_ID,
   OFFLINE_MESHCORE_IDENTITY_ID,
   OFFLINE_MESHTASTIC_IDENTITY_ID,
   OFFLINE_RETICULUM_IDENTITY_ID,
@@ -145,11 +146,14 @@ function makeSyntheticSnapshot(overrides: Partial<DebugSnapshot> = {}): DebugSna
     frozenMessageCount: null,
     liveResolvedMessageCount: 0,
     activeProtocol: 'meshcore' as const,
+    appLocale: 'en',
+    storedLocaleValid: true,
     waitingMessagesSilentDrainActive: false,
     waitingMessagesDrainDeferred: false,
     ...overrides.ui,
   };
   const meshcore = makeBucketOverrides(overrides.meshcore ?? {});
+  const meshcom = makeBucketOverrides(overrides.meshcom ?? {});
   const meshtastic = makeMeshtasticBucketOverrides(overrides.meshtastic ?? {});
   const reticulum = makeReticulumSnapshot(overrides.reticulum ?? {});
   const base: Omit<DebugSnapshot, 'warnings'> = {
@@ -169,6 +173,13 @@ function makeSyntheticSnapshot(overrides: Partial<DebugSnapshot> = {}): DebugSna
         rfTransportConnected: meshcore.rfTransportConnected,
         mqttConnected: meshcore.mqttConnected,
         uiStoreIdentityId: meshcore.uiStoreIdentityId,
+      },
+      meshcom: {
+        sessionState: meshcom.sessionState,
+        liveSession: meshcom.liveSession,
+        rfTransportConnected: meshcom.rfTransportConnected,
+        mqttConnected: meshcom.mqttConnected,
+        uiStoreIdentityId: meshcom.uiStoreIdentityId,
       },
       reticulum: {
         sessionState: reticulum.bucket.sessionState,
@@ -190,6 +201,7 @@ function makeSyntheticSnapshot(overrides: Partial<DebugSnapshot> = {}): DebugSna
     ui,
     meshtastic,
     meshcore,
+    meshcom,
     meshcoreRadio: makeMeshcoreRadio(),
     reticulum,
     ...overrides,
@@ -335,6 +347,18 @@ describe('buildDebugSnapshot', () => {
     expect(snap.activeTab.protocol).toBe('reticulum');
     expect(snap.activeTab.uiStoreIdentityId).toBe(OFFLINE_RETICULUM_IDENTITY_ID);
     expect(snap.sessionSummary.reticulum.uiStoreIdentityId).toBe(OFFLINE_RETICULUM_IDENTITY_ID);
+  });
+
+  it('includes MeshCom identity bucket and sessionSummary for support exports', () => {
+    ensureOfflineProtocolIdentities();
+    setDebugSnapshotUiContext({ activeProtocol: 'meshcom' });
+
+    const snap = buildDebugSnapshot();
+
+    expect(snap.activeTab.protocol).toBe('meshcom');
+    expect(snap.activeTab.uiStoreIdentityId).toBe(OFFLINE_MESHCOM_IDENTITY_ID);
+    expect(snap.sessionSummary.meshcom.uiStoreIdentityId).toBe(OFFLINE_MESHCOM_IDENTITY_ID);
+    expect(snap.meshcom.hydrationSlotId).toBe(OFFLINE_MESHCOM_IDENTITY_ID);
   });
 
   it('includes resolved and primary identity bucket counts when connected', () => {
@@ -538,6 +562,9 @@ describe('buildDebugSnapshot', () => {
       payload: 'path update',
       channelIndex: 4,
       timestamp: botTs,
+      // Arrived when stamped. Without it the store takes the next arrival time from a counter
+      // that earlier tests left on the real clock, years after this test's fake one.
+      receivedAt: botTs,
       to: 0,
       status: 'acked',
     });
@@ -548,6 +575,46 @@ describe('buildDebugSnapshot', () => {
     expect(ch4?.watermarkAheadOfNewestInboundMs).toBeGreaterThan(0);
     expect(ch4?.unreadEstimate).toBe(0);
     expect(snap.warnings.some((w) => w.code === 'lastReadSuppressesChannelUnread')).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('reads channel last-read triage by arrival time', () => {
+    ensureOfflineProtocolIdentities();
+    vi.useFakeTimers();
+    const nowMs = 1_700_000_000_000;
+    vi.setSystemTime(nowMs);
+    localStorage.setItem(MESH_PROTOCOL_STORAGE_KEY, 'meshcore');
+    localStorage.setItem(
+      lastReadStorageKey('meshcore'),
+      JSON.stringify({ 'ch:4': nowMs - 60_000 }),
+    );
+    setConnection(OFFLINE_MESHCORE_IDENTITY_ID, {
+      status: 'configured',
+      mqttStatus: 'disconnected',
+      connectionType: 'ble',
+      myNodeNum: 279817148,
+      connectionLoss: false,
+    });
+    // The bot's clock runs two hours behind; its line arrived after the read mark.
+    upsertMessage(OFFLINE_MESHCORE_IDENTITY_ID, {
+      id: 'mc-bot-slow',
+      from: 2706664648,
+      senderName: 'RunrBot',
+      payload: 'path update',
+      channelIndex: 4,
+      timestamp: nowMs - 2 * 3_600_000,
+      receivedAt: nowMs - 30_000,
+      to: 0,
+      status: 'acked',
+    });
+
+    const snap = buildDebugSnapshot();
+    const ch4 = snap.meshcore.channelLastReadTriage.find((r) => r.channelIndex === 4);
+    expect(ch4?.newestInboundEffectiveTs).toBe(nowMs - 30_000);
+    expect(ch4?.lastReadWatermarkEffective).toBe(nowMs - 60_000);
+    expect(ch4?.watermarkAheadOfNewestInboundMs).toBeNull();
+    expect(ch4?.unreadEstimate).toBe(1);
+    expect(snap.warnings.some((w) => w.code === 'lastReadSuppressesChannelUnread')).toBe(false);
     vi.useRealTimers();
   });
 });
@@ -602,6 +669,14 @@ describe('analyzeDebugSnapshot', () => {
     expect(snap.warnings.map((w) => w.code)).toContain('staleResolvedBucket');
   });
 
+  it('records invalid stored locale in ui context', () => {
+    resetDebugSnapshotUiContext();
+    setDebugSnapshotUiContext({ appLocale: 'en', storedLocaleValid: false });
+    const snap = buildDebugSnapshot();
+    expect(snap.ui.storedLocaleValid).toBe(false);
+    expect(snap.ui.appLocale).toBe('en');
+  });
+
   it('includes meshcore drain congestion fields from ui context', () => {
     setDebugSnapshotUiContext({
       meshcoreDrain: {
@@ -630,6 +705,8 @@ describe('analyzeDebugSnapshot', () => {
         frozenMessageCount: 10,
         liveResolvedMessageCount: 25,
         activeProtocol: 'meshcore',
+        appLocale: 'en',
+        storedLocaleValid: true,
         waitingMessagesSilentDrainActive: false,
         waitingMessagesDrainDeferred: false,
       },
@@ -676,6 +753,8 @@ describe('analyzeDebugSnapshot', () => {
         frozenMessageCount: null,
         liveResolvedMessageCount: 0,
         activeProtocol: 'meshtastic',
+        appLocale: 'en',
+        storedLocaleValid: true,
         waitingMessagesSilentDrainActive: false,
         waitingMessagesDrainDeferred: false,
       },

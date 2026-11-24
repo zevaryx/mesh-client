@@ -2,6 +2,7 @@ import { meshcoreTraceDataHashLayout } from '@/shared/meshcorePathHash';
 
 import { waitForMeshcoreRadioSentAck } from './meshcoreRadioSentWait';
 import type { MeshcoreRadioConnection } from './meshcoreRepeaterRpcCommon';
+import { buildSendTracePathFrame } from './meshcoreTraceWirePath';
 
 /** Trace path RPC surface: radio connection plus meshcore.js sendCommandSendTracePath. */
 export type MeshcoreTracePathConnection = MeshcoreRadioConnection & {
@@ -130,7 +131,8 @@ function getMuxState(conn: object): MuxState {
       const result = traceDataPayloadToResult(response);
       p.resolve(result);
     } catch (err) {
-      // catch-no-log-ok bad TraceData shape; caller gets Error via p.reject
+      console.debug('[renderer/lib/meshcoreTracePathMultiplex] catch:', err);
+
       p.reject(unknownToError(err, 'invalid trace response'));
     }
   };
@@ -211,8 +213,9 @@ function unknownToError(e: unknown, fallback: string): Error {
     return new Error(String(e));
   try {
     return new Error(JSON.stringify(e));
-  } catch {
-    // catch-no-log-ok JSON.stringify throws on circular structures
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/meshcoreTracePathMultiplex] catch:', e);
+
     return new Error(fallback);
   }
 }
@@ -233,6 +236,8 @@ export function startMeshcoreTracePathMultiplexed(
   path: Uint8Array,
   extraTimeoutMillis: number,
   runSerialized: <T>(fn: () => Promise<T>) => Promise<T>,
+  /** Trace entry size flags from {@link meshcoreTraceWirePath}; 0 means 1-byte hops. */
+  flags = 0,
 ): MeshcoreTracePathHandle {
   let cancelFn: ((reason?: string) => void) | undefined;
   const promise = new Promise<MeshcoreTracePathResult>((resolve, reject) => {
@@ -302,7 +307,10 @@ export function startMeshcoreTracePathMultiplexed(
             if (isSettled()) {
               throw new Error('cancelled before SendTracePath');
             }
-            return conn.sendCommandSendTracePath(tag, 0, path);
+            // meshcore.js writes the flags byte as 0, so wider entries go out as a raw frame.
+            return flags === 0
+              ? conn.sendCommandSendTracePath(tag, 0, path)
+              : conn.sendToRadioFrame(buildSendTracePathFrame(tag, 0, flags, path));
           },
           {
             rejectErrMsg: 'radio rejected trace',
@@ -320,7 +328,8 @@ export function startMeshcoreTracePathMultiplexed(
         pending.awaitingResponse = true;
         incrementTraceResponsesInFlight();
       } catch (e) {
-        // catch-no-log-ok trace send/Sent path; fail() rejects the multiplex Promise
+        console.debug('[renderer/lib/meshcoreTracePathMultiplex] catch:', e);
+
         if (isSettled()) return;
         fail(e);
       }

@@ -8,7 +8,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import * as esbuild from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', async () => import('./electronShim'));
@@ -18,6 +17,7 @@ import {
   HEADLESS_DROPPED_SEND_CHANNELS,
   HEADLESS_WINDOW_INVOKE_CHANNELS,
 } from './headlessAppHandlers';
+import { headlessServerMetafile } from './headlessBundleTestHelpers';
 
 const ROOT = path.resolve(__dirname, '../../..');
 
@@ -25,21 +25,7 @@ const ROOT = path.resolve(__dirname, '../../..');
 const HEADLESS_PENDING_CHANNELS: Record<string, readonly string[]> = {};
 
 async function headlessHandledChannels(): Promise<Set<string>> {
-  const result = await esbuild.build({
-    absWorkingDir: ROOT,
-    entryPoints: ['src/main/headless/index.ts'],
-    bundle: true,
-    platform: 'node',
-    format: 'cjs',
-    write: false,
-    metafile: true,
-    logLevel: 'silent',
-    alias: {
-      electron: './src/main/headless/electronShim.ts',
-      'electron-updater': './src/main/headless/electronUpdaterUnavailable.ts',
-    },
-    define: { __MESH_CLIENT_APP_VERSION__: '"0"', __MESH_CLIENT_BUILD_INFO__: '""' },
-  });
+  const result = { metafile: await headlessServerMetafile() };
   const channels = new Set<string>();
   // Literal channel names, including ones prettier wraps onto the next line.
   const re = /\.(?:handle|on)\(\s*'([^']+)'/g;

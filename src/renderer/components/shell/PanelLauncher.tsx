@@ -65,6 +65,8 @@ export interface PanelLauncherProps {
   settings?: readonly LauncherSettingItem[];
   /** Jump to a setting; the parent closes the launcher and reveals the row. */
   onOpenSetting?: (item: LauncherSettingItem) => void;
+  /** Optional Scan QR control under the search row (global QR ingest). */
+  scanControl?: ReactNode;
 }
 
 const NO_MATCHES: LauncherMatches<never> = { matches: [], more: false };
@@ -105,7 +107,7 @@ type LauncherRowTarget =
   LauncherTabTarget | LauncherChannelTarget | LauncherContactTarget | LauncherSettingTarget;
 
 function launcherRowClass(isActive: boolean, fullWidth: boolean): string {
-  return `hover:bg-sidebar-active-bg text-body text-ink-200 flex h-9 min-w-0 items-center gap-2.5 rounded-md px-2 text-left ${LAUNCHER_ROW_FOCUS} ${
+  return `hover:bg-sidebar-active-bg text-body text-ink-200 flex h-9 min-w-0 items-center gap-2.5 rounded-md px-2 text-start ${LAUNCHER_ROW_FOCUS} ${
     fullWidth ? 'w-full' : 'flex-1'
   }${isActive ? ' bg-sidebar-active-bg' : ''}`;
 }
@@ -131,6 +133,7 @@ export function PanelLauncher({
   onOpenContact,
   settings,
   onOpenSetting,
+  scanControl,
 }: PanelLauncherProps) {
   const { t } = useTranslation();
   const titleId = useId();
@@ -380,6 +383,9 @@ export function PanelLauncher({
             {header}
           </div>
         )}
+        {scanControl ? (
+          <div className="border-ink-800 shrink-0 border-b px-4 py-2">{scanControl}</div>
+        ) : null}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {groups.length === 0 && !hasDestinations ? (
@@ -604,7 +610,7 @@ export function PanelLauncher({
             <Kbd>{formatShortcut('P', platform)}</Kbd>
             {t('shell.launcher.hintPin')}
           </span>
-          <span className="ml-auto font-mono">
+          <span className="ms-auto font-mono">
             {t('shell.launcher.panelCount', { count: panelCount })}
           </span>
         </div>

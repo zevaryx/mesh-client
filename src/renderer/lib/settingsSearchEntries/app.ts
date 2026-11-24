@@ -8,6 +8,8 @@ import type {
 const hasNodeDbRetention = (ctx: SettingsSearchContext) => ctx.capabilities.hasNodeDbReset;
 const hasContactRetention = (ctx: SettingsSearchContext) =>
   ctx.capabilities.nodeListTabUsesContactsLabel;
+const hasMeshcomMessageRetention = (ctx: SettingsSearchContext) =>
+  ctx.capabilities.hasMeshcomDeviceCommands;
 const hasDestinationRetention = (ctx: SettingsSearchContext) =>
   ctx.capabilities.hasReticulumPeersList;
 
@@ -17,6 +19,13 @@ const UPDATES = 'appPanel.updatesSection';
 const WINDOW = 'appPanel.windowSection';
 
 const appEntries: readonly SettingSearchEntry[] = [
+  {
+    id: 'app.notifications.mode',
+    slot: 'App',
+    labelKey: 'notificationPolicy.label',
+    sectionKey: 'appPanel.notificationsSection',
+    keywords: ['mentions', 'mute', 'notifications', 'direct messages', 'channels', 'rooms'],
+  },
   {
     id: 'app.protocols.enabled',
     slot: 'App',
@@ -29,6 +38,13 @@ const appEntries: readonly SettingSearchEntry[] = [
     labelKey: 'appPanel.showLogPanel',
     sectionKey: 'appPanel.logPanelSection',
     keywords: ['log', 'debug', 'console'],
+  },
+  {
+    id: 'app.logPanel.verboseLogging',
+    slot: 'App',
+    labelKey: 'appPanel.verboseLogging',
+    sectionKey: 'appPanel.logPanelSection',
+    keywords: ['debug', 'info', 'verbose', 'logs', 'disk', 'file'],
   },
   {
     id: 'app.floodAdvert.schedule',
@@ -212,6 +228,14 @@ const appEntries: readonly SettingSearchEntry[] = [
     visible: hasContactRetention,
   },
   {
+    id: 'app.retention.meshcomMessageCap',
+    slot: 'App',
+    labelKey: 'appPanel.capStoredMessagesLabel',
+    sectionKey: RETENTION,
+    keywords: ['messages', 'retention', 'database', 'meshcom'],
+    visible: hasMeshcomMessageRetention,
+  },
+  {
     id: 'app.retention.reticulumMessageCap',
     slot: 'App',
     labelKey: 'appPanel.capStoredMessagesLabel',
@@ -344,6 +368,23 @@ const appEntries: readonly SettingSearchEntry[] = [
     keywords: ['tray', 'minimize', 'minimise', 'close', 'background', 'system tray', 'hide'],
   },
   {
+    id: 'app.window.preventSleep',
+    slot: 'App',
+    labelKey: 'appPanel.preventSleep',
+    sectionKey: WINDOW,
+    keywords: [
+      'sleep',
+      'suspend',
+      'power',
+      'keep awake',
+      'inhibit',
+      'dpms',
+      'monitor',
+      'display',
+      'lid',
+    ],
+  },
+  {
     id: 'app.updates.autoDownload',
     slot: 'App',
     labelKey: 'appPanel.autoUpdateDownload',
@@ -400,6 +441,13 @@ const appEntries: readonly SettingSearchEntry[] = [
     keywords: ['tone', 'volume', 'ringtone'],
   },
   {
+    id: 'app.notifications.meshcomWatchlist',
+    slot: 'App',
+    labelKey: 'meshcomWatchlist.label',
+    sectionKey: 'appPanel.meshcomWatchlistHeading',
+    keywords: ['meshcom', 'watchlist', 'callsign', 'alert', 'ssid'],
+  },
+  {
     id: 'app.notifications.nodeSilenceAlert',
     slot: 'App',
     labelKey: 'appPanel.nodeSilenceAlertMinutes',
@@ -419,6 +467,13 @@ const appEntries: readonly SettingSearchEntry[] = [
     labelKey: 'appPanel.notifyOnLinkDown',
     sectionKey: 'appPanel.opsAlertsHeading',
     keywords: ['disconnect', 'alert'],
+  },
+  {
+    id: 'app.notifications.diagnosticErrors',
+    slot: 'App',
+    labelKey: 'appPanel.notifyOnDiagnosticErrors',
+    sectionKey: 'appPanel.opsAlertsHeading',
+    keywords: ['diagnostics', 'error', 'alert', 'hop', 'RF'],
   },
   {
     id: 'app.notifications.rrcUnreadAll',
@@ -647,6 +702,13 @@ const appEntries: readonly SettingSearchEntry[] = [
     keywords: ['trail', 'track', 'delete'],
   },
   {
+    id: 'app.danger.clearEnvironmentHistory',
+    slot: 'App',
+    labelKey: 'appPanel.clearEnvironmentHistory',
+    sectionKey: DANGER,
+    keywords: ['telemetry', 'sensor', 'environment', 'delete'],
+  },
+  {
     id: 'app.danger.deleteOldNodes',
     slot: 'App',
     labelKey: 'appPanel.deleteOldNodes',
@@ -727,6 +789,14 @@ const appEntries: readonly SettingSearchEntry[] = [
     visible: (ctx) => ctx.capabilities.modulesTabUsesRepeatersLabel,
   },
   {
+    id: 'app.danger.clearAllRooms',
+    slot: 'App',
+    labelKey: 'appPanel.clearAllRooms',
+    sectionKey: DANGER,
+    keywords: ['delete', 'rooms', 'bbs'],
+    visible: (ctx) => ctx.capabilities.hasRoomServersPanel,
+  },
+  {
     id: 'app.danger.clearAllLocalData',
     slot: 'App',
     labelKey: 'appPanel.clearAllLocalData',
@@ -774,6 +844,20 @@ export const appSurface: SettingsSearchSurface = {
     'aiSummary.insecureKeyWarning': 'AI endpoint help; its setting is indexed',
     'aiSummary.urlHint': 'AI setting help, option, status or child action; parent is indexed',
     'aiSummary.useModel': 'AI setting help, option, status or child action; parent is indexed',
+    'aiSummary.modelRecommendQuality':
+      'AI catalog soft recommendation badge; parent catalog is indexed',
+    'aiSummary.modelRecommendFasterMachines':
+      'AI catalog soft recommendation badge; parent catalog is indexed',
+    'aiSummary.modelRuntimeMlx': 'AI catalog runtime hint; parent catalog is indexed',
+    'aiSummary.modelRuntimeCpu': 'AI catalog runtime hint; parent catalog is indexed',
+    'aiSummary.mlxRecommendedOnMacos': 'AI catalog macOS recommendation; parent catalog is indexed',
+    'aiSummary.mlxHelperPreparing': 'AI catalog helper status; parent catalog is indexed',
+    'aiSummary.mlxHelperRetry': 'AI catalog helper action; parent catalog is indexed',
+    'aiSummary.mlxHelperRetryReady': 'AI catalog helper result notice; parent catalog is indexed',
+    'aiSummary.mlxHelperMissingSelected': 'AI catalog helper status; parent catalog is indexed',
+    'aiSummary.unusedDownloads': 'AI orphan downloads heading; parent catalog is indexed',
+    'aiSummary.unusedDownloadsHint': 'AI orphan downloads help; parent catalog is indexed',
+    'aiSummary.unusedDownloadRetired': 'AI orphan download status; parent catalog is indexed',
 
     'chatTranslation.offlinePrivacy':
       'Translation section help, status, or child action; its parent setting is indexed',
@@ -876,6 +960,7 @@ export const appSurface: SettingsSearchSurface = {
     'appPanel.coordFormat*': 'option values of the indexed coordinate format',
     'appPanel.distanceUnit*': 'option values of the indexed max distance unit',
     'appPanel.storeForwardHistoryProfile*': 'option values of the indexed S&F history profile',
+    'appPanel.preventSleepOption*': 'option values of the indexed keep-awake select',
     'appPanel.theme*Kept': 'theme toast, not a control',
     'appPanel.no*': 'empty-result toast or status text, not a control',
     'appPanel.title': 'panel heading; the launcher already lists the App panel',
@@ -908,6 +993,9 @@ export const appSurface: SettingsSearchSurface = {
     'appPanel.capStoredMessages': 'accessible name of the indexed stored-message caps',
     'appPanel.capStoredRrcMessages': 'accessible name of the indexed RRC message cap',
     'appPanel.supportSectionDesc': 'section prose, no control',
+    'appPanel.verboseLoggingDesc': 'help text under the indexed verbose logging checkbox',
+    'appPanel.verboseLoggingSupportHint':
+      'guidance under Support exports pointing at the indexed Log panel verbose toggle',
     'appPanel.memorySampleNow': 'child action of the indexed renderer memory section',
     'appPanel.memorySampling': 'busy label of the indexed memory sample action',
     'appPanel.memoryRendererProcess': 'scope label for the indexed renderer memory measurement',
@@ -917,6 +1005,12 @@ export const appSurface: SettingsSearchSurface = {
     'appPanel.memoryUnsupported': 'availability status of the indexed memory section',
     'appPanel.memoryFailed': 'measurement error in the indexed memory section',
     'appPanel.memoryLatest': 'measurement output in the indexed memory section',
+    'appPanel.memoryJsHeap': 'JS heap line under the indexed memory latest estimate',
+    'appPanel.memoryDeltaWorkingSet': 'working-set delta under the indexed memory latest estimate',
+    'appPanel.memoryDeltaJsHeap': 'JS heap delta under the indexed memory latest estimate',
+    'appPanel.memoryDomNodes': 'DOM node count under the indexed memory latest estimate',
+    'appPanel.memoryHistoryHeap': 'heap fragment in indexed memory history rows',
+    'appPanel.memoryHistoryDelta': 'delta fragment in indexed memory history rows',
     'appPanel.memoryEmpty': 'empty state of the indexed memory section',
     'appPanel.memoryHistory': 'history disclosure in the indexed memory section',
     'appPanel.memoryProcessOnly': 'scope note under the indexed memory section',
@@ -972,10 +1066,14 @@ export const appSurface: SettingsSearchSurface = {
     'chatPanel.clearChannelMessagesRadioChanged': 'warning toast, not a control',
     'radioPanel.directMessages': 'channel option label in the Danger Zone clear-messages picker',
     'mecp.section.hint': 'section prose, no control',
+    'mecp.section.protocolVersion': 'adherence claim prose, no control',
     'mecp.section.showComposeButtonsHint': 'help text for the indexed MECP compose toggle',
     'mecp.section.standingAlertHint': 'help text for the indexed standing-alert toggle',
     'mecp.section.learnMore': 'external documentation link',
     'mecp.section.protocolSource': 'external source link',
     'mecp.exportLog*': 'result toasts of the indexed MECP log export',
+    'meshcom.licenseNoticeTitle': 'MeshCom license acknowledgment dialog title',
+    'meshcom.licenseNoticeBody': 'MeshCom license acknowledgment dialog body',
+    'meshcom.licenseNoticeAccept': 'MeshCom license acknowledgment confirm button',
   },
 };

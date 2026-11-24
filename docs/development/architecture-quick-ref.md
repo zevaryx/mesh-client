@@ -30,7 +30,9 @@ Developer reference: where to look first by area. Moved out of [`ARCHITECTURE.md
 
 - **Meshtastic:** `runtime/useMeshtasticRuntime.ts`, `lib/protocols/MeshtasticProtocol.ts`, `lib/connection.ts` (`createConnection`).
 - **MeshCore:** `runtime/useMeshcoreRuntime.ts`, `lib/protocols/MeshCoreProtocol.ts`, `@liamcottle/meshcore.js`.
+- **MeshCom:** `runtime/useMeshcomRuntime.ts`, `lib/protocols/MeshComProtocol.ts`, `lib/protocols/meshcom/MeshComTransport.ts`; docs [meshcom.md](meshcom.md).
 - **Reticulum:** `runtime/useReticulumRuntime.ts`, `lib/sessions/reticulumSession.ts`, `components/ReticulumMapPanel.tsx`, `components/ReticulumRemotePanel.tsx`, `components/NomadNetworkPanel.tsx`, `components/RrcPanel.tsx`, `stores/reticulumDiscoveryMapStore.ts`, `stores/reticulumPeerStore.ts`, `stores/rncpTransferStore.ts`, `stores/rnshSessionStore.ts`, `stores/rrcHubStore.ts`, `stores/rrcSessionStore.ts`, `reticulum-sidecar/` (AGPL `mesh-client-reticulum` including `rrc_*` / `rnsh_*` / `rncp_*` modules); IPC `reticulum:*` in main with typed `electronAPI.reticulum.rrc|rnsh|rncp|remote`; RMAP map data: sidecar `DiscoveryStore` → REST/WS → store → join `reticulumPeerStore` for reachability; docs [docs/reticulum.md](../reticulum.md), [docs/reticulum-sidecar-ipc.md](../reticulum-sidecar-ipc.md).
+- **Adding another protocol:** [adding-a-protocol.md](adding-a-protocol.md).
 
 ## App lifecycle (mount once from `App.tsx`)
 
@@ -74,4 +76,12 @@ Developer reference: where to look first by area. Moved out of [`ARCHITECTURE.md
 
 ## Offline maps
 
-- Privileged `mesh-tiles:` protocol + disk LRU under userData `tile-cache/` (`src/main/offline-maps/`); region download IPC; renderer **Layers → Offline maps**. Basemap allowlist includes OSM, Carto Dark, USGS Topo. See [offline-maps.md](offline-maps.md).
+- Privileged `mesh-tiles:` protocol + disk LRU under userData `tile-cache/` (`src/main/offline-maps/`); region download IPC; renderer **Layers → Offline maps**. Basemap allowlist includes OSM, Dark OpenStreetMap (local CSS filter on OSM tiles), USGS Topo; user-confirmed custom XYZ/MBTiles sources are a separate path. See [offline-maps.md](offline-maps.md).
+
+## Device firmware flash
+
+- USB Meshtastic/MeshCore flasher (Admin tab, Web Serial). See [firmware-flash.md](firmware-flash.md).
+
+## TAK gateway
+
+- Local CoT TLS server, remote TAK relay, ATAK/WinTAK/iTAK bridge. See [tak.md](tak.md).

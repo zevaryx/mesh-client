@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { AI_LOCAL_MODELS } from './modelManifest';
+import { sanitizeLogMessage } from '../../sanitize-log-message';
+import { loadAiLocalModels } from '../loadAiLocalModels';
 import type { AiModelPackManager } from './modelPackManager';
 
 export function createAiModelProtocol(deps: {
@@ -14,7 +15,8 @@ export function createAiModelProtocol(deps: {
     if (!deps.enabled()) return new Response(null, { status: 403 });
     try {
       const url = new URL(request.url);
-      const model = AI_LOCAL_MODELS.find((m) => m.id === url.hostname);
+      const catalog = await loadAiLocalModels();
+      const model = catalog.find((m) => m.id === url.hostname);
       const file = decodeURIComponent(url.pathname.slice(1));
       if (
         !model ||
@@ -33,8 +35,12 @@ export function createAiModelProtocol(deps: {
       // Explicit CORP so COEP-isolated renderers can fetch model bytes over mesh-ai:.
       headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
       return new Response(response.body, { status: response.status, headers });
-    } catch {
-      // catch-no-log-ok unreadable models are unavailable; never expose filesystem paths
+    } catch (e: unknown) {
+      console.debug(
+        '[main/ai/local/protocol] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+
       return new Response(null, { status: 404 });
     }
   };

@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeMeshcoreGroupText } from '@/shared/meshcoreGroupText';
 
 import { useDiagnosticsStore } from '../../stores/diagnosticsStore';
+import { upsertMessage, useMessageStore } from '../../stores/messageStore';
 import { upsertNodeRecord, useNodeStore } from '../../stores/nodeStore';
+import { flushNodeWrites, resetCoalescedNodeWritesForTests } from '../ingest/coalescedNodeWrites';
+import { resetMeshcoreLateHopSeenPacketsForTests } from '../meshcoreLateRfHopEnrichment';
 import {
   markMeshcoreLocallyDeletedContact,
   resetMeshcoreLocallyDeletedContactsForTests,
@@ -89,7 +92,13 @@ function makeDeps(overrides?: Partial<MeshcoreRfRxDeps>): {
 }
 
 describe('handleMeshcoreRfRx', () => {
-  afterEach(() => {
+  beforeEach(() => {
+    resetCoalescedNodeWritesForTests();
+  });
+
+  afterEach(async () => {
+    await flushNodeWrites();
+    resetCoalescedNodeWritesForTests();
     useNodeStore.setState({ nodes: {} });
     setMeshtasticConnectedMyNodeNum(0);
     resetMeshcoreLocallyDeletedContactsForTests();
@@ -97,13 +106,13 @@ describe('handleMeshcoreRfRx', () => {
   });
 
   it('marks sniffer captures as local RF observations for map receiver provenance', () => {
-    const { deps, rawPackets } = makeDeps();
+    const { deps } = makeDeps();
     handleMeshcoreRfRx({ lastSnr: 4, lastRssi: -70, raw: Uint8Array.from([0x15, 0]) }, deps);
-    expect(rawPackets).toHaveLength(1);
-    expect(rawPackets[0]).toMatchObject({ source: 'rf', snr: 4, rssi: -70 });
+    expect(deps.rawPacketsRef.current).toHaveLength(1);
+    expect(deps.rawPacketsRef.current[0]).toMatchObject({ source: 'rf', snr: 4, rssi: -70 });
   });
 
-  it('updates a known Meshtastic-class node last_heard/snr/rssi from the node map', () => {
+  it('updates a known Meshtastic-class node last_heard/snr/rssi from the node map', async () => {
     const nodes = new Map<number, MeshNode>([[2, makeNode(2, { last_heard: 100 })]]);
     const { deps } = makeDeps({
       myNodeNumRef: ref(1),
@@ -117,6 +126,7 @@ describe('handleMeshcoreRfRx', () => {
     const raw = Uint8Array.from([1, 0x3f, 0, 0, 2, 0, 0, 0]);
 
     handleMeshcoreRfRx({ lastSnr: 5.5, lastRssi: -55, raw }, deps);
+    await flushNodeWrites();
 
     const record = useNodeStore.getState().nodes[ID][2];
     expect(record).toMatchObject({ snr: 5.5, rssi: -55 });
@@ -203,7 +213,7 @@ describe('handleMeshcoreRfRx', () => {
     expect(publish).not.toHaveBeenCalled();
   });
 
-  it('clears MQTT-only flags on RF hear even when hops/snr/rssi/last_heard are unchanged', () => {
+  it('clears MQTT-only flags on RF hear even when hops/snr/rssi/last_heard are unchanged', async () => {
     const nowMs = 1_700_000_000_000;
     const nowSec = Math.floor(nowMs / 1000);
     vi.spyOn(Date, 'now').mockReturnValue(nowMs);
@@ -224,6 +234,7 @@ describe('handleMeshcoreRfRx', () => {
     });
 
     applyMeshcoreRfHopsAwayUpdate(7, 1, nowMs, 4, -70, deps);
+    await flushNodeWrites();
 
     expect(useNodeStore.getState().nodes[ID][7]).toMatchObject({
       source: 'rf',
@@ -675,5 +686,115 @@ describe('handleMeshcoreRfRx heard-repeat coverage', () => {
     expect(useRelayCoverageStore.getState().coverageFor(ID, MSG)?.heardRepeaters).toEqual([
       { nodeId: repId, name: 'FNL-0647', snr: 7, rssi: -60 },
     ]);
+  });
+});
+
+describe('handleMeshcoreRfRx DM-type packets (1-byte source hash)', () => {
+  const selfKey = new Uint8Array(32).fill(0x5a);
+  selfKey[0] = 0xab;
+  const alexKey = new Uint8Array(32).fill(0x5a);
+  alexKey.set([0xa1, 0x00, 0x51, 0x52], 0);
+  const alexId = pubkeyToNodeId(alexKey);
+  const alexPrefix = Array.from(alexKey.subarray(0, 6), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
+
+  afterEach(() => {
+    useNodeStore.setState({ nodes: {} });
+    useDiagnosticsStore.setState({ noiseRateStats: new Map() });
+    vi.restoreAllMocks();
+  });
+
+  /** TXT_MSG from AlexT1000 to this radio: dest 0xAB (our key), src 0xA1, MAC, ciphertext. */
+  function txtMsgToUs(route: 'FLOOD' | 'DIRECT', path: number[]): Uint8Array {
+    return Uint8Array.from([
+      (2 << 2) | (route === 'FLOOD' ? 1 : 2),
+      path.length,
+      ...path,
+      0xab,
+      0xa1,
+      0x3c,
+      0x7e,
+      ...Array.from({ length: 16 }, (_, i) => (i * 29 + 7) & 0xff),
+    ]);
+  }
+
+  /** Hops away starts unknown: the merge keeps the shortest count seen and never lowers it to 0. */
+  function setup() {
+    const alex = makeNode(alexId, { long_name: 'AlexT1000', last_heard: 100 });
+    upsertNodeRecord(ID, meshNodeToNodeRecord(alex));
+    return makeDeps({
+      myNodeNumRef: ref(pubkeyToNodeId(selfKey)),
+      readNodes: () => new Map([[alexId, alex]]),
+      pubKeyPrefixMapRef: ref(new Map([[alexPrefix, alexId]])),
+      selfInfoRef: ref({ name: 'Me', publicKey: selfKey } as MeshCoreSelfInfo),
+    });
+  }
+
+  it('names the contact on a flood DM to us and takes its hops away from the path', async () => {
+    const { deps } = setup();
+
+    handleMeshcoreRfRx(
+      { lastSnr: 6, lastRssi: -80, raw: txtMsgToUs('FLOOD', [0xf8, 0xd4, 0x3a]) },
+      deps,
+    );
+    await flushNodeWrites();
+
+    expect(deps.rawPacketsRef.current[0]).toMatchObject({
+      payloadTypeString: 'TXT_MSG',
+      fromNodeId: alexId,
+    });
+    expect(useNodeStore.getState().nodes[ID][alexId]).toMatchObject({ hopsAway: 3 });
+  });
+
+  it('names the contact on a direct DM but leaves hops away alone', async () => {
+    const { deps } = setup();
+
+    handleMeshcoreRfRx({ lastSnr: 6, lastRssi: -80, raw: txtMsgToUs('DIRECT', []) }, deps);
+    await flushNodeWrites();
+
+    expect(deps.rawPacketsRef.current[0]).toMatchObject({ fromNodeId: alexId });
+    expect(useNodeStore.getState().nodes[ID][alexId].hopsAway).toBeUndefined();
+  });
+
+  it('does not count flood DMs toward the Discovery flood rate', () => {
+    const { deps } = setup();
+
+    for (let i = 0; i < 5; i++) {
+      handleMeshcoreRfRx({ lastSnr: 6, lastRssi: -80, raw: txtMsgToUs('FLOOD', [0x3a]) }, deps);
+    }
+
+    expect(useDiagnosticsStore.getState().noiseRateStats.get(alexId)).toBeUndefined();
+  });
+
+  it('leaves the stored DM from the contact alone when the log of the next DM arrives', () => {
+    // MeshCore logs a packet before it delivers the message (Dispatcher::checkRecv), so a log
+    // that arrives now belongs to a DM not stored yet, never to the one already shown.
+    const { deps } = setup();
+    resetMeshcoreLateHopSeenPacketsForTests();
+    const saveMeshcoreMessage = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessage').mockImplementation(saveMeshcoreMessage);
+    useMessageStore.setState({ messages: {} });
+    const storedId = `${alexId}:1700000000:first`;
+    upsertMessage(ID, {
+      id: storedId,
+      from: alexId,
+      to: pubkeyToNodeId(selfKey),
+      payload: 'first',
+      channelIndex: -1,
+      timestamp: Date.now(),
+      receivedVia: 'rf',
+      rxHops: 2,
+      hopCount: 2,
+    });
+
+    handleMeshcoreRfRx(
+      { lastSnr: 6, lastRssi: -80, raw: txtMsgToUs('FLOOD', [0xf8, 0xd4, 0x3a, 0x11]) },
+      deps,
+    );
+
+    expect(useMessageStore.getState().messages[ID][storedId].rxHops).toBe(2);
+    expect(saveMeshcoreMessage).not.toHaveBeenCalled();
+    useMessageStore.setState({ messages: {} });
   });
 });

@@ -4,6 +4,7 @@
  * packets the renderer does. Used by the desktop host and the headless server.
  */
 import type { TcpBridgeTap } from '../ipc/tcp-bridge';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 
 type GattSession = 'meshtastic' | 'meshcore';
 
@@ -25,7 +26,10 @@ export function attachMeshtasticGattTap(proxy: GattProxyLike, tap: TcpBridgeTap)
     if (sessionId !== 'meshtastic') return;
     tap.onOpen((bytes) => {
       proxy.toRadio('meshtastic', bytes).catch((err: unknown) => {
-        console.debug('[meshtastic-backend] BLE keep-alive write failed', err);
+        console.debug(
+          '[meshtastic-backend] BLE keep-alive write failed',
+          sanitizeLogMessage(errorMessageText(err)),
+        );
       });
     });
   });

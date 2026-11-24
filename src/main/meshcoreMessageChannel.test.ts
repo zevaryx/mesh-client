@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { meshcoreMessageChannelIndex } from '../shared/meshcoreMessageChannel';
 import { NodeSqliteDB } from './db-compat';
 import { runSchemaUpgrade } from './db-schema-sync';
+import { selectMeshcoreMessagesForHydration } from './meshcoreHydrationSelect';
 import {
   clearMeshcoreMessagesByChannel,
   MESHCORE_MESSAGE_CHANNEL_SQL,
@@ -103,6 +104,7 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
       reply_preview_text: null,
       reply_preview_sender: null,
       rx_hops: null,
+      rx_path_hash_bytes: null,
       room_server_id: null,
     };
     try {
@@ -182,6 +184,7 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
       reply_preview_text: null,
       reply_preview_sender: null,
       rx_hops: null,
+      rx_path_hash_bytes: null,
       room_server_id: null,
     };
     try {
@@ -207,6 +210,20 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
           .prepareOnce('SELECT local_order,rx_hops FROM meshcore_messages WHERE sender_id IS NULL')
           .all(),
       ).toEqual([{ local_order: row.local_order, rx_hops: 2 }]);
+      expect(
+        persistMeshcoreMessage(db, {
+          ...anonymousRow,
+          rx_hops: 2,
+          rx_path_hash_bytes: 2,
+        }).changes,
+      ).toBe(1);
+      expect(
+        db
+          .prepareOnce(
+            'SELECT rx_hops,rx_path_hash_bytes FROM meshcore_messages WHERE sender_id IS NULL',
+          )
+          .all(),
+      ).toEqual([{ rx_hops: 2, rx_path_hash_bytes: 2 }]);
     } finally {
       db.close();
     }
@@ -232,6 +249,7 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
       reply_preview_text: null,
       reply_preview_sender: null,
       rx_hops: null,
+      rx_path_hash_bytes: null,
       room_server_id: null,
     };
     try {
@@ -296,6 +314,7 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
             reply_preview_text: null,
             reply_preview_sender: null,
             rx_hops: null,
+            rx_path_hash_bytes: null,
             room_server_id: null,
           };
           expect(persistMeshcoreMessage(db, row).changes).toBe(1);
@@ -396,6 +415,7 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
         reply_preview_text: null,
         reply_preview_sender: null,
         rx_hops: null,
+        rx_path_hash_bytes: null,
         room_server_id: null,
       };
       expect(persistMeshcoreMessage(db, row).changes).toBe(1);
@@ -415,6 +435,152 @@ describe.each(['linux', 'darwin', 'win32'])('MeshCore message clearing on %s', (
         { payload: 'hi', sender_name: 'B', radio_node_id: null },
         { payload: 'new', sender_name: 'A', radio_node_id: 42 },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('MeshCore message receipt time', () => {
+  const row: MeshcoreMessageRowParams = {
+    sender_id: 7,
+    sender_name: 'Peer',
+    payload: 'late clock',
+    channel_idx: 0,
+    timestamp: 1_700_000_000_000,
+    local_order: null,
+    status: 'acked',
+    packet_id: null,
+    emoji: null,
+    reply_id: null,
+    to_node: null,
+    received_via: 'rf',
+    rx_packet_fingerprint: null,
+    reply_preview_text: null,
+    reply_preview_sender: null,
+    rx_hops: null,
+    rx_path_hash_bytes: null,
+    room_server_id: null,
+    received_at: 1_700_007_200_000,
+  };
+
+  it('stores the first receipt and keeps it when the same row is saved again', () => {
+    const db = new NodeSqliteDB(':memory:');
+    runSchemaUpgrade(db);
+    try {
+      expect(persistMeshcoreMessage(db, row).changes).toBe(1);
+      expect(
+        persistMeshcoreMessage(db, { ...row, rx_hops: 2, received_at: 1_700_009_000_000 }).changes,
+      ).toBe(1);
+      expect(db.prepareOnce('SELECT received_at, rx_hops FROM meshcore_messages').all()).toEqual([
+        { received_at: 1_700_007_200_000, rx_hops: 2 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('backfills receipt when a legacy row had none and keeps an existing receipt', () => {
+    const db = new NodeSqliteDB(':memory:');
+    runSchemaUpgrade(db);
+    try {
+      db.prepareOnce(
+        'INSERT INTO meshcore_messages (sender_id, sender_name, payload, channel_idx, timestamp) VALUES (7, ?, ?, 0, ?)',
+      ).run('Peer', 'late clock', row.timestamp);
+      expect(persistMeshcoreMessage(db, { ...row, rx_hops: 2 }).changes).toBe(1);
+      expect(db.prepareOnce('SELECT received_at, rx_hops FROM meshcore_messages').all()).toEqual([
+        { received_at: row.received_at, rx_hops: 2 },
+      ]);
+      expect(
+        persistMeshcoreMessage(db, { ...row, received_at: 1_800_000_000_000, rx_hops: 3 }).changes,
+      ).toBe(1);
+      expect(db.prepareOnce('SELECT received_at, rx_hops FROM meshcore_messages').all()).toEqual([
+        { received_at: row.received_at, rx_hops: 3 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('selectMeshcoreMessagesForHydration', () => {
+  it('ranks the global window by receipt time, not row id alone', () => {
+    const db = new NodeSqliteDB(':memory:');
+    runSchemaUpgrade(db);
+    try {
+      db.prepareOnce(
+        'INSERT INTO meshcore_messages (sender_id, payload, channel_idx, timestamp, received_at) VALUES (1, ?, 0, 1000, 9000)',
+      ).run('older-id-newer-receipt');
+      db.prepareOnce(
+        'INSERT INTO meshcore_messages (sender_id, payload, channel_idx, timestamp, received_at) VALUES (1, ?, 0, 5000, 1000)',
+      ).run('newer-id-older-receipt');
+
+      const rows = selectMeshcoreMessagesForHydration(db, {
+        globalLimit: 1,
+        perChannelLimit: 1,
+        roomLimit: 1,
+      });
+      expect(rows.map((row) => String(row.payload))).toEqual(['older-id-newer-receipt']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps quiet channel rows outside the global newest window', () => {
+    const db = new NodeSqliteDB(':memory:');
+    runSchemaUpgrade(db);
+    try {
+      const insert = db.prepareOnce(
+        'INSERT INTO meshcore_messages (sender_id, payload, channel_idx, timestamp) VALUES (1, ?, ?, ?)',
+      );
+      for (let i = 0; i < 20; i += 1) {
+        insert.run(`public-${i}`, 0, 1_000 + i);
+      }
+      insert.run('emergency-old', 1, 500);
+      insert.run('room-old', -2, 400);
+      db.prepareOnce('UPDATE meshcore_messages SET room_server_id = 99 WHERE payload = ?').run(
+        'room-old',
+      );
+
+      const rows = selectMeshcoreMessagesForHydration(db, {
+        globalLimit: 5,
+        perChannelLimit: 2,
+        roomLimit: 2,
+      });
+      const payloads = rows.map((row) => String(row.payload));
+      // Newest ids are room + emergency + recent Public; quiet emergency still loads via per-channel.
+      expect(payloads).toContain('emergency-old');
+      expect(payloads).toContain('room-old');
+      expect(payloads).toContain('public-19');
+      expect(payloads.filter((p) => p.startsWith('public-')).length).toBeGreaterThanOrEqual(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('applies the higher room cap while capping other logical channels', () => {
+    const db = new NodeSqliteDB(':memory:');
+    runSchemaUpgrade(db);
+    try {
+      const insert = db.prepareOnce(
+        'INSERT INTO meshcore_messages (sender_id, payload, channel_idx, timestamp, room_server_id) VALUES (1, ?, ?, ?, ?)',
+      );
+      for (let i = 0; i < 8; i += 1) {
+        insert.run(`room-${i}`, -2, 2_000 + i, 55);
+      }
+      for (let i = 0; i < 8; i += 1) {
+        insert.run(`ch1-${i}`, 1, 3_000 + i, null);
+      }
+
+      const rows = selectMeshcoreMessagesForHydration(db, {
+        globalLimit: 1,
+        perChannelLimit: 3,
+        roomLimit: 6,
+      });
+      const room = rows.filter((row) => String(row.payload).startsWith('room-'));
+      const ch1 = rows.filter((row) => String(row.payload).startsWith('ch1-'));
+      expect(room).toHaveLength(6);
+      expect(ch1).toHaveLength(3);
     } finally {
       db.close();
     }

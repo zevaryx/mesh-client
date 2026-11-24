@@ -8,26 +8,62 @@ import {
   getNotificationSoundSettings,
   type NotificationSoundSetting,
 } from './notificationSoundSettings';
+import { audioBufferToWavBase64 } from './notificationSoundWav';
 
 let sharedAudioContext: AudioContext | null = null;
+let defaultSinkBound = false;
 
 function getSharedAudioContext(): AudioContext | null {
   try {
     if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
       sharedAudioContext = new AudioContext();
+      defaultSinkBound = false;
     }
     return sharedAudioContext;
-  } catch {
-    // catch-no-log-ok: AudioContext unavailable in test/headless environments
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/chatNotifications] catch:', e);
+
     return null;
+  }
+}
+
+function usesNativeNotificationPlayback(): boolean {
+  try {
+    return window.electronAPI.getPlatform() === 'win32';
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/chatNotifications] catch:', e);
+
+    return false;
+  }
+}
+
+async function ensureAudioContextReady(ctx: AudioContext): Promise<void> {
+  if (ctx.state === 'suspended') await ctx.resume();
+  const withSink = ctx as AudioContext & {
+    setSinkId?: (sinkId: string) => Promise<void>;
+  };
+  if (!defaultSinkBound && typeof withSink.setSinkId === 'function') {
+    defaultSinkBound = true;
+    try {
+      await withSink.setSinkId('');
+    } catch (e: unknown) {
+      console.debug('[renderer/lib/chatNotifications] catch:', e);
+
+      defaultSinkBound = false;
+    }
+  }
+  if (ctx.state !== 'running') {
+    throw new Error('Audio is unavailable');
   }
 }
 
 /** @internal Test helper — reset singleton between tests. */
 export function resetChatNotificationAudioContextForTests(): void {
   sharedAudioContext = null;
+  defaultSinkBound = false;
   audioBuffers.clear();
   stopNotificationSoundPreview();
+  stopActiveAlertPlayback();
 }
 
 export type ChatNotificationType =
@@ -40,7 +76,9 @@ export type ChatNotificationType =
   /** US EAS-style attention signal (853+960 Hz) for MECP severity 1 URGENT. */
   | 'mecpEas'
   | 'connectionLost'
-  | 'batteryLow';
+  | 'batteryLow'
+  /** New error-severity diagnostic row (opt-in via App → ops alerts). */
+  | 'diagnosticError';
 
 type SoundProfile =
   | { kind: 'single'; freq: number; dur: number; gain?: number }
@@ -132,6 +170,15 @@ const SOUND_PROFILES: Record<ChatNotificationType, SoundProfile> = {
   // Falling pair (inverse of the DM rise) so a dropped link does not read as a new message.
   connectionLost: { kind: 'dual', pulse1Freq: 783.99, pulse2Freq: 523.25, dur: 0.12, gap: 0.06 },
   batteryLow: { kind: 'dual', pulse1Freq: 440, pulse2Freq: 440, dur: 0.1, gap: 0.12 },
+  // Rising triple (same shape as the alert preset) so diagnostics cut through chat tones.
+  diagnosticError: {
+    kind: 'triple',
+    freqs: [784, 988, 1175],
+    dur: 0.12,
+    gap: 0.06,
+    gain: 0.45,
+    repeats: 1,
+  },
 };
 
 const PRESET_PROFILES: Record<
@@ -151,7 +198,7 @@ interface Playback {
   finished: Promise<void>;
 }
 
-function createPlayback(ctx: AudioContext, volume: number): Playback {
+function createPlayback(ctx: BaseAudioContext, volume: number): Playback {
   const output = ctx.createGain();
   output.gain.setValueAtTime(volume / 100, ctx.currentTime);
   output.connect(ctx.destination);
@@ -184,7 +231,7 @@ function createPlayback(ctx: AudioContext, volume: number): Playback {
 }
 
 function playTonePulse(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   playback: Playback,
   freq: number,
   dur: number,
@@ -206,7 +253,7 @@ function playTonePulse(
 }
 
 function scheduleSiren(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   playback: Playback,
   profile: Extract<SoundProfile, { kind: 'siren' }>,
 ): void {
@@ -232,7 +279,7 @@ function scheduleSiren(
 }
 
 function scheduleEas(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   playback: Playback,
   profile: Extract<SoundProfile, { kind: 'eas' }>,
 ): void {
@@ -255,7 +302,7 @@ function scheduleEas(
   }
 }
 
-function scheduleProfile(ctx: AudioContext, playback: Playback, profile: SoundProfile): void {
+function scheduleProfile(ctx: BaseAudioContext, playback: Playback, profile: SoundProfile): void {
   const now = ctx.currentTime;
   if (profile.kind === 'single') {
     playTonePulse(ctx, playback, profile.freq, profile.dur, now, profile.gain);
@@ -307,12 +354,66 @@ function scheduleProfile(ctx: AudioContext, playback: Playback, profile: SoundPr
   scheduleSiren(ctx, playback, profile);
 }
 
+/** @internal Exported for unit tests. */
+export function profileDurationSec(profile: SoundProfile): number {
+  if (profile.kind === 'single') return profile.dur;
+  if (profile.kind === 'dual') return profile.dur * 2 + profile.gap;
+  if (profile.kind === 'triple') {
+    const repeats = profile.repeats ?? 1;
+    const repeatGap = profile.repeatGap ?? 0.15;
+    const one =
+      profile.freqs.length * profile.dur + Math.max(0, profile.freqs.length - 1) * profile.gap;
+    // scheduleProfile advances `t` by `gap` after every pulse, including the last pulse of each
+    // non-final repeat (then adds repeatGap). Include that trailing gap per additional repeat.
+    return repeats * one + Math.max(0, repeats - 1) * (repeatGap + profile.gap);
+  }
+  if (profile.kind === 'shortLong') {
+    return (
+      profile.repeats * (profile.shortDur + profile.pulseGap + profile.longDur + profile.pairGap)
+    );
+  }
+  if (profile.kind === 'eas') return profile.dur;
+  return profile.cycles * 2 * (profile.sweepMs / 1000);
+}
+
+function resolveProfile(
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+): SoundProfile {
+  return typeof setting.sound === 'string' && setting.sound !== 'default'
+    ? PRESET_PROFILES[setting.sound]
+    : SOUND_PROFILES[event];
+}
+
+function selectedDurationSec(
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+  buffer?: AudioBuffer,
+): number {
+  if (buffer) return buffer.duration;
+  return profileDurationSec(resolveProfile(event, setting));
+}
+
 const audioBuffers = new Map<
   ChatNotificationType,
   { id: string; buffer: Promise<AudioBuffer>; retryAt: number }
 >();
 let previewVersion = 0;
 let previewPlayback: Playback | null = null;
+/** Stops when a newer message notification replaces the previous tone (Web Audio path). */
+let activeAlertPlayback: Playback | null = null;
+let alertPlaybackGeneration = 0;
+
+function stopActiveAlertPlayback(): void {
+  alertPlaybackGeneration++;
+  activeAlertPlayback?.stop();
+  activeAlertPlayback = null;
+  if (usesNativeNotificationPlayback()) {
+    void window.electronAPI.notificationSounds.stopWav();
+  }
+}
+/** Preview-owned native (SoundPlayer) stop; never wired into incoming-alert playback. */
+let previewNativeStop: (() => void) | null = null;
 
 export function clearNotificationSoundCache(event: ChatNotificationType): void {
   audioBuffers.delete(event);
@@ -352,7 +453,7 @@ async function validateSoundMetadata(bytes: ArrayBuffer): Promise<void> {
   }
 }
 
-async function decodeSound(ctx: AudioContext, dataBase64: string): Promise<AudioBuffer> {
+async function decodeSound(ctx: BaseAudioContext, dataBase64: string): Promise<AudioBuffer> {
   if (!dataBase64 || dataBase64.length > Math.ceil(MAX_NOTIFICATION_SOUND_BYTES / 3) * 4) {
     throw new Error('Sound exceeds size limit');
   }
@@ -360,7 +461,7 @@ async function decodeSound(ctx: AudioContext, dataBase64: string): Promise<Audio
   if (bytes.length > MAX_NOTIFICATION_SOUND_BYTES) throw new Error('Sound exceeds size limit');
   // Probe duration without allocating a full PCM buffer for a long compressed recording.
   await validateSoundMetadata(bytes.buffer);
-  const buffer = await ctx.decodeAudioData(bytes.buffer);
+  const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
   if (
     !Number.isFinite(buffer.duration) ||
     buffer.duration <= 0 ||
@@ -378,7 +479,7 @@ export async function validateNotificationSound(dataBase64: string): Promise<voi
 }
 
 function loadCustomSound(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   event: ChatNotificationType,
   id: string,
 ): Promise<AudioBuffer> {
@@ -390,15 +491,15 @@ function loadCustomSound(
   });
   const entry = { id, buffer, retryAt: Infinity };
   audioBuffers.set(event, entry);
-  void buffer.catch(() => {
-    // catch-no-log-ok: callers handle fallback/errors; retry failures at most once per minute.
+  void buffer.catch((e: unknown) => {
+    console.debug('[renderer/lib/chatNotifications] catch:', e);
     entry.retryAt = Date.now() + MS_PER_MINUTE;
   });
   return buffer;
 }
 
 function scheduleSelected(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   event: ChatNotificationType,
   setting: NotificationSoundSetting,
   buffer?: AudioBuffer,
@@ -411,50 +512,108 @@ function scheduleSelected(
     playback.track(source);
     source.start();
   } else {
-    const profile =
-      typeof setting.sound === 'string' && setting.sound !== 'default'
-        ? PRESET_PROFILES[setting.sound]
-        : SOUND_PROFILES[event];
-    scheduleProfile(ctx, playback, profile);
+    scheduleProfile(ctx, playback, resolveProfile(event, setting));
   }
   return playback;
 }
 
+const NATIVE_RENDER_SAMPLE_RATE = 44_100;
+
+async function renderNotificationWav(
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+  buffer?: AudioBuffer,
+): Promise<string> {
+  const durationSec = Math.min(
+    MAX_NOTIFICATION_SOUND_SECONDS,
+    Math.max(0.05, selectedDurationSec(event, setting, buffer) + 0.05),
+  );
+  const frameCount = Math.max(1, Math.ceil(durationSec * NATIVE_RENDER_SAMPLE_RATE));
+  const offline = new OfflineAudioContext(1, frameCount, NATIVE_RENDER_SAMPLE_RATE);
+  scheduleSelected(offline, event, setting, buffer);
+  const rendered = await offline.startRendering();
+  return audioBufferToWavBase64(rendered);
+}
+
+async function playNativeNotificationSound(
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+  buffer?: AudioBuffer,
+  requestGen?: number,
+): Promise<void> {
+  const wav = await renderNotificationWav(event, setting, buffer);
+  if (requestGen != null && requestGen !== alertPlaybackGeneration) return;
+  await window.electronAPI.notificationSounds.playWav(wav);
+}
+
+async function loadOptionalCustomSound(
+  ctx: BaseAudioContext,
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+): Promise<AudioBuffer | undefined> {
+  if (typeof setting.sound !== 'object') return undefined;
+  try {
+    return await loadCustomSound(ctx, event, setting.sound.id);
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/chatNotifications] catch:', e);
+
+    return undefined;
+  }
+}
+
 export function playMessageNotification(type: ChatNotificationType = 'channel'): void {
-  const ctx = getSharedAudioContext();
-  if (!ctx) return;
   const setting = getNotificationSoundSettings()[type];
   if (setting.volume === 0) return;
-  const run = async () => {
-    let buffer: AudioBuffer | undefined;
-    if (typeof setting.sound === 'object') {
-      try {
-        buffer = await loadCustomSound(ctx, type, setting.sound.id);
-      } catch {
-        // catch-no-log-ok: a missing/invalid saved sound falls back to the event's built-in tone.
+
+  stopActiveAlertPlayback();
+  const requestGen = alertPlaybackGeneration;
+
+  // OS-specific: Windows SoundPlayer bypass when Chromium never opens a WASAPI session (#1487).
+  if (usesNativeNotificationPlayback()) {
+    void (async () => {
+      const ctx = getSharedAudioContext();
+      let buffer: AudioBuffer | undefined;
+      if (ctx && typeof setting.sound === 'object') {
+        buffer = await loadOptionalCustomSound(ctx, type, setting);
       }
-    }
-    scheduleSelected(ctx, type, setting, buffer);
-  };
-  const play = () => {
-    void run().catch((error: unknown) => {
-      console.warn('[notificationSounds] playback failed', error);
+      if (requestGen !== alertPlaybackGeneration) return;
+      await playNativeNotificationSound(type, setting, buffer, requestGen);
+    })().catch((error: unknown) => {
+      console.warn('mcL0791 [notificationSounds] playback failed', error);
+    });
+    return;
+  }
+
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
+  const run = async () => {
+    await ensureAudioContextReady(ctx);
+    const buffer = await loadOptionalCustomSound(ctx, type, setting);
+    if (requestGen !== alertPlaybackGeneration) return;
+    const playback = scheduleSelected(ctx, type, setting, buffer);
+    activeAlertPlayback = playback;
+    void playback.finished.finally(() => {
+      if (activeAlertPlayback === playback) activeAlertPlayback = null;
     });
   };
-  if (ctx.state === 'suspended') {
-    void ctx
-      .resume()
-      .then(play)
-      .catch((error: unknown) => {
-        console.warn('[notificationSounds] resume failed', error);
-      });
-  } else play();
+  void run().catch((error: unknown) => {
+    console.warn(
+      'mcL0792',
+      error instanceof Error && error.message === 'Audio is unavailable'
+        ? '[notificationSounds] resume failed'
+        : '[notificationSounds] playback failed',
+      error,
+    );
+  });
 }
 
 export function stopNotificationSoundPreview(): void {
   previewVersion++;
   previewPlayback?.stop();
   previewPlayback = null;
+  const stopNative = previewNativeStop;
+  previewNativeStop = null;
+  stopNative?.();
 }
 
 export async function previewNotificationSound(
@@ -464,9 +623,43 @@ export async function previewNotificationSound(
   stopNotificationSoundPreview();
   const version = previewVersion;
   if (setting.volume === 0) return;
+
+  // OS-specific: Windows SoundPlayer bypass when Chromium never opens a WASAPI session (#1487).
+  if (usesNativeNotificationPlayback()) {
+    const ctx = getSharedAudioContext();
+    let buffer: AudioBuffer | undefined;
+    if (typeof setting.sound === 'object') {
+      if (!ctx) throw new Error('Audio is unavailable');
+      const loading = loadCustomSound(ctx, event, setting.sound.id);
+      try {
+        buffer = await loading;
+      } catch (error) {
+        if (audioBuffers.get(event)?.buffer === loading) clearNotificationSoundCache(event);
+        throw error;
+      }
+    }
+    if (version !== previewVersion) return;
+    const wav = await renderNotificationWav(event, setting, buffer);
+    // Recheck after OfflineAudioContext rendering — Stop may have fired while WAV was building.
+    if (version !== previewVersion) return;
+    const stopNative = (): void => {
+      void window.electronAPI.notificationSounds.stopWav();
+    };
+    previewNativeStop = stopNative;
+    try {
+      await window.electronAPI.notificationSounds.playWav(wav);
+    } catch (error) {
+      if (version !== previewVersion) return;
+      throw error;
+    } finally {
+      if (previewNativeStop === stopNative) previewNativeStop = null;
+    }
+    return;
+  }
+
   const ctx = getSharedAudioContext();
   if (!ctx) throw new Error('Audio is unavailable');
-  if (ctx.state === 'suspended') await ctx.resume();
+  await ensureAudioContextReady(ctx);
   let buffer: AudioBuffer | undefined;
   if (typeof setting.sound === 'object') {
     const loading = loadCustomSound(ctx, event, setting.sound.id);

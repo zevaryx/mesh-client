@@ -9,13 +9,16 @@ import {
   GitBranch,
   Globe,
   Hash,
+  Heart,
   House,
   Link2,
   Lock,
   MapPin,
+  Megaphone,
   MessageCircle,
   Network,
   Radio,
+  Server,
   Settings,
   Shield,
   Siren,
@@ -41,6 +44,10 @@ export function TabIcon({ name }: { name: string }) {
       return <Link2 {...p} />;
     case 'Chat':
       return <MessageCircle {...p} />;
+    case 'Friends':
+      return <Heart {...p} />;
+    case 'ScheduledBroadcasts':
+      return <Megaphone {...p} />;
     case 'Incident':
       return <Siren {...p} />;
     case 'Games':
@@ -53,6 +60,8 @@ export function TabIcon({ name }: { name: string }) {
       return <Globe {...p} />;
     case 'Nodes':
     case 'Contacts':
+    case 'TeamContacts':
+    case 'TeamRoster':
       return <Users {...p} />;
     case 'Radio':
       return <Settings {...p} />;
@@ -72,6 +81,8 @@ export function TabIcon({ name }: { name: string }) {
       return <Radio {...p} />;
     case 'Rooms':
       return <House {...p} />;
+    case 'RoomServers':
+      return <Server {...p} />;
     case 'TAK':
       return <Crosshair {...p} />;
     case 'Stats':

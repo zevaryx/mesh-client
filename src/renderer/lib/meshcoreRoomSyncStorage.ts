@@ -6,8 +6,8 @@ import {
 import { getAppSettingsRaw, mergeAppSetting } from './appSettingsStorage';
 import { errLikeToLogString } from './errLikeToLogString';
 import {
-  getMeshcoreRoomCredential,
   listMeshcoreRoomCredentialNodeIds,
+  meshcoreRoomHasSavedGuestCredential,
 } from './meshcoreRoomCredentialStorage';
 import { parseStoredJson } from './parseStoredJson';
 import { MESHCORE_ROOM_SYNC_MIN_INTERVAL_MINUTES } from './timeConstants';
@@ -42,8 +42,9 @@ function parseSyncConfig(raw: unknown): MeshcoreRoomSyncConfig | undefined {
     if (!raw.trim()) return undefined;
     try {
       o = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      // catch-no-log-ok corrupt sync config JSON is ignored on read
+    } catch (e: unknown) {
+      console.debug('[renderer/lib/meshcoreRoomSyncStorage] catch:', e);
+
       return undefined;
     }
   } else if (typeof raw === 'object' && !Array.isArray(raw)) {
@@ -70,10 +71,10 @@ export function getMeshcoreRoomSyncConfig(nodeId: number): MeshcoreRoomSyncConfi
   );
   const key = meshcoreRoomSyncSettingForNode(nodeId);
   const parsed = settings ? parseSyncConfig(settings[key]) : undefined;
-  const hasSavedPassword = getMeshcoreRoomCredential(nodeId) != null;
-  // Saved room passwords imply connect-time login; default auto-login when the flag
-  // was never persisted (legacy installs and first save after password).
-  const autoLoginOnConnect = parsed?.autoLoginOnConnect ?? hasSavedPassword;
+  const hasSavedGuest = meshcoreRoomHasSavedGuestCredential(nodeId);
+  // A saved guest password (including intentional blank) implies connect-time login.
+  // Admin-only records do not. Default auto-login when the flag was never persisted.
+  const autoLoginOnConnect = parsed?.autoLoginOnConnect ?? hasSavedGuest;
   return {
     enabled: parsed?.enabled ?? false,
     intervalMinutes: parsed?.intervalMinutes ?? MESHCORE_ROOM_SYNC_MIN_INTERVAL_MINUTES,
@@ -115,7 +116,9 @@ export async function setMeshcoreRoomSyncConfig(
       // Undefined drops the key on JSON.stringify, restoring "never persisted".
       mergeAppSetting(settingKey, prevRaw, 'meshcoreRoomSyncStorage set rollback');
     }
-    console.warn('[meshcoreRoomSyncStorage] persist sync config failed ' + errLikeToLogString(e));
+    console.warn(
+      'mcL0936 [meshcoreRoomSyncStorage] persist sync config failed ' + errLikeToLogString(e),
+    );
     throw e instanceof Error ? e : new Error(String(e));
   }
   return next;
@@ -131,7 +134,9 @@ export async function touchMeshcoreRoomLastSyncAt(nodeId: number, atMs: number):
   try {
     await window.electronAPI.appSettings.set(settingKey, payload);
   } catch (e: unknown) {
-    console.warn('[meshcoreRoomSyncStorage] touch lastSyncAt failed ' + errLikeToLogString(e));
+    console.warn(
+      'mcL0937 [meshcoreRoomSyncStorage] touch lastSyncAt failed ' + errLikeToLogString(e),
+    );
   }
 }
 
@@ -158,7 +163,22 @@ export async function setMeshcoreRoomLastPostAt(nodeId: number, atMs: number): P
   try {
     await window.electronAPI.appSettings.set(settingKey, String(atMs));
   } catch (e: unknown) {
-    console.warn('[meshcoreRoomSyncStorage] persist lastPostAt failed ' + errLikeToLogString(e));
+    console.warn(
+      'mcL0938 [meshcoreRoomSyncStorage] persist lastPostAt failed ' + errLikeToLogString(e),
+    );
+  }
+}
+
+/** Clear the last-post watermark so dismiss can return a room to Network → Room servers. */
+export async function clearMeshcoreRoomLastPostAt(nodeId: number): Promise<void> {
+  const settingKey = meshcoreRoomLastPostSettingForNode(nodeId);
+  mergeAppSetting(settingKey, '', 'meshcoreRoomSyncStorage clear lastPost');
+  try {
+    await window.electronAPI.appSettings.remove(settingKey);
+  } catch (e: unknown) {
+    console.warn(
+      'mcL0939 [meshcoreRoomSyncStorage] clear lastPostAt failed ' + errLikeToLogString(e),
+    );
   }
 }
 
@@ -204,5 +224,5 @@ export function listMeshcoreRoomAutoLoginOnConnectNodeIds(): number[] {
       ids.add(nodeId);
     }
   }
-  return [...ids].filter((nodeId) => getMeshcoreRoomCredential(nodeId) != null);
+  return [...ids].filter((nodeId) => meshcoreRoomHasSavedGuestCredential(nodeId));
 }

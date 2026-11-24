@@ -42,10 +42,6 @@ const FILE_DIALOG_IPC_SOURCE = readFileSync(
 );
 const TAK_SERVER_HOST_SOURCE = readFileSync(join(__dirname, 'tak/tak-server-host.ts'), 'utf-8');
 const LOG_IPC_SOURCE = readFileSync(join(__dirname, 'ipc/log-handlers.ts'), 'utf-8');
-const BLUETOOTHCTL_IPC_SOURCE = readFileSync(
-  join(__dirname, 'ipc/bluetoothctl-handlers.ts'),
-  'utf-8',
-);
 const GATT_IPC_SOURCE = readFileSync(join(__dirname, 'ipc/gatt-handlers.ts'), 'utf-8');
 const CHAT_CONTENT_IPC_SOURCE = readFileSync(
   join(__dirname, 'ipc/chat-content-handlers.ts'),
@@ -64,6 +60,11 @@ const MAIN_IPC_SOURCE = [
   LOG_IPC_SOURCE,
   CHAT_CONTENT_IPC_SOURCE,
 ].join('\n');
+const LINUX_BLUETOOTH_IPC_SOURCE = readFileSync(
+  join(__dirname, 'ipc/linux-bluetooth-handlers.ts'),
+  'utf-8',
+);
+const LINUX_BLUEZ_MAC_SOURCE = readFileSync(join(__dirname, 'linux-bluez/mac.ts'), 'utf-8');
 const SERVICE_ANNOUNCEMENT_IPC_SOURCE = readFileSync(
   join(__dirname, 'ipc/service-announcement-handlers.ts'),
   'utf-8',
@@ -72,6 +73,7 @@ const SERVICE_ANNOUNCEMENT_IPC_SOURCE = readFileSync(
 function ipcHandlerBody(channel: string, span = 400): string {
   for (const src of [
     INDEX_SOURCE,
+    LINUX_BLUETOOTH_IPC_SOURCE,
     TCP_BRIDGE_SOURCE,
     TAK_IPC_SOURCE,
     GPS_IPC_SOURCE,
@@ -86,8 +88,8 @@ function ipcHandlerBody(channel: string, span = 400): string {
     LOG_IPC_SOURCE,
     CHAT_CONTENT_IPC_SOURCE,
     GATT_IPC_SOURCE,
-    BLUETOOTHCTL_IPC_SOURCE,
     readFileSync(join(__dirname, 'ipc/ai-handlers.ts'), 'utf8'),
+    readFileSync(join(__dirname, 'identityHydrationSnapshot.ts'), 'utf8'),
   ]) {
     const markers = [
       `ipcMain.handle('${channel}'`,
@@ -282,13 +284,15 @@ describe('secure-secret IPC contract (source contract)', () => {
 
 describe('bluetooth-pair input validation (source contract)', () => {
   it('validates MAC address format with isMacAddress', () => {
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('function isMacAddress(value: string): boolean');
+    expect(LINUX_BLUEZ_MAC_SOURCE).toContain(
+      'export function isMacAddress(value: string): boolean',
+    );
   });
 
   it('applies isMacAddress in bluetooth-pair handler', () => {
-    const handlerIdx = BLUETOOTHCTL_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-pair'");
+    const handlerIdx = LINUX_BLUETOOTH_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-pair'");
     expect(handlerIdx).toBeGreaterThan(-1);
-    const body = BLUETOOTHCTL_IPC_SOURCE.slice(handlerIdx, handlerIdx + 600);
+    const body = LINUX_BLUETOOTH_IPC_SOURCE.slice(handlerIdx, handlerIdx + 600);
     expect(body).toContain('isMacAddress(macAddress)');
   });
 });
@@ -306,10 +310,14 @@ describe('bluetooth IPC sender validation (source contract, H1)', () => {
     'bluetooth-get-info',
   ] as const;
 
+  it('registers linux bluetooth handlers from index', () => {
+    expect(INDEX_SOURCE).toContain('registerLinuxBluetoothIpcHandlers()');
+  });
+
   it.each(bluetoothChannels)('%s calls assertIpcSender', (channel) => {
-    const handlerIdx = BLUETOOTHCTL_IPC_SOURCE.indexOf(`ipcMain.handle('${channel}'`);
+    const handlerIdx = LINUX_BLUETOOTH_IPC_SOURCE.indexOf(`ipcMain.handle('${channel}'`);
     expect(handlerIdx).toBeGreaterThan(-1);
-    const handlerBody = BLUETOOTHCTL_IPC_SOURCE.slice(handlerIdx, handlerIdx + 300);
+    const handlerBody = LINUX_BLUETOOTH_IPC_SOURCE.slice(handlerIdx, handlerIdx + 300);
     expect(handlerBody).toContain(`assertIpcSender(event, '${channel}')`);
   });
 
@@ -330,33 +338,49 @@ describe('bluetooth IPC sender validation (source contract, H1)', () => {
     expect(body).toContain("err.message === 'File too large'");
     expect(body).not.toContain('fs.promises.readFile(filePath)');
   });
+
+  it('meshtastic:xmodemSaveDownload rejects payloads over the upload cap', () => {
+    const body = ipcHandlerBody('meshtastic:xmodemSaveDownload', 1600);
+    expect(body.length).toBeGreaterThan(0);
+    const sizeIdx = body.indexOf('data.byteLength > MESHTASTIC_XMODEM_UPLOAD_MAX_BYTES');
+    const dialogIdx = body.indexOf('dialog.showSaveDialog');
+    expect(sizeIdx).toBeGreaterThan(-1);
+    expect(dialogIdx).toBeGreaterThan(sizeIdx);
+    expect(body.slice(sizeIdx, dialogIdx)).toContain('throw new Error(');
+  });
+
+  it('chat:outbox:add rejects an invalid identity id instead of storing it as legacy', () => {
+    const body = ipcHandlerBody('chat:outbox:add', 2400);
+    expect(body.length).toBeGreaterThan(0);
+    expect(body).toContain('outboxIdentityIdForInsert(e.identityId)');
+    expect(body).not.toContain('e.identityId.length <= 128');
+  });
 });
 
-// ─── H4: bluetoothctl stop-scan / get-info hang guards ──────────────
+// ─── H4: BlueZ D-Bus stop-scan / get-info hang guards ──────────────
 
-describe('bluetoothctl timeout hardening (source contract, H4)', () => {
-  it('defines 5s timeouts for stop-scan and get-info', () => {
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('const BLUETOOTH_STOP_SCAN_TIMEOUT_MS = 5_000;');
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('const BLUETOOTH_GET_INFO_TIMEOUT_MS = 5_000;');
+describe('BlueZ D-Bus timeout hardening (source contract, H4)', () => {
+  const CLIENT_SOURCE = readFileSync(join(__dirname, 'linux-bluez/client.ts'), 'utf-8');
+
+  it('defines short timeouts for info/remove and a longer pair budget', () => {
+    expect(CLIENT_SOURCE).toContain('const PAIR_TIMEOUT_MS = 45_000;');
+    expect(CLIENT_SOURCE).toContain('const SHORT_TIMEOUT_MS = 5_000;');
   });
 
-  it('bluetooth-stop-scan kills the process and settles the promise on timeout', () => {
-    const idx = BLUETOOTHCTL_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-stop-scan'");
+  it('bluetooth-stop-scan does not reject on failure', () => {
+    const idx = LINUX_BLUETOOTH_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-stop-scan'");
     expect(idx).toBeGreaterThan(-1);
-    const body = BLUETOOTHCTL_IPC_SOURCE.slice(idx, idx + 1200);
-    expect(body).toContain('BLUETOOTH_STOP_SCAN_TIMEOUT_MS');
-    expect(body).toContain('proc.kill()');
-    // Must not leave the returned Promise pending forever — timeout resolves it.
-    expect(body).toMatch(/setTimeout\(\(\) => \{[\s\S]*?proc\.kill\(\);[\s\S]*?finish\(\);/);
+    const body = LINUX_BLUETOOTH_IPC_SOURCE.slice(idx, idx + 900);
+    expect(body).toContain('stopDiscovery');
+    expect(body).toContain("Don't reject — stop scan failure is not critical");
   });
 
-  it('bluetooth-get-info kills the process and resolves on timeout', () => {
-    const idx = BLUETOOTHCTL_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-get-info'");
+  it('bluetooth-get-info resolves with sanitized text on failure', () => {
+    const idx = LINUX_BLUETOOTH_IPC_SOURCE.indexOf("ipcMain.handle('bluetooth-get-info'");
     expect(idx).toBeGreaterThan(-1);
-    const body = BLUETOOTHCTL_IPC_SOURCE.slice(idx, idx + 1500);
-    expect(body).toContain('BLUETOOTH_GET_INFO_TIMEOUT_MS');
-    expect(body).toContain('proc.kill()');
-    expect(body).toMatch(/setTimeout\(\(\) => \{[\s\S]*?proc\.kill\(\);[\s\S]*?finish\(/);
+    const body = LINUX_BLUETOOTH_IPC_SOURCE.slice(idx, idx + 900);
+    expect(body).toContain('getDeviceInfoText');
+    expect(body).toContain('sanitizeLogMessage(msg)');
   });
 });
 
@@ -463,7 +487,8 @@ describe('tcp-bridge hostname validation (source contract)', () => {
     expect(TCP_BRIDGE_SOURCE).toContain('TCP_BRIDGE_KEEPALIVE_INITIAL_DELAY_MS');
     const connectIdx = TCP_BRIDGE_SOURCE.indexOf('const connect = ');
     expect(connectIdx).toBeGreaterThan(-1);
-    const connectBody = TCP_BRIDGE_SOURCE.slice(connectIdx, connectIdx + 1600);
+    // Wider than upstream's window: this branch's connect also wires the headless link taps.
+    const connectBody = TCP_BRIDGE_SOURCE.slice(connectIdx, connectIdx + 2400);
     expect(connectBody).toContain('socket.setNoDelay(true)');
     expect(connectBody).toContain(
       'socket.setKeepAlive(true, TCP_BRIDGE_KEEPALIVE_INITIAL_DELAY_MS)',
@@ -500,14 +525,16 @@ describe('tcp-bridge protocol wiring (source contract)', () => {
   it('destroys the socket on oversized tcp-data chunks without emitting', () => {
     const dataIdx = TCP_BRIDGE_SOURCE.indexOf("socket.on('data'");
     expect(dataIdx).toBeGreaterThan(-1);
-    const dataBody = TCP_BRIDGE_SOURCE.slice(dataIdx, dataIdx + 1000);
+    // Multi-arg console.warn (Semgrep unsafe-formatstring) lengthens this handler — keep a
+    // wide window so destroy/return/send stay inside the slice under review.
+    const dataBody = TCP_BRIDGE_SOURCE.slice(dataIdx, dataIdx + 1600);
     expect(dataBody).toContain('TCP_BRIDGE_DATA_MAX_BYTES');
     expect(dataBody).toContain('oversized chunk');
     expect(dataBody).toContain('socket.destroy()');
     const oversizeIdx = dataBody.indexOf('chunk.length > TCP_BRIDGE_DATA_MAX_BYTES');
-    const destroyIdx = dataBody.indexOf('socket.destroy()');
-    const emitIdx = dataBody.indexOf('getMainWindow()?.webContents.send(dataChannel');
     expect(oversizeIdx).toBeGreaterThan(-1);
+    const destroyIdx = dataBody.indexOf('socket.destroy()', oversizeIdx);
+    const emitIdx = dataBody.indexOf('getMainWindow()?.webContents.send(dataChannel', oversizeIdx);
     expect(destroyIdx).toBeGreaterThan(oversizeIdx);
     expect(emitIdx).toBeGreaterThan(destroyIdx);
     const returnAfterDestroy = dataBody.slice(destroyIdx, emitIdx);
@@ -544,6 +571,7 @@ describe('GPS/TAK IPC sender validation (source contract)', () => {
     'tak:setDirectMessaging',
     'tak:dmStatus',
     'tak:setDirectPeers',
+    'tak:setIncidentMarkers',
   ] as const;
 
   it.each(takChannels)('tak handler %s calls assertIpcSender', (channel) => {
@@ -633,6 +661,7 @@ describe('privileged IPC sender validation (source contract)', () => {
     'ai:cancelLocalModel',
     'ai:removeLocalModel',
     'ai:selectLocalModel',
+    'ai:ensureMlxHelper',
     'ai:summarize',
     'ai:cancel',
 
@@ -673,12 +702,16 @@ describe('privileged IPC sender validation (source contract)', () => {
     'app:relaunch',
     'meshcore:openJsonFile',
     'db:saveNode',
+    'db:saveNodes',
     'db:saveNodePath',
     'db:migrateMeshtasticNodeNum',
     'db:getNodes',
     'db:getMessageChannels',
     'db:getNodeNote',
     'db:getMeshcoreMessages',
+    'db:getMeshcoreMessagesForHydration',
+    'db:getMeshtasticIdentityHydration',
+    'db:getMeshcoreIdentityHydration',
     'db:listMeshtasticDmPeers',
     'db:listMeshcoreDmPeers',
     'db:searchMessages',
@@ -881,7 +914,9 @@ describe('privileged IPC sender validation (source contract)', () => {
 
   it('Electron main registers the shared secure-secret and app-settings handler modules', () => {
     expect(INDEX_SOURCE).toContain('registerSecureSecretsIpcHandlers({ getDatabase })');
-    expect(INDEX_SOURCE).toContain('registerAppSettingsIpcHandlers({ getDatabase })');
+    expect(INDEX_SOURCE).toContain(
+      'registerAppSettingsIpcHandlers({ getDatabase, onPreventSleepChange: syncPowerSaveBlocker })',
+    );
   });
 
   it('appSettings:get validates IPC sender', () => {
@@ -996,6 +1031,9 @@ describe('db mutator IPC sender validation (source contract, H3)', () => {
   const dbReadChannels = [
     'db:getNodeNote',
     'db:getMeshcoreMessages',
+    'db:getMeshcoreMessagesForHydration',
+    'db:getMeshtasticIdentityHydration',
+    'db:getMeshcoreIdentityHydration',
     'db:listMeshtasticDmPeers',
     'db:listMeshcoreDmPeers',
     'db:searchMessages',
@@ -1017,9 +1055,8 @@ describe('db mutator IPC sender validation (source contract, H3)', () => {
   ] as const;
 
   it.each(dbReadChannels)('%s calls assertIpcSender', (channel) => {
-    const handlerIdx = MAIN_IPC_SOURCE.indexOf(`ipcMain.handle('${channel}'`);
-    expect(handlerIdx).toBeGreaterThan(-1);
-    const handlerBody = MAIN_IPC_SOURCE.slice(handlerIdx, handlerIdx + 400);
+    const handlerBody = ipcHandlerBody(channel);
+    expect(handlerBody.length).toBeGreaterThan(0);
     expect(handlerBody).toContain(`assertIpcSender(event, '${channel}')`);
   });
 
@@ -1186,7 +1223,7 @@ describe('navigation security (source contract)', () => {
   it('blocks non-http(s) schemes in parseHttpOrHttpsUrl', () => {
     expect(INDEX_SOURCE).toContain('function parseHttpOrHttpsUrl');
     const fnIdx = INDEX_SOURCE.indexOf('function parseHttpOrHttpsUrl');
-    const body = INDEX_SOURCE.slice(fnIdx, fnIdx + 300);
+    const body = INDEX_SOURCE.slice(fnIdx, fnIdx + 500);
     expect(body).toContain("protocol === 'http:'");
     expect(body).toContain("protocol === 'https:'");
     expect(body).toContain('return null');
@@ -1235,7 +1272,7 @@ describe('AI IPC security contract', () => {
   it('guards every handler and keeps configuration exclusively in the validated AI namespace', () => {
     const source = readFileSync(join(__dirname, 'ipc/ai-handlers.ts'), 'utf8');
     const channels = [...source.matchAll(/ipcMain.handle\(\s*'([^']+)'/g)].map((m) => m[1]);
-    expect(channels).toHaveLength(14);
+    expect(channels).toHaveLength(15);
     for (const channel of channels) expect(source).toContain(`guard(event, '${channel}'`);
     expect(source).toContain('assertIpcSender(event, channel)');
     expect(source).toContain('(write ? writes : reads).checkOrThrow()');

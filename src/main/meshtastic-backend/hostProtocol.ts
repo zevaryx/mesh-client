@@ -4,6 +4,7 @@
  * directly, so the shapes double as documentation of the boundary.
  */
 import type { TcpBridgeTap } from '../ipc/tcp-bridge';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 import type { MeshtasticLinkOrigin } from './linkTarget';
 import type { MeshtasticBackendIngest, MeshtasticLinkKind } from './meshtasticBackendIngest';
 import type { MeshtasticBackendRecord } from './meshtasticBackendRecords';
@@ -104,7 +105,11 @@ export function dispatchMeshtasticBackendEvent(
     else if (event.t === 'write') write?.(event.frame);
     else deps.onCaughtUp(event.count);
   } catch (err) {
-    console.warn(`[meshtastic-backend] host ${event.t} failed`, err);
+    console.warn(
+      'mcL1544 [meshtastic-backend] host %s failed',
+      event.t,
+      sanitizeLogMessage(errorMessageText(err)),
+    );
   }
 }
 

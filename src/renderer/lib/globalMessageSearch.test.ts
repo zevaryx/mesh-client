@@ -1,0 +1,485 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  chatMessageFromSearchHit,
+  filterGlobalMessageSearchHits,
+  findMessageIndexForFocus,
+  type GlobalMessageSearchHit,
+  isGlobalMessageSearchShortcut,
+  normalizeMeshcoreSearchRow,
+  normalizeMeshtasticSearchRow,
+  normalizeReticulumSearchRow,
+  runGlobalMessageSearch,
+  withFocusRowLoaded,
+} from './globalMessageSearch';
+import { reticulumHashToNodeId } from './reticulum/destHash';
+
+describe('normalize*SearchRow', () => {
+  it('maps Meshtastic channel vs DM', () => {
+    const ch = normalizeMeshtasticSearchRow({
+      id: 1,
+      sender_id: 10,
+      sender_name: 'A',
+      payload: 'hi',
+      channel: 2,
+      timestamp: 100,
+      to_node: null,
+    });
+    expect(ch.channel).toBe(2);
+    expect(ch.dmPeer).toBeNull();
+
+    const dm = normalizeMeshtasticSearchRow({
+      id: 2,
+      sender_id: 10,
+      payload: 'dm',
+      channel: 0,
+      timestamp: 101,
+      to_node: 99,
+    });
+    expect(dm.channel).toBeNull();
+    expect(dm.dmPeer).toBe(10);
+  });
+
+  it('uses to_node as Meshtastic DM peer only for own outbound rows', () => {
+    const own = new Set([10]);
+    const outbound = normalizeMeshtasticSearchRow(
+      { id: 2, sender_id: 10, payload: 'dm', channel: 0, timestamp: 101, to_node: 99 },
+      own,
+    );
+    expect(outbound.dmPeer).toBe(99);
+
+    const inbound = normalizeMeshtasticSearchRow(
+      { id: 3, sender_id: 55, payload: 'hi', channel: 0, timestamp: 102, to_node: 10 },
+      own,
+    );
+    expect(inbound.dmPeer).toBe(55);
+    expect(inbound.toNode).toBe(10);
+    expect(
+      filterGlobalMessageSearchHits([inbound], { protocol: 'all', conversation: 'dm:55' }),
+    ).toEqual([inbound]);
+  });
+
+  it('maps MeshCore channel_idx -1 as DM', () => {
+    const hit = normalizeMeshcoreSearchRow({
+      id: 3,
+      sender_id: 1,
+      payload: 'x',
+      channel_idx: -1,
+      timestamp: 1,
+      to_node: 42,
+    });
+    expect(hit.protocol).toBe('meshcore');
+    expect(hit.channel).toBeNull();
+    expect(hit.dmPeer).toBe(1);
+  });
+
+  it('uses to_node as MeshCore DM peer only for own outbound rows', () => {
+    const own = new Set([1]);
+    expect(
+      normalizeMeshcoreSearchRow(
+        { id: 3, sender_id: 1, payload: 'x', channel_idx: -1, timestamp: 1, to_node: 42 },
+        own,
+      ).dmPeer,
+    ).toBe(42);
+    expect(
+      normalizeMeshcoreSearchRow(
+        { id: 4, sender_id: 42, payload: 'y', channel_idx: -1, timestamp: 2, to_node: 1 },
+        own,
+      ).dmPeer,
+    ).toBe(42);
+  });
+
+  it('maps Reticulum hashes', () => {
+    const hit = normalizeReticulumSearchRow({
+      id: 4,
+      sender_id: 'aabbccddeeff00112233445566778899',
+      sender_name: 'Peer',
+      payload: 'voice',
+      timestamp: 9,
+      to_hash: '11223344556677889900aabbccddeeff',
+      message_hash: 'deadbeef',
+    });
+    expect(hit.protocol).toBe('reticulum');
+    expect(hit.reticulumPeerHash).toBe('aabbccddeeff00112233445566778899');
+    expect(hit.reticulumSenderHash).toBe('aabbccddeeff00112233445566778899');
+    expect(hit.reticulumMessageHash).toBe('deadbeef');
+  });
+
+  it('uses to_hash as Reticulum peer only for own outbound rows', () => {
+    const own = new Set(['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
+    const outbound = normalizeReticulumSearchRow(
+      {
+        id: 5,
+        sender_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        to_hash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        payload: 'out',
+        timestamp: 1,
+      },
+      own,
+    );
+    expect(outbound.reticulumPeerHash).toBe('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+    expect(outbound.reticulumSenderHash).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(
+      filterGlobalMessageSearchHits([outbound], {
+        protocol: 'reticulum',
+        direction: 'outbound',
+        ownReticulumHashes: own,
+      }),
+    ).toEqual([outbound]);
+  });
+});
+
+describe('search hit arrival time', () => {
+  it.each([
+    ['meshtastic', normalizeMeshtasticSearchRow({ id: 1, timestamp: 10, received_at: 90 })],
+    ['meshcore', normalizeMeshcoreSearchRow({ id: 1, timestamp: 10, received_at: 90 })],
+    ['reticulum', normalizeReticulumSearchRow({ id: 1, timestamp: 10, received_at: 90 })],
+  ])('keeps a saved %s arrival time beside the stamp', (_protocol, hit) => {
+    expect(hit.timestamp).toBe(10);
+    expect(hit.receivedAt).toBe(90);
+    expect(chatMessageFromSearchHit(hit)).toMatchObject({ timestamp: 10, receivedAt: 90 });
+  });
+
+  it('leaves the arrival time out for a row saved without one', () => {
+    expect(
+      normalizeMeshtasticSearchRow({ id: 1, timestamp: 10, received_at: null }),
+    ).not.toHaveProperty('receivedAt');
+  });
+});
+
+describe('search hit focus', () => {
+  it('leaves a missing sender name empty', () => {
+    expect(normalizeMeshtasticSearchRow({ id: 1, payload: 'hi', timestamp: 1 }).senderName).toBe(
+      '',
+    );
+  });
+
+  it('loads a missing hit into the open thread and keeps an existing row', () => {
+    const hit: GlobalMessageSearchHit = {
+      protocol: 'meshtastic',
+      dbId: 9,
+      timestamp: 50,
+      senderId: 3,
+      senderName: 'Ada',
+      payload: 'stored payload that is longer than the dialog query',
+      channel: 1,
+      dmPeer: null,
+      reticulumPeerHash: null,
+      reticulumMessageHash: null,
+      packetId: 77,
+    };
+    const row = chatMessageFromSearchHit(hit);
+    const focus = {
+      timestamp: hit.timestamp,
+      dbId: hit.dbId,
+      packetId: hit.packetId,
+      focusRow: row,
+    };
+    expect(withFocusRowLoaded([], focus)).toEqual([row]);
+    expect(withFocusRowLoaded([row], focus)).toEqual([row]);
+    expect(findMessageIndexForFocus(withFocusRowLoaded([], focus), focus)).toBe(0);
+  });
+
+  it('keeps the wire sender on an outbound Reticulum row and the recipient on an inbound DM', () => {
+    const ownHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const peerHash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const peerId = reticulumHashToNodeId(peerHash);
+    const outbound = chatMessageFromSearchHit({
+      protocol: 'reticulum',
+      dbId: 4,
+      timestamp: 9,
+      senderId: null,
+      senderName: 'Me',
+      payload: 'out',
+      channel: null,
+      dmPeer: peerId,
+      reticulumPeerHash: peerHash,
+      reticulumSenderHash: ownHash,
+      reticulumMessageHash: 'deadbeef',
+      packetId: null,
+    });
+    expect(outbound.sender_id).toBe(reticulumHashToNodeId(ownHash));
+    expect(outbound.to).toBe(peerId);
+
+    const inbound = chatMessageFromSearchHit({
+      protocol: 'meshtastic',
+      dbId: 3,
+      timestamp: 8,
+      senderId: 55,
+      senderName: 'Ada',
+      payload: 'in',
+      channel: null,
+      dmPeer: 55,
+      toNode: 10,
+      reticulumPeerHash: null,
+      reticulumMessageHash: null,
+      packetId: 4,
+    });
+    expect(inbound.sender_id).toBe(55);
+    expect(inbound.to).toBe(10);
+  });
+
+  it('does not treat another row with the same timestamp as the selected id', () => {
+    const other = { id: 1, timestamp: 50, packetId: 1 };
+    expect(findMessageIndexForFocus([other], { timestamp: 50, dbId: 9, packetId: 77 })).toBe(-1);
+    const focus = {
+      timestamp: 50,
+      dbId: 9,
+      packetId: 77,
+      focusRow: chatMessageFromSearchHit({
+        protocol: 'meshtastic',
+        dbId: 9,
+        timestamp: 50,
+        senderId: 3,
+        senderName: 'Ada',
+        payload: 'stored',
+        channel: 1,
+        dmPeer: null,
+        reticulumPeerHash: null,
+        reticulumMessageHash: null,
+        packetId: 77,
+      }),
+    };
+    expect(withFocusRowLoaded([other], focus)).toHaveLength(2);
+    expect(findMessageIndexForFocus([other], { timestamp: 50 })).toBe(0);
+  });
+});
+
+describe('filterGlobalMessageSearchHits', () => {
+  const hits: GlobalMessageSearchHit[] = [
+    {
+      protocol: 'meshtastic',
+      dbId: 1,
+      timestamp: 1000,
+      senderId: 1,
+      senderName: 'Alpha',
+      payload: 'hello world',
+      channel: 0,
+      dmPeer: null,
+      reticulumPeerHash: null,
+      reticulumMessageHash: null,
+      packetId: null,
+    },
+    {
+      protocol: 'meshcore',
+      dbId: 2,
+      timestamp: 2000,
+      senderId: 2,
+      senderName: 'Beta',
+      payload: 'other',
+      channel: null,
+      dmPeer: 9,
+      reticulumPeerHash: null,
+      reticulumMessageHash: null,
+      packetId: null,
+    },
+  ];
+
+  it('filters by protocol and sender', () => {
+    expect(
+      filterGlobalMessageSearchHits(hits, { protocol: 'meshtastic', senderQuery: 'alp' }),
+    ).toHaveLength(1);
+    expect(filterGlobalMessageSearchHits(hits, { protocol: 'all', conversation: 'dm:9' })).toEqual([
+      hits[1],
+    ]);
+  });
+
+  it('reads the date range against arrival, falling back to the stamp', () => {
+    const arrivals: GlobalMessageSearchHit[] = [
+      // Stamped before the range by a slow clock, arrived inside it.
+      { ...hits[0], dbId: 11, timestamp: 500, receivedAt: 1600 },
+      // Stamped inside the range, arrived after it.
+      { ...hits[1], dbId: 12, timestamp: 1600, receivedAt: 2600 },
+      // No arrival time saved: the stamp decides.
+      { ...hits[0], dbId: 13, timestamp: 1700 },
+    ];
+    expect(
+      filterGlobalMessageSearchHits(arrivals, { protocol: 'all', fromTs: 1500, toTs: 2500 }).map(
+        (h) => h.dbId,
+      ),
+    ).toEqual([11, 13]);
+  });
+
+  it('filters by date range and direction', () => {
+    expect(filterGlobalMessageSearchHits(hits, { protocol: 'all', fromTs: 1500 })).toHaveLength(1);
+    expect(
+      filterGlobalMessageSearchHits(hits, {
+        protocol: 'all',
+        direction: 'outbound',
+        ownNodeIdsByProtocol: { meshtastic: new Set([1]) },
+      }),
+    ).toEqual([hits[0]]);
+  });
+
+  it('does not let MeshCore own-ids classify Meshtastic direction', () => {
+    expect(
+      filterGlobalMessageSearchHits(hits, {
+        protocol: 'meshtastic',
+        direction: 'outbound',
+        ownNodeIdsByProtocol: {
+          meshtastic: new Set([99]),
+          meshcore: new Set([1]),
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it('matches Reticulum sender queries on wire from-hash, not destination peer', () => {
+    const outbound = normalizeReticulumSearchRow(
+      {
+        id: 9,
+        sender_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        to_hash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        payload: 'out',
+        timestamp: 1,
+      },
+      new Set(['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']),
+    );
+    expect(
+      filterGlobalMessageSearchHits([outbound], {
+        protocol: 'reticulum',
+        senderQuery: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+    ).toEqual([outbound]);
+    expect(
+      filterGlobalMessageSearchHits([outbound], {
+        protocol: 'reticulum',
+        senderQuery: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe('runGlobalMessageSearch', () => {
+  it('queries enabled protocols and merges newest-first', async () => {
+    const api = {
+      searchMessages: vi
+        .fn()
+        .mockResolvedValue([
+          { id: 1, sender_name: 'A', payload: 'one', channel: 0, timestamp: 10 },
+        ]),
+      searchMeshcoreMessages: vi
+        .fn()
+        .mockResolvedValue([
+          { id: 2, sender_name: 'B', payload: 'two', channel_idx: 0, timestamp: 20 },
+        ]),
+      searchReticulumMessages: vi.fn().mockResolvedValue([
+        {
+          id: 3,
+          sender_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          payload: 'three',
+          timestamp: 15,
+        },
+      ]),
+    };
+    const hits = await runGlobalMessageSearch({
+      query: 'o',
+      filters: { protocol: 'all' },
+      api,
+      reticulumIdentityId: 'id-1',
+      enabledProtocols: ['meshtastic', 'meshcore', 'reticulum'],
+    });
+    expect(api.searchMessages).toHaveBeenCalled();
+    expect(api.searchMeshcoreMessages).toHaveBeenCalled();
+    expect(api.searchReticulumMessages).toHaveBeenCalledWith('id-1', 'o', 50);
+    expect(hits.map((h) => h.timestamp)).toEqual([20, 15, 10]);
+  });
+
+  it('lists hits from every protocol newest arrival first and keeps their stamps', async () => {
+    const api = {
+      // A slow clock: stamped earliest, arrived last.
+      searchMessages: vi
+        .fn()
+        .mockResolvedValue([
+          { id: 1, sender_name: 'A', payload: 'one', channel: 0, timestamp: 10, received_at: 90 },
+        ]),
+      searchMeshcoreMessages: vi.fn().mockResolvedValue([
+        {
+          id: 2,
+          sender_name: 'B',
+          payload: 'two',
+          channel_idx: 0,
+          timestamp: 70,
+          received_at: 70,
+        },
+      ]),
+      // Saved before arrival times were kept, so its stamp stands in.
+      searchReticulumMessages: vi
+        .fn()
+        .mockResolvedValue([
+          { id: 3, sender_id: 'aa'.repeat(16), payload: 'three', timestamp: 80, received_at: null },
+        ]),
+    };
+    const hits = await runGlobalMessageSearch({
+      query: 'o',
+      filters: { protocol: 'all' },
+      api,
+      reticulumIdentityId: 'id-1',
+      enabledProtocols: ['meshtastic', 'meshcore', 'reticulum'],
+    });
+    expect(hits.map((h) => [h.protocol, h.timestamp, h.receivedAt])).toEqual([
+      ['meshtastic', 10, 90],
+      ['reticulum', 80, undefined],
+      ['meshcore', 70, 70],
+    ]);
+  });
+
+  it('skips reticulum without identity', async () => {
+    const api = {
+      searchMessages: vi.fn().mockResolvedValue([]),
+      searchMeshcoreMessages: vi.fn().mockResolvedValue([]),
+      searchReticulumMessages: vi.fn().mockResolvedValue([]),
+    };
+    await runGlobalMessageSearch({
+      query: 'x',
+      filters: { protocol: 'all' },
+      api,
+      enabledProtocols: ['reticulum'],
+    });
+    expect(api.searchReticulumMessages).not.toHaveBeenCalled();
+  });
+});
+
+describe('findMessageIndexForFocus', () => {
+  it('prefers hash then packetId then timestamp', () => {
+    const messages = [
+      { id: 1, timestamp: 10, packetId: 5 },
+      { id: 2, timestamp: 20, reticulum_message_hash: 'abc' },
+      { id: 3, timestamp: 30 },
+    ];
+    expect(findMessageIndexForFocus(messages, { timestamp: 20, reticulumMessageHash: 'ABC' })).toBe(
+      1,
+    );
+    expect(findMessageIndexForFocus(messages, { timestamp: 10, packetId: 5 })).toBe(0);
+    expect(findMessageIndexForFocus(messages, { timestamp: 30 })).toBe(2);
+  });
+});
+
+describe('isGlobalMessageSearchShortcut', () => {
+  it('matches Ctrl/Cmd+Shift+F', () => {
+    expect(
+      isGlobalMessageSearchShortcut(
+        { key: 'f', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false } as KeyboardEvent,
+        'darwin',
+      ),
+    ).toBe(true);
+    expect(
+      isGlobalMessageSearchShortcut(
+        { key: 'f', metaKey: false, ctrlKey: true, shiftKey: true, altKey: false } as KeyboardEvent,
+        'linux',
+      ),
+    ).toBe(true);
+    expect(
+      isGlobalMessageSearchShortcut(
+        {
+          key: 'f',
+          metaKey: true,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        } as KeyboardEvent,
+        'darwin',
+      ),
+    ).toBe(false);
+  });
+});

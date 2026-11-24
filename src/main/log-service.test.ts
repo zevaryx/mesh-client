@@ -47,18 +47,18 @@ describe('log-service source contracts', () => {
     expect(rotateIdx).toBeLessThan(appendFileIdx);
   });
 
-  it('always writes all levels to disk (including debug)', () => {
+  it('documents verbose-only gating with packaged launch smoke marker exception', () => {
     const appendLineIdx = LOG_SERVICE_SOURCE.indexOf('export function appendLine(');
     const body = LOG_SERVICE_SOURCE.slice(appendLineIdx, appendLineIdx + 1200);
-    // No debug suppression guard - all levels go to disk
-    expect(body).not.toContain("level !== 'debug'");
-    expect(body).not.toContain('app.isPackaged');
+    expect(body).toContain('isVerboseOnlyLevel');
+    expect(body).toContain('isAlwaysPersistedLogMessage');
+    expect(LOG_SERVICE_SOURCE).toContain('[Startup] renderer loaded:');
   });
 
   it('broadcastLine wraps webContents.send in try/catch', () => {
     const broadcastIdx = LOG_SERVICE_SOURCE.indexOf('function broadcastLine(');
     expect(broadcastIdx).toBeGreaterThan(-1);
-    const body = LOG_SERVICE_SOURCE.slice(broadcastIdx, broadcastIdx + 400);
+    const body = LOG_SERVICE_SOURCE.slice(broadcastIdx, broadcastIdx + 800);
     expect(body).toContain('try {');
     expect(body).toContain('.send(');
     expect(body).toContain('catch (e)');
@@ -66,7 +66,7 @@ describe('log-service source contracts', () => {
 
   it('broadcastLine checks isDestroyed before sending', () => {
     const broadcastIdx = LOG_SERVICE_SOURCE.indexOf('function broadcastLine(');
-    const body = LOG_SERVICE_SOURCE.slice(broadcastIdx, broadcastIdx + 400);
+    const body = LOG_SERVICE_SOURCE.slice(broadcastIdx, broadcastIdx + 800);
     expect(body).toContain('isDestroyed()');
   });
 
@@ -153,7 +153,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 describe('getRecentLines', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.mocked(fs.writeFileSync).mockClear();
     vi.mocked(fs.existsSync).mockClear();
     vi.mocked(fs.unlinkSync).mockClear();
@@ -161,6 +161,29 @@ describe('getRecentLines', () => {
     vi.mocked(fs.promises.stat).mockClear();
     vi.mocked(fs.promises.rename).mockClear();
     vi.mocked(fs.promises.copyFile).mockClear();
+    const { setVerboseLoggingEnabled } = await import('./log-service');
+    setVerboseLoggingEnabled(true);
+  });
+
+  it('drops debug/info/log when verbose logging is off', async () => {
+    const { appendLine, getRecentLines, setVerboseLoggingEnabled } = await import('./log-service');
+    setVerboseLoggingEnabled(false);
+    const before = getRecentLines().length;
+    appendLine('debug', 'test', 'hidden debug');
+    appendLine('info', 'test', 'hidden info');
+    appendLine('log', 'test', 'hidden log');
+    expect(getRecentLines().length).toBe(before);
+    appendLine('warn', 'test', 'visible warn');
+    expect(getRecentLines().at(-1)?.message).toContain('visible warn');
+    setVerboseLoggingEnabled(true);
+  });
+
+  it('persists packaged launch smoke marker debug lines when verbose is off', async () => {
+    const { appendLine, getRecentLines, setVerboseLoggingEnabled } = await import('./log-service');
+    setVerboseLoggingEnabled(false);
+    appendLine('debug', 'main', '[Startup] renderer loaded: file:///index.html');
+    expect(getRecentLines().at(-1)?.message).toContain('[Startup] renderer loaded:');
+    setVerboseLoggingEnabled(true);
   });
 
   it('returns a copy of buffered entries (not the live array)', async () => {
@@ -194,6 +217,42 @@ describe('getRecentLines', () => {
     const last = entries[entries.length - 1];
     expect(last.level).toBe('error');
     expect(last.source).toBe('mqtt');
+  });
+
+  it('stamps protocol from channel tokens and omits it when shared', async () => {
+    const { appendLine, getRecentLines } = await import('./log-service');
+
+    // Main uses channel heuristics only (full tag registry stays in the renderer graph).
+    appendLine('warn', 'main', '[IPC] meshtastic:tcp-connect error: refused');
+    const owned = getRecentLines().at(-1);
+    expect(owned?.protocol).toBe('meshtastic');
+
+    appendLine('warn', 'main', '[meshtasticTransportLoss] serial link lost');
+    const registryOnly = getRecentLines().at(-1);
+    expect(registryOnly?.protocol).toBeUndefined();
+
+    appendLine('warn', 'main', '[db] migrate failed');
+    const shared = getRecentLines().at(-1);
+    expect(shared?.protocol).toBeUndefined();
+  });
+
+  it('logDeviceConnection stamps stack= protocol', async () => {
+    const { getRecentLines, logDeviceConnection } = await import('./log-service');
+
+    logDeviceConnection('transport=tcp stack=meshcore host=127.0.0.1 port=4403', 'meshcore');
+    const last = getRecentLines().at(-1);
+    expect(last?.message).toContain('[Connection]');
+    expect(last?.message).toContain('stack=meshcore');
+    expect(last?.protocol).toBe('meshcore');
+  });
+});
+
+describe('formatLine proto token (source contract)', () => {
+  it('includes [proto=…] in formatLine when protocol is known', () => {
+    expect(LOG_SERVICE_SOURCE).toContain('[proto=${protocol}]');
+    // Channel heuristics only — full LOG_TAG_SCOPE stays out of the measured main bundle.
+    expect(LOG_SERVICE_SOURCE).toContain('resolveLogProtocolFromChannel');
+    expect(LOG_SERVICE_SOURCE).not.toContain('logProtocolScope');
   });
 });
 
@@ -340,7 +399,8 @@ describe('initLogFile previous-session preserve', () => {
 
 describe('stripConsoleStyles (via appendLine + getRecentLines)', () => {
   it('stores messages without %c markers or CSS strings in recentEntries', async () => {
-    const { appendLine, getRecentLines } = await import('./log-service');
+    const { appendLine, getRecentLines, setVerboseLoggingEnabled } = await import('./log-service');
+    setVerboseLoggingEnabled(true);
 
     // Simulate a tslog-style styled message coming through appendLine
     appendLine('log', 'renderer:app.tsx:42', 'Hello %c World color: red; font-weight: bold');
@@ -349,6 +409,70 @@ describe('stripConsoleStyles (via appendLine + getRecentLines)', () => {
     // appendLine sanitizes but does not strip %c — that is done by forwardRendererConsoleMessage
     // The stored message should not be empty
     expect(last.message.length).toBeGreaterThan(0);
+  });
+});
+
+describe('patchMainConsole format strings', () => {
+  it('expands %s / %d / %% placeholders instead of logging them literally', async () => {
+    const saved = {
+      log: console.log,
+      info: console.info,
+      warn: console.warn,
+      error: console.error,
+      debug: console.debug,
+      stdoutWrite: process.stdout.write,
+      stderrWrite: process.stderr.write,
+    };
+    const quiet = () => {};
+    console.warn = quiet;
+    console.error = quiet;
+    console.debug = quiet;
+    process.stderr.write = vi.fn(() => true);
+    try {
+      vi.resetModules();
+      const { patchMainConsole, getRecentLines, setVerboseLoggingEnabled } =
+        await import('./log-service');
+      setVerboseLoggingEnabled(true);
+      patchMainConsole();
+
+      console.warn(
+        'mcL0221 [IPC] %s rate-limited peer flood (%d/s; +%d dropped)',
+        'meshcom:udp:data',
+        50,
+        12,
+      );
+      console.debug('[caughtErrorPolicy] soft catch: %s %s', 'tag', 'boom', 'extra');
+      console.warn('[test] 100%% full %s');
+      console.warn('[test] %s left %s', 'one');
+      // util.format prints NaN for a Symbol under %d; Number(symbol) would throw.
+      expect(() => {
+        console.warn('[test] peer %d', Symbol('peer'));
+      }).not.toThrow();
+
+      const messages = getRecentLines().map((l) => l.message);
+      expect(messages).toContainEqual(
+        expect.stringContaining(
+          'mcL0221 [IPC] meshcom:udp:data rate-limited peer flood (50/s; +12 dropped)',
+        ),
+      );
+      expect(messages).toContainEqual(
+        expect.stringContaining('[caughtErrorPolicy] soft catch: tag boom extra'),
+      );
+      // A lone string is left exactly as written (util.format behavior).
+      expect(messages).toContainEqual(expect.stringContaining('[test] 100%% full %s'));
+      // Placeholders with no argument left stay literal; supplied ones are filled.
+      expect(messages).toContainEqual(expect.stringContaining('[test] one left %s'));
+      expect(messages).toContainEqual(expect.stringContaining('[test] peer NaN'));
+      expect(messages.some((m) => m.includes('%s rate-limited'))).toBe(false);
+    } finally {
+      console.log = saved.log;
+      console.info = saved.info;
+      console.warn = saved.warn;
+      console.error = saved.error;
+      console.debug = saved.debug;
+      process.stdout.write = saved.stdoutWrite;
+      process.stderr.write = saved.stderrWrite;
+    }
   });
 });
 
@@ -387,6 +511,109 @@ describe('patchMainConsole stderr capture', () => {
       expect(matching('dep-direct-stderr')).toHaveLength(1);
       expect(matching('dep-direct-stderr')[0].source).toBe('stderr');
       expect(stderrSink).toHaveBeenCalledTimes(3);
+    } finally {
+      console.log = saved.log;
+      console.info = saved.info;
+      console.warn = saved.warn;
+      console.error = saved.error;
+      console.debug = saved.debug;
+      process.stdout.write = saved.stdoutWrite;
+      process.stderr.write = saved.stderrWrite;
+    }
+  });
+
+  it('swallows stderr write EPIPE from console.error and still records the log line (#1492)', async () => {
+    const saved = {
+      log: console.log,
+      info: console.info,
+      warn: console.warn,
+      error: console.error,
+      debug: console.debug,
+      stdoutWrite: process.stdout.write,
+      stderrWrite: process.stderr.write,
+    };
+    const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    const stderrSink = vi.fn(() => {
+      throw epipe;
+    });
+    process.stderr.write = stderrSink;
+    const echoToStderr = (msg: unknown) => {
+      process.stderr.write(`${String(msg)}\n`);
+    };
+    console.warn = echoToStderr;
+    console.error = echoToStderr;
+    try {
+      vi.resetModules();
+      const { patchMainConsole, getRecentLines } = await import('./log-service');
+      patchMainConsole();
+
+      expect(() => {
+        console.error('epipe-still-logged');
+      }).not.toThrow();
+
+      const lines = getRecentLines();
+      expect(lines.some((l) => l.message.includes('epipe-still-logged'))).toBe(true);
+      expect(stderrSink).toHaveBeenCalled();
+    } finally {
+      console.log = saved.log;
+      console.info = saved.info;
+      console.warn = saved.warn;
+      console.error = saved.error;
+      console.debug = saved.debug;
+      process.stdout.write = saved.stdoutWrite;
+      process.stderr.write = saved.stderrWrite;
+    }
+  });
+
+  it('ignores async stderr EPIPE error events without throwing (#1492)', async () => {
+    const saved = {
+      log: console.log,
+      info: console.info,
+      warn: console.warn,
+      error: console.error,
+      debug: console.debug,
+      stdoutWrite: process.stdout.write,
+      stderrWrite: process.stderr.write,
+    };
+    try {
+      vi.resetModules();
+      const { patchMainConsole } = await import('./log-service');
+      patchMainConsole();
+
+      const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+      expect(() => {
+        process.stderr.emit('error', epipe);
+      }).not.toThrow();
+    } finally {
+      console.log = saved.log;
+      console.info = saved.info;
+      console.warn = saved.warn;
+      console.error = saved.error;
+      console.debug = saved.debug;
+      process.stdout.write = saved.stdoutWrite;
+      process.stderr.write = saved.stderrWrite;
+    }
+  });
+
+  it('ignores async non-EPIPE stderr errors without throwing (#1492)', async () => {
+    const saved = {
+      log: console.log,
+      info: console.info,
+      warn: console.warn,
+      error: console.error,
+      debug: console.debug,
+      stdoutWrite: process.stdout.write,
+      stderrWrite: process.stderr.write,
+    };
+    try {
+      vi.resetModules();
+      const { patchMainConsole } = await import('./log-service');
+      patchMainConsole();
+
+      const err = Object.assign(new Error('write EINVAL'), { code: 'EINVAL' });
+      expect(() => {
+        process.stderr.emit('error', err);
+      }).not.toThrow();
     } finally {
       console.log = saved.log;
       console.info = saved.info;
@@ -513,11 +740,12 @@ describe('isDroppableRendererConsoleNoise', () => {
 });
 
 describe('formatRuntimeLogTag', () => {
-  it('includes platform, arch, electron, node, packaged, and buildChannel fields', async () => {
+  it('includes platform, arch, os, electron, node, packaged, and buildChannel fields', async () => {
     const { formatRuntimeLogTag } = await import('./log-service');
     const tag = formatRuntimeLogTag();
     expect(tag).toContain('platform=');
     expect(tag).toContain('arch=');
+    expect(tag).toMatch(/\bos=\S+/);
     expect(tag).toContain('electron=');
     expect(tag).toContain('node=');
     expect(tag).toContain('packaged=');

@@ -13,6 +13,7 @@ import {
   loadPersistedLastReadInitial,
   loadPersistedRoomsLastRead,
 } from './chatPanelProtocolStorage';
+import { chatReadOrderMs, isChatReadOrderPoisoned } from './chatReceiveOrder';
 import { computeChannelUnreadCounts, filterRegularChatMessages } from './chatUnreadCounts';
 import { type CoiMemorySnapshot, getCoiMemorySnapshot } from './coiMemorySampler';
 import {
@@ -39,7 +40,6 @@ import {
 import { meshcoreRoomServerIdsFromNodes } from './meshcoreDbCacheHydration';
 import { loadPersistedMeshcoreSelfNodeId } from './meshcoreLastSelfNodeId';
 import { totalRoomsUnreadCount } from './meshcoreRoomsUnread';
-import { effectiveMessageTimestampMs, isUnreasonablyFutureMessageTimestampMs } from './nodeStatus';
 import { getOfflineIdentityIdForProtocol } from './offlineProtocolIdentities';
 import { parseStoredJson } from './parseStoredJson';
 import { getProtocolRegistration } from './protocols/protocolRegistry';
@@ -172,6 +172,7 @@ export interface DebugSnapshot {
   sessionSummary: {
     meshtastic: DebugSessionSummary;
     meshcore: DebugSessionSummary;
+    meshcom: DebugSessionSummary;
     reticulum: DebugSessionSummary;
   };
   activeTab: DebugActiveTabSummary;
@@ -180,6 +181,7 @@ export interface DebugSnapshot {
   ui: ReturnType<typeof getDebugSnapshotUiContext>;
   meshtastic: DebugMeshtasticBucketSnapshot;
   meshcore: DebugIdentityBucketSnapshot;
+  meshcom: DebugIdentityBucketSnapshot;
   /** MeshCore radio params, path hash mode, and flood scope (radio default + per-view). */
   meshcoreRadio: DebugSnapshotMeshcoreRadioContext;
   reticulum: DebugReticulumSnapshot;
@@ -189,7 +191,7 @@ export interface DebugSnapshot {
   rendererMemory?: CoiMemorySnapshot;
   /** Bounded high-res duration samples (Support / developer export). */
   rendererTimings?: RendererTimingsSnapshot;
-  /** Durable memory sample summary (no raw rows). */
+  /** Durable memory sample summary plus retention-bounded timestamped rows. */
   rendererMemoryDurable?: {
     count: number;
     firstAt: number | null;
@@ -197,6 +199,16 @@ export interface DebugSnapshot {
     minBytes: number | null;
     maxBytes: number | null;
     spanMs: number | null;
+    samples: {
+      capturedAt: number;
+      bytes: number;
+      source: 'user-agent' | 'renderer-process';
+      appVersion: string | null;
+      sessionId: string | null;
+      jsHeapBytes: number | null;
+      totalJsHeapBytes: number | null;
+      domNodes: number | null;
+    }[];
   } | null;
   /** MeshCore SQLite contact hops + best path history bytes (redacted pubkeys). */
   meshcoreContactPathDiagnostics?: MeshcoreContactPathDiagnosticRow[];
@@ -275,11 +287,11 @@ function buildChannelLastReadTriage(
       if (ownNodeIds.has(msg.sender_id)) continue;
       if (msg.to) continue;
       if (msg.isHistory) continue;
-      if (isUnreasonablyFutureMessageTimestampMs(msg.timestamp, nowMs)) {
+      if (isChatReadOrderPoisoned(msg, nowMs)) {
         hasFuturePoisonInbound = true;
         continue;
       }
-      const ts = effectiveMessageTimestampMs(msg.timestamp, nowMs);
+      const ts = chatReadOrderMs(msg, nowMs);
       if (newestInboundEffectiveTs == null || ts > newestInboundEffectiveTs) {
         newestInboundEffectiveTs = ts;
       }
@@ -576,14 +588,16 @@ function buildReticulumSnapshot(
 
 function activeTabSummaryForProtocol(
   protocol: MeshProtocol,
-  snap: Pick<DebugSnapshot, 'meshtastic' | 'meshcore' | 'reticulum'>,
+  snap: Pick<DebugSnapshot, 'meshtastic' | 'meshcore' | 'meshcom' | 'reticulum'>,
 ): DebugActiveTabSummary {
   const bucket =
     protocol === 'reticulum'
       ? snap.reticulum.bucket
       : protocol === 'meshcore'
         ? snap.meshcore
-        : snap.meshtastic;
+        : protocol === 'meshcom'
+          ? snap.meshcom
+          : snap.meshtastic;
   return {
     protocol,
     uiStoreIdentityId: bucket.uiStoreIdentityId,
@@ -609,6 +623,7 @@ function buildDebugSnapshotBase(
 ): Omit<DebugSnapshot, 'warnings'> {
   const meshtastic = buildMeshtasticBucketSnapshot();
   const meshcore = buildProtocolBucketSnapshot('meshcore');
+  const meshcom = buildProtocolBucketSnapshot('meshcom');
   const reticulum = buildReticulumSnapshot(reticulumSidecar);
   const ui = getDebugSnapshotUiContext();
   const storedProtocol = getStoredMeshProtocol();
@@ -619,11 +634,13 @@ function buildDebugSnapshotBase(
     sessionSummary: {
       meshtastic: toSessionSummary(meshtastic),
       meshcore: toSessionSummary(meshcore),
+      meshcom: toSessionSummary(meshcom),
       reticulum: toSessionSummary(reticulum.bucket),
     },
     activeTab: activeTabSummaryForProtocol(ui.activeProtocol, {
       meshtastic,
       meshcore,
+      meshcom,
       reticulum,
     }),
     storedProtocol,
@@ -631,6 +648,7 @@ function buildDebugSnapshotBase(
     ui,
     meshtastic,
     meshcore,
+    meshcom,
     meshcoreRadio: getDebugSnapshotMeshcoreRadioContext(),
     reticulum,
   };
@@ -643,6 +661,7 @@ export function analyzeDebugSnapshot(
   const warnings: DebugSnapshotWarning[] = [
     ...analyzeProtocolBucket('meshtastic', snap.meshtastic),
     ...analyzeProtocolBucket('meshcore', snap.meshcore),
+    ...analyzeProtocolBucket('meshcom', snap.meshcom),
     ...analyzeReticulumSnapshot(snap.reticulum),
   ];
 
@@ -696,19 +715,23 @@ export async function buildDebugSnapshotAsync(): Promise<DebugSnapshot> {
     const map = await window.electronAPI.mqtt.getChannelNameToIndex();
     setDebugSnapshotMeshtasticContext({ mqttChannelNameToIndex: map });
   } catch (e: unknown) {
-    console.warn('[debugSnapshot] mqtt.getChannelNameToIndex failed ' + errLikeToLogString(e));
+    console.warn(
+      'mcL0817 [debugSnapshot] mqtt.getChannelNameToIndex failed ' + errLikeToLogString(e),
+    );
   }
   let mainLiveness: RendererLivenessSnapshot | null = null;
   try {
     mainLiveness = await window.electronAPI.app.getRendererLiveness();
   } catch (e: unknown) {
-    console.warn('[debugSnapshot] getRendererLiveness failed ' + errLikeToLogString(e));
+    console.warn('mcL0818 [debugSnapshot] getRendererLiveness failed ' + errLikeToLogString(e));
   }
   let rendererMemoryDurable: DebugSnapshot['rendererMemoryDurable'] = null;
   try {
     rendererMemoryDurable = await window.electronAPI.db.getRendererMemorySampleSummary();
   } catch (e: unknown) {
-    console.warn('[debugSnapshot] getRendererMemorySampleSummary failed ' + errLikeToLogString(e));
+    console.warn(
+      'mcL0819 [debugSnapshot] getRendererMemorySampleSummary failed ' + errLikeToLogString(e),
+    );
   }
   const base = buildDebugSnapshotBase(reticulumSidecar);
   const meshcoreContactPathDiagnostics = await fetchMeshcoreContactPathDiagnostics();

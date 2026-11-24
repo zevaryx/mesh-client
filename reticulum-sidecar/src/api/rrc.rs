@@ -5,7 +5,7 @@ use axum::extract::{Query, State};
 use serde::Deserialize;
 
 use crate::api::validate::reject_oversize;
-use crate::stack::StackHandle;
+use crate::stack::{RrcReactionRequest, StackHandle};
 
 #[derive(Debug, Deserialize)]
 pub struct RrcUpsertHubBody {
@@ -48,6 +48,10 @@ pub struct RrcSendBody {
     pub msg_type: Option<String>,
     /// When set, send rrcd direct NOTICE (K_DST); room must be omitted.
     pub dst_hash: Option<String>,
+    /// `K_ID` (16 hex) this line reacts to; `body` is then the emoji.
+    pub react_to: Option<String>,
+    /// `K_REACT_OP`: 0 applies (default), 1 retracts.
+    pub react_op: Option<u8>,
 }
 
 /// `hub_dest_hash: None` sets the nickname on every tracked hub session.
@@ -104,10 +108,10 @@ pub async fn rrc_connect(
     State(stack): State<Arc<StackHandle>>,
     Json(body): Json<RrcConnectBody>,
 ) -> Json<serde_json::Value> {
-    if let Some(nick) = body.nickname.as_deref() {
-        if let Some(err) = reject_oversize("nickname", nick, MAX_NICK_CHARS) {
-            return Json(serde_json::json!({ "ok": false, "error": err }));
-        }
+    if let Some(nick) = body.nickname.as_deref()
+        && let Some(err) = reject_oversize("nickname", nick, MAX_NICK_CHARS)
+    {
+        return Json(serde_json::json!({ "ok": false, "error": err }));
     }
     Json(stack.rrc_connect(&body.dest_hash, body.nickname).await)
 }
@@ -131,10 +135,10 @@ pub async fn rrc_join(
     if let Some(err) = reject_oversize("room", &body.room, MAX_ROOM_CHARS) {
         return Json(serde_json::json!({ "ok": false, "error": err }));
     }
-    if let Some(key) = body.key.as_deref() {
-        if let Some(err) = reject_oversize("room key", key, MAX_ROOM_KEY_CHARS) {
-            return Json(serde_json::json!({ "ok": false, "error": err }));
-        }
+    if let Some(key) = body.key.as_deref()
+        && let Some(err) = reject_oversize("room key", key, MAX_ROOM_KEY_CHARS)
+    {
+        return Json(serde_json::json!({ "ok": false, "error": err }));
     }
     Json(
         stack
@@ -160,11 +164,24 @@ pub async fn rrc_send(
     if let Some(err) = reject_oversize("body", &body.body, MAX_BODY_CHARS) {
         return Json(serde_json::json!({ "ok": false, "error": err }));
     }
-    if let Some(room) = body.room.as_deref() {
-        if let Some(err) = reject_oversize("room", room, MAX_ROOM_CHARS) {
-            return Json(serde_json::json!({ "ok": false, "error": err }));
-        }
+    if let Some(room) = body.room.as_deref()
+        && let Some(err) = reject_oversize("room", room, MAX_ROOM_CHARS)
+    {
+        return Json(serde_json::json!({ "ok": false, "error": err }));
     }
+    let reaction = match (body.react_to.as_deref(), body.react_op) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Json(serde_json::json!({ "ok": false, "error": "react_op requires react_to" }));
+        }
+        (Some(_), Some(op)) if op > 1 => {
+            return Json(serde_json::json!({ "ok": false, "error": "react_op must be 0 or 1" }));
+        }
+        (Some(target), op) => Some(RrcReactionRequest {
+            target_hex: target.to_string(),
+            retract: op == Some(1),
+        }),
+    };
     Json(
         stack
             .rrc_send(
@@ -173,6 +190,7 @@ pub async fn rrc_send(
                 &body.body,
                 body.msg_type.as_deref(),
                 body.dst_hash.as_deref(),
+                reaction.as_ref(),
             )
             .await,
     )

@@ -16,12 +16,15 @@ import { PanelLauncher } from './PanelLauncher';
 const LABELS: Record<string, string> = {
   'tabs.connection': 'Connection',
   'tabs.chat': 'Chat',
+  'tabs.friends': 'Friends',
+  'tabs.scheduledbroadcasts': 'Broadcasts',
   'tabs.contacts': 'Contacts',
   'tabs.map': 'Map',
   'tabs.radio': 'Radio',
   'tabs.repeaters': 'Repeaters',
   'tabs.admin': 'Admin',
   'tabs.rooms': 'Rooms',
+  'tabs.roomServers': 'Room servers',
   'tabs.telemetry': 'Telemetry',
   'tabs.security': 'Security',
   'tabs.tak': 'TAK',
@@ -32,6 +35,8 @@ const LABELS: Record<string, string> = {
   'tabs.sniffer': 'Sniffer',
   'tabs.rf': 'RF',
   'tabs.graph': 'Graph',
+  'tabs.teamcontacts': 'Contact Cards',
+  'tabs.teamroster': 'Team Roster',
 };
 const labelT = ((key: string) => LABELS[key] ?? key) as TFunction;
 const mappings = computeTabMappings(labelT, 'meshcore', MESHCORE_CAPABILITIES);
@@ -134,13 +139,22 @@ describe('PanelLauncher', () => {
     );
   });
 
-  it('lists all 18 MeshCore panels grouped by section', () => {
+  it('lists all 23 MeshCore panels grouped by section', () => {
     renderLauncher();
     const dialog = screen.getByRole('dialog', { name: 'All panels' });
-    expect(within(dialog).getByText('18 panels')).toBeInTheDocument();
+    expect(within(dialog).getByText('23 panels')).toBeInTheDocument();
     for (const group of ['Chat', 'Network', 'Monitor', 'Device', 'Other']) {
       expect(within(dialog).getByRole('region', { name: group })).toBeInTheDocument();
     }
+    const chat = within(dialog).getByRole('region', { name: 'Chat' });
+    expect(within(chat).getByRole('button', { name: 'Friends' })).toBeInTheDocument();
+    const network = within(dialog).getByRole('region', { name: 'Network' });
+    expect(within(network).getByRole('button', { name: 'Room servers' })).toBeInTheDocument();
+    expect(within(network).getByRole('button', { name: 'Broadcasts' })).toBeInTheDocument();
+    expect(within(network).getByRole('button', { name: 'Contact Cards' })).toBeInTheDocument();
+    expect(within(network).getByRole('button', { name: 'Team Roster' })).toBeInTheDocument();
+    const monitor = within(dialog).getByRole('region', { name: 'Monitor' });
+    expect(within(monitor).getByRole('button', { name: 'Graph' })).toBeInTheDocument();
     const other = within(dialog).getByRole('region', { name: 'Other' });
     expect(within(other).getByRole('button', { name: 'Map' })).toBeInTheDocument();
     expect(within(other).getByRole('button', { name: 'Incident' })).toBeInTheDocument();
@@ -209,21 +223,20 @@ describe('PanelLauncher', () => {
       name: 'Search panels, contacts, channels and settings',
     });
     const chat = screen.getByRole('button', { name: 'Chat, 4 unread' });
-    const rooms = screen.getByRole('button', { name: 'Rooms, 2 unread' });
+    const friends = screen.getByRole('button', { name: 'Friends' });
     expect(activeEntryRows()).toEqual([chat]);
     expect(chat.className).toContain('focus-visible:outline-brand-green');
 
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(rooms).toHaveFocus();
-    expect(activeEntryRows()).toEqual([rooms]);
+    expect(friends).toHaveFocus();
+    expect(activeEntryRows()).toEqual([friends]);
 
-    fireEvent.keyDown(rooms, { key: 'ArrowDown' });
-    const third = document.activeElement;
-    expect(third).toHaveAttribute('data-launcher-entry');
-    expect(third).not.toBe(rooms);
-    fireEvent.keyDown(third as HTMLElement, { key: 'ArrowUp' });
+    fireEvent.keyDown(friends, { key: 'ArrowDown' });
+    const rooms = screen.getByRole('button', { name: 'Rooms, 2 unread' });
     expect(rooms).toHaveFocus();
     fireEvent.keyDown(rooms, { key: 'ArrowUp' });
+    expect(friends).toHaveFocus();
+    fireEvent.keyDown(friends, { key: 'ArrowUp' });
     expect(chat).toHaveFocus();
     fireEvent.keyDown(chat, { key: 'ArrowUp' });
     expect(input).toHaveFocus();
@@ -237,27 +250,26 @@ describe('PanelLauncher', () => {
     const input = screen.getByRole('textbox', {
       name: 'Search panels, contacts, channels and settings',
     });
-    await user.type(input, 'a');
-    const chat = screen.getByRole('button', { name: 'Chat, 4 unread' });
-    const contacts = screen.getByRole('button', { name: 'Contacts' });
-    expect(activeEntryRows()).toEqual([chat]);
+    await user.type(input, 'broadcast');
+    const broadcasts = screen.getByRole('button', { name: 'Broadcasts' });
+    expect(activeEntryRows()).toEqual([broadcasts]);
 
     await user.keyboard('{ArrowDown}');
-    expect(contacts).toHaveFocus();
-    expect(activeEntryRows()).toEqual([contacts]);
+    expect(broadcasts).toHaveFocus();
+    expect(activeEntryRows()).toEqual([broadcasts]);
 
     act(() => {
       input.focus();
     });
     await user.keyboard('{Enter}');
-    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith(tabIndexOf('Contacts'));
+    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith(tabIndexOf('Broadcasts'));
 
     onOpenTab.mockClear();
     act(() => {
-      contacts.focus();
+      broadcasts.focus();
     });
     await user.keyboard('{Enter}');
-    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith(tabIndexOf('Contacts'));
+    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith(tabIndexOf('Broadcasts'));
   });
 
   it('sends typing on a row back to the search field', () => {
@@ -433,17 +445,22 @@ describe('PanelLauncher', () => {
     it('walks from panel rows into settings rows with the arrow keys and back', async () => {
       const user = userEvent.setup();
       renderWithSettings();
-      // "contacts" matches the Contacts panel row and both settings.
+      // "contacts" matches Contacts + Contact Cards panels and both settings.
       await user.type(searchInput(), 'contacts');
-      const panelRow = screen.getByRole('button', { name: 'Contacts' });
+      const contactsRow = screen.getByRole('button', { name: 'Contacts' });
+      const contactCardsRow = screen.getByRole('button', { name: 'Contact Cards' });
       const firstSetting = screen.getByRole('button', {
         name: 'Auto-offload when full, Contact management',
       });
+      // Search starts on Contacts (index 0); ArrowDown steps to Contact Cards, then settings.
       fireEvent.keyDown(searchInput(), { key: 'ArrowDown' });
-      expect(document.activeElement).not.toBe(panelRow);
+      expect(contactCardsRow).toHaveFocus();
+      fireEvent.keyDown(contactCardsRow, { key: 'ArrowDown' });
       expect(firstSetting).toHaveFocus();
       fireEvent.keyDown(firstSetting, { key: 'ArrowUp' });
-      expect(panelRow).toHaveFocus();
+      expect(contactCardsRow).toHaveFocus();
+      fireEvent.keyDown(contactCardsRow, { key: 'ArrowUp' });
+      expect(contactsRow).toHaveFocus();
     });
 
     it('sends typing on a settings row back to the search field', async () => {

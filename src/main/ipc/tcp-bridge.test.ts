@@ -152,9 +152,12 @@ describe('createTcpBridge', () => {
     await expect(meshcore.write(event, [1])).rejects.toThrow(
       'meshcore:tcp-write: no active socket',
     );
-    expect(console.warn).toHaveBeenCalledWith('[IPC] meshcore:tcp-write: no active socket');
+    expect(console.warn).toHaveBeenCalledWith(
+      'mcL0217 [IPC]',
+      'meshcore:tcp-write: no active socket',
+    );
     expect(meshtastic.write(event, [1])).toBe('no-socket');
-    expect(console.debug).toHaveBeenCalledWith('[IPC] meshtastic:tcp-write: no active socket');
+    expect(console.debug).toHaveBeenCalledWith('[IPC]', 'meshtastic:tcp-write: no active socket');
   });
 
   it('keeps independent sockets so one protocol teardown does not affect the other', async () => {
@@ -438,7 +441,7 @@ describe('registerTcpBridgeIpcHandlers', () => {
     vi.mocked(ipcMain.handle).mockClear();
   });
 
-  it('registers both protocol channel literals with assertIpcSender inside the shared handlers', () => {
+  it('registers protocol channel literals with assertIpcSender inside the shared handlers', () => {
     registerTcpBridgeIpcHandlers({
       getMainWindow: () => null,
       validateHost,
@@ -451,6 +454,9 @@ describe('registerTcpBridgeIpcHandlers', () => {
       'meshtastic:tcp-connect',
       'meshtastic:tcp-write',
       'meshtastic:tcp-disconnect',
+      'meshcom:tcp-connect',
+      'meshcom:tcp-write',
+      'meshcom:tcp-disconnect',
     ]);
     // The background link keepers open either protocol's link from the main process.
     void connectTcpFromMain('meshcore', '10.0.0.7', 5000).catch(() => undefined);
@@ -458,6 +464,7 @@ describe('registerTcpBridgeIpcHandlers', () => {
     expect(latestSocket().connectPort).toBe(5000);
     expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'reject'");
     expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'no-socket'");
+    expect(TCP_BRIDGE_SOURCE).toContain("protocol: 'meshcom'");
     expect(TCP_BRIDGE_SOURCE).toContain('assertIpcSender(event, connectChannel)');
     expect(TCP_BRIDGE_SOURCE).toContain('assertIpcSender(event, writeChannel)');
     expect(TCP_BRIDGE_SOURCE).toContain('assertIpcSender(event, disconnectChannel)');

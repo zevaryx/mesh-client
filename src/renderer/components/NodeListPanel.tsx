@@ -12,7 +12,7 @@ import {
   Upload,
   User,
 } from 'lucide-react-motion';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { ICON_MD, ICON_SM_PLUS } from '@/renderer/lib/icons/iconClass';
@@ -25,6 +25,7 @@ import {
   meshtasticNodeIdMatchesHexQuery,
 } from '../../shared/nodeNameUtils';
 import type { LocationFilter } from '../App';
+import { useDbHydrationRevision } from '../hooks/useDbHydrationRevision';
 import {
   type OffloadContactsFromRadioFn,
   useMeshcoreContactCapacity,
@@ -33,6 +34,7 @@ import { useMessages } from '../hooks/useMessages';
 import { useNowMs } from '../hooks/useNowMs';
 import {
   buildChatDmPeerIndex,
+  buildParkedChatDmPeerIndex,
   type ChatDmPeerDbRow,
   type ChatDmPeerIndexEntry,
   mergeChatDmPeerDbRows,
@@ -54,11 +56,22 @@ import { EXPORT_FORMAT_VERSION, nodesToCsv, TOPOLOGY_EXPORT_FORMAT } from '../li
 import { formatRelativeOrIsoDate } from '../lib/formatRelativeOrIsoDate';
 import { getIdentityIdForProtocol } from '../lib/identityByProtocol';
 import { homeCoordsForDistanceFilter } from '../lib/locationTrust';
+import { meshcomCallForNodeId } from '../lib/meshcom/meshcomCallRegistry';
+import type { MeshcoreQrImportResult } from '../lib/meshcore/meshcoreQrIngest';
+import {
+  MESHCORE_BUILTIN_CONTACT_TYPE_CHAT,
+  MESHCORE_BUILTIN_CONTACT_TYPE_REPEATER,
+  MESHCORE_BUILTIN_CONTACT_TYPE_ROOM,
+} from '../lib/meshcoreContactGroupUtils';
 import {
   isMeshcoreOffloadAbortError,
   meshcoreOffloadAbortRemovedCount,
 } from '../lib/meshcoreOffload';
-import { isMeshcoreDmExcludedHwModel, meshcoreContactThresholds } from '../lib/meshcoreUtils';
+import {
+  isMeshcoreDmExcludedHwModel,
+  meshcoreContactThresholds,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
+} from '../lib/meshcoreUtils';
 import {
   MESHTASTIC_BUILTIN_CONTACT_GROUP_FILTERS,
   MESHTASTIC_CONTACT_GROUP_BUILTIN_GPS,
@@ -80,6 +93,8 @@ import { nodeHealthScore, nodeHealthTier } from '../lib/nodeHealthScore';
 import { getNodeTypeIcon } from '../lib/nodeIcons';
 import { getNodeStatus, haversineDistanceKm, normalizeLastHeardMs } from '../lib/nodeStatus';
 import { getOfflineIdentityIdForProtocol } from '../lib/offlineProtocolIdentities';
+import { requestOpenSetting } from '../lib/openSettingRequest';
+import { offerMeshcoreChannelQr } from '../lib/qrChannelHandoff';
 import { useRadioProvider } from '../lib/radio/providerFactory';
 import { RoleDisplay } from '../lib/roleInfo';
 import { messageRecordsToChatMessages } from '../lib/storeRecordAdapters';
@@ -89,6 +104,7 @@ import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
 import { usePositionHistoryStore } from '../stores/positionHistoryStore';
 import { BotBadge } from './BotBadge';
+import ScanQrDisclosure from './ScanQrDisclosure';
 import SignalBars from './SignalBars';
 import { useToast } from './Toast';
 import { Button, IconButton } from './ui/Button';
@@ -128,10 +144,18 @@ type NodeListTab = 'all' | 'history';
 
 function stubDmHistoryNode(nodeId: number, lastMessageAt: number, mode: MeshProtocol): MeshNode {
   const hex = formatMeshtasticNodeId(nodeId).replace(/^!/, '');
+  // MeshCom identity is callsign (hash is only a store key). MeshCore uses bare hex; Meshtastic uses !hex.
+  const meshcomCall = mode === 'meshcom' ? meshcomCallForNodeId(nodeId) : undefined;
+  const longName =
+    mode === 'meshcom'
+      ? (meshcomCall ?? hex)
+      : mode === 'meshcore' || mode === 'reticulum'
+        ? hex
+        : `!${hex}`;
   return {
     node_id: nodeId,
-    long_name: mode === 'meshcore' ? hex : `!${hex}`,
-    short_name: hex.slice(-4),
+    long_name: longName,
+    short_name: mode === 'meshcom' && meshcomCall ? meshcomCall.slice(0, 4) : hex.slice(-4),
     hw_model: mode === 'meshcore' ? 'Chat' : '',
     snr: 0,
     battery: 0,
@@ -144,9 +168,21 @@ function stubDmHistoryNode(nodeId: number, lastMessageAt: number, mode: MeshProt
 }
 
 const BUILTIN_TYPE_FILTERS = [
-  { group_id: -1, typeKey: 'nodeListPanel.meshcoreTypeChat' as const, hw_model: 'Chat' },
-  { group_id: -2, typeKey: 'nodeListPanel.meshcoreTypeRepeater' as const, hw_model: 'Repeater' },
-  { group_id: -3, typeKey: 'nodeListPanel.meshcoreTypeRoom' as const, hw_model: 'Room' },
+  {
+    group_id: MESHCORE_BUILTIN_CONTACT_TYPE_CHAT,
+    typeKey: 'nodeListPanel.meshcoreTypeChat' as const,
+    hw_model: 'Chat',
+  },
+  {
+    group_id: MESHCORE_BUILTIN_CONTACT_TYPE_REPEATER,
+    typeKey: 'nodeListPanel.meshcoreTypeRepeater' as const,
+    hw_model: 'Repeater',
+  },
+  {
+    group_id: MESHCORE_BUILTIN_CONTACT_TYPE_ROOM,
+    typeKey: 'nodeListPanel.meshcoreTypeRoom' as const,
+    hw_model: 'Room',
+  },
 ] as const;
 
 function meshcoreContactTypeLabel(
@@ -188,7 +224,7 @@ function SortIcon({
 
 type NodeStatusFilter = 'all' | 'online' | 'stale' | 'offline';
 
-interface Props {
+export interface NodeListPanelProps {
   nodes: Map<number, MeshNode>;
   myNodeNum: number;
   onNodeClick: (node: MeshNode) => void;
@@ -203,6 +239,8 @@ interface Props {
   onManageGroups?: () => void;
   groupMemberIds?: Set<number>;
   onImportContacts?: () => Promise<ImportContactsResult>;
+  /** MeshCore: scan contact QR (primary path; share QR already exists on node detail). */
+  onImportContactFromQr?: (text: string) => Promise<MeshcoreQrImportResult>;
   /** When false, hide contact-group filter UI even if onManageGroups is set */
   contactGroupsEnabled?: boolean;
   /** MeshCore: show Refresh button on Contacts tab (paired with onRefreshContacts) */
@@ -214,9 +252,11 @@ interface Props {
   onOffloadContactsFromRadio?: OffloadContactsFromRadioFn;
   /** Node shown in the detail pane; its row is highlighted. */
   selectedNodeId?: number | null;
+  /** When false (parked after visit), skip heavy DM-peer derivation. */
+  active?: boolean;
 }
 
-export default function NodeListPanel({
+function NodeListPanel({
   nodes,
   myNodeNum,
   onNodeClick,
@@ -231,6 +271,7 @@ export default function NodeListPanel({
   onManageGroups,
   groupMemberIds,
   onImportContacts,
+  onImportContactFromQr,
   contactGroupsEnabled = true,
   meshcoreShowRefreshControl = false,
   onRefreshContacts,
@@ -239,12 +280,17 @@ export default function NodeListPanel({
   onShowOnMap,
   onOffloadContactsFromRadio,
   selectedNodeId = null,
-}: Props) {
+  active = true,
+}: NodeListPanelProps) {
   const { addToast } = useToast();
   const { t } = useTranslation();
   const iconTrigger = useIconTrigger();
   const capabilities = useRadioProvider(mode);
   const { nodeStaleThresholdMs, nodeOfflineThresholdMs } = capabilities;
+  /** Compact Contacts columns (MeshCore / MeshCom) — not Meshtastic Nodes layout. */
+  const contactsLayout = capabilities.nodeListTabUsesContactsLabel;
+  /** Meshtastic-only: hashed callsign / pubkey-derived ids must not show as `!xxxxxxxx`. */
+  const showNodeHexIdColumn = capabilities.showsNodeNumHexId && !contactsLayout;
   const coordinateFormat = useCoordFormatStore((s) => s.coordinateFormat);
   const botSenders = useBotSendersStore((s) => s.senders[mode]);
   const positionHistory = usePositionHistoryStore((s) => s.history);
@@ -264,9 +310,15 @@ export default function NodeListPanel({
   const [statusFilter, setStatusFilter] = useState<NodeStatusFilter>('all');
   const [importLoading, setImportLoading] = useState(false);
   const [refreshLoading, setRefreshLoading] = useState(false);
+  /**
+   * Session sticky DM peers seen in the live in-memory window. Avoids dropping History
+   * entries after MAX_IN_MEMORY eviction without re-querying SQLite on every insert.
+   */
+  const sessionDmPeersRef = useRef<Map<number, ChatDmPeerDbRow>>(new Map());
 
   const identityId = getIdentityIdForProtocol(mode) ?? getOfflineIdentityIdForProtocol(mode);
   const identityMessages = useMessages(identityId);
+  const dbHydrationRevision = useDbHydrationRevision();
   const ownNodeIdSet = useMemo(() => new Set([myNodeNum >>> 0]), [myNodeNum]);
   const meshcoreExcludedDmPeerIds = useMemo(() => {
     if (mode !== 'meshcore') return null;
@@ -286,19 +338,25 @@ export default function NodeListPanel({
   );
 
   useEffect(() => {
+    sessionDmPeersRef.current = new Map();
+  }, [mode, myNodeNum]);
+
+  useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
         const rows =
           mode === 'meshcore'
             ? await window.electronAPI.db.listMeshcoreDmPeers(myNodeNum)
-            : await window.electronAPI.db.listMeshtasticDmPeers(myNodeNum);
+            : mode === 'meshtastic'
+              ? await window.electronAPI.db.listMeshtasticDmPeers(myNodeNum)
+              : [];
         if (!cancelled) {
           const next = Array.isArray(rows) ? rows : [];
           setDbDmPeers((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
         }
       } catch (e) {
-        console.warn('[NodeListPanel] listDmPeers ' + errLikeToLogString(e));
+        console.warn('mcL0488 [NodeListPanel] listDmPeers ' + errLikeToLogString(e));
         if (!cancelled) {
           setDbDmPeers((prev) => (prev.length === 0 ? prev : []));
         }
@@ -307,12 +365,35 @@ export default function NodeListPanel({
     return () => {
       cancelled = true;
     };
-  }, [mode, myNodeNum, identityMessages.length]);
+  }, [mode, myNodeNum, dbHydrationRevision]);
 
-  const dmPeerIndex = useMemo(() => {
+  const parkedDmPeerIndex = useMemo(
+    () =>
+      buildParkedChatDmPeerIndex(
+        dbDmPeers,
+        [...sessionDmPeersRef.current.values()],
+        meshcoreExcludedDmPeerIds ?? undefined,
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- active: resnapshot session peers when the tab parks
+    [active, dbDmPeers, meshcoreExcludedDmPeerIds],
+  );
+
+  const activeDmPeerIndex = useMemo(() => {
     const chatMessages = messageRecordsToChatMessages(identityMessages);
     const fromMemory = buildChatDmPeerIndex(chatMessages, ownNodeIdSet, mode, chatUnreadDmOptions);
-    const merged = mergeChatDmPeerDbRows(fromMemory, dbDmPeers);
+    for (const [peerId, entry] of fromMemory) {
+      const prev = sessionDmPeersRef.current.get(peerId);
+      if (!prev || entry.lastMessageAt > prev.last_message_at) {
+        sessionDmPeersRef.current.set(peerId, {
+          node_id: peerId,
+          last_message_at: entry.lastMessageAt,
+        });
+      }
+    }
+    const merged = mergeChatDmPeerDbRows(
+      mergeChatDmPeerDbRows(fromMemory, [...sessionDmPeersRef.current.values()]),
+      dbDmPeers,
+    );
     if (mode !== 'meshcore' || !meshcoreExcludedDmPeerIds) return merged;
     // Drop Room/Repeater peers even if SQLite still has DM-shaped rows.
     for (const peer of [...merged.keys()]) {
@@ -327,6 +408,8 @@ export default function NodeListPanel({
     mode,
     ownNodeIdSet,
   ]);
+
+  const dmPeerIndex = active ? activeDmPeerIndex : parkedDmPeerIndex;
   const {
     contactCount,
     loading: offloadLoading,
@@ -337,11 +420,11 @@ export default function NodeListPanel({
   } = useMeshcoreContactCapacity({ enabled: mode === 'meshcore' });
 
   useEffect(() => {
-    if (mode === 'meshcore' && MESHCORE_INAPPLICABLE_SORT_FIELDS.has(sortField)) {
+    if (contactsLayout && MESHCORE_INAPPLICABLE_SORT_FIELDS.has(sortField)) {
       setSortField('last_heard');
       setSortAsc(false);
     }
-  }, [mode, sortField]);
+  }, [contactsLayout, sortField]);
   const handleRefreshContacts = async () => {
     if (!onRefreshContacts) return;
     setRefreshLoading(true);
@@ -349,7 +432,7 @@ export default function NodeListPanel({
       await onRefreshContacts();
       addToast(t('nodeListPanel.contactsRefreshed'), 'success');
     } catch (e) {
-      console.warn('[NodeListPanel] refresh failed:', e instanceof Error ? e.message : e);
+      console.warn('mcL0489 [NodeListPanel] refresh failed:', e instanceof Error ? e.message : e);
       addToast(
         t('nodeListPanel.refreshFailed', { message: e instanceof Error ? e.message : String(e) }),
         'error',
@@ -380,7 +463,7 @@ export default function NodeListPanel({
             : t('nodeListPanel.importResultSuccess', { count: result.imported });
       addToast(msg, result.errors.length > 0 ? 'error' : 'success');
     } catch (e) {
-      console.warn('[NodeListPanel] import failed:', e instanceof Error ? e.message : e);
+      console.warn('mcL0490 [NodeListPanel] import failed:', e instanceof Error ? e.message : e);
       addToast(
         t('nodeListPanel.importFailed', { message: e instanceof Error ? e.message : String(e) }),
         'error',
@@ -397,10 +480,16 @@ export default function NodeListPanel({
         onOffloadContactsFromRadio,
       );
       addToast(t('radioPanel.offloadedContacts', { count: offloadedCount }), 'success');
-      if (reconciledCount !== null && reconciledCount >= summary.max) {
+      // Protocol ceiling (510) is not a reliable table size — skip count-based reconcile alarms.
+      if (
+        reconciledCount !== null &&
+        !meshcoreReportedMaxContactsIsProtocolCeiling(summary.max) &&
+        reconciledCount >= summary.max
+      ) {
         addToast(t('radioPanel.offloadReconcileStillFull', { count: reconciledCount }), 'error');
       } else if (
         reconciledCount !== null &&
+        !meshcoreReportedMaxContactsIsProtocolCeiling(summary.max) &&
         reconciledCount >= meshcoreContactThresholds(summary.max).warning
       ) {
         addToast(
@@ -421,7 +510,10 @@ export default function NodeListPanel({
         );
         return;
       }
-      console.warn('[NodeListPanel] offload contacts failed:', e instanceof Error ? e.message : e);
+      console.warn(
+        'mcL0491 [NodeListPanel] offload contacts failed:',
+        e instanceof Error ? e.message : e,
+      );
       addToast(t('radioPanel.failedOffloadContacts'), 'error');
     }
   };
@@ -465,9 +557,9 @@ export default function NodeListPanel({
           n.long_name.toLowerCase().includes(q) ||
           n.short_name.toLowerCase().includes(q) ||
           n.hw_model?.toLowerCase().includes(q) ||
-          (mode === 'meshcore'
-            ? n.node_id.toString(16).includes(q.replace(/^!/, ''))
-            : meshtasticNodeIdMatchesHexQuery(n.node_id, q)),
+          (mode === 'meshtastic'
+            ? meshtasticNodeIdMatchesHexQuery(n.node_id, q)
+            : n.node_id.toString(16).includes(q.replace(/^!/, ''))),
       );
     }
 
@@ -647,7 +739,7 @@ export default function NodeListPanel({
   );
 
   const nodeTableScrollRef = useRef<HTMLDivElement>(null);
-  const nodeTableColSpan = (mode === 'meshcore' ? 11 : 19) - (coordinateFormat === 'mgrs' ? 1 : 0);
+  const nodeTableColSpan = (contactsLayout ? 11 : 19) - (coordinateFormat === 'mgrs' ? 1 : 0);
   const shouldVirtualizeNodeRows = nodeList.length > 100;
   const nodeRowVirtualizer = useVirtualizer({
     count: nodeList.length,
@@ -670,18 +762,24 @@ export default function NodeListPanel({
         }));
 
   const filterStatus = useMemo(() => {
-    if (!locationFilter.enabled) return null;
+    if (listTab === 'history' || !locationFilter.enabled) return null;
     const homeNode = myNodeNum ? nodes.get(myNodeNum) : undefined;
     const homeCoords = homeCoordsForDistanceFilter(homeNode, ourPositionReference);
     if (!homeCoords) return 'no-gps';
-    const totalWithGps = Array.from(nodes.values()).filter(
-      (n) => n.node_id !== myNodeNum && (n.latitude || n.longitude),
-    ).length;
-    const visibleWithGps = baseNodeList.filter(
-      (n) => n.node_id !== myNodeNum && (n.latitude || n.longitude),
-    ).length;
-    return { hidden: totalWithGps - visibleWithGps };
-  }, [locationFilter, myNodeNum, nodes, baseNodeList, ourPositionReference]);
+    // Count only distance rejections (same predicate as the list), before type/group filters,
+    // so nearby nodes excluded only by type contribute zero.
+    const maxKm =
+      locationFilter.unit === 'miles'
+        ? locationFilter.maxDistance * 1.60934
+        : locationFilter.maxDistance;
+    const hidden = Array.from(nodes.values()).filter((n) => {
+      if (n.node_id === myNodeNum) return false;
+      if (n.latitude == null || n.longitude == null) return false;
+      const d = haversineDistanceKm(homeCoords.lat, homeCoords.lon, n.latitude, n.longitude);
+      return d > maxKm;
+    }).length;
+    return { hidden };
+  }, [listTab, locationFilter, myNodeNum, nodes, ourPositionReference]);
   const totalNodeCount = listTab === 'history' ? dmPeerIndex.size : nodes.size;
   const visibleNodeCount = nodeList.length;
   const headerCountLabel =
@@ -745,7 +843,7 @@ export default function NodeListPanel({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
+    <div data-panel-anchor="Nodes" className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="text-ink-200 text-base font-semibold">{listHeading}</h2>
         <SegmentedControl
@@ -797,6 +895,34 @@ export default function NodeListPanel({
             >
               {t('nodeListPanel.buttonImportContacts')}
             </Button>
+          ) : null}
+          {capabilities.hasContactImportExport && onImportContactFromQr ? (
+            <ScanQrDisclosure
+              triggerStyle="toolbar"
+              anchorId="nodes.contacts.scanQr"
+              label={t('qrIngest.scanContactQr')}
+              triggerAriaLabel={t('qrIngest.scanContactQrAria')}
+              onDecoded={async (text) => {
+                const result = await onImportContactFromQr(text);
+                if (result.kind === 'channel' && result.channel) {
+                  requestOpenSetting({ slot: 'Radio', id: 'radio.channels.meshcoreScan' });
+                  const outcome = await offerMeshcoreChannelQr(result.channel);
+                  if (outcome === 'alreadyPending') {
+                    addToast(t('qrIngest.meshcoreChannelAlreadyPending'), 'info');
+                    return;
+                  }
+                  if (outcome === 'rejected') {
+                    addToast(t('qrIngest.meshcoreChannelImportFailed'), 'error');
+                    return;
+                  }
+                  if (outcome === 'deferred') {
+                    addToast(t('qrIngest.meshcoreChannelPending'), 'info');
+                  }
+                  return;
+                }
+                addToast(t(result.toastKey), result.ok ? 'success' : 'error');
+              }}
+            />
           ) : null}
           <LabeledMenuButton
             size="sm"
@@ -992,7 +1118,7 @@ export default function NodeListPanel({
         className="bg-deep-black border-ink-800 min-h-0 min-w-0 flex-1 overflow-auto rounded-xl border"
       >
         <table
-          style={{ minWidth: mode === 'meshcore' ? '1000px' : '1600px' }}
+          style={{ minWidth: contactsLayout ? '1000px' : '1600px' }}
           className="text-sm whitespace-nowrap"
         >
           <caption className="sr-only">{t('nodeListPanel.tableCaptionMeshNodes')}</caption>
@@ -1001,10 +1127,15 @@ export default function NodeListPanel({
               <th scope="col" className="w-16 px-3 py-2">
                 {t('nodeListPanel.columnHealth')}
               </th>
-              <th scope="col" className="w-6 px-2 py-2" title={t('nodeListPanel.favoritesColumn')}>
+              <th scope="col" className="w-8 px-2 py-2" title={t('nodeListPanel.favoritesColumn')}>
                 <span className="sr-only">{t('nodeListPanel.columnFavorite')}</span>
+                <Star
+                  aria-hidden
+                  size={14}
+                  className={`${ICON_SM_PLUS} ${contactsLayout ? 'text-ink-400' : 'text-muted'}`}
+                />
               </th>
-              {mode !== 'meshcore' && (
+              {showNodeHexIdColumn && (
                 <th
                   scope="col"
                   aria-sort={
@@ -1032,7 +1163,7 @@ export default function NodeListPanel({
                 {t('nodeListPanel.columnLongName')}{' '}
                 <SortIcon field="long_name" sortField={sortField} sortAsc={sortAsc} />
               </th>
-              {mode !== 'meshcore' && (
+              {!contactsLayout && (
                 <th
                   scope="col"
                   aria-sort={
@@ -1060,7 +1191,7 @@ export default function NodeListPanel({
                 {t('nodeListPanel.columnLastHeard')}{' '}
                 <SortIcon field="last_heard" sortField={sortField} sortAsc={sortAsc} />
               </th>
-              {mode === 'meshcore' ? (
+              {contactsLayout ? (
                 <th
                   scope="col"
                   aria-sort={
@@ -1070,7 +1201,11 @@ export default function NodeListPanel({
                   onClick={() => {
                     handleSort('hw_model');
                   }}
-                  title={t('nodeListPanel.meshcoreContactType')}
+                  title={
+                    mode === 'meshcom'
+                      ? t('nodeListPanel.meshcomHardwareType')
+                      : t('nodeListPanel.meshcoreContactType')
+                  }
                 >
                   {t('nodeListPanel.columnType')}{' '}
                   <SortIcon field="hw_model" sortField={sortField} sortAsc={sortAsc} />
@@ -1101,7 +1236,7 @@ export default function NodeListPanel({
                 {t('nodeListPanel.columnHops')}{' '}
                 <SortIcon field="hops_away" sortField={sortField} sortAsc={sortAsc} />
               </th>
-              {mode !== 'meshcore' && (
+              {!contactsLayout && (
                 <th
                   scope="col"
                   aria-sort={
@@ -1182,7 +1317,7 @@ export default function NodeListPanel({
                 {t('nodeListPanel.columnBattery')}{' '}
                 <SortIcon field="battery" sortField={sortField} sortAsc={sortAsc} />
               </th>
-              {mode !== 'meshcore' && (
+              {!contactsLayout && (
                 <>
                   <th
                     scope="col"
@@ -1390,13 +1525,15 @@ export default function NodeListPanel({
                               className={`${ICON_MD} ${
                                 node.favorited
                                   ? 'fill-current text-yellow-400'
-                                  : 'text-muted hover:text-yellow-400'
+                                  : contactsLayout
+                                    ? 'text-ink-400 hover:text-yellow-400'
+                                    : 'text-muted hover:text-yellow-400'
                               }`}
                             />
                           </button>
                         )}
                       </td>
-                      {mode !== 'meshcore' && (
+                      {showNodeHexIdColumn && (
                         <td className="text-muted px-3 py-2 font-mono text-xs">
                           {formatMeshtasticNodeId(node.node_id)}
                         </td>
@@ -1414,7 +1551,7 @@ export default function NodeListPanel({
                               }}
                               aria-current={isSelected ? 'true' : undefined}
                               className={`focus-visible:outline-brand-green rounded text-left hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 ${
-                                mode === 'meshcore' ? 'break-words whitespace-normal' : 'truncate'
+                                contactsLayout ? 'break-words whitespace-normal' : 'truncate'
                               }`}
                             >
                               {mode === 'meshcore'
@@ -1476,7 +1613,7 @@ export default function NodeListPanel({
                             )}
                         </div>
                       </td>
-                      {mode !== 'meshcore' && (
+                      {!contactsLayout && (
                         <td
                           className={`text-ink-300 px-3 py-2 ${isMqttOnlyDimmed ? 'line-through' : ''}`}
                         >
@@ -1485,8 +1622,9 @@ export default function NodeListPanel({
                       )}
                       <td className="text-muted px-3 py-2">{formatTime(node.last_heard)}</td>
                       <td className="px-3 py-2 text-xs">
-                        {mode === 'meshcore' ? (
-                          node.hw_model === 'Repeater' || node.hw_model === 'Room' ? (
+                        {contactsLayout ? (
+                          mode === 'meshcore' &&
+                          (node.hw_model === 'Repeater' || node.hw_model === 'Room') ? (
                             <span className="text-ink-300 inline-flex items-center gap-1">
                               <svg className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 24 24">
                                 <path d={getNodeTypeIcon(node.hw_model) ?? ''} />
@@ -1501,11 +1639,15 @@ export default function NodeListPanel({
                                 trigger={iconTrigger}
                                 size={14}
                               />
-                              {meshcoreContactTypeLabel(t, node.hw_model)}
+                              {mode === 'meshcore'
+                                ? meshcoreContactTypeLabel(t, node.hw_model)
+                                : node.hw_model || '—'}
                             </span>
                           ) : (
                             <span className="text-ink-300">
-                              {meshcoreContactTypeLabel(t, node.hw_model)}
+                              {mode === 'meshcore'
+                                ? meshcoreContactTypeLabel(t, node.hw_model)
+                                : node.hw_model || '—'}
                             </span>
                           )
                         ) : node.hw_model === 'Chat' ? (
@@ -1531,7 +1673,7 @@ export default function NodeListPanel({
                           (node.hops_away ?? (isSelf ? 0 : '-'))
                         )}
                       </td>
-                      {mode !== 'meshcore' && (
+                      {!contactsLayout && (
                         <td className="text-ink-300 px-3 py-2 text-xs">
                           <div className="flex justify-center">
                             {(() => {
@@ -1668,7 +1810,7 @@ export default function NodeListPanel({
                           </span>
                         </div>
                       </td>
-                      {mode !== 'meshcore' && (
+                      {!contactsLayout && (
                         <>
                           <td className="text-ink-300 px-3 py-2 text-right text-xs">
                             {node.voltage != null ? `${node.voltage.toFixed(2)} V` : '-'}
@@ -1737,3 +1879,5 @@ export default function NodeListPanel({
     </div>
   );
 }
+
+export default memo(NodeListPanel);

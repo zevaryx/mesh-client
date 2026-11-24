@@ -1,22 +1,31 @@
 import { isMeshcoreRoomChatMessage } from '@/renderer/hooks/meshcore/meshcoreHookPreamble';
 import type { ChatNotificationType } from '@/renderer/lib/chatNotifications';
+import {
+  chatReadOrderMs,
+  clampChatReadMarkMs,
+  isChatReadOrderPoisoned,
+} from '@/renderer/lib/chatReceiveOrder';
 import { isMecpMessage, type Severity, tryParseMecp } from '@/renderer/lib/mecp/mecpMessages';
 import {
-  clampReadWatermarkMs,
-  effectiveMessageTimestampMs,
-  isUnreasonablyFutureMessageTimestampMs,
-} from '@/renderer/lib/nodeStatus';
-import {
+  buildMeshtasticReplyParentIndex,
   findMeshtasticParentMessageForReply,
+  findMeshtasticParentMessageInIndex,
   findParentMessageForReply,
+  type MeshtasticReplyParentIndex,
 } from '@/renderer/lib/replyPreview';
 import { normalizeReticulumNodeId, reticulumHashToNodeId } from '@/renderer/lib/reticulum/destHash';
-import { canonicalizeReticulumChatDmNodeId } from '@/renderer/lib/reticulum/resolveReticulumChatLxmfDest';
+import {
+  canonicalizeReticulumChatDmNodeId,
+  reticulumChatDmNodeIdsEquivalent,
+} from '@/renderer/lib/reticulum/resolveReticulumChatLxmfDest';
 import { reticulumUnsetDmTo } from '@/renderer/lib/reticulum/reticulumChatDmFilter';
 import { reactionParentKeyFromChatMessage } from '@/renderer/lib/storeRecordAdapters';
 import type { ChatMessage, MeshProtocol } from '@/renderer/lib/types';
 import { isHiddenWeatherPost } from '@/renderer/stores/weatherFilterStore';
+import { isHiddenByWordFilter } from '@/renderer/stores/wordFilterStore';
 import { isMeshtasticBroadcastNodeNum } from '@/shared/nodeNameUtils';
+
+import { getChatNotificationMode, mentionsLocalChatIdentity } from './chatNotificationPolicy';
 
 /** Chat rows used for unread badges (excludes tapbacks and MeshCore room-server traffic). */
 export function filterRegularChatMessages(
@@ -176,10 +185,11 @@ function unreadChannelIndex(
   if (msg.channel < 0) return undefined;
   if (configured && configured.size > 0 && !configured.has(msg.channel)) return undefined;
   if (msg.isHistory) return undefined;
-  if (isUnreasonablyFutureMessageTimestampMs(msg.timestamp, nowMs)) return undefined;
+  if (isChatReadOrderPoisoned(msg, nowMs)) return undefined;
   if (isHiddenWeatherPost(msg, protocol)) return undefined;
-  const lastRead = clampReadWatermarkMs(persistedLastRead[`ch:${msg.channel}`] ?? 0, nowMs);
-  return effectiveMessageTimestampMs(msg.timestamp, nowMs) > lastRead ? msg.channel : undefined;
+  if (isHiddenByWordFilter(msg, protocol)) return undefined;
+  const lastRead = clampChatReadMarkMs(persistedLastRead[`ch:${msg.channel}`] ?? 0, nowMs);
+  return chatReadOrderMs(msg, nowMs) > lastRead ? msg.channel : undefined;
 }
 
 /** DM peer when `msg` counts as unread direct traffic, else undefined. */
@@ -195,9 +205,10 @@ function unreadDmPeer(
   const peer = resolveChatDmPeer(msg, ownNodeIds, protocol, options);
   if (peer == null) return undefined;
   if (ownNodeIds.has(msg.sender_id)) return undefined;
-  if (isUnreasonablyFutureMessageTimestampMs(msg.timestamp, nowMs)) return undefined;
-  const lr = clampReadWatermarkMs(persistedLastRead[`dm:${peer}`] ?? 0, nowMs);
-  return effectiveMessageTimestampMs(msg.timestamp, nowMs) > lr ? peer : undefined;
+  if (isChatReadOrderPoisoned(msg, nowMs)) return undefined;
+  if (isHiddenByWordFilter(msg, protocol, `${protocol}:dm:${peer}`)) return undefined;
+  const lr = clampChatReadMarkMs(persistedLastRead[`dm:${peer}`] ?? 0, nowMs);
+  return chatReadOrderMs(msg, nowMs) > lr ? peer : undefined;
 }
 
 export function computeChannelUnreadCounts(
@@ -300,6 +311,35 @@ export function mostSevereMecp(
   return best;
 }
 
+export function sumUnreadMap(counts: ReadonlyMap<number, number>): number {
+  let total = 0;
+  for (const n of counts.values()) total += n;
+  return total;
+}
+
+/** Split DM unreads so Friends and Chat tab badges do not double-count the same peers. */
+export function partitionDmUnreadByFriends(
+  dmCounts: ReadonlyMap<number, number>,
+  friendNodeIds: ReadonlySet<number>,
+): { friendsUnread: number; otherDmUnread: number } {
+  let friendsUnread = 0;
+  let otherDmUnread = 0;
+  for (const [peer, n] of dmCounts) {
+    let isFriend = friendNodeIds.has(peer);
+    if (!isFriend) {
+      for (const friendId of friendNodeIds) {
+        if (reticulumChatDmNodeIdsEquivalent(friendId, peer)) {
+          isFriend = true;
+          break;
+        }
+      }
+    }
+    if (isFriend) friendsUnread += n;
+    else otherDmUnread += n;
+  }
+  return { friendsUnread, otherDmUnread };
+}
+
 export function totalUnreadCount(
   messages: readonly ChatMessage[],
   persistedLastRead: Readonly<Record<string, number>>,
@@ -328,9 +368,9 @@ export function totalUnreadCount(
   let total = 0;
   // Reticulum chat is DM-only; channel-indexed rows must not inflate the badge.
   if (protocol !== 'reticulum') {
-    for (const n of channel.values()) total += n;
+    total += sumUnreadMap(channel);
   }
-  for (const n of dm.values()) total += n;
+  total += sumUnreadMap(dm);
   return total;
 }
 
@@ -359,11 +399,13 @@ export function buildProtocolSwitcherUnreadByProtocol(
   reticulumChatUnread: number,
   rrcUnread: number,
   gamesUnread = 0,
+  meshcomChatUnread = 0,
 ): Record<MeshProtocol, number> {
   return {
     meshtastic: meshtasticChatUnread,
     meshcore: meshcoreChatUnread,
     reticulum: reticulumChatUnread + rrcUnread + gamesUnread,
+    meshcom: meshcomChatUnread,
   };
 }
 
@@ -392,6 +434,7 @@ const NOTIFICATION_TYPE_PRIORITY: Record<ChatNotificationType, number> = {
   // Operational alerts are not message-driven
   connectionLost: -1,
   batteryLow: -1,
+  diagnosticError: -1,
 };
 
 export function resolveChatNotificationType(
@@ -400,6 +443,7 @@ export function resolveChatNotificationType(
   ownNodeIds: ReadonlySet<number>,
   protocol: MeshProtocol,
   dmOptions?: ChatUnreadDmOptions,
+  replyIndex?: MeshtasticReplyParentIndex,
 ): ChatNotificationType | null {
   if (protocol === 'meshcore' && isMeshcoreRoomChatMessage(msg)) return null;
   if (msg.emoji && msg.replyId) return null;
@@ -410,23 +454,34 @@ export function resolveChatNotificationType(
   const peer = resolveChatDmPeer(msg, ownNodeIds, protocol, dmOptions);
   // Hidden weather posts never reach a visible channel view, so they must not beep either.
   if (peer == null && isHiddenWeatherPost(msg, protocol)) return null;
+  if (isHiddenByWordFilter(msg, protocol, peer != null ? `${protocol}:dm:${peer}` : undefined)) {
+    return null;
+  }
 
   if (msg.replyId != null) {
+    const replyOpts = {
+      replyPreviewSender: msg.replyPreviewSender,
+      beforeTimestamp: msg.timestamp,
+      channel: msg.channel,
+      to: msg.to,
+      excludeSenderId: msg.sender_id,
+    };
     const parent =
       protocol === 'meshtastic'
-        ? findMeshtasticParentMessageForReply(allMessages, msg.replyId, {
-            replyPreviewSender: msg.replyPreviewSender,
-            beforeTimestamp: msg.timestamp,
-            channel: msg.channel,
-            to: msg.to,
-            excludeSenderId: msg.sender_id,
-          })
+        ? replyIndex
+          ? findMeshtasticParentMessageInIndex(replyIndex, msg.replyId, replyOpts)
+          : findMeshtasticParentMessageForReply(allMessages, msg.replyId, replyOpts)
         : findParentMessageForReply(allMessages, msg.replyId);
     if (parent && ownNodeIds.has(parent.sender_id)) return 'reply';
   }
 
   if (peer != null) return 'dm';
 
+  if (
+    getChatNotificationMode() === 'mentions' &&
+    !mentionsLocalChatIdentity(msg.payload, protocol, ownNodeIds, msg.replyPreviewSender)
+  )
+    return null;
   return 'channel';
 }
 
@@ -449,6 +504,8 @@ export function pickAudibleNotification(
   let best: AudibleChatNotification | null = null;
   let highestPriority = -1;
   const lookupMessages = allMessages ?? messages;
+  const replyIndex =
+    protocol === 'meshtastic' ? buildMeshtasticReplyParentIndex(lookupMessages) : undefined;
 
   const regular = filterRegularChatMessages(messages, protocol);
   for (const msg of regular) {
@@ -457,7 +514,14 @@ export function pickAudibleNotification(
     const viewKey = chatViewKeyForMessage(msg, protocol, ownNodeIds, dmOptions);
     if (mutedViews.has(viewKey)) continue;
 
-    const type = resolveChatNotificationType(msg, lookupMessages, ownNodeIds, protocol, dmOptions);
+    const type = resolveChatNotificationType(
+      msg,
+      lookupMessages,
+      ownNodeIds,
+      protocol,
+      dmOptions,
+      replyIndex,
+    );
     if (type == null) continue;
 
     const priority = NOTIFICATION_TYPE_PRIORITY[type];

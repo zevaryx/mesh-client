@@ -88,7 +88,7 @@ function removeDir(dir: string): void {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch (err) {
     console.warn(
-      '[headless] could not remove transfer dir:',
+      'mcL1509 [headless] could not remove transfer dir:',
       sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
     );
   }
@@ -185,7 +185,7 @@ export class HeadlessFileTransfer {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-headless-up-'));
     return new Promise<string[] | null>((resolve, reject) => {
       const timer = setTimeout(() => {
-        console.warn('[headless] file pick timed out; treating as cancelled');
+        console.warn('mcL1510 [headless] file pick timed out; treating as cancelled');
         this.settlePick(requestId, { canceled: true });
       }, PICK_TIMEOUT_MS);
       timer.unref();
@@ -328,7 +328,7 @@ export class HeadlessFileTransfer {
       fs.mkdirSync(fileDir);
     } catch (err) {
       console.error(
-        '[headless] upload directory failed:',
+        'mcL1511 [headless] upload directory failed:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       sendJson(res, 500, { error: 'write failed' });
@@ -360,7 +360,7 @@ export class HeadlessFileTransfer {
       fail(400, err.message);
     });
     out.on('error', (err) => {
-      console.error('[headless] upload write failed:', sanitizeLogMessage(err.message));
+      console.error('mcL1512 [headless] upload write failed:', sanitizeLogMessage(err.message));
       fail(500, 'write failed');
     });
     out.on('finish', () => {
@@ -420,7 +420,7 @@ export class HeadlessFileTransfer {
     });
     const stream = fs.createReadStream(dl.filePath);
     stream.on('error', (err) => {
-      console.error('[headless] download read failed:', sanitizeLogMessage(err.message));
+      console.error('mcL1513 [headless] download read failed:', sanitizeLogMessage(err.message));
       res.destroy();
     });
     res.on('close', () => {

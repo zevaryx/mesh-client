@@ -13,7 +13,7 @@ import {
   logMeshtasticSerialStreamDiagnostics,
 } from './connectionWebStreams';
 import { notifyBlePrimaryRfLinkReady } from './meshcoreDualNobleBleInit';
-import { armMeshtasticLateConfigureRetryableSwallow } from './meshtastic/meshtasticConfigureRetry';
+import { armMeshtasticLateConfigureRetryableSwallow } from './meshtastic/meshtasticLateConfigureRetryableSwallow';
 import { sendMeshtasticPhoneApiDisconnect } from './meshtastic/meshtasticPhoneApiDisconnect';
 import { parseMeshtasticTcpAddress } from './parseMeshtasticTcpAddress';
 import {
@@ -21,9 +21,14 @@ import {
   isBleScanBusyErrorMessage,
 } from './reticulum/reticulumBleAdapterLease';
 import { getReticulumBleBondDesyncActive } from './reticulum/reticulumBleBondDesync';
+import {
+  logLoraSerialConnectedSnapshot,
+  releaseConflictingSerialSessions,
+} from './serialPortClaim';
 import { SERIAL_OPEN_TIMEOUT_MS, withSerialTransportTimeout } from './serialPortRecovery';
 import {
   getPortSignature,
+  isAmbiguousSerialPortMatchError,
   persistSerialPortIdentity,
   selectGrantedSerialPort,
 } from './serialPortSignature';
@@ -61,8 +66,8 @@ async function connectTransportWithTimeout(
   } catch (err) {
     try {
       await transport.disconnect();
-    } catch {
-      // catch-no-log-ok best-effort disconnect after connect failure
+    } catch (e: unknown) {
+      console.debug('[renderer/lib/connection] catch:', e);
     }
     throw err;
   } finally {
@@ -109,7 +114,7 @@ function rethrowIfTransportWebSerialPipeToFailed(err: unknown, phase: string): n
     ...getMeshtasticStreamsDiagnostics(),
   });
   console.error(
-    `[connection] Meshtastic serial ${phase}: pipeTo failure err=${msg} diagnostics=${diagJson}`,
+    `mcL0804 [connection] Meshtastic serial ${phase}: pipeTo failure err=${msg} diagnostics=${diagJson}`,
   );
   throw new Error(
     `Meshtastic serial failed during ${phase} (Web Streams pipe). Often occurs when @meshtastic/core stream helpers are unavailable or the serial port streams are invalid. Diagnostics were logged to the console.`,
@@ -172,7 +177,7 @@ export async function createBleConnection(
         const noMoreAttempts =
           isBleScanBusyErrorMessage(message) || isBlePeripheralConflictErrorMessage(message);
         console.warn(
-          `[connection] createBleConnection attempt failed ${formatJsonForRendererLog({
+          `mcL0805 [connection] createBleConnection attempt failed ${formatJsonForRendererLog({
             sessionId,
             peripheralId,
             attempt,
@@ -231,29 +236,42 @@ export async function createConnection(
       const serialApi = navigator.serial;
       const origRequestPort = serialApi.requestPort.bind(serialApi);
       let capturedSerialPort: SerialPort | null = null;
+      // Open deadline starts after the user finishes requestPort — picker wait must not
+      // burn SERIAL_OPEN_TIMEOUT_MS (Dual CP2105 ambiguous match → picker).
+      let openTimeoutId: ReturnType<typeof setTimeout> | undefined;
+      let rejectOpenTimeout: ((err: Error) => void) | undefined;
+      const openTimeoutPromise = new Promise<never>((_, reject) => {
+        rejectOpenTimeout = reject;
+      });
+      const startSerialOpenDeadline = (): void => {
+        if (openTimeoutId !== undefined) return;
+        openTimeoutId = setTimeout(() => {
+          rejectOpenTimeout?.(
+            new Error(`Serial connection timed out after ${SERIAL_OPEN_TIMEOUT_MS / 1000}s`),
+          );
+        }, SERIAL_OPEN_TIMEOUT_MS);
+      };
       serialApi.requestPort = async (options?: { filters?: unknown[] }) => {
         const p = await origRequestPort(options);
+        startSerialOpenDeadline();
         capturedSerialPort = p;
+        await releaseConflictingSerialSessions('meshtastic', p);
+        await closeSerialPortIfOpen(p);
         return p;
       };
       try {
         const serialPromise = TransportWebSerial.create(115200);
-        const serialTimeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => {
-            reject(
-              new Error(`Serial connection timed out after ${SERIAL_OPEN_TIMEOUT_MS / 1000}s`),
-            );
-          }, SERIAL_OPEN_TIMEOUT_MS),
-        );
         try {
-          transport = await Promise.race([serialPromise, serialTimeoutPromise]);
+          transport = await Promise.race([serialPromise, openTimeoutPromise]);
         } catch (err) {
           console.debug(
             `[connection] TransportWebSerial.create failed ${err instanceof Error ? err.message : String(err)}`,
           );
+          logLoraSerialConnectedSnapshot('open failed', 'meshtastic');
           rethrowIfTransportWebSerialPipeToFailed(err, 'TransportWebSerial.create');
         }
       } finally {
+        if (openTimeoutId !== undefined) clearTimeout(openTimeoutId);
         serialApi.requestPort = origRequestPort;
       }
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Runtime guard protects external or callback-mutated state.
@@ -353,9 +371,29 @@ export function getBlePeripheralIdFromMeshTransport(transport: unknown): string 
   return null;
 }
 
-/** Best-effort close of an open Web Serial port before reconnect. */
+/** Best-effort cancel/abort of Web Serial streams, then close (orphaned locks). */
 export async function closeSerialPortIfOpen(port: SerialPort): Promise<void> {
   if (!port.readable && !port.writable) return;
+  const readable = port.readable;
+  if (readable && typeof readable.cancel === 'function') {
+    try {
+      await readable.cancel();
+    } catch (e) {
+      console.debug(
+        `[connection] closeSerialPortIfOpen readable.cancel ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+  const writable = port.writable;
+  if (writable && typeof writable.abort === 'function') {
+    try {
+      await writable.abort();
+    } catch (e) {
+      console.debug(
+        `[connection] closeSerialPortIfOpen writable.abort ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
   try {
     await port.close();
   } catch (e) {
@@ -382,7 +420,21 @@ export async function reconnectSerial(lastPortId?: string | null): Promise<MeshD
   console.debug(
     `[connection] reconnectSerial: getPorts returned ${ports.length} port(s), lastPortId=${lastPortId ?? 'none'}`,
   );
-  const port = selectGrantedSerialPort(ports, lastPortId);
+  let port: SerialPort;
+  try {
+    port = selectGrantedSerialPort(ports, lastPortId);
+  } catch (err) {
+    // Dual CP2105 (Standard + Enhanced) share VID/PID — open the picker instead of
+    // binding the first match (Configure hangs on the non-companion UART).
+    if (isAmbiguousSerialPortMatchError(err)) {
+      console.warn(
+        'mcL1499 [connection] reconnectSerial ambiguous serial match — opening port picker',
+      );
+      return createConnection('serial');
+    }
+    throw err;
+  }
+  await releaseConflictingSerialSessions('meshtastic', port);
   await closeSerialPortIfOpen(port);
   persistSerialPortIdentity(port);
   console.debug(
@@ -403,8 +455,9 @@ export async function reconnectSerial(lastPortId?: string | null): Promise<MeshD
     );
   } catch (err) {
     console.warn(
-      `[connection] TransportWebSerial.createFromPort failed ${err instanceof Error ? err.message : String(err)}`,
+      `mcL0806 [connection] TransportWebSerial.createFromPort failed ${err instanceof Error ? err.message : String(err)}`,
     );
+    logLoraSerialConnectedSnapshot('open failed', 'meshtastic');
     logMeshtasticSerialStreamDiagnostics('reconnectSerial createFromPort failed', null, port);
     rethrowIfTransportWebSerialPipeToFailed(err, 'TransportWebSerial.createFromPort');
   }
@@ -497,7 +550,7 @@ export async function safeDisconnect(device: MeshDevice): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     if (!isBenignMeshtasticDisconnectError(msg)) {
       console.warn(
-        `[useMeshtasticRuntime] Disconnect error: ${err instanceof Error ? err.message : String(err)}`,
+        `mcL0807 [useMeshtasticRuntime] Disconnect error: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     // HTTP and torn-down transports may lack disconnect() or already-closed streams.

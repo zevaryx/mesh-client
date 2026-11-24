@@ -20,6 +20,10 @@ import {
   toMeshtasticChannelNumber,
 } from '../meshtastic/meshtasticChannelNumber';
 import { meshtasticDeviceStatusForCode } from '../meshtastic/meshtasticDeviceStatus';
+import {
+  normalizeWaypointGeofenceForWire,
+  readWaypointGeofenceFromDecoded,
+} from '../meshtastic/meshtasticWaypointGeofence';
 import { meshtasticPacketRxTimeMs } from '../meshtasticLastHeard';
 import { meshtasticComputedRfHopsAway } from '../meshtasticRfHops';
 import type { ProtocolCapabilities } from '../radio/BaseRadioProvider';
@@ -186,8 +190,9 @@ function decodeTraceRouteFromDecodedPayload(
       replyId: finiteOptionalNumber(value.replyId),
       requestId: finiteOptionalNumber(value.requestId),
     };
-  } catch {
-    // catch-no-log-ok non-traceroute payload on TRACEROUTE_APP
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/protocols/MeshtasticProtocol] catch:', e);
+
     return null;
   }
 }
@@ -289,6 +294,10 @@ export class MeshtasticProtocol implements Protocol {
             // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- External SDK value is validated by surrounding boundary logic.
           } else if (portnum === PortNum.TRACEROUTE_APP) {
             fireTraceRoute(packet);
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- External SDK value is validated by surrounding boundary logic.
+          } else if (portnum === PortNum.ROUTING_APP) {
+            const routingAck = this.decodeRoutingAck(packet);
+            if (routingAck) emit(routingAck);
           } else {
             const label = UNTYPED_MODULE_PORTS.get(portnum as number);
             if (label !== undefined) {
@@ -560,6 +569,7 @@ export class MeshtasticProtocol implements Protocol {
     if (id === undefined) {
       throw new TypeError('meshtastic sendWaypoint: id must be a valid unsigned integer');
     }
+    const geo = normalizeWaypointGeofenceForWire(opts);
     await device.sendWaypoint(
       // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- External SDK value is validated by surrounding boundary logic.
       create(Mesh.WaypointSchema, {
@@ -568,8 +578,24 @@ export class MeshtasticProtocol implements Protocol {
         description: opts.description ?? '',
         latitudeI: Math.round(opts.latitude * 1e7),
         longitudeI: Math.round(opts.longitude * 1e7),
+        icon: opts.icon ?? 0,
         lockedTo: opts.lockedTo ?? 0,
         expire: opts.expire ?? 0,
+        geofenceRadius: geo.geofenceRadius,
+        ...(geo.boundingBox
+          ? {
+              // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- External SDK value is validated by surrounding boundary logic.
+              boundingBox: create(Mesh.BoundingBoxSchema, {
+                longitudeWestI: geo.boundingBox.longitudeWestI,
+                latitudeSouthI: geo.boundingBox.latitudeSouthI,
+                longitudeEastI: geo.boundingBox.longitudeEastI,
+                latitudeNorthI: geo.boundingBox.latitudeNorthI,
+              }),
+            }
+          : {}),
+        notifyOnEnter: geo.notifyOnEnter,
+        notifyOnExit: geo.notifyOnExit,
+        notifyFavoritesOnly: geo.notifyFavoritesOnly,
       }) as Parameters<MeshDevice['sendWaypoint']>[0],
       0xffffffff,
       MESHTASTIC_PRIMARY_CHANNEL,
@@ -806,12 +832,23 @@ export class MeshtasticProtocol implements Protocol {
         icon?: number;
         lockedTo?: number;
         expire?: number;
+        geofenceRadius?: number;
+        boundingBox?: {
+          longitudeWestI?: number;
+          latitudeSouthI?: number;
+          longitudeEastI?: number;
+          latitudeNorthI?: number;
+        } | null;
+        notifyOnEnter?: boolean;
+        notifyOnExit?: boolean;
+        notifyFavoritesOnly?: boolean;
       };
     };
     const waypointId = normalizedNodeNum(p.data.id);
     if (!waypointId) return [];
     const latitudeI = isFiniteNumber(p.data.latitudeI) ? p.data.latitudeI : 0;
     const longitudeI = isFiniteNumber(p.data.longitudeI) ? p.data.longitudeI : 0;
+    const geo = readWaypointGeofenceFromDecoded(p.data);
     return [
       {
         type: 'waypoint',
@@ -826,6 +863,11 @@ export class MeshtasticProtocol implements Protocol {
           icon: p.data.icon,
           lockedTo: p.data.lockedTo,
           expire: p.data.expire,
+          geofenceRadius: geo.geofenceRadius,
+          boundingBox: geo.boundingBox,
+          notifyOnEnter: geo.notifyOnEnter,
+          notifyOnExit: geo.notifyOnExit,
+          notifyFavoritesOnly: geo.notifyFavoritesOnly,
           from: normalizedNodeNum(p.from) ?? 0,
           to: normalizedNodeNum(p.to),
           channelIndex: isFiniteNumber(p.channel) ? Math.trunc(p.channel) : undefined,
@@ -976,6 +1018,52 @@ export class MeshtasticProtocol implements Protocol {
     return [{ type: 'device_log', payload }];
   }
 
+  private decodeRoutingAck(raw: unknown): DomainEvent | null {
+    const packet = raw as {
+      ackProofStatus?: unknown;
+      payloadVariant?: {
+        case?: string;
+        value?: { requestId?: unknown; payload?: Uint8Array };
+      };
+    };
+    if (packet.payloadVariant?.case !== 'decoded') return null;
+    const value = packet.payloadVariant.value;
+    const requestIdRaw = value?.requestId;
+    const requestId =
+      typeof requestIdRaw === 'number' && Number.isFinite(requestIdRaw)
+        ? requestIdRaw >>> 0
+        : undefined;
+    if (requestId == null || requestId === 0) return null;
+    // Only errorReason=NONE is a delivery ACK; routeRequest/routeReply must not stamp proof.
+    let isAck: boolean;
+    try {
+      if (!value?.payload) return null;
+      // Mesh ambient types lag runtime RoutingSchema exports; cast like StatusMessageSchema.
+      const RoutingSchema = (
+        Mesh as unknown as {
+          RoutingSchema: Parameters<typeof fromBinary>[0];
+        }
+      ).RoutingSchema;
+      const routing = fromBinary(RoutingSchema, value.payload) as unknown as {
+        variant: { case?: string; value?: number };
+      };
+      if (routing.variant.case !== 'errorReason') return null;
+      // Routing_Error.NONE === 0 — start false for any other path via early returns above.
+      isAck = routing.variant.value === 0;
+    } catch (err) {
+      console.debug('[MeshtasticProtocol] malformed Routing payload on ACK', err);
+      return null;
+    }
+    const ackProofStatus =
+      typeof packet.ackProofStatus === 'number' && Number.isFinite(packet.ackProofStatus)
+        ? Math.trunc(packet.ackProofStatus)
+        : 0;
+    return {
+      type: 'meshtastic_routing_ack',
+      payload: { requestId, ackProofStatus, isAck },
+    };
+  }
+
   private decodeRawPacket(raw: unknown): DomainEvent[] {
     const mp = raw as {
       id?: number;
@@ -985,6 +1073,7 @@ export class MeshtasticProtocol implements Protocol {
       hopLimit?: number;
       hopStart?: number;
       viaMqtt?: boolean;
+      relayNode?: number;
       payloadVariant?: { case?: string; value?: { portnum?: number } };
     };
     const from = normalizedNodeNum(mp.from);
@@ -1000,6 +1089,8 @@ export class MeshtasticProtocol implements Protocol {
           ? mp.payloadVariant.value.portnum
           : undefined;
       const hopsAway = meshtasticComputedRfHopsAway(mp);
+      // Only the low byte is defined (protobuf `relay_node`); 0 means not reported.
+      const relayNode = isFiniteNumber(mp.relayNode) ? mp.relayNode & 0xff : 0;
       const payload: RawPacketEntry = {
         ts: Date.now(),
         // `rx_snr` / `rx_rssi` have explicit presence in protobufs 2.8.0: absent means the
@@ -1016,10 +1107,12 @@ export class MeshtasticProtocol implements Protocol {
         hopLimit: mp.hopLimit,
         hopStart: mp.hopStart,
         portnum,
+        ...(relayNode > 0 ? { relayNode } : {}),
       };
       return [{ type: 'raw_packet', payload }];
-    } catch {
-      // catch-no-log-ok serialization failures are non-critical
+    } catch (e: unknown) {
+      console.debug('[renderer/lib/protocols/MeshtasticProtocol] catch:', e);
+
       return [];
     }
   }

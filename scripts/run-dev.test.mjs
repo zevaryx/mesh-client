@@ -12,6 +12,72 @@ describe('run-dev', () => {
     expect(
       args.some((arg) => arg.startsWith('esbuild src/main/translation/bergamotWorkerEntry.ts')),
     ).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/shared/aiSummaryPrompt.ts'))).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/shared/aiFollowUpPrompt.ts'))).toBe(true);
+    expect(
+      args.some((arg) => arg.startsWith('esbuild src/main/ai/local/modelCatalogData.ts')),
+    ).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/main/ai/nativeRuntime.ts'))).toBe(true);
+    expect(
+      args.some((arg) => arg.startsWith('esbuild src/main/identityHydrationSnapshot.ts')),
+    ).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/main/ipc/team-roster-handlers.ts'))).toBe(
+      true,
+    );
+    expect(
+      args.some((arg) => arg.startsWith('esbuild src/main/ipc/team-roster-handlers-fallback.ts')),
+    ).toBe(true);
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/ipc/environment-telemetry-handlers.ts') &&
+          arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/ipc/environment-telemetry-handlers-fallback.ts') &&
+          arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/main/trayUnreadDot.ts'))).toBe(true);
+    expect(
+      args.some((arg) => arg.startsWith('esbuild src/main/scheduledBroadcastsIntervalRebuild.ts')),
+    ).toBe(true);
+    expect(
+      args.some((arg) => arg.startsWith('esbuild src/main/mqttPublishWaypointValidation.ts')),
+    ).toBe(true);
+    expect(args.some((arg) => arg.startsWith('esbuild src/main/notificationSoundPlayWav.ts'))).toBe(
+      true,
+    );
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/nodeUpsert.ts') && arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/ipc/meshcom-db-handlers.ts') &&
+          arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/ipc/meshcom-db-handlers-fallback.ts') &&
+          arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
+    expect(
+      args.some(
+        (arg) =>
+          arg.startsWith('esbuild src/main/ipc/udp-bridge.ts') &&
+          arg.includes('--external:electron'),
+      ),
+    ).toBe(true);
     expect(args).toContain('vite');
     expect(args.some((arg) => arg.includes('wait-for-dev.mjs'))).toBe(true);
     expect(args.some((arg) => arg.startsWith('pnpm run'))).toBe(false);

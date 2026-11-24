@@ -129,7 +129,7 @@ export function ReticulumDmPathActions({
       }
       onReprobe();
     } catch (e) {
-      console.warn('[ReticulumDmPathActions] path ' + errLikeToLogString(e));
+      console.warn('mcL0550 [ReticulumDmPathActions] path ' + errLikeToLogString(e));
     } finally {
       setBusy(false);
     }
@@ -154,7 +154,7 @@ export function ReticulumDmPathActions({
       }
       onProbeSettled(probedHash, result.ok, result.hops ?? null);
     } catch (e) {
-      console.warn('[ReticulumDmPathActions] probe ' + errLikeToLogString(e));
+      console.warn('mcL0551 [ReticulumDmPathActions] probe ' + errLikeToLogString(e));
       onProbeSettled(probedHash, false, null);
     } finally {
       setBusy(false);
@@ -162,7 +162,7 @@ export function ReticulumDmPathActions({
   };
 
   // Probe first (active reachability), then Path (discovery request) — both use the
-  // shared DM header outlined chip style so they match Call / Send file / Peer details.
+  // shared secondary action chrome so they match Call / Send file / Peer details.
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2">
       <button

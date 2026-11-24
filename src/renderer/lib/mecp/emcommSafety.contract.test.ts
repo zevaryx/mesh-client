@@ -11,7 +11,7 @@
  * S6  Cross-protocol rebroadcast does not duplicate incidents.
  * S7  B02/B03 do not open new incidents; B02 is not the general ACK compose.
  * S8  Incident tab lazy export is mounted in App.
- * S9  Tab badge counts open sev 0/1 only.
+ * S9  Tab badge counts every open Incident-panel row (any severity, drills included).
  * S10 Manual disconnect does not fire link-down / does not cancel emergency outbox retries.
  * S11 Link-down suppressed while RF reconnect is in progress.
  * S12 Incident-open nodes exempt from position_history prune.
@@ -58,8 +58,9 @@ describe('EMCOMM safety invariants (source contracts)', () => {
     const hook = readSrc('renderer/hooks/useChatOutbox.ts');
     expect(hook).toMatch(/export const EMERGENCY_OUTBOX_SOFT_CAP = \d+;/);
     expect(hook).toMatch(
-      /isAppManagedOutboxRow\(row\) \|\| now - row\.createdAt <= OUTBOX_MAX_AGE_MS/,
+      /isAppManagedOutboxRow\(row\) \|\| now - outboxRowAgeAnchorMs\(row\) <= OUTBOX_MAX_AGE_MS/,
     );
+    expect(hook).toMatch(/isAppManagedOutboxRow\(row\) \|\| row\.attemptCount < MAX_ATTEMPTS/);
     expect(hook).toMatch(/isAppManagedOutboxRow\(row\) \|\| nextAttemptCount < MAX_ATTEMPTS/);
   });
 
@@ -99,11 +100,14 @@ describe('EMCOMM safety invariants (source contracts)', () => {
     expect(readSrc('renderer/App.tsx')).toMatch(/<IncidentPanel/);
   });
 
-  it('S9: rail and launcher badge open sev 0/1 incidents (drills included)', () => {
+  it('S9: rail and launcher badge every open incident (drills included)', () => {
     expect(readSrc('renderer/lib/navBadges.ts')).toMatch(/Incident: 'incident'/);
     expect(readSrc('renderer/App.tsx')).toMatch(/Incident: incidentBadgeCount/);
     expect(readSrc('renderer/App.tsx')).toMatch(/useIncidentStore\(incidentTabBadgeCount\)/);
-    expect(readSrc('renderer/stores/incidentStore.ts')).toMatch(/incidentTabBadgeCount/);
+    const store = readSrc('renderer/stores/incidentStore.ts');
+    expect(store).toMatch(/export function incidentTabBadgeCount/);
+    expect(store).toMatch(/if \(isUnresolved\(inc\)\) n\+\+/);
+    expect(store).not.toMatch(/incidentTabBadgeCount[\s\S]*?severity <= 1/);
   });
 
   it('S14 remains: mecp compose defaults false (duplicate guard)', () => {
@@ -148,7 +152,7 @@ describe('EMCOMM safety invariants (source contracts)', () => {
     const app = readSrc('renderer/App.tsx');
     expect(app.match(/useEmergencyOutboxDrain\(\{/g)).toHaveLength(1);
     expect(app).toMatch(/REGISTERED_MESH_PROTOCOLS\.map\(\(p\) => \(\{/);
-    expect(readSrc('renderer/hooks/useEmergencyOutboxDrain.ts')).toMatch(/isAppManagedOutboxRow/);
+    expect(readSrc('renderer/hooks/useEmergencyOutboxDrain.ts')).toMatch(/isAppDrainedOutboxRow/);
   });
 
   it('S12: startup and session prune pass incident-exempt node ids; main excludes them', () => {
@@ -178,7 +182,7 @@ describe('EMCOMM safety invariants (source contracts)', () => {
     expect(watcher).toMatch(/const blocked = isMecpSenderBlocked\(/);
     expect(watcher).toMatch(/if \(!blocked && !alerted\.has\(key\)\)/);
     expect(watcher).toMatch(/\.\.\.\(blocked \? \{ blocked: true \} : \{\}\)/);
-    expect(watcher).toMatch(/if \(!blocked && \(slice\.protocol === 'meshtastic'/);
+    expect(watcher).toMatch(/if \(!blocked\) \{\s*void executeMecpRebroadcast\(/);
     expect(readSrc('renderer/components/ChatPanel.tsx')).toMatch(/isMecpSenderBlocked\(protocol,/);
   });
 

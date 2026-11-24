@@ -4,6 +4,13 @@ import type { MeshProtocol } from './types';
 export interface SerialDisconnectTarget {
   isSerialConnected: () => boolean;
   onDisconnected: () => void;
+  /** Live Web Serial port for this protocol's RF session, when known. */
+  getOpenSerialPort?: () => SerialPort | null;
+  /**
+   * Tear down this protocol's serial RF hold (latch explicit disconnect + driver disconnect)
+   * so another protocol can open the same USB device.
+   */
+  releaseHold?: () => Promise<void>;
 }
 
 const serialDisconnectTargets = new Map<MeshProtocol, SerialDisconnectTarget | null>();
@@ -31,20 +38,36 @@ export function registerMeshcoreSerialDisconnectTarget(
   registerSerialDisconnectTarget('meshcore', target);
 }
 
+export function registerMeshcomSerialDisconnectTarget(target: SerialDisconnectTarget | null): void {
+  registerSerialDisconnectTarget('meshcom', target);
+}
+
+/** Snapshot of registered serial disconnect targets (for same-port claim / yield). */
+export function getRegisteredSerialDisconnectTargets(): ReadonlyMap<
+  MeshProtocol,
+  SerialDisconnectTarget | null
+> {
+  return serialDisconnectTargets;
+}
+
 export function routeSerialServiceDisconnect(port: SerialPort): void {
   if (!serialPortMatchesPersistedIdentity(port)) return;
   const now = Date.now();
   if (now - lastSerialDisconnectNotifyAt < SERIAL_DISCONNECT_DEBOUNCE_MS) return;
 
-  let notified = false;
   const tryNotify = (target: SerialDisconnectTarget | null | undefined) => {
-    if (notified || !target?.isSerialConnected()) return;
-    notified = true;
+    if (!target?.isSerialConnected()) return false;
     lastSerialDisconnectNotifyAt = now;
     target.onDisconnected();
+    return true;
   };
 
   for (const target of serialDisconnectTargets.values()) {
-    tryNotify(target);
+    const open = target?.getOpenSerialPort?.() ?? null;
+    if (open != null && open === port && tryNotify(target)) return;
+  }
+
+  for (const target of serialDisconnectTargets.values()) {
+    if (tryNotify(target)) return;
   }
 }

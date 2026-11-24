@@ -51,6 +51,7 @@ import {
   waitingMessagesDrainTimeoutMs,
 } from '../../lib/meshcoreWaitingMessagesDrain';
 import type { DomainEvent } from '../../lib/protocols/Protocol';
+import { noteSerialDeliveryFailure } from '../../lib/serialDeliveryHealth';
 import { meshNodeToNodeRecord } from '../../lib/storeRecordAdapters';
 import {
   MESHCORE_SYNC_NEXT_MESSAGE_MAX_PER_DRAIN,
@@ -58,6 +59,7 @@ import {
   MESHCORE_WAITING_MESSAGES_BATCH_YIELD,
 } from '../../lib/timeConstants';
 import type { ChatMessage, MeshNode } from '../../lib/types';
+import { getConnection } from '../../stores/connectionStore';
 import type { NodeRecord } from '../../stores/nodeStore';
 import { upsertNodeRecordsForIdentity, useNodeStore } from '../../stores/nodeStore';
 import { usePathHistoryStore } from '../../stores/pathHistoryStore';
@@ -234,7 +236,8 @@ async function ingestMeshcoreWaitingMessageItem(
     }
   } catch (e: unknown) {
     console.warn(
-      '[meshcoreConnSideEffects] processWaitingMessages ingest error ' + errLikeToLogString(e),
+      'mcL0701 [meshcoreConnSideEffects] processWaitingMessages ingest error ' +
+        errLikeToLogString(e),
     );
   }
   await yieldToEventLoop();
@@ -296,8 +299,8 @@ async function drainWaitingMessagesIncremental(
         'MeshCore syncNextMessage',
       );
     } catch (e: unknown) {
+      console.debug('[renderer/hooks/meshcore/meshcoreConnSideEffects] catch:', e);
       if (isMeshcoreSyncNextMessageTimeoutError(e)) {
-        // catch-no-log-ok syncNextMessage timeout means empty queue / end of silent drain
         break;
       }
       throw e;
@@ -348,7 +351,9 @@ async function drainWaitingMessagesSilent(
       'MeshCore getWaitingMessages',
     );
     if (!isMeshcoreSilentBulkAttemptCurrent(attemptId)) {
-      // catch-no-log-ok late bulk after abandon — ignore without disconnect
+      console.debug(
+        '[renderer/hooks/meshcore/meshcoreConnSideEffects] late bulk after abandon ignored',
+      );
       return;
     }
     if (!deps.meshcoreHookMountedRef.current) return;
@@ -568,7 +573,7 @@ export function attachMeshcoreConnSideEffects(
         .updateMeshcoreMessageStatus(ackKeyU32, newStatus)
         .catch((e: unknown) => {
           console.warn(
-            '[meshcoreConnSideEffects] updateMeshcoreMessageStatus (late 130) error ' +
+            'mcL0702 [meshcoreConnSideEffects] updateMeshcoreMessageStatus (late 130) error ' +
               errLikeToLogString(e),
           );
         });
@@ -585,6 +590,16 @@ export function attachMeshcoreConnSideEffects(
           !isNack && typeof payload.roundTrip === 'number' ? payload.roundTrip : undefined,
         );
     }
+    console.warn(
+      `mcL0703 [meshcoreDmAck] ${isNack ? 'NACK' : 'ACK'} packetId=${ackKeyU32} dest=${pending.destNodeId ?? '?'} detail=event-130`,
+    );
+    if (isNack) {
+      noteSerialDeliveryFailure({
+        reason: 'delivery-ack-timeout',
+        connectionType: getConnection(identityId)?.connectionType ?? null,
+        identityId,
+      });
+    }
     setMessages((prev) =>
       prev.map((m) =>
         m.packetId != null && meshcoreDmAckKeyU32(m.packetId) === ackKeyU32
@@ -597,7 +612,8 @@ export function attachMeshcoreConnSideEffects(
       .updateMeshcoreMessageStatus(ackKeyU32, newStatus)
       .catch((e: unknown) => {
         console.warn(
-          '[meshcoreConnSideEffects] updateMeshcoreMessageStatus error ' + errLikeToLogString(e),
+          'mcL0704 [meshcoreConnSideEffects] updateMeshcoreMessageStatus error ' +
+            errLikeToLogString(e),
         );
       });
   };
@@ -710,7 +726,6 @@ export function attachMeshcoreConnSideEffects(
         try {
           await processWaitingMessages({ showSyncBanner: false });
         } catch (e) {
-          // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
           const errMsg = errLikeToLogString(e);
           logMeshcoreWaitingMessagesDrainError('getWaitingMessages error', e, false);
           if (errMsg.includes('timed out')) {
@@ -724,7 +739,8 @@ export function attachMeshcoreConnSideEffects(
           try {
             await processWaitingMessages({ showSyncBanner: false });
           } catch (retryErr: unknown) {
-            // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
+            console.debug('[renderer/hooks/meshcore/meshcoreConnSideEffects] catch:', retryErr);
+
             logMeshcoreWaitingMessagesDrainError('getWaitingMessages error', retryErr, false);
           }
         }
@@ -743,27 +759,46 @@ export function attachMeshcoreConnSideEffects(
   ) => {
     const senderId = payload.senderNodeId;
     const service = repeaterCommandServiceRef.current;
-    const handled = service ? service.handleResponse(payload.text, senderId) : false;
-    if (service) {
-      if (handled) return;
-    } else {
+    if (!service) {
       console.warn(
-        '[meshcoreConnSideEffects] CLI response received but no command service active (sender:',
+        'mcL0705 [meshcoreConnSideEffects] CLI response received but no command service active (sender:',
         senderId.toString(16).toUpperCase(),
         ')',
       );
+      // No service — still surface the wire reply once under the looked-up sender.
+      if (senderId !== 0) {
+        addCliHistoryEntry(senderId, {
+          type: 'received',
+          text: redactMeshcoreCliSecretsInText(
+            payload.text.replace(/^password now:.*$/i, '[redacted]'),
+          ),
+          timestamp: Date.now(),
+        });
+      }
+      return;
     }
-    // CLI response without matching pending command — surface it in the panel history.
-    if (senderId !== 0) {
-      const { body } = service ? service.parseResponseToken(payload.text) : { body: payload.text };
-      addCliHistoryEntry(senderId, {
-        type: 'received',
-        text:
-          service?.redactResponseForHistory(payload.text) ??
-          redactMeshcoreCliSecretsInText(body.replace(/^password now:.*$/i, '[redacted]')),
-        timestamp: Date.now(),
-      });
+
+    const result = service.ingestResponse(payload.text, senderId);
+    if (result.kind === 'duplicate') {
+      const { token } = service.parseResponseToken(payload.text);
+      console.debug(
+        '[meshcoreConnSideEffects] duplicate CLI reply frame ignored (token:',
+        token ?? '?',
+        'prefix:',
+        payload.pubKeyPrefixHex,
+        ')',
+      );
+      return;
     }
+
+    // Sole writer of wire-originated received lines (resolved or unmatched/stray/late).
+    const nodeId = result.kind === 'resolved' ? result.nodeId : senderId;
+    if (nodeId === 0) return;
+    addCliHistoryEntry(nodeId, {
+      type: 'received',
+      text: result.historyText,
+      timestamp: Date.now(),
+    });
   };
 
   // --- RF RX (event 136) ---
@@ -813,7 +848,7 @@ export function attachMeshcoreConnSideEffects(
     const usedDriverConnect = meshcoreDriverConnectedRef.current;
     const staleConn = connRef.current;
     connRef.current = null;
-    teardownMeshcoreConnEventListeners({ driverDisconnect: usedDriverConnect });
+    void teardownMeshcoreConnEventListeners({ driverDisconnect: usedDriverConnect });
     queueMicrotask(() => {
       meshcoreSessionPathUpdatedNodeIdsRef.current = new Set();
       setMeshcorePingRouteReadyEpoch((e) => e + 1);

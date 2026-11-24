@@ -15,7 +15,7 @@ import { createDurableRendererSetting } from './durableRendererSetting';
 
 const STORAGE_KEY = 'mesh-client:rendererPreferences';
 const credentialBearingKey =
-  /^mesh-client:(?:appSettings|adminSettings|mqttSettings(?::meshcore)?|mqttProfiles:meshtastic|meshcoreIdentity)$/;
+  /^mesh-client:(?:appSettings|adminSettings|mqttSettings(?::(?:meshcore|meshcom))?|mqttProfiles:(?:meshtastic|meshcom)|meshcoreIdentity)$/;
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -27,8 +27,9 @@ function preferenceValue(key: string, raw: string): string | null {
 function hasInlineCredentials(raw: string): boolean {
   try {
     return rendererPreferenceHasInlineCredentials(JSON.parse(raw));
-  } catch {
-    // catch-no-log-ok malformed legacy records remain untouched for secure startup recovery
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/rendererPreferences] catch:', e);
+
     return false;
   }
 }
@@ -55,8 +56,9 @@ function encodeValues(values: Record<string, string>): Record<string, unknown> {
       try {
         const value: unknown = JSON.parse(raw);
         return [key, record(value) || Array.isArray(value) ? value : raw];
-      } catch {
-        // catch-no-log-ok plain string preferences retain their exact encoding
+      } catch (e: unknown) {
+        console.debug('[renderer/lib/rendererPreferences] catch:', e);
+
         return [key, raw];
       }
     }),
@@ -76,15 +78,17 @@ function decodeValues(values: Record<string, unknown>): Record<string, string> {
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
-      } catch {
-        // catch-no-log-ok plain string preferences are valid outside structured credential caches
+      } catch (e: unknown) {
+        console.debug('[renderer/lib/rendererPreferences] catch:', e);
+
         if (credentialBearingKey.test(key))
           throw new Error('Invalid structured renderer preference');
         return [key, raw];
       }
       if (
         credentialBearingKey.test(key) &&
-        !(key === 'mesh-client:mqttProfiles:meshtastic'
+        !(key === 'mesh-client:mqttProfiles:meshtastic' ||
+        key === 'mesh-client:mqttProfiles:meshcom'
           ? Array.isArray(parsed) && parsed.every(record)
           : record(parsed))
       )
@@ -104,7 +108,7 @@ const oneZeroBooleans = new Set([
   'reticulumAutoResendOnAnnounce',
   'autoUpdateDownloadEnabled',
   'closeToTray',
-  ...['meshtastic', 'meshcore', 'reticulum', 'rrc'].map(
+  ...['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc'].map(
     (protocol) => `${protocol}MessageRetentionEnabled`,
   ),
 ]);
@@ -123,7 +127,7 @@ const numbers = new Set([
   'meshtasticConfigureTargetNodeNum',
   'meshtasticLastRfSelfNodeId',
   'meshcoreLastSelfNodeId',
-  ...['meshtastic', 'meshcore', 'reticulum', 'rrc'].map(
+  ...['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc'].map(
     (protocol) => `${protocol}MessageRetentionCount`,
   ),
 ]);
@@ -145,7 +149,7 @@ const sqlitePreferences = new Set([
   'closeToTray',
   'aiEnabled',
   'translationEnabled',
-  ...['meshtastic', 'meshcore', 'reticulum', 'rrc'].flatMap((protocol) => [
+  ...['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc'].flatMap((protocol) => [
     `${protocol}MessageRetentionEnabled`,
     `${protocol}MessageRetentionCount`,
   ]),
@@ -165,8 +169,8 @@ export function importLegacyPreferenceAliases(
       values[appKey] ?? values['mesh-client:adminSettings'] ?? '{}',
     );
     if (record(parsed)) app = parsed;
-  } catch {
-    // catch-no-log-ok preserve malformed legacy data in the origin export
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/rendererPreferences] catch:', e);
   }
   const selfNode = values['mesh-client:meshcoreLastSelfNodeId'];
   if (selfNode?.trim() && Number.isFinite(Number(selfNode)))
@@ -187,8 +191,8 @@ export function importLegacyPreferenceAliases(
       try {
         const parsed: unknown = JSON.parse(raw);
         if (record(parsed)) app[key] = parsed;
-      } catch {
-        // catch-no-log-ok invalid scalar aliases must not erase a valid browser preference
+      } catch (e: unknown) {
+        console.debug('[renderer/lib/rendererPreferences] catch:', e);
       }
     } else if (/^(?:meshtasticRemoteAdminKey|meshcoreRoomSync|meshcoreRoomLastPost):/.test(key)) {
       app[key] = raw;
@@ -267,8 +271,8 @@ async function synchronizeScalarCaches(
       try {
         const parsed: unknown = typeof value === 'string' ? JSON.parse(value) : value;
         if (record(parsed)) encoded = JSON.stringify(parsed);
-      } catch {
-        // catch-no-log-ok invalid legacy object aliases must not erase the source preference
+      } catch (e: unknown) {
+        console.debug('[renderer/lib/rendererPreferences] catch:', e);
       }
     }
     const limit =

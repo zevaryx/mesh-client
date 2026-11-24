@@ -12,9 +12,12 @@ use lxmf_core::link_delivery::{
 };
 use lxmf_core::message::LxMessage;
 use lxmf_core::propagation_node::PropagationNode;
+use lxmf_core::propagation_send::{
+    AdvertisedNodePolicy, EncryptionBinding, PreparedNode, PropagationEnvelope,
+};
 use lxmf_core::router::{
-    DirectDeliveryPlan, DirectDeliveryPlanInput, DirectReusableLinkState, DirectRouteSnapshot,
-    LxmRouter, OutboundAction, SendError, plan_direct_delivery,
+    DirectReusableLinkState, LinkDeliveryPlan, LxmRouter, MediumSnapshot, OutboundAction,
+    OutboundInputs, RouteInfo, SendError,
 };
 use lxmf_core::stamper;
 use rns_identity::identity::Identity;
@@ -97,10 +100,10 @@ impl PathRequestGate {
         if self.fail_count.get(&dest).copied().unwrap_or(0) >= PATH_REQUEST_MAX_ATTEMPTS {
             return PathRequestDecision::MaxAttempts;
         }
-        if let Some(until) = self.backoff_until.get(&dest) {
-            if now < *until {
-                return PathRequestDecision::Backoff;
-            }
+        if let Some(until) = self.backoff_until.get(&dest)
+            && now < *until
+        {
+            return PathRequestDecision::Backoff;
         }
         PathRequestDecision::Send
     }
@@ -134,10 +137,14 @@ const PN_CASCADE_TRIED_MAX: usize = 256;
 /// busy preferred PN cannot storm-defer the same deposit forever.
 const PN_DEPOSIT_DEFER_ADVANCE_AFTER: u32 = 8;
 
+/// `PropagationEnvelope::pack_for` transfer ceiling (kB) when the caller enforces the PN's
+/// `propagation_max_message_size` itself (distinct terminal error). Effectively unbounded.
+const PN_ENVELOPE_UNBOUNDED_TRANSFER_LIMIT_KB: f64 = 1.0e12;
+
 /// Correlatable ids for an in-flight Propagated deposit (`pn_hash`, optional `transient_id`).
 type PendingPnDeposit = ([u8; 16], Option<[u8; 32]>);
-/// Validated PN stamp entry: (transient_id, lxmf_data, stamp_u8, stamp_data).
-type ValidatedPnStamp = ([u8; 32], Vec<u8>, u8, [u8; 32]);
+/// Validated PN stamp entry: (transient_id, lxmf_data, stamp_value, stamp_data).
+type ValidatedPnStamp = ([u8; 32], Vec<u8>, f64, [u8; 32]);
 
 /// Result of depositing into the local hosted PN without LinkDelivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,10 +160,36 @@ fn enqueue_router(router: &mut LxmRouter, message: LxMessage) -> Result<(), Send
     router.try_send(message)
 }
 
+/// Update an existing `pending_outbound` row after `DeliverOverLink` (rsLXMF 1.5).
+/// Resets `Outbound` so the next tick can emit another in-process deposit attempt.
+fn refresh_pending_outbound(router: &mut LxmRouter, mut message: LxMessage) {
+    use lxmf_core::constants::MessageState;
+    message.state = MessageState::Outbound;
+    let hash = message.message_id();
+    if let Some(slot) = router
+        .pending_outbound
+        .iter_mut()
+        .find(|m| m.message_id() == hash)
+    {
+        *slot = message;
+        return;
+    }
+    if let Err(error) = router.try_send(message) {
+        tracing::warn!(
+            target: "lxmf-outbound",
+            msg = %hex::encode(hash),
+            error = %error,
+            "refresh_pending_outbound: message missing from queue"
+        );
+        let _ = take_send_error_message(error);
+    }
+}
+
 fn take_send_error_message(error: SendError) -> Box<LxMessage> {
     match error {
         SendError::MissingOutboundPropagationNode(message)
-        | SendError::TicketPreparation { message, .. } => message,
+        | SendError::TicketPreparation { message, .. }
+        | SendError::ContentTooLarge { message, .. } => message,
     }
 }
 
@@ -205,6 +238,8 @@ pub struct LxmfOutboundDriver {
     local_prop_node: Option<Arc<Mutex<PropagationNode>>>,
     /// Effective PN deposit size limit (from `propagation_limit_kb`).
     propagation_max_message_size: usize,
+    /// Optional durable store for signed outbound resume across restarts.
+    resumable_store: Option<std::sync::Arc<crate::stack::lxmf_resumable_store::LxmfResumableStore>>,
 }
 
 impl LxmfOutboundDriver {
@@ -243,9 +278,52 @@ impl LxmfOutboundDriver {
             local_prop_node: None,
             propagation_max_message_size:
                 crate::stack::pn_hosting_policy::DEFAULT_PROPAGATION_LIMIT_KB.saturating_mul(1024),
+            resumable_store: None,
         };
         driver.register_identity_key(self_lxmf_hash, identity.get_public_key());
         driver
+    }
+
+    pub fn set_resumable_store(
+        &mut self,
+        store: std::sync::Arc<crate::stack::lxmf_resumable_store::LxmfResumableStore>,
+    ) {
+        self.resumable_store = Some(store);
+    }
+
+    fn clear_resumable(&self, hash: &[u8; 32]) {
+        if let Some(store) = &self.resumable_store {
+            let hex_hash = hex::encode(hash);
+            if let Err(e) = store.delete(&hex_hash) {
+                tracing::debug!(
+                    target: "lxmf-outbound",
+                    message_hash = %hex_hash,
+                    error = %e,
+                    "failed to clear resumable outbound row"
+                );
+            }
+        }
+    }
+
+    /// Clear a resumable row only when it still matches `method_label` (this attempt).
+    /// A later cascade/retry may have overwritten the row with a different method —
+    /// leave that newer ownership alone.
+    fn clear_resumable_owned(&self, hash: &[u8; 32], method_label: &str) {
+        if let Some(store) = &self.resumable_store {
+            let hex_hash = hex::encode(hash);
+            match store.delete_if_method(&hex_hash, method_label) {
+                Ok(true | false) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        target: "lxmf-outbound",
+                        message_hash = %hex_hash,
+                        method = %method_label,
+                        error = %e,
+                        "failed to clear owned resumable outbound row"
+                    );
+                }
+            }
+        }
     }
 
     /// Forward inbound LXMF that arrives on outbound-initiated reusable Direct links.
@@ -343,6 +421,22 @@ impl LxmfOutboundDriver {
     /// Remote PN currently reserved for user Sync / deposit (blocks host peer-sync).
     pub fn propagation_sync_target(&self) -> Option<[u8; 16]> {
         self.propagation_sync_target
+    }
+
+    /// Cancel an in-flight Direct link delivery for `hash` and drop per-message cascade
+    /// bookkeeping so a later retry starts clean. Returns whether a link-side delivery
+    /// (active or queued behind a reusable link) was cancelled.
+    pub fn cancel_message(&mut self, hash: &[u8; 32]) -> bool {
+        let cancelled = self.link_delivery.cancel_delivery_by_message_hash(*hash);
+        self.pn_cascade_tried.remove(hash);
+        self.pn_cascade_local.remove(hash);
+        self.pn_deposit_defer_counts.remove(hash);
+        self.direct_path_failovers.remove(hash);
+        self.pending_pn_targets.remove(hash);
+        self.pending_pn_deposits.remove(hash);
+        // Drop durable resume bytes so a cancelled send cannot be restored after restart.
+        self.clear_resumable(hash);
+        cancelled
     }
 
     /// True when a packed deposit / Direct session already holds a Link to `dest`.
@@ -524,40 +618,9 @@ impl LxmfOutboundDriver {
     }
 
     pub fn process_tick(&mut self, router: &mut LxmRouter, event_tx: &broadcast::Sender<String>) {
-        let direct_inputs: HashMap<[u8; 16], DirectDeliveryPlanInput> = router
-            .pending_outbound
-            .iter()
-            .map(|message| message.destination_hash)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .map(|dest| {
-                let dest_hex = hex::encode(dest);
-                (
-                    dest,
-                    DirectDeliveryPlanInput {
-                        // lxmd parity: path alone is not identity knowledge — LRPROOF needs
-                        // the destination public key from known_identities.
-                        identity_known: self
-                            .known_identities
-                            .contains_key(&dest_hex.to_lowercase()),
-                        route: direct_route_snapshot(&self.route_hops, dest),
-                        reusable_link: direct_reusable_link_state(&self.link_delivery, dest),
-                    },
-                )
-            })
-            .collect();
-
         self.ensure_router_pn_for_dispatch(router);
-        let mut actions = router.process_outbound_with_direct(|message, _now| {
-            direct_inputs
-                .get(&message.destination_hash)
-                .cloned()
-                .unwrap_or(DirectDeliveryPlanInput {
-                    identity_known: false,
-                    route: None,
-                    reusable_link: DirectReusableLinkState::None,
-                })
-        });
+        let inputs = self.build_outbound_inputs(router);
+        let mut actions = router.process_outbound_with_inputs(&inputs, now_f64());
         self.apply_pending_pn_targets(&mut actions);
 
         if !actions.is_empty() {
@@ -574,6 +637,12 @@ impl LxmfOutboundDriver {
         }
     }
 
+    /// Destinations whose deliveries completed since the last drain (LXMF 1.4).
+    /// Callers must forward each hash as `TransportQuery::RetainDestination`.
+    pub fn take_destination_retains(router: &mut LxmRouter) -> Vec<[u8; 16]> {
+        router.take_destination_retains()
+    }
+
     fn execute_actions(
         &mut self,
         router: &mut LxmRouter,
@@ -582,20 +651,29 @@ impl LxmfOutboundDriver {
     ) {
         for action in actions {
             match action {
-                OutboundAction::DeliverPropagated { message, prop_hash } => {
-                    self.deliver_propagated(router, event_tx, message, prop_hash);
+                OutboundAction::Failed(msg) => {
+                    tracing::warn!(
+                        dest = %hex::encode(msg.destination_hash()),
+                        "LXMF outbound message failed"
+                    );
+                    self.fail_outbound_message(router, event_tx, msg);
                 }
-                OutboundAction::DeliverDirect { message, dest_hash } => {
-                    self.deliver_direct(router, event_tx, message, dest_hash, None);
-                }
-                OutboundAction::PlanDirect {
-                    message,
-                    dest_hash,
-                    plan,
+                OutboundAction::RequestPath {
+                    destination,
+                    drop_existing,
                 } => {
-                    self.deliver_direct(router, event_tx, message, dest_hash, Some(plan));
+                    self.request_path_gated(
+                        router,
+                        event_tx,
+                        destination,
+                        drop_existing,
+                        "outbound path request",
+                        None,
+                        true,
+                    );
                 }
-                OutboundAction::DeliverOpportunistic { message, dest_hash } => {
+                OutboundAction::SendOpportunistic { message } => {
+                    let dest_hash = message.destination_hash();
                     if let Ok(packed) = message.pack_payload() {
                         let _ = self.transport_tx.try_send(TransportMessage::Outbound(
                             rns_transport::messages::OutboundRequest {
@@ -605,12 +683,16 @@ impl LxmfOutboundDriver {
                         ));
                     }
                 }
-                OutboundAction::Failed(msg) | OutboundAction::Expired(msg) => {
-                    tracing::warn!(
-                        dest = %hex::encode(msg.destination_hash),
-                        "LXMF outbound message failed or expired"
-                    );
-                    self.fail_outbound_message(router, event_tx, msg);
+                OutboundAction::DeliverOverLink {
+                    message,
+                    target,
+                    plan,
+                } => {
+                    if message.method == DeliveryMethod::Propagated {
+                        self.deliver_propagated(router, event_tx, message, target);
+                    } else {
+                        self.deliver_direct(router, event_tx, message, target, plan);
+                    }
                 }
             }
         }
@@ -624,17 +706,15 @@ impl LxmfOutboundDriver {
         prop_hash: [u8; 16],
     ) {
         let prop_hex = hex::encode(prop_hash);
-        let is_local_cascade = message
-            .hash
-            .or(message.message_id)
-            .is_some_and(|h| self.pn_cascade_local.contains(&h));
+        let is_local_cascade = self.pn_cascade_local.contains(&message.message_id());
         // In-process local PN deposit does not need the PN Link — skip busy deferral.
         let local_in_process = is_local_cascade && self.local_prop_node.is_some();
         // Avoid racing a second LinkRequest to the same PN (sync or another deposit).
         let sync_blocks = self.propagation_sync_target == Some(prop_hash);
         let pending_blocks = self.link_delivery.has_pending_to(&prop_hash);
         if !local_in_process && should_defer_propagated_for_pn_link(sync_blocks, pending_blocks) {
-            if let Some(msg_hash) = message.hash.or(message.message_id) {
+            {
+                let msg_hash = message.message_id();
                 let defer_count = self
                     .pn_deposit_defer_counts
                     .entry(msg_hash)
@@ -644,7 +724,7 @@ impl LxmfOutboundDriver {
                     tracing::warn!(
                         target: "lxmf-outbound",
                         prop = %prop_hex,
-                        dest = %hex::encode(message.destination_hash),
+                        dest = %hex::encode(message.destination_hash()),
                         msg = %hex::encode(msg_hash),
                         defer_count = *defer_count,
                         sync_blocks,
@@ -667,13 +747,14 @@ impl LxmfOutboundDriver {
             tracing::debug!(
                 target: "lxmf-outbound",
                 prop = %prop_hex,
-                dest = %hex::encode(message.destination_hash),
+                dest = %hex::encode(message.destination_hash()),
                 sync_blocks,
                 pending_blocks,
                 attempts = message.delivery_attempts,
                 "DeliverPropagated: deferring — PN link busy"
             );
-            if let Some(hash) = message.hash.or(message.message_id) {
+            {
+                let hash = message.message_id();
                 self.pending_pn_targets.insert(hash, prop_hash);
                 let method = self.cascade_wire_delivery_method(hash);
                 emit_outbound_status_with_via(
@@ -688,7 +769,8 @@ impl LxmfOutboundDriver {
             self.enqueue_or_fail(router, event_tx, message);
             return;
         }
-        if let Some(hash) = message.hash.or(message.message_id) {
+        {
+            let hash = message.message_id();
             self.pn_deposit_defer_counts.remove(&hash);
             self.pending_pn_targets.insert(hash, prop_hash);
         }
@@ -701,10 +783,11 @@ impl LxmfOutboundDriver {
                 tracing::warn!(
                     target: "lxmf-outbound",
                     prop = %prop_hex,
-                    dest = %hex::encode(message.destination_hash),
+                    dest = %hex::encode(message.destination_hash()),
                     "DeliverPropagated: local-prop identity unknown — advancing PN cascade"
                 );
-                if let Some(hash) = message.hash.or(message.message_id) {
+                {
+                    let hash = message.message_id();
                     self.mark_pn_tried(hash, prop_hash);
                 }
                 match self.try_advance_pn_cascade(router, event_tx, message) {
@@ -717,7 +800,7 @@ impl LxmfOutboundDriver {
             } else {
                 tracing::debug!(
                     prop = %prop_hex,
-                    dest = %hex::encode(message.destination_hash),
+                    dest = %hex::encode(message.destination_hash()),
                     "DeliverPropagated: PN identity unknown — requesting path"
                 );
                 self.request_path_gated(
@@ -726,7 +809,7 @@ impl LxmfOutboundDriver {
                     prop_hash,
                     false,
                     "propagation node path",
-                    message,
+                    Some(message),
                     false,
                 );
                 return;
@@ -746,7 +829,7 @@ impl LxmfOutboundDriver {
                 Ok(guard) => {
                     let local_floor = guard.min_stamp_cost();
                     drop(guard);
-                    local_floor.max(router.get_stamp_cost(&prop_hash).unwrap_or(0))
+                    local_floor.max(router.get_stamp_cost(&prop_hash).unwrap_or(0.0))
                 }
                 Err(InProcessDepositOutcome::Busy) => {
                     let now = now_f64();
@@ -756,10 +839,11 @@ impl LxmfOutboundDriver {
                         prop = %prop_hex,
                         "DeliverPropagated: local-prop node busy — deferring in-process deposit"
                     );
-                    if let Some(hash) = message.hash.or(message.message_id) {
+                    {
+                        let hash = message.message_id();
                         self.pending_pn_targets.insert(hash, prop_hash);
                     }
-                    self.enqueue_or_fail(router, event_tx, message);
+                    refresh_pending_outbound(router, message);
                     return;
                 }
                 Err(InProcessDepositOutcome::Failed | InProcessDepositOutcome::Completed) => {
@@ -768,7 +852,8 @@ impl LxmfOutboundDriver {
                         prop = %prop_hex,
                         "DeliverPropagated: local-prop node mutex poisoned — advancing PN cascade"
                     );
-                    if let Some(hash) = message.hash.or(message.message_id) {
+                    {
+                        let hash = message.message_id();
                         self.mark_pn_tried(hash, prop_hash);
                     }
                     match self.try_advance_pn_cascade(router, event_tx, message) {
@@ -781,15 +866,18 @@ impl LxmfOutboundDriver {
                 }
             }
         } else {
-            router.get_stamp_cost(&prop_hash).unwrap_or(0)
+            router.get_stamp_cost(&prop_hash).unwrap_or(0.0)
         };
-        let Some(packed) = self.pack_for_propagation(&mut message, prop_hash, target_cost) else {
+        let Some((packed, transient_id)) =
+            self.pack_for_propagation(&message, prop_hash, target_cost)
+        else {
             tracing::warn!(
                 prop = %prop_hex,
-                dest = %hex::encode(message.destination_hash),
+                dest = %hex::encode(message.destination_hash()),
                 "DeliverPropagated: pack_for_propagation failed — advancing PN cascade"
             );
-            if let Some(hash) = message.hash.or(message.message_id) {
+            {
+                let hash = message.message_id();
                 self.mark_pn_tried(hash, prop_hash);
             }
             match self.try_advance_pn_cascade(router, event_tx, message) {
@@ -807,7 +895,7 @@ impl LxmfOutboundDriver {
             tracing::warn!(
                 target: "lxmf-outbound",
                 prop = %prop_hex,
-                dest = %hex::encode(message.destination_hash),
+                dest = %hex::encode(message.destination_hash()),
                 size_bytes = packed.len(),
                 limit_bytes = limit,
                 "DeliverPropagated: message too large for propagation — terminal (no cascade)"
@@ -822,12 +910,11 @@ impl LxmfOutboundDriver {
             return;
         }
         let hops = route_hops_for(&self.route_hops, prop_hash);
-        let message_hash_hex = message.hash.as_ref().map(hex::encode);
-        let transient_id_hex = message.transient_id.as_ref().map(hex::encode);
-        if let Some(hash) = message.hash {
-            self.pending_pn_deposits
-                .insert(hash, (prop_hash, message.transient_id));
-        }
+        let message_hash = message.message_id();
+        let message_hash_hex = Some(hex::encode(message_hash));
+        let transient_id_hex = Some(hex::encode(transient_id));
+        self.pending_pn_deposits
+            .insert(message_hash, (prop_hash, Some(transient_id)));
         // Local-prop cascade: deposit in-process (full hosted PN store) — never self-Link.
         // Do not count a delivery attempt here: Busy must requeue without burning budget.
         if is_local_cascade && self.local_prop_node.is_some() {
@@ -847,11 +934,12 @@ impl LxmfOutboundDriver {
                         prop = %prop_hex,
                         "local-prop in-process deposit busy — deferring (no self-Link)"
                     );
-                    if let Some(hash) = message.hash.or(message.message_id) {
+                    {
+                        let hash = message.message_id();
                         self.pending_pn_deposits.remove(&hash);
                         self.pending_pn_targets.insert(hash, prop_hash);
                     }
-                    self.enqueue_or_fail(router, event_tx, message);
+                    refresh_pending_outbound(router, message);
                     return;
                 }
                 InProcessDepositOutcome::Failed => {
@@ -860,7 +948,8 @@ impl LxmfOutboundDriver {
                         pn_hash = %prop_hex,
                         "local-prop in-process deposit failed — advancing PN cascade (no self-Link)"
                     );
-                    if let Some(hash) = message.hash.or(message.message_id) {
+                    {
+                        let hash = message.message_id();
                         self.pending_pn_deposits.remove(&hash);
                         self.mark_pn_tried(hash, prop_hash);
                     }
@@ -883,7 +972,8 @@ impl LxmfOutboundDriver {
                 max_attempts = MAX_DELIVERY_ATTEMPTS,
                 "propagated delivery attempt budget reached — advancing PN cascade"
             );
-            if let Some(hash) = message.hash.or(message.message_id) {
+            {
+                let hash = message.message_id();
                 self.pending_pn_deposits.remove(&hash);
                 self.mark_pn_tried(hash, prop_hash);
             }
@@ -900,7 +990,7 @@ impl LxmfOutboundDriver {
             message_hash = message_hash_hex.as_deref().unwrap_or(""),
             transient_id = transient_id_hex.as_deref().unwrap_or(""),
             pn_hash = %prop_hex,
-            dest = %hex::encode(message.destination_hash),
+            dest = %hex::encode(message.destination_hash()),
             hops,
             packed_len = packed.len(),
             attempts,
@@ -910,9 +1000,7 @@ impl LxmfOutboundDriver {
             .link_delivery
             .start_packed_delivery(message, prop_hash, hops, packed, false)
         {
-            if let Some(hash) = err.message.hash {
-                self.pending_pn_deposits.remove(&hash);
-            }
+            self.pending_pn_deposits.remove(&err.message.message_id());
             let reason = err.error.to_string();
             tracing::warn!(
                 prop = %prop_hex,
@@ -944,15 +1032,7 @@ impl LxmfOutboundDriver {
             );
             return InProcessDepositOutcome::Failed;
         };
-        let Some(hash) = message.hash.or(message.message_id) else {
-            // Without a hash we cannot emit Completes — advance cascade (never self-Link).
-            tracing::warn!(
-                target: "propagation-deposit",
-                pn_hash = %prop_hex,
-                "local-prop in-process deposit missing message hash"
-            );
-            return InProcessDepositOutcome::Failed;
-        };
+        let hash = message.message_id();
         // Read admit floor without holding the lock across PoW validation.
         let min_cost = match try_lock_local_prop_node(&node) {
             Ok(guard) => guard.min_stamp_cost(),
@@ -965,8 +1045,7 @@ impl LxmfOutboundDriver {
             else {
                 continue;
             };
-            let stamp_u8 = u8::try_from(stamp_value).unwrap_or(u8::MAX);
-            validated.push((transient_id, lxmf_data, stamp_u8, stamp_data));
+            validated.push((transient_id, lxmf_data, stamp_value, stamp_data));
         }
         if validated.is_empty() {
             tracing::warn!(
@@ -985,15 +1064,15 @@ impl LxmfOutboundDriver {
                 Ok(g) => g,
                 Err(outcome) => return outcome,
             };
-            for (transient_id, lxmf_data, stamp_u8, stamp_data) in &validated {
-                if guard.accept_stamped_propagated_blob(lxmf_data, stamp_data, *stamp_u8) {
+            for (transient_id, lxmf_data, stamp_value, stamp_data) in &validated {
+                if guard.accept_stamped_propagated_blob(lxmf_data, stamp_data, *stamp_value) {
                     accepted += 1;
                     last_tid = Some(*transient_id);
                     tracing::info!(
                         target: "propagation-deposit",
                         pn_hash = %prop_hex,
                         transient_id = %hex::encode(transient_id),
-                        stamp_value = stamp_u8,
+                        stamp_value,
                         blob_len = lxmf_data.len(),
                         "local PN accepted in-process cascade deposit"
                     );
@@ -1009,8 +1088,13 @@ impl LxmfOutboundDriver {
             );
             return InProcessDepositOutcome::Failed;
         }
+        // Keep the envelope tid recorded before the in-process deposit when the PN reports none.
+        let prior_tid = self
+            .pending_pn_deposits
+            .get(&hash)
+            .and_then(|(_, tid)| *tid);
         self.pending_pn_deposits
-            .insert(hash, (prop_hash, last_tid.or(message.transient_id)));
+            .insert(hash, (prop_hash, last_tid.or(prior_tid)));
         self.handle_delivery_result(
             router,
             event_tx,
@@ -1032,7 +1116,7 @@ impl LxmfOutboundDriver {
         prop_hash: [u8; 16],
         reason: &str,
     ) {
-        let msg_hash = message.hash.or(message.message_id);
+        let msg_hash = Some(message.message_id());
         if let Some(hash) = msg_hash {
             self.mark_pn_tried(hash, prop_hash);
             self.pending_pn_deposits.remove(&hash);
@@ -1074,80 +1158,53 @@ impl LxmfOutboundDriver {
         &mut self,
         router: &mut LxmRouter,
         event_tx: &broadcast::Sender<String>,
-        mut message: LxMessage,
+        message: LxMessage,
         dest_hash: [u8; 16],
-        planned: Option<DirectDeliveryPlan>,
+        plan: LinkDeliveryPlan,
     ) {
         let dest_hex = hex::encode(dest_hash);
-        // Capture ownership before consuming `planned` (lxmd `router_owned` parity).
-        let router_owned = planned.is_some();
-        let plan = planned.unwrap_or_else(|| {
-            plan_direct_delivery(
-                &mut message,
-                DirectDeliveryPlanInput {
-                    identity_known: self.known_identities.contains_key(&dest_hex.to_lowercase()),
-                    route: direct_route_snapshot(&self.route_hops, dest_hash),
-                    reusable_link: direct_reusable_link_state(&self.link_delivery, dest_hash),
-                },
-                now_f64(),
-            )
-        });
-
-        // `router_owned` ⇒ message still sits in `pending_outbound`
-        // (`process_outbound_with_direct`). Must not `router.send` again or we
-        // fork-bomb duplicates and fill the transport channel while waiting for LRPROOF.
-        match plan {
-            DirectDeliveryPlan::WaitForReusableLink => {
-                if !router_owned {
-                    self.enqueue_or_fail(router, event_tx, message);
-                }
-            }
-            DirectDeliveryPlan::RequestPath { drop_existing } => {
-                self.request_path_gated(
-                    router,
-                    event_tx,
-                    dest_hash,
-                    drop_existing,
-                    "direct delivery path",
-                    message,
-                    router_owned,
-                );
-            }
-            DirectDeliveryPlan::DeferTerminalFailure | DirectDeliveryPlan::Fail => {
-                self.fail_outbound_message(router, event_tx, message);
-            }
-            DirectDeliveryPlan::UseReusableLink | DirectDeliveryPlan::StartNewLink { .. } => {
-                // Unhealthy Auto + live private hub → suppress Auto before opening Direct.
-                if matches!(plan, DirectDeliveryPlan::StartNewLink { .. })
-                    && self.maybe_preempt_unhealthy_auto_path(dest_hash)
-                {
-                    if !router_owned {
-                        let now = now_f64();
-                        message.method = DeliveryMethod::Direct;
-                        message.last_delivery_attempt = now;
-                        message.next_delivery_attempt = now + f64::from(PATH_REQUEST_WAIT as u32);
-                        self.enqueue_or_fail(router, event_tx, message);
-                    }
-                    // router_owned: message remains in pending_outbound; cleared path
-                    // forces RequestPath on the next tick after Auto suppress.
-                    return;
-                }
-                let hops = match plan {
-                    DirectDeliveryPlan::StartNewLink { hops } => hops,
-                    _ => route_hops_for(&self.route_hops, dest_hash),
-                };
-                if let Err(err) = self
-                    .link_delivery
-                    .start_delivery_with_report(message, dest_hash, hops)
-                {
-                    tracing::warn!(
-                        dest = %dest_hex,
-                        error = %err.error,
-                        "direct link delivery start failed"
-                    );
-                    self.enqueue_or_fail(router, event_tx, *err.message);
-                }
-            }
+        // DeliverOverLink from `process_outbound_with_inputs`: message stays in pending_outbound.
+        if matches!(plan, LinkDeliveryPlan::StartLink { .. })
+            && self.maybe_preempt_unhealthy_auto_path(dest_hash)
+        {
+            // Cleared path forces RequestPath on the next tick after Auto suppress.
+            return;
+        }
+        let hops = match plan {
+            LinkDeliveryPlan::StartLink { hops } => hops,
+            LinkDeliveryPlan::UseLink => route_hops_for(&self.route_hops, dest_hash),
+        };
+        let msg_hash = message.message_id();
+        let started = if plan == LinkDeliveryPlan::UseLink
+            && self.link_delivery.direct_link_snapshot(dest_hash).is_none()
+            && self
+                .link_delivery
+                .backchannel_link_snapshot(dest_hash)
+                .is_some()
+        {
+            self.link_delivery
+                .start_backchannel_delivery(message, dest_hash)
+                .map(|_| ())
+                .map_err(|failure| failure.error.to_string())
+        } else {
+            self.link_delivery
+                .start_delivery_with_report(message, dest_hash, hops)
+                .map(|_| ())
+                .map_err(|failure| failure.error.to_string())
+        };
+        if let Err(reason) = started {
+            tracing::warn!(
+                dest = %dest_hex,
+                %reason,
+                plan = ?plan,
+                "direct link delivery start failed"
+            );
+            let medium = self.build_medium_snapshot();
+            let activated = plan == LinkDeliveryPlan::UseLink;
+            let mut follow_up =
+                router.outbound_link_closed(&msg_hash, activated, &medium, now_f64());
+            self.apply_pending_pn_targets(&mut follow_up);
+            self.execute_actions(router, event_tx, follow_up);
         }
     }
 
@@ -1192,7 +1249,7 @@ impl LxmfOutboundDriver {
         request_hash: [u8; 16],
         drop_existing: bool,
         reason: &str,
-        message: LxMessage,
+        message: Option<LxMessage>,
         router_owned: bool,
     ) {
         let now = now_f64();
@@ -1200,7 +1257,9 @@ impl LxmfOutboundDriver {
             PathRequestDecision::Send => {
                 if try_queue_path_request(&self.transport_tx, request_hash, drop_existing, reason) {
                     self.path_request_gate.record_send(request_hash, now);
-                    if !router_owned {
+                    if let Some(message) = message
+                        && !router_owned
+                    {
                         self.enqueue_or_fail(router, event_tx, message);
                     }
                 } else {
@@ -1213,13 +1272,17 @@ impl LxmfOutboundDriver {
                             "failed to queue path request for LXMF delivery (transport channel full)"
                         );
                     }
-                    if !router_owned {
+                    if let Some(message) = message
+                        && !router_owned
+                    {
                         self.enqueue_or_fail(router, event_tx, message);
                     }
                 }
             }
             PathRequestDecision::Backoff => {
-                if !router_owned {
+                if let Some(message) = message
+                    && !router_owned
+                {
                     self.enqueue_or_fail(router, event_tx, message);
                 }
             }
@@ -1229,7 +1292,9 @@ impl LxmfOutboundDriver {
                     reason,
                     "LXMF path request budget exhausted; marking outbound failed"
                 );
-                self.fail_outbound_message(router, event_tx, message);
+                if let Some(message) = message {
+                    self.fail_outbound_message(router, event_tx, message);
+                }
             }
         }
     }
@@ -1253,23 +1318,23 @@ impl LxmfOutboundDriver {
         mut message: LxMessage,
     ) {
         message.mark_failed();
-        let method = message
-            .hash
-            .or(message.message_id)
+        let method = Some(message.message_id())
             .map(|h| self.cascade_wire_delivery_method(h))
             .unwrap_or_else(|| delivery_method_label(message.method));
         tracing::warn!(
             target: "lxmf-outbound",
-            dest = %hex::encode(message.destination_hash),
+            dest = %hex::encode(message.destination_hash()),
             method,
             attempts = message.delivery_attempts,
             "LXMF outbound delivery failed"
         );
-        if let Some(hash) = message.hash.or(message.message_id) {
+        {
+            let hash = message.message_id();
             let attempts = message.delivery_attempts;
             self.clear_pn_cascade_state(hash);
             self.direct_path_failovers.remove(&hash);
             self.pending_pn_deposits.remove(&hash);
+            self.clear_resumable_owned(&hash, method);
             let _ = router.mark_outbound_failed(&hash);
             emit_outbound_status_detailed_with_attempts(
                 event_tx,
@@ -1299,30 +1364,30 @@ impl LxmfOutboundDriver {
         size_bytes: usize,
     ) {
         message.mark_failed();
-        let method = message
-            .hash
-            .or(message.message_id)
+        let method = Some(message.message_id())
             .map(|h| self.cascade_wire_delivery_method(h))
             .unwrap_or("propagated");
         tracing::warn!(
             target: "lxmf-outbound",
-            dest = %hex::encode(message.destination_hash),
+            dest = %hex::encode(message.destination_hash()),
             method,
             limit_bytes,
             size_bytes,
             "LXMF outbound failed: message_too_large_for_propagation"
         );
-        if let Some(hash) = message.hash.or(message.message_id) {
+        {
+            let hash = message.message_id();
             let attempts = message.delivery_attempts;
             self.clear_pn_cascade_state(hash);
             self.direct_path_failovers.remove(&hash);
             self.pending_pn_deposits.remove(&hash);
+            self.clear_resumable_owned(&hash, method);
             let _ = router.mark_outbound_failed(&hash);
             emit_outbound_status_detailed_with_attempts(
                 event_tx,
                 Some(serde_json::Value::String(hex::encode(hash))),
                 Some(serde_json::Value::String(hex::encode(
-                    message.destination_hash,
+                    message.destination_hash(),
                 ))),
                 "failed",
                 Some(method),
@@ -1397,17 +1462,95 @@ impl LxmfOutboundDriver {
         }
     }
 
-    /// Rewrite `DeliverPropagated.prop_hash` from the per-message cascade target map.
+    /// Rewrite `DeliverOverLink.target` for propagated cascade when pending.
     fn apply_pending_pn_targets(&self, actions: &mut [OutboundAction]) {
         for action in actions.iter_mut() {
-            if let OutboundAction::DeliverPropagated { message, prop_hash } = action {
-                if let Some(hash) = message.hash.or(message.message_id) {
-                    if let Some(target) = self.pending_pn_targets.get(&hash) {
-                        *prop_hash = *target;
-                    }
-                }
+            if let OutboundAction::DeliverOverLink {
+                message, target, ..
+            } = action
+                && message.method == DeliveryMethod::Propagated
+                && let Some(pending) = self.pending_pn_targets.get(&message.message_id())
+            {
+                *target = *pending;
             }
         }
+    }
+
+    fn build_medium_snapshot(&self) -> MediumSnapshot {
+        // PATH_REQUEST_WAIT is a small constant (seconds); u32→f64 is exact.
+        let path_wait = f64::from(u32::try_from(PATH_REQUEST_WAIT).unwrap_or(u32::MAX));
+        let routes = self
+            .route_hops
+            .iter()
+            .map(|(dest, hops)| {
+                (
+                    *dest,
+                    RouteInfo {
+                        hops: *hops,
+                        first_hop_timeout: path_wait,
+                    },
+                )
+            })
+            .collect();
+        MediumSnapshot {
+            lowest_interface_bitrate: None,
+            medium_path_timeout: path_wait,
+            routes,
+        }
+    }
+
+    fn local_in_process_propagation_pending(&self, router: &LxmRouter, node: [u8; 16]) -> bool {
+        self.local_prop_node.is_some()
+            && router.pending_outbound.iter().any(|message| {
+                message.method == DeliveryMethod::Propagated
+                    && self.pn_cascade_local.contains(&message.message_id())
+                    && self.pending_pn_targets.get(&message.message_id()) == Some(&node)
+            })
+    }
+
+    fn build_outbound_inputs(&self, router: &LxmRouter) -> OutboundInputs {
+        let mut inputs = OutboundInputs {
+            medium: self.build_medium_snapshot(),
+            ..OutboundInputs::default()
+        };
+        for message in &router.pending_outbound {
+            let destination = message.destination_hash();
+            if self
+                .link_delivery
+                .message_delivery_snapshot(message.message_id())
+                .is_some()
+            {
+                inputs.link_owned.insert(message.message_id());
+            }
+            let dest_hex = hex::encode(destination);
+            if self.known_identities.contains_key(&dest_hex.to_lowercase()) {
+                inputs.identities.insert(destination);
+            }
+            if message.method == DeliveryMethod::Direct {
+                inputs.direct_links.insert(
+                    destination,
+                    direct_reusable_link_state(&self.link_delivery, destination),
+                );
+            }
+        }
+        if let Some(node) = router.outbound_propagation_node {
+            let node_hex = hex::encode(node);
+            let local_in_process = self.local_in_process_propagation_pending(router, node);
+            if local_in_process || self.known_identities.contains_key(&node_hex.to_lowercase()) {
+                inputs.identities.insert(node);
+            }
+            inputs.propagation_link = if local_in_process {
+                // rsLXMF 1.5 `plan_propagated` only emits DeliverOverLink when the
+                // propagation Link is Active; in-process local PN deposit has no Link.
+                DirectReusableLinkState::Active
+            } else {
+                self.link_delivery
+                    .propagation_link_snapshot(node)
+                    .map(|snapshot| reusable_link_from_direct_snapshot(&snapshot))
+                    .unwrap_or(DirectReusableLinkState::None)
+            };
+        }
+        inputs
     }
 
     /// Advance Direct→Propagated cascade: preferred remote → other remotes → local-prop.
@@ -1418,9 +1561,7 @@ impl LxmfOutboundDriver {
         event_tx: &broadcast::Sender<String>,
         mut message: LxMessage,
     ) -> Result<(), Box<LxMessage>> {
-        let Some(msg_hash) = message.hash.or(message.message_id) else {
-            return Err(Box::new(message));
-        };
+        let msg_hash = message.message_id();
         // Direct may enter cascade; Propagated advances to the next PN after a deposit fail.
         if message.method != DeliveryMethod::Direct && message.method != DeliveryMethod::Propagated
         {
@@ -1435,7 +1576,7 @@ impl LxmfOutboundDriver {
         if !cascade_has_capacity(&ordered, &tried) {
             tracing::warn!(
                 target: "lxmf-outbound",
-                dest = %hex::encode(message.destination_hash),
+                dest = %hex::encode(message.destination_hash()),
                 msg = %hex::encode(msg_hash),
                 tried = tried.len(),
                 candidates = ordered.len(),
@@ -1450,7 +1591,7 @@ impl LxmfOutboundDriver {
         let method_label = pick.delivery_method_label().unwrap_or("propagated");
         router
             .pending_outbound
-            .retain(|m| m.hash != Some(msg_hash) && m.message_id != Some(msg_hash));
+            .retain(|m| m.message_id() != msg_hash);
         self.mark_pn_tried(msg_hash, pn_hash);
         self.direct_path_failovers.remove(&msg_hash);
         self.pn_deposit_defer_counts.remove(&msg_hash);
@@ -1466,7 +1607,7 @@ impl LxmfOutboundDriver {
         message.next_delivery_attempt = 0.0;
         tracing::info!(
             target: "lxmf-outbound",
-            dest = %hex::encode(message.destination_hash),
+            dest = %hex::encode(message.destination_hash()),
             msg = %hex::encode(msg_hash),
             pn = %hex::encode(pn_hash),
             cascade_step = method_label,
@@ -1486,25 +1627,49 @@ impl LxmfOutboundDriver {
         Ok(())
     }
 
+    /// Build the propagation wrapper for `message` via a [`PropagationEnvelope`] (LXMF 1.4).
+    /// Returns the packed wrapper and the envelope's exact transient id. The message itself is
+    /// immutable; nothing is stored back onto it.
     fn pack_for_propagation(
         &self,
-        message: &mut LxMessage,
+        message: &LxMessage,
         prop_hash: [u8; 16],
-        target_cost: u8,
-    ) -> Option<Vec<u8>> {
-        let dest_hex = hex::encode(message.destination_hash);
+        target_cost: f64,
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        let dest_hex = hex::encode(message.destination_hash());
+        let public_key = self.public_key_for(&dest_hex)?;
+        let encryption_binding = EncryptionBinding::for_recipient(&public_key, None);
         // lxmd parity: stamp against the *propagation node* cost, not the DM peer.
-        let (packed, _, stamp_value) = message
-            .pack_propagated_encrypted_with_stamp(
-                |plaintext| {
-                    self.encrypt_for_destination(&dest_hex, plaintext)
-                        .ok_or_else(|| {
-                            lxmf_core::message::MessageError::PackFailed(format!(
-                                "no identity key for destination {dest_hex}"
-                            ))
-                        })
+        let mut envelope = PropagationEnvelope::new(
+            message.clone(),
+            encryption_binding,
+            target_cost,
+            |plaintext| {
+                self.encrypt_for_destination(&dest_hex, plaintext)
+                    .ok_or_else(|| {
+                        lxmf_core::message::MessageError::PackFailed(format!(
+                            "no identity key for destination {dest_hex}"
+                        ))
+                    })
+            },
+        )
+        .ok()?;
+        let stamp_value = envelope.stamp_value();
+        let transient_id = envelope.transient_id();
+        // The PN transfer limit is enforced by the caller's preflight
+        // (`propagation_max_message_size`), which emits a distinct terminal error; the envelope
+        // still enforces the Resource ceiling.
+        let packed = envelope
+            .pack_for(
+                PreparedNode {
+                    node: prop_hash,
+                    policy: AdvertisedNodePolicy {
+                        stamp_cost: target_cost,
+                        transfer_limit_kb: PN_ENVELOPE_UNBOUNDED_TRANSFER_LIMIT_KB,
+                        recorded_at: now_f64(),
+                    },
                 },
-                target_cost,
+                now_f64(),
             )
             .ok()?;
         tracing::debug!(
@@ -1515,7 +1680,7 @@ impl LxmfOutboundDriver {
             packed_len = packed.len(),
             "prepared propagation wrapper"
         );
-        Some(packed)
+        Some((packed, transient_id))
     }
 
     /// Encrypt plaintext to a known peer destination identity (Direct/PN/paper).
@@ -1550,6 +1715,7 @@ impl LxmfOutboundDriver {
                     };
                     self.clear_pn_cascade_state(hash);
                     self.direct_path_failovers.remove(&hash);
+                    self.clear_resumable(&hash);
                     let _ = router.mark_outbound_delivered(&hash);
                     if let Some((pn_hash, transient_id)) = pending_deposit {
                         // cascade_step disambiguates which island the deposit landed on:
@@ -1594,7 +1760,7 @@ impl LxmfOutboundDriver {
             DeliveryResult::Rejected {
                 message, reason, ..
             } => {
-                let msg_hash = message.hash.or(message.message_id);
+                let msg_hash = Some(message.message_id());
                 let rejected_pn = msg_hash.and_then(|h| {
                     self.pending_pn_deposits
                         .remove(&h)
@@ -1603,16 +1769,16 @@ impl LxmfOutboundDriver {
                 });
                 tracing::warn!(
                     target: "lxmf-outbound",
-                    dest = %hex::encode(message.destination_hash),
+                    dest = %hex::encode(message.destination_hash()),
                     method = %delivery_method_label(message.method),
                     reason = %reason,
                     "LXMF delivery Rejected"
                 );
                 // Peer/PN rejected — advance cascade (next remote or local-prop).
-                if message.method == DeliveryMethod::Propagated {
-                    if let (Some(hash), Some(pn)) = (msg_hash, rejected_pn) {
-                        self.mark_pn_tried(hash, pn);
-                    }
+                if message.method == DeliveryMethod::Propagated
+                    && let (Some(hash), Some(pn)) = (msg_hash, rejected_pn)
+                {
+                    self.mark_pn_tried(hash, pn);
                 }
                 match self.try_advance_pn_cascade(router, event_tx, message) {
                     Ok(()) => {}
@@ -1625,12 +1791,10 @@ impl LxmfOutboundDriver {
                 dest_hash,
                 ..
             } => {
-                if let Some(hash) = message.hash {
-                    self.pending_pn_deposits.remove(&hash);
-                }
+                self.pending_pn_deposits.remove(&message.message_id());
                 tracing::warn!(
                     target: "lxmf-outbound",
-                    dest = %hex::encode(message.destination_hash),
+                    dest = %hex::encode(message.destination_hash()),
                     link_dest = %hex::encode(dest_hash),
                     method = %delivery_method_label(message.method),
                     reason = %reason,
@@ -1673,23 +1837,20 @@ impl LxmfOutboundDriver {
         dest_hash: [u8; 16],
         reason: &str,
     ) -> Result<(), Box<LxMessage>> {
-        let Some(msg_hash) = message.hash.or(message.message_id) else {
-            return Err(Box::new(message));
-        };
+        let msg_hash = message.message_id();
         let iface = self.path_interfaces.get(&dest_hash).cloned();
         let via = self.path_vias.get(&dest_hash).cloned();
         let failover = {
             let state = self.direct_path_failovers.entry(msg_hash).or_default();
             if should_retry_direct_path_failover(state.rounds) {
                 push_tried_iface(&mut state.tried_interfaces, iface.as_deref());
-                if let Some(via_hex) = via.clone() {
-                    if !state
+                if let Some(via_hex) = via.clone()
+                    && !state
                         .blocked_vias
                         .iter()
                         .any(|b| b.eq_ignore_ascii_case(&via_hex))
-                    {
-                        state.blocked_vias.push(via_hex);
-                    }
+                {
+                    state.blocked_vias.push(via_hex);
                 }
                 state.rounds = state.rounds.saturating_add(1);
                 Ok((
@@ -1775,9 +1936,9 @@ impl LxmfOutboundDriver {
         message.last_delivery_attempt = now;
         message.next_delivery_attempt = now + f64::from(PATH_REQUEST_WAIT as u32);
         let _ = try_queue_path_request(&self.transport_tx, prop_hash, false, reason);
-        let msg_hash = message.hash.or(message.message_id);
+        let msg_hash = Some(message.message_id());
         tracing::warn!(
-            dest = %hex::encode(message.destination_hash),
+            dest = %hex::encode(message.destination_hash()),
             prop = %hex::encode(prop_hash),
             msg = %msg_hash.map(hex::encode).unwrap_or_else(|| "none".into()),
             attempts = message.delivery_attempts,
@@ -1787,18 +1948,18 @@ impl LxmfOutboundDriver {
         if let Some(hash) = msg_hash {
             self.pending_pn_targets.insert(hash, prop_hash);
         }
-        if self.enqueue_or_fail(router, event_tx, message) {
-            if let Some(hash) = msg_hash {
-                // Keep chat UI in sending/propagated while PN rediscovery proceeds.
-                emit_outbound_status_with_via(
-                    event_tx,
-                    Some(serde_json::Value::String(hex::encode(hash))),
-                    None,
-                    "sending",
-                    Some(self.cascade_wire_delivery_method(hash)),
-                    Some(hex::encode(prop_hash)),
-                );
-            }
+        if self.enqueue_or_fail(router, event_tx, message)
+            && let Some(hash) = msg_hash
+        {
+            // Keep chat UI in sending/propagated while PN rediscovery proceeds.
+            emit_outbound_status_with_via(
+                event_tx,
+                Some(serde_json::Value::String(hex::encode(hash))),
+                None,
+                "sending",
+                Some(self.cascade_wire_delivery_method(hash)),
+                Some(hex::encode(prop_hash)),
+            );
         }
     }
 }
@@ -2025,6 +2186,24 @@ fn emit_outbound_status_by_hash(
     );
 }
 
+/// Terminal `failed` status with `error: "cancelled"` after a user cancel (attachment send).
+pub fn emit_outbound_cancelled(event_tx: &broadcast::Sender<String>, message_hash: &str) {
+    emit_outbound_status_detailed_with_attempts(
+        event_tx,
+        Some(serde_json::Value::String(message_hash.into())),
+        None,
+        "failed",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("cancelled"),
+        None,
+        None,
+    );
+}
+
 /// Emit an egress evidence upgrade without changing delivery status.
 pub fn emit_outbound_egress_via(
     event_tx: &broadcast::Sender<String>,
@@ -2046,14 +2225,17 @@ fn route_hops_for(route_hops: &HashMap<[u8; 16], u8>, dest_hash: [u8; 16]) -> u8
     route_hops.get(&dest_hash).copied().unwrap_or(1).max(1)
 }
 
-fn direct_route_snapshot(
-    route_hops: &HashMap<[u8; 16], u8>,
-    dest_hash: [u8; 16],
-) -> Option<DirectRouteSnapshot> {
-    route_hops
-        .get(&dest_hash)
-        .copied()
-        .map(|hops| DirectRouteSnapshot::new(dest_hash, hops))
+fn reusable_link_from_direct_snapshot(
+    snapshot: &lxmf_core::link_delivery::DirectLinkSnapshot,
+) -> DirectReusableLinkState {
+    if snapshot.link_closed() {
+        return DirectReusableLinkState::Pending;
+    }
+    if snapshot.link_active() {
+        DirectReusableLinkState::Active
+    } else {
+        DirectReusableLinkState::Pending
+    }
 }
 
 fn direct_reusable_link_state(
@@ -2181,6 +2363,7 @@ fn now_f64() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stack::lxmf_compose;
 
     fn dest(byte: u8) -> [u8; 16] {
         [byte; 16]
@@ -2231,7 +2414,7 @@ mod tests {
     #[test]
     fn enqueue_router_missing_propagation_node_keeps_message_and_fails_outbound() {
         use lxmf_core::constants::{DeliveryMethod, MessageState};
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig, SendError};
         use tokio::sync::broadcast;
 
@@ -2239,7 +2422,15 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut driver = LxmfOutboundDriver::new(tx, &identity, &"aabb".repeat(8));
         let dest_hash = dest(0xab);
-        let msg_hash = [0x42u8; 32];
+        let msg = lxmf_compose::test_support::finalize_default(lxmf_compose::test_support::draft(
+            dest_hash,
+            [1u8; 16],
+            "",
+            "hi",
+            DeliveryMethod::Propagated,
+        ));
+        // LXMF 1.4: the message id is derived from the signed bytes and cannot be assigned.
+        let msg_hash = msg.message_id();
         let pn_hash = dest(0x11);
         driver
             .pn_cascade_tried
@@ -2250,14 +2441,11 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, mut event_rx) = broadcast::channel(8);
 
-        let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Propagated);
-        msg.hash = Some(msg_hash);
-
         let typed = enqueue_router(&mut router, msg.clone());
         let Err(SendError::MissingOutboundPropagationNode(failed)) = typed else {
             panic!("expected MissingOutboundPropagationNode, got {typed:?}");
         };
-        assert_eq!(failed.hash, Some(msg_hash));
+        assert_eq!(failed.message_id(), msg_hash);
         assert_eq!(failed.state, MessageState::Failed);
         assert!(router.pending_outbound.is_empty());
 
@@ -2275,63 +2463,38 @@ mod tests {
         assert!(saw_failed, "missing PN must emit outbound failed status");
     }
 
+    /// LXMF 1.4: reply-ticket preparation moved to `LxmRouter::prepare_outbound(&mut draft)` before
+    /// signing, so `try_send` of a finalized message no longer reports
+    /// `TicketPreparation::AlreadySigned`; the signed message is queued as-is.
     #[test]
-    fn enqueue_router_ticket_preparation_keeps_message_and_fails_outbound() {
+    fn enqueue_router_queues_finalized_message_even_when_draft_requested_ticket() {
         use lxmf_core::constants::{DeliveryMethod, MessageState};
-        use lxmf_core::message::LxMessage;
-        use lxmf_core::router::{LxmRouter, RouterConfig, SendError, TicketPreparationError};
+        use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
         let identity = Identity::new();
         let (tx, _rx) = mpsc::channel(8);
         let mut driver = LxmfOutboundDriver::new(tx, &identity, &"aabb".repeat(8));
         let dest_hash = dest(0xcd);
-        let mut msg = LxMessage::new(
+        let mut draft = lxmf_compose::test_support::draft(
             dest_hash,
             [1u8; 16],
             "ticket",
             "late",
             DeliveryMethod::Direct,
         );
-        msg.include_ticket = true;
-        msg.sign(&identity.get_signing_key().expect("sk"))
-            .expect("sign");
-        let msg_hash = msg.hash.expect("hash after sign");
-        driver
-            .pn_cascade_tried
-            .insert(msg_hash, HashSet::from([dest(0x22)]));
-        driver.pending_pn_targets.insert(msg_hash, dest(0x22));
+        draft.include_ticket = true;
+        let msg =
+            lxmf_compose::test_support::finalize(draft, &identity.get_signing_key().expect("sk"));
+        let msg_hash = msg.message_id();
 
         let mut router = LxmRouter::new(RouterConfig::default());
-        let (event_tx, mut event_rx) = broadcast::channel(8);
+        let (event_tx, _event_rx) = broadcast::channel(8);
 
-        let typed = enqueue_router(&mut router, msg.clone());
-        match typed {
-            Err(SendError::TicketPreparation {
-                message,
-                source: TicketPreparationError::AlreadySigned,
-            }) => {
-                assert_eq!(message.hash, Some(msg_hash));
-                assert_eq!(message.state, MessageState::Failed);
-            }
-            other => panic!("expected TicketPreparation::AlreadySigned, got {other:?}"),
-        }
-        assert!(router.pending_outbound.is_empty());
-
-        assert!(!driver.enqueue_or_fail(&mut router, &event_tx, msg));
-        assert!(!driver.pn_cascade_tried.contains_key(&msg_hash));
-        assert!(!driver.pending_pn_targets.contains_key(&msg_hash));
-
-        let mut saw_failed = false;
-        while let Ok(frame) = event_rx.try_recv() {
-            if frame.contains("\"status\":\"failed\"") && frame.contains(&hex::encode(msg_hash)) {
-                saw_failed = true;
-            }
-        }
-        assert!(
-            saw_failed,
-            "ticket preparation failure must emit outbound failed status"
-        );
+        assert!(driver.enqueue_or_fail(&mut router, &event_tx, msg));
+        assert_eq!(router.pending_outbound.len(), 1);
+        assert_eq!(router.pending_outbound[0].message_id(), msg_hash);
+        assert_eq!(router.pending_outbound[0].state, MessageState::Outbound);
     }
 
     #[test]
@@ -2512,7 +2675,7 @@ mod tests {
     fn requeue_direct_after_path_failover_exhausts_then_clears_state() {
         use crate::stack::path_failover::MAX_VIA_FAILOVERS;
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -2520,7 +2683,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let mut driver = LxmfOutboundDriver::new(tx, &identity, &"aabb".repeat(8));
         let dest_hash = dest(0xcd);
-        let msg_hash = [0x42u8; 32];
+        let msg_hash = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "hi",
+            lxmf_core::constants::DeliveryMethod::Direct,
+        )
+        .message_id();
         driver.update_path_table(&[PathTableRoute {
             hash: dest_hash,
             hops: 4,
@@ -2532,11 +2700,8 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, _event_rx) = broadcast::channel(8);
 
-        let make_msg = || {
-            let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Direct);
-            msg.hash = Some(msg_hash);
-            msg
-        };
+        let make_msg =
+            || lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Direct);
 
         for round in 1..=MAX_VIA_FAILOVERS {
             // Drain queued control messages so the channel stays open.
@@ -2641,6 +2806,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::default(),
         }
@@ -2649,7 +2818,7 @@ mod tests {
     #[test]
     fn auto_failure_sets_degraded_and_queues_extra_request_path() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -2668,7 +2837,6 @@ mod tests {
             iface_row("Ratspeak 2", "tcp", true, "up", Some("2.ratspeak.org")),
         ]);
         let dest_hash = dest(0xef);
-        let msg_hash = [0x43u8; 32];
         driver.update_path_table(&[PathTableRoute {
             hash: dest_hash,
             hops: 1,
@@ -2679,8 +2847,8 @@ mod tests {
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, _event_rx) = broadcast::channel(8);
-        let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Direct);
-        msg.hash = Some(msg_hash);
+        let msg =
+            lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Direct);
 
         let result = driver.requeue_direct_after_path_failover(
             &mut router,
@@ -2927,7 +3095,7 @@ mod tests {
     #[test]
     fn try_advance_pn_cascade_orders_preferred_remote_local_then_exhausts() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -2938,7 +3106,12 @@ mod tests {
         let next_remote = [0x22u8; 16];
         let local = [0x99u8; 16];
         let dest_hash = dest(0xcd);
-        let msg_hash = [0x42u8; 32];
+        let msg_hash = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "hi",
+            lxmf_core::constants::DeliveryMethod::Direct,
+        )
+        .message_id();
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, _event_rx) = broadcast::channel(8);
@@ -2970,11 +3143,8 @@ mod tests {
             },
         ]);
 
-        let make_direct = || {
-            let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Direct);
-            msg.hash = Some(msg_hash);
-            msg
-        };
+        let make_direct =
+            || lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Direct);
 
         assert!(
             driver
@@ -3025,7 +3195,7 @@ mod tests {
         );
         assert!(
             src.contains("pending_pn_targets") && src.contains("apply_pending_pn_targets"),
-            "per-message PN targets must rewrite DeliverPropagated.prop_hash"
+            "per-message PN targets must rewrite DeliverOverLink.target"
         );
         assert!(
             src.contains("pack_for_propagation failed — advancing PN cascade"),
@@ -3061,7 +3231,7 @@ mod tests {
         // the same PN while other cascade candidates remain.
         use lxmf_core::constants::DeliveryMethod;
         use lxmf_core::link_delivery::DeliveryResult;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -3078,7 +3248,12 @@ mod tests {
             .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
             .unwrap_or([0xde; 16]);
         let dest_hash = dest(0xcd);
-        let msg_hash = [0x42u8; 32];
+        let msg_hash = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "hi",
+            lxmf_core::constants::DeliveryMethod::Direct,
+        )
+        .message_id();
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, mut event_rx) = broadcast::channel(16);
@@ -3103,8 +3278,8 @@ mod tests {
         ]);
 
         // Enter cascade on Prefer (marks Prefer tried).
-        let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Direct);
-        msg.hash = Some(msg_hash);
+        let msg =
+            lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Direct);
         assert!(
             driver
                 .try_advance_pn_cascade(&mut router, &event_tx, msg)
@@ -3112,8 +3287,8 @@ mod tests {
         );
         assert_eq!(driver.pending_pn_targets.get(&msg_hash), Some(&prefer));
 
-        let mut failed = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Propagated);
-        failed.hash = Some(msg_hash);
+        let mut failed =
+            lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Propagated);
         failed.delivery_attempts = 1;
         driver.handle_delivery_result(
             &mut router,
@@ -3124,6 +3299,7 @@ mod tests {
                 dest_hash: prefer,
                 message: failed,
                 reason: "link establishment timeout".into(),
+                link_activated: false,
             },
         );
 
@@ -3252,7 +3428,7 @@ mod tests {
     fn on_propagated_link_timeout_exhausts_to_failed_without_local_prop() {
         use lxmf_core::constants::DeliveryMethod;
         use lxmf_core::link_delivery::DeliveryResult;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -3261,7 +3437,12 @@ mod tests {
         let mut driver = LxmfOutboundDriver::new(tx, &identity, &"aabb".repeat(8));
         let prefer = [0x9fu8; 16];
         let dest_hash = dest(0xcd);
-        let msg_hash = [0x43u8; 32];
+        let msg_hash = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "hi",
+            lxmf_core::constants::DeliveryMethod::Direct,
+        )
+        .message_id();
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, mut event_rx) = broadcast::channel(16);
@@ -3275,8 +3456,8 @@ mod tests {
             id: "pn-only".into(),
         }]);
 
-        let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Direct);
-        msg.hash = Some(msg_hash);
+        let msg =
+            lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Direct);
         assert!(
             driver
                 .try_advance_pn_cascade(&mut router, &event_tx, msg)
@@ -3284,8 +3465,8 @@ mod tests {
         );
 
         // Exhaust retry budget so last-candidate requeue is skipped → terminal failed.
-        let mut failed = LxMessage::new(dest_hash, [1u8; 16], "", "hi", DeliveryMethod::Propagated);
-        failed.hash = Some(msg_hash);
+        let mut failed =
+            lxmf_compose::test_support::fixed_message(dest_hash, "hi", DeliveryMethod::Propagated);
         failed.delivery_attempts = MAX_DELIVERY_ATTEMPTS + 1;
         driver.handle_delivery_result(
             &mut router,
@@ -3296,6 +3477,7 @@ mod tests {
                 dest_hash: prefer,
                 message: failed,
                 reason: "link establishment timeout".into(),
+                link_activated: false,
             },
         );
 
@@ -3314,7 +3496,7 @@ mod tests {
     #[test]
     fn deposit_defers_then_advances_when_sync_owns_pn_link() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use tokio::sync::broadcast;
 
@@ -3324,7 +3506,12 @@ mod tests {
         let prefer = [0x9fu8; 16];
         let next = [0xdeu8; 16];
         let dest_hash = dest(0xcd);
-        let msg_hash = [0x44u8; 32];
+        let msg_hash = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "busy",
+            lxmf_core::constants::DeliveryMethod::Direct,
+        )
+        .message_id();
         let dest_pub = Identity::new().get_public_key();
         driver.register_identity_key(&hex::encode(dest_hash), dest_pub);
         driver.register_identity_key(&hex::encode(prefer), Identity::new().get_public_key());
@@ -3353,10 +3540,11 @@ mod tests {
         ]);
         driver.set_propagation_sync_target(Some(prefer));
 
-        let mut msg = LxMessage::new(dest_hash, [1u8; 16], "", "busy", DeliveryMethod::Propagated);
-        // Do not sign — this test only exercises sync-busy deferral (no pack).
-        msg.hash = Some(msg_hash);
-        msg.message_id = Some(msg_hash);
+        let msg = lxmf_compose::test_support::fixed_message(
+            dest_hash,
+            "busy",
+            DeliveryMethod::Propagated,
+        );
         driver.mark_pn_tried(msg_hash, prefer);
         driver.pending_pn_targets.insert(msg_hash, prefer);
 
@@ -3375,7 +3563,7 @@ mod tests {
     #[test]
     fn local_prop_outbound_deposit_round_trip_stored_locally_then_drain() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use rns_identity::destination::Destination;
         use tokio::sync::broadcast;
@@ -3428,16 +3616,15 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, mut event_rx) = broadcast::channel(16);
 
-        let mut msg = LxMessage::new(
+        let msg = lxmf_compose::test_support::draft(
             recipient_delivery,
             sender_delivery,
             "",
             "outbound local-prop round-trip",
             DeliveryMethod::Direct,
         );
-        msg.sign(&sender.get_signing_key().expect("sk"))
-            .expect("sign");
-        let msg_hash = msg.hash.expect("hash after sign");
+        let msg = lxmf_compose::test_support::finalize(msg, &sender.get_signing_key().expect("sk"));
+        let msg_hash = msg.message_id();
 
         assert!(
             driver
@@ -3468,7 +3655,7 @@ mod tests {
         let (messages, listed) = bridge.drain_local_inbox();
         assert_eq!(listed, 1);
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, "outbound local-prop round-trip");
+        assert_eq!(messages[0].content_text(), "outbound local-prop round-trip");
         assert_eq!(messages[0].method, DeliveryMethod::Propagated);
 
         let (again, listed_again) = bridge.drain_local_inbox();
@@ -3482,7 +3669,7 @@ mod tests {
     #[test]
     fn local_prop_in_process_busy_does_not_consume_delivery_attempt() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use rns_identity::destination::Destination;
         use tokio::sync::broadcast;
@@ -3535,16 +3722,15 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, mut event_rx) = broadcast::channel(16);
 
-        let mut msg = LxMessage::new(
+        let msg = lxmf_compose::test_support::draft(
             recipient_delivery,
             sender_delivery,
             "",
             "busy lock must not burn attempts",
             DeliveryMethod::Direct,
         );
-        msg.sign(&sender.get_signing_key().expect("sk"))
-            .expect("sign");
-        let msg_hash = msg.hash.expect("hash after sign");
+        let msg = lxmf_compose::test_support::finalize(msg, &sender.get_signing_key().expect("sk"));
+        let msg_hash = msg.message_id();
         assert!(
             driver
                 .try_advance_pn_cascade(&mut router, &event_tx, msg)
@@ -3563,7 +3749,7 @@ mod tests {
         driver.process_tick(&mut router, &event_tx);
         assert_eq!(router.pending_outbound.len(), 1);
         assert_eq!(router.pending_outbound[0].delivery_attempts, 0);
-        assert_eq!(router.pending_outbound[0].hash, Some(msg_hash));
+        assert_eq!(router.pending_outbound[0].message_id(), msg_hash);
         drop(held);
 
         router.pending_outbound[0].next_delivery_attempt = 0.0;
@@ -3587,7 +3773,7 @@ mod tests {
     #[test]
     fn local_prop_deposit_appears_in_peer_sync_offer_inventory() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use rns_identity::destination::Destination;
         use tokio::sync::broadcast;
@@ -3640,15 +3826,14 @@ mod tests {
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, _event_rx) = broadcast::channel(8);
-        let mut msg = LxMessage::new(
+        let msg = lxmf_compose::test_support::draft(
             recipient_delivery,
             sender_delivery,
             "",
             "pn-to-pn inventory",
             DeliveryMethod::Direct,
         );
-        msg.sign(&sender.get_signing_key().expect("sk"))
-            .expect("sign");
+        let msg = lxmf_compose::test_support::finalize(msg, &sender.get_signing_key().expect("sk"));
         assert!(
             driver
                 .try_advance_pn_cascade(&mut router, &event_tx, msg)
@@ -3703,7 +3888,7 @@ mod tests {
     #[test]
     fn local_prop_deposit_for_other_recipient_stays_in_offer_not_drained() {
         use lxmf_core::constants::DeliveryMethod;
-        use lxmf_core::message::LxMessage;
+
         use lxmf_core::router::{LxmRouter, RouterConfig};
         use rns_identity::destination::Destination;
         use tokio::sync::broadcast;
@@ -3750,15 +3935,14 @@ mod tests {
 
         let mut router = LxmRouter::new(RouterConfig::default());
         let (event_tx, _event_rx) = broadcast::channel(8);
-        let mut msg = LxMessage::new(
+        let msg = lxmf_compose::test_support::draft(
             other_delivery,
             sender_delivery,
             "",
             "reprop inventory",
             DeliveryMethod::Direct,
         );
-        msg.sign(&sender.get_signing_key().expect("sk"))
-            .expect("sign");
+        let msg = lxmf_compose::test_support::finalize(msg, &sender.get_signing_key().expect("sk"));
         assert!(
             driver
                 .try_advance_pn_cascade(&mut router, &event_tx, msg)

@@ -173,10 +173,10 @@ fn resolve_interface_mode(
     raw: Option<&str>,
     apply_default: bool,
 ) -> Result<Option<String>, String> {
-    if let Some(raw) = raw {
-        if let Some(normalized) = normalize_interface_mode(raw)? {
-            return Ok(Some(normalized));
-        }
+    if let Some(raw) = raw
+        && let Some(normalized) = normalize_interface_mode(raw)?
+    {
+        return Ok(Some(normalized));
     }
     if apply_default {
         return Ok(default_mode_for_iface_type(iface_type).map(str::to_string));
@@ -208,6 +208,7 @@ pub const DEFAULT_ANNOUNCE_INTERVAL_SEC: u32 = 3600;
 pub const DEFAULT_INSTANCE_NAME: &str = "mesh-client";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // mirrors reticulum config.ini toggles
 pub struct StackSettings {
     pub enable_transport: bool,
     pub share_instance: bool,
@@ -218,8 +219,9 @@ pub struct StackSettings {
     #[serde(default)]
     pub autoconnect_discovered_interfaces: u32,
     /// Minimum discovery stamp value to accept (Python `required_discovery_value`).
+    /// Fractional costs match Reticulum 1.6.0 / rsReticulum 1.5.0.
     #[serde(default = "default_required_discovery_value")]
-    pub required_discovery_value: u8,
+    pub required_discovery_value: f64,
     /// Comma-separated 32-hex network/transport identity allowlist (empty = any).
     #[serde(default)]
     pub interface_discovery_sources: String,
@@ -231,9 +233,28 @@ pub struct StackSettings {
     /// Local + RF-learned destinations and on-demand path responses still pass.
     #[serde(default = "default_slow_rf_announce_filter")]
     pub slow_rf_announce_filter: bool,
+    /// Opt-in: auto-connect discovered Backbone interfaces from non-Python / unverified
+    /// implementations (rsRNS). Default off — matches Python Reticulum 1.5 / rsReticulum 1.4.
+    #[serde(default)]
+    pub autoconnect_unverified_implementations: bool,
+    /// Stamp destination announces and path requests (`[stamps]` + InitOptions).
+    /// Off by default (RNS 1.6.0 / Ratspeak 1.1.0).
+    #[serde(default)]
+    pub enable_stamping: bool,
+    /// Drop announces/path/link requests that fail stamp cost checks.
+    /// Off by default until RNS 1.6.2 phased enforcement.
+    #[serde(default)]
+    pub enforce_stamps: bool,
+    /// Discover largest usable Link MTU on fast paths (default on in rsReticulum 1.5).
+    #[serde(default = "default_link_mtu_discovery")]
+    pub link_mtu_discovery: bool,
 }
 
 fn default_slow_rf_announce_filter() -> bool {
+    true
+}
+
+fn default_link_mtu_discovery() -> bool {
     true
 }
 
@@ -245,17 +266,31 @@ impl Default for StackSettings {
             loglevel: 0,
             announce_interval_sec: 0,
             autoconnect_discovered_interfaces: 0,
-            required_discovery_value: 0,
+            required_discovery_value: 0.0,
             interface_discovery_sources: String::new(),
             network_identity: String::new(),
             // Non-standard policy must default on even for struct-literal users.
             slow_rf_announce_filter: true,
+            autoconnect_unverified_implementations: false,
+            enable_stamping: false,
+            enforce_stamps: false,
+            link_mtu_discovery: true,
         }
     }
 }
 
-fn default_required_discovery_value() -> u8 {
-    16
+fn default_required_discovery_value() -> f64 {
+    16.0
+}
+
+/// Match RNS: positive finite values are clamped to 0..=100; non-finite / non-positive
+/// use the pinned runtime default (`DEFAULT_STAMP_VALUE` / 16).
+fn normalize_required_discovery_value(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(0.0, 100.0)
+    } else {
+        default_required_discovery_value()
+    }
 }
 
 /// Partial stack-settings update. Omitted fields keep their on-disk values.
@@ -266,10 +301,14 @@ pub struct StackSettingsPatch {
     pub loglevel: Option<i32>,
     pub announce_interval_sec: Option<u32>,
     pub autoconnect_discovered_interfaces: Option<u32>,
-    pub required_discovery_value: Option<u8>,
+    pub required_discovery_value: Option<f64>,
     pub interface_discovery_sources: Option<String>,
     pub network_identity: Option<String>,
     pub slow_rf_announce_filter: Option<bool>,
+    pub autoconnect_unverified_implementations: Option<bool>,
+    pub enable_stamping: Option<bool>,
+    pub enforce_stamps: Option<bool>,
+    pub link_mtu_discovery: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +327,8 @@ struct IniBlock {
 struct ParsedConfig {
     reticulum: IniBlock,
     logging: IniBlock,
+    /// Reticulum 1.6.0 / rsReticulum 1.5 `[stamps]` section (must round-trip intact).
+    stamps: IniBlock,
     interfaces: Vec<IniBlock>,
     /// Raw lines preserved for unknown top-level sections (future-proof).
     extra_sections: Vec<String>,
@@ -355,11 +396,42 @@ pub fn apply_stack_settings_patch(
     if let Some(v) = patch.slow_rf_announce_filter {
         settings.slow_rf_announce_filter = v;
     }
-    set_stack_settings(config_dir, &settings)?;
+    if let Some(v) = patch.autoconnect_unverified_implementations {
+        settings.autoconnect_unverified_implementations = v;
+    }
+    if let Some(v) = patch.enable_stamping {
+        settings.enable_stamping = v;
+    }
+    if let Some(v) = patch.enforce_stamps {
+        settings.enforce_stamps = v;
+    }
+    if let Some(v) = patch.link_mtu_discovery {
+        settings.link_mtu_discovery = v;
+    }
+    settings.required_discovery_value =
+        normalize_required_discovery_value(settings.required_discovery_value);
+    // Only rewrite stamp_destinations/stamp_prs when the UI explicitly toggled
+    // enable_stamping. Otherwise an omitted-field patch (e.g. loglevel only)
+    // would collapse asymmetric INI values via the OR-aggregate read.
+    set_stack_settings_ex(
+        config_dir,
+        &settings,
+        patch.enable_stamping.is_some(),
+        patch.enforce_stamps.is_some(),
+    )?;
     Ok(settings)
 }
 
 pub fn set_stack_settings(config_dir: &Path, settings: &StackSettings) -> Result<(), String> {
+    set_stack_settings_ex(config_dir, settings, true, true)
+}
+
+fn set_stack_settings_ex(
+    config_dir: &Path,
+    settings: &StackSettings,
+    sync_stamp_emit: bool,
+    sync_enforce_stamps: bool,
+) -> Result<(), String> {
     let content = read_config(config_dir)?;
     let mut parsed = parse_config(&content)?;
     parsed
@@ -379,14 +451,37 @@ pub fn set_stack_settings(config_dir: &Path, settings: &StackSettings) -> Result
         "autoconnect_discovered_interfaces",
         &settings.autoconnect_discovered_interfaces.to_string(),
     );
-    let stamp = settings.required_discovery_value.max(1);
+    // RNS treats unset / non-positive required_discovery_value as DEFAULT_STAMP_VALUE (16).
+    let stamp = normalize_required_discovery_value(settings.required_discovery_value);
     parsed
         .reticulum
-        .set("required_discovery_value", &stamp.to_string());
+        .set("required_discovery_value", &format_stamp_value(stamp));
     parsed.reticulum.set(
         "slow_rf_announce_filter",
         &bool_to_ini(settings.slow_rf_announce_filter),
     );
+    parsed.reticulum.set(
+        "autoconnect_unverified_implementations",
+        &bool_to_ini(settings.autoconnect_unverified_implementations),
+    );
+    parsed.reticulum.set(
+        "link_mtu_discovery",
+        &bool_to_ini(settings.link_mtu_discovery),
+    );
+    if sync_stamp_emit {
+        // One UI toggle → both emit flags (Ratspeak / RNS stamp_destinations + stamp_prs).
+        parsed
+            .stamps
+            .set("stamp_destinations", &bool_to_ini(settings.enable_stamping));
+        parsed
+            .stamps
+            .set("stamp_prs", &bool_to_ini(settings.enable_stamping));
+    }
+    if sync_enforce_stamps {
+        parsed
+            .stamps
+            .set("enforce_stamps", &bool_to_ini(settings.enforce_stamps));
+    }
     // Prefer the Python/manual key; drop the legacy alias so one source of truth remains.
     if parsed
         .reticulum
@@ -477,6 +572,9 @@ fn merge_configs(existing: &mut ParsedConfig, incoming: &ParsedConfig) {
     for (k, v) in &incoming.logging.values {
         existing.logging.set(k, v);
     }
+    for (k, v) in &incoming.stamps.values {
+        existing.stamps.set(k, v);
+    }
     for iface in &incoming.interfaces {
         if let Some(idx) = existing
             .interfaces
@@ -493,13 +591,13 @@ fn merge_configs(existing: &mut ParsedConfig, incoming: &ParsedConfig) {
 fn collect_unsupported_warnings(parsed: &ParsedConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     for block in &parsed.interfaces {
-        if let Some(t) = block.get("type") {
-            if !is_supported_config_type(t) {
-                warnings.push(format!(
-                    "interface \"{}\" has unsupported type \"{t}\" (kept in config)",
-                    block.name
-                ));
-            }
+        if let Some(t) = block.get("type")
+            && !is_supported_config_type(t)
+        {
+            warnings.push(format!(
+                "interface \"{}\" has unsupported type \"{t}\" (kept in config)",
+                block.name
+            ));
         }
     }
     warnings
@@ -548,6 +646,21 @@ fn stack_settings_from_parsed(parsed: &ParsedConfig) -> StackSettings {
         slow_rf_announce_filter: parsed
             .reticulum
             .get_bool("slow_rf_announce_filter")
+            .unwrap_or(true),
+        autoconnect_unverified_implementations: parsed
+            .reticulum
+            .get_bool("autoconnect_unverified_implementations")
+            .unwrap_or(false),
+        enable_stamping: parsed
+            .stamps
+            .get_bool("stamp_destinations")
+            .unwrap_or(false)
+            || parsed.stamps.get_bool("stamp_prs").unwrap_or(false),
+        enforce_stamps: parsed.stamps.get_bool("enforce_stamps").unwrap_or(false),
+        // Absent key = discovery on (rsReticulum 1.5 default).
+        link_mtu_discovery: parsed
+            .reticulum
+            .get_bool("link_mtu_discovery")
             .unwrap_or(true),
     }
 }
@@ -724,6 +837,10 @@ fn interface_block_to_row(block: &IniBlock) -> Option<InterfaceRow> {
         bootstrap_only: block.get_bool("bootstrap_only"),
         tx_queue_used: None,
         tx_queue_max: None,
+        protocol_violations: None,
+        ifac_violations: None,
+        packet_filter_hits: None,
+        tx_dropped_bytes: None,
         host_rssi: None,
         extra_config: {
             let mut extras = HashMap::new();
@@ -782,20 +899,21 @@ fn interface_row_to_block(row: &InterfaceRow) -> IniBlock {
         }
     }
 
-    if row.iface_type == "i2p" {
-        if let Some(host) = &row.host {
-            block.set("peers", host);
-        }
+    if row.iface_type == "i2p"
+        && let Some(host) = &row.host
+    {
+        block.set("peers", host);
     }
 
     if row.iface_type == "rnode" {
         write_rnode_radio_fields(&mut block, row);
     }
 
-    if iface_type_uses_serial_port(&row.iface_type) && row.iface_type != "rnode" {
-        if let Some(port) = &row.serial_port {
-            block.set("port", port);
-        }
+    if iface_type_uses_serial_port(&row.iface_type)
+        && row.iface_type != "rnode"
+        && let Some(port) = &row.serial_port
+    {
+        block.set("port", port);
     }
 
     if row.iface_type == "backbone" {
@@ -813,10 +931,10 @@ fn interface_row_to_block(row: &InterfaceRow) -> IniBlock {
                 }
             }
         }
-    } else if iface_type_uses_numeric_port(&row.iface_type) {
-        if let Some(port) = row.port {
-            block.set("port", &port.to_string());
-        }
+    } else if iface_type_uses_numeric_port(&row.iface_type)
+        && let Some(port) = row.port
+    {
+        block.set("port", &port.to_string());
     }
 
     // Generic catalog fields, in declaration order. Covers bound fields the
@@ -859,22 +977,22 @@ fn interface_row_to_block(row: &InterfaceRow) -> IniBlock {
 
     write_discovery_fields(&mut block, row);
 
-    if let Some(v) = &row.network_name {
-        if !v.trim().is_empty() {
-            block.set("network_name", v);
-        }
+    if let Some(v) = &row.network_name
+        && !v.trim().is_empty()
+    {
+        block.set("network_name", v);
     }
-    if let Some(v) = &row.passphrase {
-        if !v.trim().is_empty() {
-            block.set("passphrase", v);
-        }
+    if let Some(v) = &row.passphrase
+        && !v.trim().is_empty()
+    {
+        block.set("passphrase", v);
     }
 
     // Flow control is RF-only; never emit it for TCP/UDP/I2P/Auto blocks.
-    if iface_type_supports_flow_control(&row.iface_type) {
-        if let Some(v) = row.flow_control {
-            block.set("flow_control", &bool_to_ini(v));
-        }
+    if iface_type_supports_flow_control(&row.iface_type)
+        && let Some(v) = row.flow_control
+    {
+        block.set("flow_control", &bool_to_ini(v));
     }
     if let Some(v) = row.ignore_config_warnings {
         block.set("ignore_config_warnings", &bool_to_ini(v));
@@ -1010,22 +1128,22 @@ fn validate_catalog_fields(row: &InterfaceRow) -> Result<(), String> {
             let parsed: i64 = value
                 .parse()
                 .map_err(|_| format!("{} must be a number", field.key))?;
-            if let Some(min) = field.min {
-                if parsed < min {
-                    return Err(format!("{} is below minimum {min}", field.key));
-                }
+            if let Some(min) = field.min
+                && parsed < min
+            {
+                return Err(format!("{} is below minimum {min}", field.key));
             }
-            if let Some(max) = field.max {
-                if parsed > max {
-                    return Err(format!("{} is above maximum {max}", field.key));
-                }
+            if let Some(max) = field.max
+                && parsed > max
+            {
+                return Err(format!("{} is above maximum {max}", field.key));
             }
         }
 
-        if let Some(max_length) = field.max_length {
-            if value.chars().count() > max_length {
-                return Err(format!("{} exceeds {max_length} characters", field.key));
-            }
+        if let Some(max_length) = field.max_length
+            && value.chars().count() > max_length
+        {
+            return Err(format!("{} exceeds {max_length} characters", field.key));
         }
 
         if field.kind == "select" && !field.options.is_empty() && !field.options.contains(&value) {
@@ -1136,10 +1254,10 @@ fn apply_discovery_patch(
         row.connectable = patch.connectable;
     }
     if patch.reachable_on.is_some() {
-        if let Some(ref value) = patch.reachable_on {
-            if !value.trim().is_empty() {
-                validate_reachable_on(value)?;
-            }
+        if let Some(ref value) = patch.reachable_on
+            && !value.trim().is_empty()
+        {
+            validate_reachable_on(value)?;
         }
         row.reachable_on = patch.reachable_on.clone();
     }
@@ -1174,10 +1292,10 @@ fn apply_discovery_patch(
         row.extra_config
             .insert("discovery_coding_rate".into(), cr.to_string());
     }
-    if row.discoverable == Some(true) {
-        if let (Some(lat), Some(lon)) = (row.latitude, row.longitude) {
-            validate_lat_lon(lat, lon)?;
-        }
+    if row.discoverable == Some(true)
+        && let (Some(lat), Some(lon)) = (row.latitude, row.longitude)
+    {
+        validate_lat_lon(lat, lon)?;
     }
     reconcile_ignore_config_warnings(row);
     Ok(())
@@ -1354,6 +1472,10 @@ pub fn add_interface_to_config(
         bootstrap_only: req.bootstrap_only,
         tx_queue_used: None,
         tx_queue_max: None,
+        protocol_violations: None,
+        ifac_violations: None,
+        packet_filter_hits: None,
+        tx_dropped_bytes: None,
         host_rssi: None,
         extra_config: req.extra_config.clone(),
     };
@@ -1414,10 +1536,10 @@ pub fn update_interface_in_config(
                 validate_ini_scalar("host", trimmed)?;
             }
         }
-        if row.iface_type == "i2p" {
-            if let Some(ref host) = patch.host {
-                validate_i2p_peers(host)?;
-            }
+        if row.iface_type == "i2p"
+            && let Some(ref host) = patch.host
+        {
+            validate_i2p_peers(host)?;
         }
         row.host = patch.host.clone();
     }
@@ -1876,6 +1998,21 @@ fn bool_to_ini(v: bool) -> String {
     if v { "Yes".into() } else { "No".into() }
 }
 
+/// Format stamp/discovery values without trailing `.0` when integral.
+fn format_stamp_value(v: f64) -> String {
+    // Integers outside the f64 exact-int range keep decimal formatting.
+    #[allow(clippy::cast_precision_loss)]
+    let exact_int_max = (1i64 << 53) as f64;
+    if v.fract() == 0.0 && v.abs() <= exact_int_max {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            format!("{}", v as i64)
+        }
+    } else {
+        format!("{v}")
+    }
+}
+
 impl IniBlock {
     fn new(name: impl Into<String>) -> Self {
         Self {
@@ -1912,6 +2049,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 fn parse_config(input: &str) -> Result<ParsedConfig, String> {
     let mut reticulum = IniBlock::new("reticulum");
     let mut logging = IniBlock::new("logging");
+    let mut stamps = IniBlock::new("stamps");
     let mut interfaces: Vec<IniBlock> = Vec::new();
     let mut extra_sections: Vec<String> = Vec::new();
 
@@ -1938,7 +2076,11 @@ fn parse_config(input: &str) -> Result<ParsedConfig, String> {
             if open == 1 {
                 current_iface = None;
                 current_top = Some(name.to_string());
-                if name != "reticulum" && name != "logging" && name != "interfaces" {
+                if name != "reticulum"
+                    && name != "logging"
+                    && name != "interfaces"
+                    && name != "stamps"
+                {
                     extra_sections.push(format!("[{name}]"));
                 }
             } else if open == 2 {
@@ -1971,6 +2113,7 @@ fn parse_config(input: &str) -> Result<ParsedConfig, String> {
         match current_top.as_deref() {
             Some("reticulum") => reticulum.set(key, &value),
             Some("logging") => logging.set(key, &value),
+            Some("stamps") => stamps.set(key, &value),
             Some("interfaces") => {
                 if let Some(idx) = current_iface {
                     interfaces[idx].set(key, &value);
@@ -1986,6 +2129,7 @@ fn parse_config(input: &str) -> Result<ParsedConfig, String> {
     Ok(ParsedConfig {
         reticulum,
         logging,
+        stamps,
         interfaces,
         extra_sections,
     })
@@ -2009,6 +2153,10 @@ fn serialize_config(parsed: &ParsedConfig) -> String {
     write_block_section(&mut out, "reticulum", &parsed.reticulum);
     out.push('\n');
     write_block_section(&mut out, "logging", &parsed.logging);
+    if !parsed.stamps.order.is_empty() {
+        out.push('\n');
+        write_block_section(&mut out, "stamps", &parsed.stamps);
+    }
     out.push_str("\n[interfaces]\n\n");
     for iface in &parsed.interfaces {
         let _ = writeln!(out, "[[{}]]", iface.name);
@@ -2176,6 +2324,7 @@ fn default_config_content() -> String {
             b.set("loglevel", "4");
             b
         },
+        stamps: IniBlock::new("stamps"),
         interfaces: Vec::new(),
         extra_sections: Vec::new(),
     })
@@ -3584,6 +3733,10 @@ target_port = 4242
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: {
                 let mut m = HashMap::new();
@@ -3684,10 +3837,14 @@ loglevel = 4
                 loglevel: 4,
                 announce_interval_sec: 3600,
                 autoconnect_discovered_interfaces: 2,
-                required_discovery_value: 18,
+                required_discovery_value: 18.0,
                 interface_discovery_sources: "521c87a83afb8f29e4455e77930b973b".into(),
                 network_identity: "/tmp/mesh-net.id".into(),
                 slow_rf_announce_filter: true,
+                autoconnect_unverified_implementations: false,
+                enable_stamping: true,
+                enforce_stamps: false,
+                link_mtu_discovery: true,
             },
         )
         .unwrap();
@@ -3708,9 +3865,16 @@ loglevel = 4
             content.contains("network_identity = /tmp/mesh-net.id"),
             "{content}"
         );
+        assert!(content.contains("[stamps]"), "{content}");
+        assert!(content.contains("stamp_destinations = Yes"), "{content}");
+        assert!(content.contains("stamp_prs = Yes"), "{content}");
+        assert!(content.contains("link_mtu_discovery = Yes"), "{content}");
         let loaded = get_stack_settings(&dir).unwrap();
         assert_eq!(loaded.autoconnect_discovered_interfaces, 2);
-        assert_eq!(loaded.required_discovery_value, 18);
+        assert_eq!(loaded.required_discovery_value, 18.0);
+        assert!(loaded.enable_stamping);
+        assert!(!loaded.enforce_stamps);
+        assert!(loaded.link_mtu_discovery);
         assert_eq!(
             loaded.interface_discovery_sources,
             "521c87a83afb8f29e4455e77930b973b"
@@ -3749,7 +3913,7 @@ loglevel = 4
         assert!(updated.share_instance);
         assert_eq!(updated.announce_interval_sec, 600);
         assert_eq!(updated.autoconnect_discovered_interfaces, 3);
-        assert_eq!(updated.required_discovery_value, 18);
+        assert_eq!(updated.required_discovery_value, 18.0);
         assert_eq!(
             updated.interface_discovery_sources,
             "521c87a83afb8f29e4455e77930b973b"
@@ -3758,6 +3922,183 @@ loglevel = 4
         assert_eq!(updated.loglevel, 4);
         // Absent slow_rf_announce_filter key defaults on.
         assert!(updated.slow_rf_announce_filter);
+        // Absent stamps / MTU keys use RNS 1.6.0 defaults.
+        assert!(!updated.enable_stamping);
+        assert!(!updated.enforce_stamps);
+        assert!(updated.link_mtu_discovery);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamps_section_round_trips_through_stack_settings() {
+        let dir = test_config_dir("stamps-roundtrip");
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+share_instance = No
+link_mtu_discovery = No
+
+[logging]
+loglevel = 4
+
+[stamps]
+stamp_destinations = Yes
+stamp_prs = Yes
+enforce_stamps = No
+destination_cost = 23.5
+"#,
+        )
+        .unwrap();
+        let loaded = get_stack_settings(&dir).unwrap();
+        assert!(loaded.enable_stamping);
+        assert!(!loaded.enforce_stamps);
+        assert!(!loaded.link_mtu_discovery);
+        // Preserve destination_cost when rewriting stamps emit/enforce keys.
+        set_stack_settings(
+            &dir,
+            &StackSettings {
+                enable_stamping: true,
+                enforce_stamps: true,
+                link_mtu_discovery: false,
+                ..loaded
+            },
+        )
+        .unwrap();
+        let content = read_config(&dir).unwrap();
+        assert!(content.contains("[stamps]"), "{content}");
+        assert!(content.contains("stamp_destinations = Yes"), "{content}");
+        assert!(content.contains("stamp_prs = Yes"), "{content}");
+        assert!(content.contains("enforce_stamps = Yes"), "{content}");
+        assert!(content.contains("destination_cost = 23.5"), "{content}");
+        assert!(content.contains("link_mtu_discovery = No"), "{content}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_enable_stamping_preserves_asymmetric_stamp_emit_keys() {
+        let dir = test_config_dir("stamps-asymmetric");
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+share_instance = No
+
+[logging]
+loglevel = 4
+
+[stamps]
+stamp_destinations = No
+stamp_prs = Yes
+enforce_stamps = No
+"#,
+        )
+        .unwrap();
+        let updated = apply_stack_settings_patch(
+            &dir,
+            &StackSettingsPatch {
+                loglevel: Some(3),
+                ..StackSettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.loglevel, 3);
+        // Aggregate read is still true (stamp_prs = Yes).
+        assert!(updated.enable_stamping);
+        let content = read_config(&dir).unwrap();
+        assert!(content.contains("loglevel = 3"), "{content}");
+        assert!(
+            content.contains("stamp_destinations = No"),
+            "omitted enable_stamping must not rewrite stamp_destinations: {content}"
+        );
+        assert!(
+            content.contains("stamp_prs = Yes"),
+            "omitted enable_stamping must not rewrite stamp_prs: {content}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_required_discovery_value_persists_runtime_default() {
+        let dir = test_config_dir("discovery-zero");
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+share_instance = No
+
+[logging]
+loglevel = 4
+"#,
+        )
+        .unwrap();
+        set_stack_settings(
+            &dir,
+            &StackSettings {
+                required_discovery_value: 0.0,
+                ..StackSettings::default()
+            },
+        )
+        .unwrap();
+        let content = read_config(&dir).unwrap();
+        assert!(
+            content.contains(&format!(
+                "required_discovery_value = {}",
+                format_stamp_value(default_required_discovery_value())
+            )),
+            "{content}"
+        );
+        let loaded = get_stack_settings(&dir).unwrap();
+        assert_eq!(
+            loaded.required_discovery_value,
+            default_required_discovery_value()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_normalizes_required_discovery_value_before_return() {
+        let dir = test_config_dir("discovery-patch-normalize");
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+share_instance = No
+
+[logging]
+loglevel = 4
+"#,
+        )
+        .unwrap();
+        let updated = apply_stack_settings_patch(
+            &dir,
+            &StackSettingsPatch {
+                required_discovery_value: Some(0.0),
+                ..StackSettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            updated.required_discovery_value,
+            default_required_discovery_value()
+        );
+        let content = read_config(&dir).unwrap();
+        assert!(
+            content.contains(&format!(
+                "required_discovery_value = {}",
+                format_stamp_value(default_required_discovery_value())
+            )),
+            "{content}"
+        );
+        let positive = apply_stack_settings_patch(
+            &dir,
+            &StackSettingsPatch {
+                required_discovery_value: Some(18.5),
+                ..StackSettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(positive.required_discovery_value, 18.5);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3772,6 +4113,7 @@ loglevel = 4
             &dir,
             &StackSettingsPatch {
                 slow_rf_announce_filter: Some(false),
+                autoconnect_unverified_implementations: None,
                 ..StackSettingsPatch::default()
             },
         )
@@ -3853,6 +4195,7 @@ mode = boundary
         let serialized = serialize_config(&ParsedConfig {
             reticulum: parsed.reticulum.clone(),
             logging: parsed.logging.clone(),
+            stamps: parsed.stamps.clone(),
             interfaces: vec![interface_row_to_block(&rows[0])],
             extra_sections: Vec::new(),
         });
@@ -4471,6 +4814,10 @@ ignore_config_warnings = Yes
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: HashMap::new(),
         };
@@ -4770,6 +5117,10 @@ longitude = -105.0
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: HashMap::new(),
         };
@@ -4818,6 +5169,10 @@ longitude = -105.0
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: HashMap::new(),
         };

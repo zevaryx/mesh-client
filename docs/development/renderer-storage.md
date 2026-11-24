@@ -9,7 +9,7 @@ Choose storage according to the cost of losing the data. Zustand owns reactive U
 | SQLite `app_settings`, with a localStorage fast path | Settings and small keyed blobs that must survive browser storage clearing or renderer origin changes | Locale, last-read watermarks, MECP blocked senders, TAK relay preferences, MQTT client ids |
 | Dedicated SQLite tables                              | Growing domain records, retention, queries and incident history                                      | Messages, nodes, path history, emergency incidents and resolution tombstones               |
 
-SQLite is main-owned. Renderer code uses typed `electronAPI.db` methods; it never opens a database or constructs SQL. Put shared contracts and pure storage parsers in `src/shared/`, rather than importing renderer modules into main.
+SQLite is main-owned. Renderer code uses typed `electronAPI.db` methods; it never opens a database or constructs SQL. Put shared contracts and pure storage parsers in `src/shared/`, rather than importing renderer modules into main. The main database file is plaintext by design; credentials that need crypto use `safeStorage` instead of whole-DB encryption — see [Database at-rest encryption decision](../database-encryption-decision.md).
 
 ## Startup and writes
 
@@ -84,3 +84,15 @@ prevent older pending compatibility journals from restoring forgotten or superse
 For a new durable store, cover legacy import, repeat import, database hydration with empty localStorage, mutations during hydration, ordered writes, failed writes, and clear/delete behavior after migration retry. Use a real temporary or in-memory SQLite database for transaction and schema tests. Test shared storage behavior across all three protocols; storage and migration do not depend on the host operating system.
 
 See [EMCOMM implementation](emcomm.md) for incident safety rules, and [renderer hooks](renderer-hooks.md) for runtime ownership.
+
+Location sharing defaults **off** when `shareMyLocation` is missing or is not a boolean `true`.
+An explicit saved boolean is preserved, including legacy app-settings migration. Historical
+`true` values cannot be distinguished from deliberate choices, so upgrades do not rewrite them.
+Host lookup and app transmission continue to use the existing shared consent guard; local radio
+GPS and saved locations remain usable for map/distance calculations without sharing.
+
+RMAP native interface publishing is a separate saved choice. An explicit app opt-out is
+reconciled when interfaces load, including partial publishing sets; native interface changes
+still require the normal stack restart. With no saved app choice, an existing native publishing
+opt-in is preserved and can be disabled directly without first enabling app location sharing.
+Fresh profiles cannot enable publishing before app consent.

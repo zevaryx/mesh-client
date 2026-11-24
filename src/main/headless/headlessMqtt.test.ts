@@ -101,6 +101,7 @@ describe('MQTT on the headless shim', () => {
     registerMqttIpcHandlers({
       mqttManager,
       meshcoreMqttAdapter,
+      meshcomMqttAdapter: new MeshcoreMqttAdapter(),
       getMainWindow: () => window,
       getTakServerManager: () => null,
       meshtasticBackground: background,

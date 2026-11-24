@@ -9,9 +9,12 @@ import {
   draftsStorageKey,
   FLOOD_SCOPE_OVERRIDE_UNSCOPED,
   floodScopeOverridesStorageKey,
+  loadDraftsInitial,
   loadFloodScopeOverridesInitial,
+  saveDraft,
   saveFloodScopeOverride,
 } from '@/renderer/lib/chatPanelProtocolStorage';
+import { resetLateSendOutcomesForTests } from '@/renderer/lib/lateSendOutcomes';
 import { meshcoreChannelScopeKey } from '@/renderer/lib/meshcoreChannelScope';
 import { resetMeshcoreSendRateForTests } from '@/renderer/lib/meshcoreSendRateNotice';
 import { resetMeshtasticTextSendPacingForTests } from '@/renderer/lib/meshtasticTextSendPacing';
@@ -33,6 +36,12 @@ vi.mock('react-i18next', () => ({
         'roomsPanel.postFailed': 'Failed to post to room',
         'chatPanel.emojiButton': 'Emoji',
         'chatPanel.insertEmoji': 'Insert emoji',
+        'chatPanel.markdownToolbar': 'Markdown formatting',
+        'chatPanel.markdownBold': 'Bold',
+        'chatPanel.markdownItalic': 'Italic',
+        'chatPanel.markdownStrike': 'Strikethrough',
+        'chatPanel.markdownCode': 'Code',
+        'chatPanel.markdownLink': 'Link',
         'chatPanel.cancelReply': 'Cancel reply',
         'chatPanel.queueButton': 'Queue',
         'chatPanel.replyingTo': 'Replying to',
@@ -61,6 +70,17 @@ vi.mock('react-i18next', () => ({
         'chatPanel.floodScopeOverrideCustomApply': 'Use scope',
         'chatPanel.floodScopeOverrideCustomInvalid': 'Enter a valid region hashtag',
         'common.cancel': 'Cancel',
+        'chatPanel.sendLater': 'Send later',
+        'chatPanel.sendMenuButton': 'Send options',
+        'chatPanel.scheduleSend': 'Schedule send',
+        'chatPanel.scheduleSendTitle': 'Schedule message',
+        'chatPanel.scheduleSendWhen': 'Send at',
+        'chatPanel.scheduleSendHint':
+          'Open Send options and choose Send later. Scheduled messages are saved on this device.',
+        'chatPanel.scheduleSendConfirm': 'Schedule',
+        'chatPanel.scheduleSendPreset15m': 'In 15 minutes',
+        'chatPanel.scheduleSendPreset1h': 'In 1 hour',
+        'chatPanel.scheduleSendPresetTomorrow': 'Tomorrow 9:00',
         'chatPanel.voiceMemo.recordAria': 'Record voice memo',
         'chatPanel.voiceMemo.sendAria': 'Send voice memo',
         'chatPanel.voiceMemo.recordTooltip': 'Record voice memo tooltip',
@@ -97,6 +117,28 @@ describe('ChatComposer', () => {
     localStorage.clear();
     resetMeshtasticTextSendPacingForTests();
     resetMeshcoreSendRateForTests();
+    resetLateSendOutcomesForTests();
+  });
+
+  it('shows markdown toolbar and wraps the selected text', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshtastic"
+        viewKey="channel:0"
+        isConnected
+        onSendChunk={vi.fn().mockResolvedValue(undefined)}
+        payloadLimit={MESHTASTIC_PAYLOAD_LIMIT}
+        showMacros={false}
+      />,
+    );
+    expect(screen.getByTestId('chat-markdown-toolbar')).toBeInTheDocument();
+    const textarea = screen.getByRole<HTMLTextAreaElement>('textbox');
+    await user.click(textarea);
+    await user.type(textarea, 'hello');
+    textarea.setSelectionRange(0, 5);
+    await user.click(screen.getByRole('button', { name: 'Bold' }));
+    expect(textarea).toHaveValue('**hello**');
   });
 
   it('has no axe violations when connected', async () => {
@@ -446,6 +488,497 @@ describe('ChatComposer', () => {
     expect(screen.getByRole('textbox')).toHaveValue('');
   });
 
+  it('clears the sent text from the origin view when an intercepted send switches views', async () => {
+    localStorage.setItem(
+      draftsStorageKey('reticulum'),
+      JSON.stringify({ 'rrc:hub:@peer': 'reply in progress' }),
+    );
+    let finishIntercept: (handled: boolean) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishIntercept = resolve;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // The send handler opens the DM view before it resolves (RRC /msg).
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:@peer" />);
+    await act(async () => {
+      finishIntercept(true);
+      await Promise.resolve();
+    });
+
+    expect(loadDraftsInitial('reticulum')['rrc:hub:#general']).toBeUndefined();
+    expect(screen.getByRole('textbox')).toHaveValue('reply in progress');
+  });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'clears the sent text from the origin view when a %s send finishes after a view switch',
+    async (protocol) => {
+      let finishSend: () => void = () => {};
+      const props = {
+        protocol,
+        isConnected: true,
+        allowOutbox: false,
+        onSendChunk: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              finishSend = resolve;
+            }),
+        ),
+      };
+      const user = userEvent.setup();
+      const { rerender } = render(<ChatComposer {...props} viewKey="ch:1" />);
+      await user.type(screen.getByRole('textbox'), 'hello mesh');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+      await waitFor(() => {
+        expect(props.onSendChunk).toHaveBeenCalled();
+      });
+
+      rerender(<ChatComposer {...props} viewKey="ch:2" />);
+      await act(async () => {
+        finishSend();
+        await Promise.resolve();
+      });
+
+      expect(loadDraftsInitial(protocol)['ch:1']).toBeUndefined();
+      expect(screen.getByRole('textbox')).toHaveValue('');
+    },
+  );
+
+  it('clears the sent text when an intercepted send finishes after the composer unmounts', async () => {
+    let finishIntercept: (handled: boolean) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      viewKey: 'rrc:hub:#general',
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishIntercept = resolve;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { unmount } = render(<ChatComposer {...props} />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Compact layout: Back to list unmounts the composer while the send is in flight.
+    unmount();
+    expect(loadDraftsInitial('reticulum')['rrc:hub:#general']).toBe('/msg peer hello');
+    await act(async () => {
+      finishIntercept(true);
+      await Promise.resolve();
+    });
+
+    expect(loadDraftsInitial('reticulum')['rrc:hub:#general']).toBeUndefined();
+    render(<ChatComposer {...props} />);
+    expect(screen.getByRole('textbox')).toHaveValue('');
+  });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'clears the sent text when a %s send finishes after the composer unmounts',
+    async (protocol) => {
+      let finishSend: () => void = () => {};
+      const props = {
+        protocol,
+        viewKey: 'ch:1',
+        isConnected: true,
+        allowOutbox: false,
+        onSendChunk: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              finishSend = resolve;
+            }),
+        ),
+      };
+      const user = userEvent.setup();
+      const { unmount } = render(<ChatComposer {...props} />);
+      await user.type(screen.getByRole('textbox'), 'hello mesh');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+      await waitFor(() => {
+        expect(props.onSendChunk).toHaveBeenCalled();
+      });
+
+      unmount();
+      expect(loadDraftsInitial(protocol)['ch:1']).toBe('hello mesh');
+      await act(async () => {
+        finishSend();
+        await Promise.resolve();
+      });
+
+      expect(loadDraftsInitial(protocol)['ch:1']).toBeUndefined();
+    },
+  );
+
+  it('shows the reason when an intercepted send fails after the composer unmounts', async () => {
+    let failIntercept: (err: Error) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            failIntercept = reject;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { unmount } = render(<ChatComposer {...props} viewKey="rrc:hub:#late-fail" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Compact layout: Back to list unmounts the composer while the send is in flight.
+    unmount();
+    await act(async () => {
+      failIntercept(new Error('peer unreachable'));
+      await Promise.resolve();
+    });
+
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#late-fail" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('peer unreachable');
+    expect(screen.getByRole('textbox')).toHaveValue('/msg peer hello');
+
+    // Shown once: leaving the view and coming back clears it.
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#late-fail" />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'shows the reason when a %s send fails after the composer unmounts',
+    async (protocol) => {
+      let failSend: (err: Error) => void = () => {};
+      const props = {
+        protocol,
+        isConnected: true,
+        allowOutbox: false,
+        onSendChunk: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              failSend = reject;
+            }),
+        ),
+      };
+      const user = userEvent.setup();
+      const { unmount } = render(<ChatComposer {...props} viewKey="ch:5" />);
+      await user.type(screen.getByRole('textbox'), 'hello mesh');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+      await waitFor(() => {
+        expect(props.onSendChunk).toHaveBeenCalled();
+      });
+
+      unmount();
+      await act(async () => {
+        failSend(new Error('radio busy'));
+        await Promise.resolve();
+      });
+
+      // A composer on another view does not show it; the view the send came from does.
+      const { rerender } = render(<ChatComposer {...props} viewKey="ch:6" />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      rerender(<ChatComposer {...props} viewKey="ch:5" />);
+      expect(screen.getByRole('alert')).toHaveTextContent('Send failed');
+      expect(screen.getByRole('textbox')).toHaveValue('hello mesh');
+    },
+  );
+
+  it('shows the reason in a composer already open on the view when the send fails', async () => {
+    let failIntercept: (err: Error) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            failIntercept = reject;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { unmount } = render(<ChatComposer {...props} viewKey="rrc:hub:#reopened" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Back to list, then the room is opened again before the send gives up.
+    unmount();
+    render(<ChatComposer {...props} viewKey="rrc:hub:#reopened" />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      failIntercept(new Error('peer unreachable'));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('peer unreachable');
+  });
+
+  it('keeps the reason of a send that failed in another view while the user types there', async () => {
+    let failIntercept: (err: Error) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            failIntercept = reject;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#typed-away" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    await act(async () => {
+      failIntercept(new Error('peer unreachable'));
+      await Promise.resolve();
+    });
+    await user.type(screen.getByRole('textbox'), 'meanwhile');
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#typed-away" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('peer unreachable');
+    expect(screen.getByRole('textbox')).toHaveValue('/msg peer hello');
+  });
+
+  it('keeps the reason of a send that failed in another view while the user sends there', async () => {
+    const failures: ((err: Error) => void)[] = [];
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            failures.push(reject);
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#sent-away" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    await act(async () => {
+      failures[0](new Error('peer unreachable'));
+      await Promise.resolve();
+    });
+    // A second send from the other view clears that view's error as it starts.
+    await user.type(screen.getByRole('textbox'), '/me waves');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    expect(failures).toHaveLength(2);
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#sent-away" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('peer unreachable');
+  });
+
+  it('clears the sent text in a composer reopened on the view before the send finishes', async () => {
+    let finishIntercept: (handled: boolean) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      viewKey: 'rrc:hub:#reopened-ok',
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishIntercept = resolve;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { unmount } = render(<ChatComposer {...props} />);
+    await user.type(screen.getByRole('textbox'), '/me waves');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Back to list, then the room is opened again while the send is still in flight.
+    unmount();
+    render(<ChatComposer {...props} />);
+    expect(screen.getByRole('textbox')).toHaveValue('/me waves');
+
+    await act(async () => {
+      finishIntercept(true);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    expect(loadDraftsInitial('reticulum')['rrc:hub:#reopened-ok']).toBeUndefined();
+  });
+
+  it('keeps an edit made in the reopened composer when the earlier send finishes', async () => {
+    let finishIntercept: (handled: boolean) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      viewKey: 'rrc:hub:#reopened-edit',
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishIntercept = resolve;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { unmount } = render(<ChatComposer {...props} />);
+    await user.type(screen.getByRole('textbox'), '/me waves');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    unmount();
+    render(<ChatComposer {...props} />);
+    await user.type(screen.getByRole('textbox'), ' again');
+
+    await act(async () => {
+      finishIntercept(true);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('textbox')).toHaveValue('/me waves again');
+  });
+
+  it('keeps a newer origin draft when a send finishes after a view switch', async () => {
+    let finishIntercept: (handled: boolean) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishIntercept = resolve;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:@peer" />);
+    saveDraft('reticulum', 'rrc:hub:#general', 'newer room draft');
+    await act(async () => {
+      finishIntercept(true);
+      await Promise.resolve();
+    });
+
+    expect(loadDraftsInitial('reticulum')['rrc:hub:#general']).toBe('newer room draft');
+  });
+
+  it('shows the reason on return when an intercepted send fails after a view switch', async () => {
+    let failIntercept: (err: Error) => void = () => {};
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            failIntercept = reject;
+          }),
+      ),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    await act(async () => {
+      failIntercept(new Error('peer unreachable'));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:@other" />);
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('peer unreachable');
+    expect(screen.getByRole('textbox')).toHaveValue('/msg peer hello');
+
+    // Shown once: leaving the room again clears it.
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'shows the reason on return when a %s send fails after a view switch',
+    async (protocol) => {
+      let failSend: (err: Error) => void = () => {};
+      const props = {
+        protocol,
+        isConnected: true,
+        allowOutbox: false,
+        onSendChunk: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              failSend = reject;
+            }),
+        ),
+      };
+      const user = userEvent.setup();
+      const { rerender } = render(<ChatComposer {...props} viewKey="ch:1" />);
+      await user.type(screen.getByRole('textbox'), 'hello mesh');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+      await waitFor(() => {
+        expect(props.onSendChunk).toHaveBeenCalled();
+      });
+
+      rerender(<ChatComposer {...props} viewKey="ch:2" />);
+      await act(async () => {
+        failSend(new Error('radio busy'));
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      rerender(<ChatComposer {...props} viewKey="ch:1" />);
+      expect(screen.getByRole('alert')).toHaveTextContent('Send failed');
+      expect(screen.getByRole('textbox')).toHaveValue('hello mesh');
+    },
+  );
+
+  it('clears a send error the user already saw once they leave the view', async () => {
+    const props = {
+      protocol: 'reticulum' as const,
+      isConnected: true,
+      allowOutbox: false,
+      onSendChunk: vi.fn(),
+      onInterceptSend: vi.fn(() => Promise.reject(new Error('peer unreachable'))),
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    await user.type(screen.getByRole('textbox'), '/msg peer hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('peer unreachable');
+
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#ops" />);
+    rerender(<ChatComposer {...props} viewKey="rrc:hub:#general" />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('/msg peer hello');
+  });
+
   it('shows emoji-picker on Linux when emoji button is clicked', async () => {
     vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
     const user = userEvent.setup();
@@ -486,6 +1019,69 @@ describe('ChatComposer', () => {
     );
     expect(screen.getByRole('textbox')).toHaveValue('😀');
   });
+
+  // Keyboard and assistive-tech activation fire click with no mousedown first.
+  describe.each(['darwin', 'win32'] as const)(
+    'Emoji pressed from the keyboard on %s',
+    (platform) => {
+      it.each([
+        ['{Enter}', 'meshtastic'],
+        ['{Enter}', 'meshcore'],
+        ['{Enter}', 'reticulum'],
+        ['[Space]', 'meshtastic'],
+        ['[Space]', 'meshcore'],
+        ['[Space]', 'reticulum'],
+      ] as const)(
+        'focuses the composer before the OS panel opens (%s, %s)',
+        async (key, protocol) => {
+          vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+          let focusedWhenPanelOpened: Element | null = null;
+          vi.mocked(window.electronAPI.showEmojiPanel)
+            .mockClear()
+            .mockImplementation(() => {
+              focusedWhenPanelOpened = document.activeElement;
+              return Promise.resolve();
+            });
+          const user = userEvent.setup();
+          render(
+            <ChatComposer
+              protocol={protocol}
+              viewKey="ch:0"
+              isConnected
+              allowOutbox={false}
+              onSendChunk={vi.fn()}
+            />,
+          );
+          screen.getByRole('button', { name: 'Emoji' }).focus();
+          await user.keyboard(key);
+          expect(window.electronAPI.showEmojiPanel).toHaveBeenCalledOnce();
+          expect(focusedWhenPanelOpened).toBe(screen.getByRole('textbox'));
+        },
+      );
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'opens the inline emoji-picker when Emoji is pressed with Enter on Linux (%s)',
+    async (protocol) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
+      vi.mocked(window.electronAPI.showEmojiPanel).mockClear();
+      const user = userEvent.setup();
+      render(
+        <ChatComposer
+          protocol={protocol}
+          viewKey="ch:0"
+          isConnected
+          allowOutbox={false}
+          onSendChunk={vi.fn()}
+        />,
+      );
+      screen.getByRole('button', { name: 'Emoji' }).focus();
+      await user.keyboard('{Enter}');
+      expect(document.querySelector('emoji-picker')).toBeInTheDocument();
+      expect(window.electronAPI.showEmojiPanel).not.toHaveBeenCalled();
+    },
+  );
 
   it('hides character counter below 80% threshold', () => {
     render(
@@ -1463,5 +2059,198 @@ describe('ChatComposer', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Nickname is too long (limit 32 bytes).');
+  });
+
+  it.each(['meshtastic', 'reticulum'] as const)(
+    'opens Schedule message from the Send later menu without sending immediately (%s)',
+    async (protocol) => {
+      const onSendChunk = vi.fn().mockResolvedValue(undefined);
+      const queueOutbox = vi.fn().mockResolvedValue({ id: 'out-1' });
+      const user = userEvent.setup();
+      render(
+        <ChatComposer
+          protocol={protocol}
+          viewKey="ch:0"
+          isConnected
+          allowOutbox
+          allowScheduledSend
+          queueOutbox={queueOutbox}
+          onSendChunk={onSendChunk}
+        />,
+      );
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'later please' } });
+      await user.click(screen.getByRole('button', { name: 'Send options' }));
+      // fireEvent: portaled menu is off-screen in jsdom (zero button rect).
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Send later' }));
+      expect(await screen.findByRole('heading', { name: 'Schedule message' })).toBeInTheDocument();
+      expect(onSendChunk).not.toHaveBeenCalled();
+      expect(queueOutbox).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'disables Send later until the draft has text (%s)',
+    async (protocol) => {
+      const user = userEvent.setup();
+      render(
+        <ChatComposer
+          protocol={protocol}
+          viewKey="ch:0"
+          isConnected
+          allowOutbox
+          allowScheduledSend
+          showFloodScopeOverride={protocol === 'meshcore'}
+          floodScopePresets={protocol === 'meshcore' ? ['#eu'] : undefined}
+          queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+          onSendChunk={vi.fn()}
+        />,
+      );
+      const menuButton =
+        protocol === 'meshcore'
+          ? screen.getByRole('button', { name: 'Change flood scope for this channel' })
+          : screen.getByRole('button', { name: 'Send options' });
+      await user.click(menuButton);
+      expect(screen.getByRole('menuitem', { name: 'Send later' })).toBeDisabled();
+      // Keep the menu open so the menuitem re-renders when the draft becomes non-empty.
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } });
+      expect(screen.getByRole('menuitem', { name: 'Send later' })).toBeEnabled();
+    },
+  );
+
+  it('still sends immediately from the main Send control when schedule is enabled', async () => {
+    const onSendChunk = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshtastic"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={onSendChunk}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'now' } });
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(onSendChunk).toHaveBeenCalledWith('now', expect.any(Object));
+    });
+  });
+
+  it('includes Send later in the flood-scope Send menu when both are enabled', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshcore"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        showFloodScopeOverride
+        floodScopePresets={['#eu']}
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'both' } });
+    await user.click(screen.getByRole('button', { name: 'Change flood scope for this channel' }));
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).toBeEnabled();
+    expect(screen.getByRole('option', { name: 'Default scope' })).toBeInTheDocument();
+    // fireEvent: portaled menu is off-screen in jsdom (zero button rect).
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Send later' }));
+    expect(await screen.findByRole('heading', { name: 'Schedule message' })).toBeInTheDocument();
+  });
+
+  it('moves focus to the first enabled Send options item on keyboard open', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshtastic"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'later' } });
+    const chevron = screen.getByRole('button', { name: 'Send options' });
+    chevron.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).toHaveFocus();
+  });
+
+  it('returns focus to the Send options chevron on Escape', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshtastic"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'later' } });
+    const chevron = screen.getByRole('button', { name: 'Send options' });
+    chevron.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menuitem', { name: 'Send later' })).toBeNull();
+    expect(chevron).toHaveFocus();
+  });
+
+  it('moves focus from the textarea to the Send options chevron on pointer open', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshtastic"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={vi.fn()}
+      />,
+    );
+    const textarea = screen.getByRole('textbox');
+    fireEvent.change(textarea, { target: { value: 'later' } });
+    textarea.focus();
+    expect(textarea).toHaveFocus();
+    const chevron = screen.getByRole('button', { name: 'Send options' });
+    await user.click(chevron);
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).not.toHaveFocus();
+    expect(chevron).toHaveFocus();
+  });
+
+  it('keeps Send later available when flood scopeKey is null', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        protocol="meshcore"
+        viewKey="ch:0"
+        isConnected
+        allowOutbox
+        allowScheduledSend
+        showFloodScopeOverride
+        floodScopeStorageKey={null}
+        floodScopePresets={['#eu']}
+        queueOutbox={vi.fn().mockResolvedValue({ id: 'out-1' })}
+        onSendChunk={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'later' } });
+    const chevron = screen.getByRole('button', { name: 'Change flood scope for this channel' });
+    expect(chevron).toBeEnabled();
+    await user.click(chevron);
+    expect(screen.getByRole('menuitem', { name: 'Send later' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Default scope' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Custom scope…' })).toBeDisabled();
   });
 });

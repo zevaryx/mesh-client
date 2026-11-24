@@ -11,6 +11,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHECKOUT_SHA = 'd23441a48e516b6c34aea4fa41551a30e30af803';
 const SETUP_NODE_SHA = '249970729cb0ef3589644e2896645e5dc5ba9c38';
 const DOWNLOAD_ARTIFACT_V7_SHA = '37930b1c2abaa49bbe596cd826c3c89aef350131';
+const DOWNLOAD_ARTIFACT_V8_SHA = '9000827ccba6bdab643e8b6fd33ac0654aef8333';
 /** pnpm/action-setup v6.1.0 — required for pnpm 12 native bootstrap (esp. Windows). */
 const PNPM_ACTION_SETUP_SHA = 'ea17c68df8912ef543352723c149a84f56e3d413';
 const ACTION_CONFIG_ROOTS = ['.github/workflows', '.github/actions'];
@@ -189,6 +190,18 @@ describe('CI workflow contracts', () => {
     );
   });
 
+  it('retries the Flatpak tool install when runner mirrors are unreachable', () => {
+    const job = ciWorkflow.split('\n  flatpak:\n')[1].split('\n  policy-scanners:')[0];
+    // GitHub-hosted runners intermittently fail to resolve the Ubuntu mirrors.
+    expect(job).toContain('Acquire::ForceIPv4=true');
+    expect(job).toContain('apt-get "${APT_OPTS[@]}" update');
+    expect(job).toContain('apt-get "${APT_OPTS[@]}" install -y desktop-file-utils appstream');
+    expect(job).toContain('s|azure\\.archive\\.ubuntu\\.com|archive.ubuntu.com|g');
+    expect(job).toContain('nameserver 8.8.8.8');
+    expect(job).toContain('for attempt in 1 2 3; do');
+    expect(job).toContain('exit 1');
+  });
+
   it('runs the cheap always-on policy scanners in CI', () => {
     const job = ciWorkflow.split('  policy-scanners:')[1].split('  build:')[0];
     for (const script of [
@@ -200,6 +213,7 @@ describe('CI workflow contracts', () => {
       'check:ipc-contract',
       'check:console-log',
       'check:silent-catches',
+      'check:log-ids',
       'check:url-hostname-sanitization',
       'check:xss-patterns',
       'check:protocol-string-gates',
@@ -216,6 +230,7 @@ describe('CI workflow contracts', () => {
     expect(runs.some((line) => line.startsWith('pnpm run check:i18n'))).toBe(false);
     expect(runs.some((line) => line === 'pnpm run check:licenses')).toBe(false);
     expect(runs.some((line) => line === 'pnpm run check:flatpak-offline-pnpm')).toBe(false);
+    expect(job).not.toMatch(/requirements-semgrep|check:semgrep|pip install.*semgrep/i);
   });
 
   it('blocks required coverage checks when detection or any shard fails', () => {
@@ -266,10 +281,12 @@ describe('CI workflow contracts', () => {
     const quality = ciWorkflow.split('  quality:')[1].split('  lint:')[0];
     expect(quality).toContain('run: pnpm run format:check');
     expect(quality).not.toMatch(/\bif:|continue-on-error:/);
-    expect(ciWorkflow).toContain('pnpm run lint --concurrency 2 --config eslint.ci.config.mjs');
+    // The lint lane's flags are pinned in scripts/ci-eslint-shard.test.mjs.
+    expect(ciWorkflow).toContain('run: node scripts/ci-eslint-shard.mjs');
+    expect(read('scripts/ci-eslint-shard.mjs')).toContain("'eslint.ci.config.mjs'");
     const scripts = JSON.parse(read('package.json')).scripts;
     expect(scripts['format:check']).toContain('**/*.{ts,tsx,js,jsx,json,css,md,sh}');
-    expect(scripts.lint).toBe('eslint . --max-warnings 0');
+    expect(scripts.lint).toContain('--max-warnings 0');
 
     for (const file of ['src/shared/tcpPort.ts', 'src/renderer/App.tsx', 'e2e/startup.spec.ts']) {
       const original = await local.calculateConfigForFile(file);
@@ -306,7 +323,7 @@ describe('CI workflow contracts', () => {
   it('uses distinct artifact names for shards and bounds lint concurrency', () => {
     expect(testsWorkflow).toContain('name: vitest-blob-${{ matrix.project }}-${{ matrix.shard }}');
     expect(testsWorkflow).toContain('VITEST_SHARD: ${{ matrix.shard }}/${{ matrix.shards }}');
-    expect(ciWorkflow).toContain('pnpm run lint --concurrency 2');
+    expect(read('scripts/ci-eslint-shard.mjs')).toMatch(/'--concurrency',\s+'2',/);
   });
 
   it('collects related JUnit reports without installing the application in the merge job', () => {
@@ -463,6 +480,104 @@ describe('CI workflow contracts', () => {
     expect(read('.github/workflows/release.yaml')).toContain('assert-win-setup-installers.mjs');
   });
 
+  it('writes job-summary download links for macOS, Linux, and Windows Package jobs', () => {
+    const workflow = load(read('.github/workflows/build.yaml'));
+    const buildSteps = workflow.jobs.build.steps;
+
+    const macosUpload = buildSteps.find((step) => step.name === 'Upload macOS Artifact');
+    expect(macosUpload?.id).toBe('upload_macos');
+    const macosSummary = buildSteps.find((step) => step.name === 'Summarize macOS download links');
+    expect(macosSummary?.if).toBe("matrix.os == 'macos-latest'");
+    expect(macosSummary?.env?.ARTIFACT_URL).toContain('upload_macos.outputs.artifact-url');
+    expect(macosSummary?.run).toContain('GITHUB_STEP_SUMMARY');
+
+    const linuxUpload = buildSteps.find((step) => step.name === 'Upload Linux Artifact');
+    expect(linuxUpload?.id).toBe('upload_linux');
+    const linuxSummary = buildSteps.find((step) => step.name === 'Summarize Linux download links');
+    expect(linuxSummary?.if).toBe("matrix.os == 'ubuntu-latest'");
+    expect(linuxSummary?.env?.ARTIFACT_URL).toContain('upload_linux.outputs.artifact-url');
+    expect(linuxSummary?.run).toContain('GITHUB_STEP_SUMMARY');
+
+    const winSummary = buildSteps.find((step) => step.name === 'Summarize Windows download links');
+    expect(winSummary?.if).toBe("matrix.os == 'windows-latest'");
+    expect(winSummary?.run).toContain('GITHUB_STEP_SUMMARY');
+  });
+
+  it('uploads Windows Setup installers as archive:false direct-download artifacts', () => {
+    const workflow = load(read('.github/workflows/build.yaml'));
+    const buildSteps = workflow.jobs.build.steps;
+    const resolve = buildSteps.find(
+      (step) => step.name === 'Resolve Windows Setup paths for upload',
+    );
+    expect(resolve?.if).toBe("matrix.os == 'windows-latest'");
+    expect(resolve?.run).toContain('assertWinSetupInstallers');
+
+    const x64 = buildSteps.find(
+      (step) => step.name === 'Upload Windows x64 Setup (direct download)',
+    );
+    expect(x64?.with?.archive).toBe(false);
+    expect(x64?.with?.path).toContain('win_setup.outputs.x64');
+
+    const arm64 = buildSteps.find(
+      (step) => step.name === 'Upload Windows arm64 Setup (direct download)',
+    );
+    expect(arm64?.with?.archive).toBe(false);
+    expect(arm64?.with?.path).toContain('win_setup.outputs.arm64');
+
+    const meta = buildSteps.find(
+      (step) => step.name === 'Upload Windows meta (latest.yml + README)',
+    );
+    expect(meta?.with?.name).toContain('test-mesh-client-windows-meta-');
+    expect(meta?.with?.archive).toBeUndefined();
+
+    const smokeSteps = workflow.jobs['packaging-smoke'].steps;
+    const setupDl = smokeSteps.find((step) => step.name === 'Download Windows Setup installers');
+    expect(setupDl?.uses).toContain(`actions/download-artifact@${DOWNLOAD_ARTIFACT_V8_SHA}`);
+    expect(setupDl?.with?.pattern).toBe('Mesh-client-Setup-*');
+    expect(setupDl?.with?.['merge-multiple']).toBe(true);
+
+    const metaDl = smokeSteps.find((step) => step.name === 'Download Windows meta artifact');
+    expect(metaDl?.uses).toContain(`actions/download-artifact@${DOWNLOAD_ARTIFACT_V8_SHA}`);
+    expect(metaDl?.with?.name).toContain('test-mesh-client-windows-meta-');
+  });
+
+  it('release uploads Windows Setup installers like Build Binaries (split artifacts)', () => {
+    const workflow = load(read('.github/workflows/release.yaml'));
+    const releaseSteps = workflow.jobs.release.steps;
+    const resolve = releaseSteps.find(
+      (step) => step.name === 'Resolve Windows Setup paths for upload',
+    );
+    expect(resolve?.if).toBe("matrix.os == 'windows-latest'");
+    expect(resolve?.run).toContain('assertWinSetupInstallers');
+
+    const x64 = releaseSteps.find(
+      (step) => step.name === 'Upload Windows x64 Setup (direct download)',
+    );
+    expect(x64?.with?.archive).toBe(false);
+    expect(x64?.with?.path).toContain('win_setup.outputs.x64');
+
+    const arm64 = releaseSteps.find(
+      (step) => step.name === 'Upload Windows arm64 Setup (direct download)',
+    );
+    expect(arm64?.with?.archive).toBe(false);
+    expect(arm64?.with?.path).toContain('win_setup.outputs.arm64');
+
+    const meta = releaseSteps.find((step) => step.name === 'Upload Windows meta (latest.yml)');
+    expect(meta?.with?.name).toContain('mesh-client-windows-meta-');
+    expect(meta?.with?.path).toContain('latest.yml');
+
+    const smokeSteps = workflow.jobs['packaging-smoke'].steps;
+    const setupDl = smokeSteps.find((step) => step.name === 'Download Windows Setup installers');
+    expect(setupDl?.if).toBe("matrix.artifact_mode == 'windows-split'");
+    expect(setupDl?.with?.pattern).toBe('Mesh-client-Setup-*');
+
+    const metaDl = smokeSteps.find((step) => step.name === 'Download Windows meta artifact');
+    expect(metaDl?.with?.name).toContain('mesh-client-windows-meta-');
+    expect(releaseSteps.find((s) => s.with?.name === 'mesh-client-windows-${{ github.sha }}')).toBe(
+      undefined,
+    );
+  });
+
   it('requires macOS signing and notarization for every release path', () => {
     const workflow = load(read('.github/workflows/release.yaml'));
     const releaseSteps = workflow.jobs.release.steps;
@@ -558,7 +673,9 @@ describe('full-stack sidecar cache', () => {
 
   it('always tests and rebuilds before uploading, including on a cache hit', () => {
     const testIndex = job.steps.findIndex((step) =>
-      step.run?.startsWith('cargo test --features rns-stack,rns-ble,rns-rnode-tcp'),
+      step.run?.startsWith(
+        'cargo test --features rns-stack,rns-ble,rns-rnode-tcp -- --test-threads=1',
+      ),
     );
     const buildIndex = job.steps.findIndex((step) =>
       step.run?.startsWith('cargo build --release --target'),
@@ -604,9 +721,11 @@ describe('Windows ARM64 sidecar builds', () => {
       .split('\n      - ')
       .find((step) => step.startsWith('name: Test sidecar'));
     expect(testStep).toBeDefined();
-    expect(testStep.split('\n').map((line) => line.trim())).toContain(
-      `run: cargo test${variant.features}`,
-    );
+    const expectedTestRun =
+      variant.features === ''
+        ? 'run: cargo test'
+        : `run: cargo test${variant.features} -- --test-threads=1`;
+    expect(testStep.split('\n').map((line) => line.trim())).toContain(expectedTestRun);
     expect(testStep).not.toMatch(/\bif:|cargo build/);
     expect(native).not.toMatch(/continue-on-error:/);
 

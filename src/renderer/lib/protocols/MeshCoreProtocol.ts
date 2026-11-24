@@ -3,6 +3,7 @@ import type { Connection } from '@liamcottle/meshcore.js';
 
 import { meshcoreDmAckKeyU32 } from '../../hooks/meshcore/meshcoreHookPreamble';
 import { rememberMeshcoreDiscoverSelf } from '../meshcore/meshcoreDiscoverSelfCache';
+import { meshcoreSendTextMessageWithErrCode } from '../meshcore/meshcoreDmSend';
 import type { MeshCoreContactRaw } from '../meshcore/meshcoreHookTypes';
 import { seedMeshcorePrefixLookupMaps } from '../meshcore/meshcorePubKeyRegistry';
 import { meshcoreCoerceRadioRxFrame, parseAutoaddConfigResponse } from '../meshcoreContactAutoAdd';
@@ -11,6 +12,7 @@ import { isMeshcoreRoomServerContactType } from '../meshcoreRoomMessageRouting';
 import type { MeshCoreSelfInfoWire } from '../meshcoreTelemetryPrivacy';
 import {
   isMeshcoreTransportStatusChatLine,
+  meshcoreCompanionRxPathLenToHashSizeBytes,
   meshcoreCompanionRxPathLenToHopCount,
   pubKeyPrefixHex,
   pubkeyToNodeId,
@@ -248,7 +250,11 @@ export class MeshCoreProtocol implements Protocol {
           'MeshCore direct messages require destinationPubKey to be provided in SendMessageOptions.',
         );
       }
-      const result = await conn.sendTextMessage(opts.destinationPubKey, opts.text);
+      const result = await meshcoreSendTextMessageWithErrCode(
+        conn,
+        opts.destinationPubKey,
+        opts.text,
+      );
       const ackCrc = result.expectedAckCrc;
       if (ackCrc == null) return {};
       const estTimeout =
@@ -530,6 +536,7 @@ export class MeshCoreProtocol implements Protocol {
       return this.decodeTransportStatusChatLine(d.text);
     }
     const hopCount = meshcoreCompanionRxPathLenToHopCount(d.pathLen);
+    const pathHashSizeBytes = meshcoreCompanionRxPathLenToHashSizeBytes(d.pathLen);
     return [
       {
         type: 'text_message',
@@ -544,6 +551,7 @@ export class MeshCoreProtocol implements Protocol {
           channelIndex: d.channelIdx,
           timestamp: effectiveMessageTimestampMs(d.senderTimestamp * 1000),
           ...(hopCount != null ? { hopCount } : {}),
+          ...(pathHashSizeBytes != null ? { pathHashSizeBytes } : {}),
         },
       },
     ];
@@ -584,7 +592,7 @@ export class MeshCoreProtocol implements Protocol {
   private decodeDmAck(raw: unknown): DomainEvent[] {
     const d = raw as { ackCode?: number; roundTrip?: number };
     if (typeof d.ackCode !== 'number' || !Number.isFinite(d.ackCode)) {
-      console.warn('[MeshCoreProtocol] event 130: non-numeric ackCode', d.ackCode);
+      console.warn('mcL0991 [MeshCoreProtocol] event 130: non-numeric ackCode', d.ackCode);
       return [];
     }
     return [

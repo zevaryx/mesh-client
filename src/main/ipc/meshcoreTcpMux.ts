@@ -20,6 +20,7 @@
  * discarded. Malformed outgoing bytes are dropped and logged.
  */
 import { MS_PER_SECOND } from '../../shared/timeConstants';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 
 export const MESHCORE_MUX_REPLY_IDLE_MS = 5 * MS_PER_SECOND;
 
@@ -109,7 +110,9 @@ export class MeshcoreTcpMux {
     for (const frame of reader.push(bytes)) {
       const queued = this.queue.filter((c) => c.sessionId === sessionId).length;
       if (queued >= MAX_QUEUED_PER_SESSION) {
-        console.warn(`[meshcore-mux] session ${String(sessionId)}: command queue full; dropped`);
+        console.warn(
+          `mcL1539 [meshcore-mux] session ${String(sessionId)}: command queue full; dropped`,
+        );
         continue;
       }
       this.queue.push({ sessionId, frame });
@@ -171,7 +174,10 @@ export class MeshcoreTcpMux {
     try {
       this.deps.writeToRadio(next.frame);
     } catch (err) {
-      console.warn('[meshcore-mux] write to radio failed', err);
+      console.warn(
+        'mcL1540 [meshcore-mux] write to radio failed',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
       this.finish();
     }
   }

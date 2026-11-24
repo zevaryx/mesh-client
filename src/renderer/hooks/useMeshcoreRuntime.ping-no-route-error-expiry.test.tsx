@@ -238,7 +238,7 @@ describe('useMeshcoreRuntime refreshNodesFromDb hop preservation', () => {
   beforeEach(() => {
     resetMeshcoreRuntimeElectronMocks();
     usePathHistoryStore.setState({ records: new Map(), lruOrder: [] });
-    vi.mocked(window.electronAPI.db.getMeshcoreMessages).mockResolvedValue([]);
+    vi.mocked(window.electronAPI.db.getMeshcoreMessagesForHydration).mockResolvedValue([]);
     vi.mocked(window.electronAPI.db.getNodes).mockResolvedValue([]);
   });
 
@@ -261,9 +261,14 @@ describe('useMeshcoreRuntime refreshNodesFromDb hop preservation', () => {
       ...rowWithHops,
       hops_away: null,
     };
-    vi.mocked(window.electronAPI.db.getMeshcoreContacts)
-      .mockResolvedValueOnce([rowWithHops])
-      .mockResolvedValueOnce([rowWithoutHops]);
+    // Mount hydrate uses batched IPC; refreshNodesFromDb still reads contacts alone.
+    vi.mocked(window.electronAPI.db.getMeshcoreIdentityHydration).mockResolvedValue({
+      contacts: [rowWithHops],
+      nodes: [],
+      hopHistory: [],
+      messages: [],
+    });
+    vi.mocked(window.electronAPI.db.getMeshcoreContacts).mockResolvedValue([rowWithoutHops]);
 
     const { result } = renderHook(() => useMeshcoreRuntime());
 
@@ -284,13 +289,21 @@ describe('useMeshcoreRuntime traceRoute no-route error expiry', () => {
     resetMeshcoreRuntimeElectronMocks();
     vi.mocked(window.electronAPI.db.getMeshcorePathHistory).mockResolvedValue([]);
     vi.mocked(window.electronAPI.db.getAllMeshcorePathHistory).mockResolvedValue([]);
-    startMeshcoreTracePathMultiplexedMock.mockResolvedValue({
-      pathLen: 2,
-      pathHashes: [1, 2],
-      pathSnrs: [4, 8],
-      lastSnr: 1.25,
-      tag: 7,
-    });
+    getContactsMock.mockReset();
+    getContactsMock.mockResolvedValue([
+      {
+        publicKey: REMOTE_PUBKEY,
+        advName: 'RemotePeer',
+        type: 1,
+        lastAdvert: 1_700_000_000,
+        advLat: 0,
+        advLon: 0,
+        outPath: new Uint8Array(64),
+        // 0xFF as int8: radio has no route (UI still shows multi-hop).
+        outPathLen: -1,
+      },
+    ]);
+    startMeshcoreTracePathMultiplexedMock.mockRejectedValue(new Error('timeout'));
     usePathHistoryStore.setState({ records: new Map(), lruOrder: [] });
     getSelfInfoMock.mockResolvedValue({
       name: 'SelfRadio',
@@ -299,24 +312,27 @@ describe('useMeshcoreRuntime traceRoute no-route error expiry', () => {
       txPower: 22,
       radioFreq: 902_000_000,
     });
-    vi.mocked(window.electronAPI.db.getMeshcoreMessages).mockResolvedValue([]);
-    vi.mocked(window.electronAPI.db.getNodes).mockResolvedValue([]);
-    vi.mocked(window.electronAPI.db.getMeshcoreContacts).mockResolvedValue([
-      {
-        node_id: REMOTE_NODE_ID,
-        public_key: REMOTE_PUBKEY_HEX,
-        adv_name: 'RemotePeer',
-        contact_type: 1,
-        last_advert: 1_700_000_000,
-        adv_lat: null,
-        adv_lon: null,
-        last_snr: null,
-        last_rssi: null,
-        favorited: 0,
-        nickname: null,
-        hops_away: 2,
-      },
-    ]);
+    vi.mocked(window.electronAPI.db.getMeshcoreIdentityHydration).mockResolvedValue({
+      contacts: [
+        {
+          node_id: REMOTE_NODE_ID,
+          public_key: REMOTE_PUBKEY_HEX,
+          adv_name: 'RemotePeer',
+          contact_type: 1,
+          last_advert: 1_700_000_000,
+          adv_lat: null,
+          adv_lon: null,
+          last_snr: null,
+          last_rssi: null,
+          favorited: 0,
+          nickname: null,
+          hops_away: 2,
+        },
+      ],
+      nodes: [],
+      hopHistory: [],
+      messages: [],
+    });
   });
 
   afterEach(() => {
@@ -335,7 +351,7 @@ describe('useMeshcoreRuntime traceRoute no-route error expiry', () => {
     const { result } = renderHook(() => useMeshcoreRuntime());
 
     await waitFor(() => {
-      expect(window.electronAPI.db.getMeshcoreContacts).toHaveBeenCalled();
+      expect(window.electronAPI.db.getMeshcoreIdentityHydration).toHaveBeenCalled();
     });
 
     await act(async () => {
@@ -408,24 +424,27 @@ describe('useMeshcoreRuntime traceRoute path outcome attribution', () => {
       txPower: 22,
       radioFreq: 902_000_000,
     });
-    vi.mocked(window.electronAPI.db.getMeshcoreMessages).mockResolvedValue([]);
-    vi.mocked(window.electronAPI.db.getNodes).mockResolvedValue([]);
-    vi.mocked(window.electronAPI.db.getMeshcoreContacts).mockResolvedValue([
-      {
-        node_id: REMOTE_NODE_ID,
-        public_key: REMOTE_PUBKEY_HEX,
-        adv_name: 'RemotePeer',
-        contact_type: 1,
-        last_advert: 1_700_000_000,
-        adv_lat: null,
-        adv_lon: null,
-        last_snr: null,
-        last_rssi: null,
-        favorited: 0,
-        nickname: null,
-        hops_away: 2,
-      },
-    ]);
+    vi.mocked(window.electronAPI.db.getMeshcoreIdentityHydration).mockResolvedValue({
+      contacts: [
+        {
+          node_id: REMOTE_NODE_ID,
+          public_key: REMOTE_PUBKEY_HEX,
+          adv_name: 'RemotePeer',
+          contact_type: 1,
+          last_advert: 1_700_000_000,
+          adv_lat: null,
+          adv_lon: null,
+          last_snr: null,
+          last_rssi: null,
+          favorited: 0,
+          nickname: null,
+          hops_away: 2,
+        },
+      ],
+      nodes: [],
+      hopHistory: [],
+      messages: [],
+    });
   });
 
   it('records success outcome for traceRoute on the used path hash', async () => {
@@ -444,7 +463,7 @@ describe('useMeshcoreRuntime traceRoute path outcome attribution', () => {
 
     const { result } = renderHook(() => useMeshcoreRuntime());
     await waitFor(() => {
-      expect(window.electronAPI.db.getMeshcoreContacts).toHaveBeenCalled();
+      expect(window.electronAPI.db.getMeshcoreIdentityHydration).toHaveBeenCalled();
     });
     await act(async () => {
       await result.current.connect('serial');
@@ -484,7 +503,7 @@ describe('useMeshcoreRuntime traceRoute path outcome attribution', () => {
 
     const { result } = renderHook(() => useMeshcoreRuntime());
     await waitFor(() => {
-      expect(window.electronAPI.db.getMeshcoreContacts).toHaveBeenCalled();
+      expect(window.electronAPI.db.getMeshcoreIdentityHydration).toHaveBeenCalled();
     });
     await act(async () => {
       await result.current.connect('serial');

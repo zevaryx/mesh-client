@@ -40,21 +40,44 @@ function selectsSwift(file) {
 }
 
 describe('CodeQL advanced workflow', () => {
-  it('retains all six languages, extended queries and the existing Swift autobuild', () => {
+  it('retains all six languages, extended queries and Windows C# / Swift autobuild', () => {
     expect(job.strategy['fail-fast']).toBe(false);
     expect(job.strategy.matrix.include).toBe('${{ fromJson(needs.scope.outputs.matrix) }}');
     const matrixStep = scope.steps.find((step) => step.id === 'matrix');
     const script = matrixStep.run;
-    for (const language of ['actions', 'csharp', 'javascript-typescript', 'python', 'rust']) {
+    for (const language of ['actions', 'javascript-typescript', 'python', 'rust']) {
       expect(script).toContain(`language: '${language}'`);
-      expect(script).toContain("os: 'ubuntu-latest'");
     }
+    expect(script).toContain("language: 'csharp'");
+    expect(script).toContain(
+      "{ language: 'csharp', os: 'windows-latest', 'build-mode': 'autobuild' }",
+    );
+    // Windows App SDK self-contained rejects AnyCPU; CodeQL autobuild needs a default RID.
+    expect(fs.readFileSync(path.join(root, 'native/ai/windows/MeshAi.csproj'), 'utf8')).toContain(
+      '<RuntimeIdentifier>win-x64</RuntimeIdentifier>',
+    );
     expect(script).toContain("language: 'swift'");
     expect(script).toContain("os: 'macos-latest'");
     expect(script).toContain("'build-mode': 'autobuild'");
     expect(script).toContain("process.env.SWIFT === 'true'");
     const withSwift = matrixFromStep(script, 'true');
     const withoutSwift = matrixFromStep(script, 'false');
+    expect(
+      withoutSwift.some(
+        (row) =>
+          row.language === 'csharp' &&
+          row.os === 'windows-latest' &&
+          row['build-mode'] === 'autobuild',
+      ),
+    ).toBe(true);
+    for (const language of ['actions', 'javascript-typescript', 'python', 'rust']) {
+      expect(
+        withoutSwift.some(
+          (row) =>
+            row.language === language && row.os === 'ubuntu-latest' && row['build-mode'] === 'none',
+        ),
+      ).toBe(true);
+    }
     expect(withSwift.some((row) => row.language === 'swift' && row.os === 'macos-latest')).toBe(
       true,
     );
@@ -70,12 +93,38 @@ describe('CodeQL advanced workflow', () => {
     expect(init.with.queries).toBe('security-extended');
     expect(init.with['build-mode']).toBe('${{ matrix.build-mode }}');
     expect(init.with['dependency-caching']).toBe(true);
-    expect(load(init.with.config)).toEqual({ 'threat-models': ['remote'] });
+    expect(load(init.with.config)).toEqual({
+      'threat-models': ['remote'],
+      'paths-ignore': ['.rsstack'],
+    });
+    const clone = job.steps.find((step) => step.name === 'Clone Ratspeak stack');
+    expect(clone.if).toBe("matrix.language == 'rust'");
+    expect(clone.run).toBe('bash scripts/clone-ratspeak-stack.sh');
+    expect(job.steps.indexOf(clone)).toBeLessThan(job.steps.indexOf(init));
     expect(init.with['config-file']).toBeUndefined();
-    const build = job.steps.find((step) => step.name === 'Build Swift helper');
-    expect(build.if).toBe("matrix.language == 'swift' && needs.scope.outputs.swift == 'true'");
+    const build = job.steps.find((step) => step.name === 'Autobuild compiled languages');
+    expect(build.if).toBe(
+      "matrix['build-mode'] == 'autobuild' && (matrix.language != 'swift' || needs.scope.outputs.swift == 'true')",
+    );
     expect(build.uses).toMatch(/^github\/codeql-action\/autobuild@[a-f0-9]{40}$/);
     expect(job.steps.filter((step) => step.uses?.includes('/autobuild@'))).toHaveLength(1);
+  });
+
+  it('gives the Swift autobuild 60 minutes and every other language 30', () => {
+    // The Swift autobuild compiles native/ai/mlx and its MLX dependencies (up to about 30 minutes
+    // on a hosted macOS runner), so a shared 30-minute limit cancelled it on most finished runs.
+    expect(job['timeout-minutes']).toBe("${{ matrix.language == 'swift' && 60 || 30 }}");
+  });
+
+  it('clones every sidecar path dependency into the folder CodeQL ignores', () => {
+    const manifest = fs.readFileSync(path.join(root, 'reticulum-sidecar/Cargo.toml'), 'utf8');
+    const dependencyPaths = [...manifest.matchAll(/^path = "(\.\.\/[^"]+)"$/gm)].map(
+      (match) => match[1],
+    );
+    expect(dependencyPaths.length).toBeGreaterThan(0);
+    for (const dependencyPath of dependencyPaths) {
+      expect(dependencyPath.startsWith('../.rsstack/')).toBe(true);
+    }
   });
 
   it('limits only unchanged PR Swift inputs and fails closed on detector errors', () => {
@@ -89,7 +138,7 @@ describe('CodeQL advanced workflow', () => {
     expect(filter['continue-on-error']).toBe(true);
     expect(filter.uses).toMatch(/^dorny\/paths-filter@[a-f0-9]{40}$/);
     expect(scope.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' });
-    expect(scope.steps).toHaveLength(2);
+    expect(scope.steps).toHaveLength(3);
     expect(scope.outputs.matrix).toBe('${{ steps.matrix.outputs.matrix }}');
     expect(filters.all).toEqual(['**']);
     for (const file of ['README.md', 'native/ai/apple/main.swift']) {
@@ -101,9 +150,27 @@ describe('CodeQL advanced workflow', () => {
     )) {
       expect(step.if).toBe(selected);
     }
-    expect(job.steps.find((step) => step.name === 'Record unchanged Swift inputs').if).toBe(
-      "matrix.language == 'swift' && needs.scope.outputs.swift != 'true'",
+    const swiftSkipNote = scope.steps.find((step) => step.name === 'Record unchanged Swift inputs');
+    expect(swiftSkipNote.if).toBe(
+      "github.event_name == 'pull_request' && steps.filter.outcome == 'success' && " +
+        "steps.filter.outputs.all_count != '' && steps.filter.outputs.all_count < 3000 && " +
+        "steps.filter.outputs.swift == 'false'",
     );
+    expect(job.steps.find((step) => step.name === 'Record unchanged Swift inputs')).toBeUndefined();
+  });
+
+  it('does not record unchanged Swift inputs when the PR file list is truncated', () => {
+    const truncatedNoteIf =
+      "github.event_name == 'pull_request' && steps.filter.outcome == 'success' && " +
+      "steps.filter.outputs.all_count != '' && steps.filter.outputs.all_count < 3000 && " +
+      "steps.filter.outputs.swift == 'false'";
+    const swiftSkipNote = scope.steps.find((step) => step.name === 'Record unchanged Swift inputs');
+    expect(swiftSkipNote.if).toBe(truncatedNoteIf);
+    expect(scope.outputs.swift).toContain('steps.filter.outputs.all_count >= 3000');
+    const matrixStep = scope.steps.find((step) => step.id === 'matrix');
+    expect(matrixStep.run).toContain("process.env.SWIFT === 'true'");
+    const withSwiftWhenListTruncated = matrixFromStep(matrixStep.run, 'true');
+    expect(withSwiftWhenListTruncated.some((row) => row.language === 'swift')).toBe(true);
   });
 
   it.each([
@@ -117,19 +184,27 @@ describe('CodeQL advanced workflow', () => {
     'scripts/codeql-workflow.test.mjs',
     '.github/workflows/codeql.yaml',
     '.github/codeql/codeql-config.yml',
-    'package.json',
-    'pnpm-lock.yaml',
-    'pnpm-workspace.yaml',
+    '.github/codeql/README.md',
   ])('scans Swift when its source, build or analysis input changes: %s', (file) => {
     expect(selectsSwift(file)).toBe(true);
   });
 
-  it.each(['README.md', 'docs/ci-cd.md', 'src/renderer/App.tsx', 'src/main/database.ts'])(
-    'avoids a redundant Swift PR build for %s',
-    (file) => {
-      expect(selectsSwift(file)).toBe(false);
-    },
-  );
+  // The Swift helper's dependencies are Swift packages under native/ai, not pnpm packages, and
+  // other workflows do not feed the Swift build, so CI and dependency PRs skip the macOS build.
+  it.each([
+    'README.md',
+    'docs/ci-cd.md',
+    'src/renderer/App.tsx',
+    'src/main/database.ts',
+    'package.json',
+    'pnpm-lock.yaml',
+    'pnpm-workspace.yaml',
+    '.github/workflows/tests.yaml',
+    '.github/workflows/release.yaml',
+    '.github/dependabot.yml',
+  ])('avoids a redundant Swift PR build for %s', (file) => {
+    expect(selectsSwift(file)).toBe(false);
+  });
 
   it('validates PRs and dispatches without uploading until the explicit migration switch', () => {
     const enabled =

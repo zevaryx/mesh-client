@@ -23,6 +23,25 @@ describe('meshcore repeater CLI working state', () => {
     expect(cliBody).toMatch(/runMeshcoreRepeaterRpcOnce\(\s*'cli'/);
   });
 
+  it('passes a unique coalesceKey so CLI exchanges never share an in-flight slot', () => {
+    const cliBody = extractUseCallbackBody(RUNTIME_SOURCE, 'sendRepeaterCliCommand');
+    expect(cliBody).toContain('coalesceKey: cliCoalesceKey');
+    expect(cliBody).toContain('repeaterCliCoalesceSeqRef');
+  });
+
+  it('does not append wire-originated received CLI history on the success path', () => {
+    const cliBody = extractUseCallbackBody(RUNTIME_SOURCE, 'sendRepeaterCliCommand');
+    const successWait = cliBody.indexOf('const response = await onceResult.responsePromise');
+    expect(successWait).toBeGreaterThan(-1);
+    const catchIdx = cliBody.indexOf('} catch (e: unknown) {', successWait);
+    expect(catchIdx).toBeGreaterThan(successWait);
+    const successSlice = cliBody.slice(successWait, catchIdx);
+    expect(successSlice).not.toMatch(/type:\s*['"]received['"]/);
+    expect(cliBody).toMatch(
+      /type:\s*['"]received['"].*source-policy-ok meshcore-cli-received-single-writer/,
+    );
+  });
+
   it('checks the captured session and caller lifetime before queued CLI transmission', () => {
     const cliBody = extractUseCallbackBody(RUNTIME_SOURCE, 'sendRepeaterCliCommand');
     expect(cliBody).toContain('connectionAtRequest !== connRef.current');
@@ -30,9 +49,10 @@ describe('meshcore repeater CLI working state', () => {
     expect(cliBody).toContain('setupGenerationAtRequest !== meshcoreSetupGenerationRef.current');
     expect(cliBody).toContain('!opts.isCurrent()');
     const sendSlotStart = cliBody.indexOf('await repeaterRemoteRpcRef.current(async () => {');
-    const sendIdx = cliBody.indexOf('await conn.sendTextMessage', sendSlotStart);
+    const sendIdx = cliBody.indexOf('await conn.sendToRadioFrame(frame)', sendSlotStart);
     expect(sendIdx).toBeGreaterThan(sendSlotStart);
     expect(cliBody.slice(sendSlotStart, sendIdx)).toContain('assertRequestCurrent();');
+    expect(cliBody.slice(sendSlotStart, sendIdx)).toContain('buildSendTxtMsgFrame');
   });
 
   it('releases shared CLI holds only for the connection generation that acquired them', () => {
@@ -84,9 +104,10 @@ describe('meshcore repeater CLI working state', () => {
     expect(cliBody).not.toMatch(/pubKeyMapRef\.current\.get\(nodeId\)/);
   });
 
-  it('awaits ping settle and login with companion queue before CLI send', () => {
+  it('awaits soft ping settle and login with companion queue before CLI send', () => {
     const cliBody = extractUseCallbackBody(RUNTIME_SOURCE, 'sendRepeaterCliCommand');
     expect(cliBody).toContain('awaitMeshcoreRepeaterPingSettleForNode');
+    expect(cliBody).toContain('MESHCORE_REPEATER_PING_SETTLE_SOFT_MS');
     expect(cliBody).toContain('MESHCORE_CLI_PREEMPT_TRACE_REASON');
     expect(cliBody).toContain('cancelAllPendingMeshcoreTracePaths');
     expect(cliBody).toContain('beginMeshcoreCliReplyHold');
@@ -99,6 +120,9 @@ describe('meshcore repeater CLI working state', () => {
     expect(cliBody).toContain('responsePromise');
     expect(cliBody).toContain('meshcoreTryRemoteServerLogin');
     expect(cliBody).toContain('meshcoreRepeaterTryLoginWithPassword');
+    expect(cliBody).toContain('meshcoreRepeaterHasResolvablePassword');
+    expect(cliBody).toContain('withMeshcoreRepeaterRouteEscalation');
+    expect(cliBody).toContain('buildSendTxtMsgFrame');
     expect(cliBody).toContain('meshcoreCancelRoomLogin');
     expect(cliBody).toContain('resolveRoomAdminPassword');
     expect(cliBody).toContain('repeaterRemoteRpcRef.current');

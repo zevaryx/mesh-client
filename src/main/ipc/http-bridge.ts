@@ -13,7 +13,6 @@ import { snapshotLiveSessionMeter } from '../live-session-meter';
 import { logDeviceConnection, sanitizeLogMessage } from '../log-service';
 import type { MeshtasticLinkOrigin } from '../meshtastic-backend/linkTarget';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { errorMessageText } from '../sanitize-log-message';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 import type { TcpBridgeTap } from './tcp-bridge';
 
@@ -61,8 +60,11 @@ async function readBoundedArrayBuffer(response: Response, maxBytes: number): Pro
   } finally {
     try {
       await reader.cancel();
-    } catch {
-      // catch-no-log-ok: stream may already be closed/aborted by this point
+    } catch (e: unknown) {
+      console.debug(
+        '[main/index] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
   }
   const merged = new Uint8Array(total);
@@ -160,7 +162,7 @@ export function registerHttpBridgeIpcHandlers(deps: HttpBridgeIpcDeps): void {
 
   ipcMain.handle('hostLink:getSessionMeter', (event, protocol: unknown) => {
     assertIpcSender(event, 'hostLink:getSessionMeter');
-    if (protocol !== 'meshtastic' && protocol !== 'meshcore') {
+    if (protocol !== 'meshtastic' && protocol !== 'meshcore' && protocol !== 'meshcom') {
       throw new Error('Invalid protocol');
     }
     return snapshotLiveSessionMeter(protocol);
@@ -201,14 +203,14 @@ export function registerHttpBridgeIpcHandlers(deps: HttpBridgeIpcDeps): void {
         } catch (err) {
           console.debug(
             '[IPC] http:connect read error:',
-            sanitizeLogMessage(errorMessageText(err)),
+            sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
           );
           // Fail closed only for an oversized/garbled fromradio body — the peer is
           // misbehaving and a truncated protobuf frame would corrupt downstream
           // parsing. Transient network/timeout errors keep retrying as before.
           if (err instanceof ResponseSizeCapExceededError) {
             console.error(
-              '[IPC] http:connect: fromradio response exceeded size cap, disconnecting',
+              'mcL0137 [IPC] http:connect: fromradio response exceeded size cap, disconnecting',
             );
             if (httpDevice) {
               clearInterval(httpDevice.intervalId);
@@ -228,7 +230,7 @@ export function registerHttpBridgeIpcHandlers(deps: HttpBridgeIpcDeps): void {
         httpWriteToRadio(host, tls, bytes).catch((err: unknown) => {
           console.debug(
             '[IPC] http background-ingest write failed:',
-            sanitizeLogMessage(errorMessageText(err)),
+            sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
           );
         });
       },
@@ -240,6 +242,7 @@ export function registerHttpBridgeIpcHandlers(deps: HttpBridgeIpcDeps): void {
     );
     logDeviceConnection(
       `transport=http stack=meshtastic host=${sanitizeLogMessage(host)} tls=${tls}`,
+      'meshtastic',
     );
   };
   startMeshtasticHttpFromMain = (host, tls) => startHttpLink(host, tls, 'backend');

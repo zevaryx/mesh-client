@@ -1230,7 +1230,7 @@ describe('_doConnect — WebSocket scheme', () => {
     vi.mocked(mqtt.connect).mockClear();
   });
 
-  it('uses ws:// for port 1883 (plaintext MQTT port, no TLS)', () => {
+  it('uses plaintext WebSocket scheme for port 1883 (MQTT port, no TLS)', () => {
     new MQTTManager().connect({
       server: 'broker.example.com',
       port: 1883,
@@ -1290,7 +1290,7 @@ describe('_doConnect — WebSocket scheme', () => {
     ).toBe(false);
   });
 
-  it('uses ws:// when tlsInsecure is true on port 8883', () => {
+  it('uses plaintext WebSocket scheme when tlsInsecure is true on port 8883', () => {
     new MQTTManager().connect({
       server: 'mqtt.example.com',
       port: 8883,
@@ -3615,6 +3615,20 @@ describe('MQTTManager reconnect backoff + connect watchdog', () => {
     const enetdown = Object.assign(new Error('read ENETDOWN'), { code: 'ENETDOWN' });
     lastHandler(client, 'error')(enetdown);
     expect(manager.getStatus()).not.toBe('error');
+  });
+
+  it('does not set terminal error for EADDRNOTAVAIL and still reconnects on close', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const manager = new MQTTManager();
+    manager.connect(settings);
+    const client = getLastMockMqttClient();
+    const eaddr = Object.assign(new Error('read EADDRNOTAVAIL'), { code: 'EADDRNOTAVAIL' });
+    lastHandler(client, 'error')(eaddr);
+    expect(manager.getStatus()).not.toBe('error');
+    lastHandler(client, 'close')();
+    expect(manager.getStatus()).toBe('disconnected');
+    vi.advanceTimersByTime(60_000);
+    expect(vi.mocked(mqtt.connect)).toHaveBeenCalledTimes(2);
   });
 
   it.each([MQTT_PACKET_TOO_LARGE_ERROR_CODE, MQTT_WEBSOCKET_PACKET_TOO_LARGE_ERROR_CODE])(

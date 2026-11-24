@@ -13,6 +13,7 @@ import {
   MESHCORE_ROOM_SYNC_SETTING_PREFIX,
   MESHTASTIC_REMOTE_ADMIN_KEY_SETTING_PREFIX,
 } from '../../shared/appSettingsKeyPrefixes';
+import { PREVENT_SLEEP_SETTING_KEY } from '../../shared/powerSavePolicy';
 import {
   DURABLE_RENDERER_SETTING_MAX_LENGTH,
   DURABLE_RENDERER_STORAGE_MIGRATIONS,
@@ -20,25 +21,23 @@ import {
 } from '../../shared/rendererOrigin';
 import { RENDERER_STORAGE_DELETION_STATE_MAX_LENGTH } from '../../shared/rendererStorageIntent';
 import type { NodeSqliteDB } from '../db-compat';
+import { setVerboseLoggingEnabled, VERBOSE_LOGGING_SETTING_KEY } from '../log-service';
 import { writeRendererStorageDeletionState } from '../rendererStorageIntentMigration';
-import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
+import { sanitizeLogMessage } from '../sanitize-log-message';
 import { validateIpcSender } from '../validate-ipc-sender';
 
 // Allow-list keys to prevent arbitrary writes from a compromised renderer.
 const APP_SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   ...DURABLE_RENDERER_STORAGE_MIGRATIONS.map(([, databaseKey]) => databaseKey),
-  'meshtasticMessageRetentionEnabled',
-  'meshtasticMessageRetentionCount',
-  'meshcoreMessageRetentionEnabled',
-  'meshcoreMessageRetentionCount',
-  'reticulumMessageRetentionEnabled',
-  'reticulumMessageRetentionCount',
-  'rrcMessageRetentionEnabled',
-  'rrcMessageRetentionCount',
+  ...(['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc'] as const).flatMap((p) => [
+    `${p}MessageRetentionEnabled`,
+    `${p}MessageRetentionCount`,
+  ]),
   'locale',
   'mapBasemapId',
   'meshtasticMqttClientId',
   'meshcoreMqttClientId',
+  'meshcomMqttClientId',
   'meshtasticConfigureTargetNodeNum',
   'meshtasticLastRfSelfNodeId',
   'meshtasticOwnNodeNumsByPublicKey',
@@ -53,6 +52,7 @@ const APP_SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'reticulumAutoResendOnAnnounce',
   'autoUpdateDownloadEnabled',
   'closeToTray',
+  'preventSleepWhileConnected',
   'reticulumLastSelfLxmfHash',
   'reticulumRmapAnnounceIntervalMin',
   'reticulumRmapReachableOn',
@@ -63,8 +63,14 @@ const APP_SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'reticulumRmapPublishIfac',
   /** Legacy blob; prefer meshtasticRemoteAdminKey:<nodeNum> per-node keys. */
   'meshtasticRemoteAdminKeyByNode',
+  'scheduledBroadcastsEnabled',
+  'meshcomCallsignWatchlist',
+  // Keep the string literal so index.contract.test allowlist scanning sees it.
+  'verboseLogging',
 ]);
 const APP_SETTINGS_MAX_VALUE_LENGTH = 256;
+/** JSON array of up to 50 base callsigns (see MESHCOM_CALLSIGN_WATCHLIST_MAX). */
+const MESHCOM_CALLSIGN_WATCHLIST_MAX_VALUE_LENGTH = 2048;
 
 export function isAppSettingsKeyAllowed(key: string): boolean {
   return (
@@ -92,6 +98,7 @@ export function appSettingsMaxValueLengthForKey(key: string): number {
   }
   if (key === 'notificationSounds') return 4096;
   if (key === 'meshtasticOwnNodeNumsByPublicKey') return 4096;
+  if (key === 'meshcomCallsignWatchlist') return MESHCOM_CALLSIGN_WATCHLIST_MAX_VALUE_LENGTH;
   if (
     key.startsWith(MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX) ||
     key.startsWith(MESHCORE_REPEATER_CREDENTIAL_SETTING_PREFIX)
@@ -103,6 +110,8 @@ export function appSettingsMaxValueLengthForKey(key: string): number {
 
 export interface AppSettingsIpcDeps {
   getDatabase: () => NodeSqliteDB;
+  /** Desktop: the "prevent sleep while connected" setting changed (re-evaluate the blocker). */
+  onPreventSleepChange?: () => void;
 }
 
 /** Register `appSettings:get|set|remove`. Channel name literals keep check:ipc-contract aligned. */
@@ -129,7 +138,10 @@ export function registerAppSettingsIpcHandlers(deps: AppSettingsIpcDeps): void {
       }
       return out;
     } catch (err) {
-      console.error('[IPC] appSettings:get failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0110 [IPC] appSettings:get failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -156,9 +168,14 @@ export function registerAppSettingsIpcHandlers(deps: AppSettingsIpcDeps): void {
             .prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)')
             .run(key, value);
       console.debug(`[IPC] appSettings:set: ${sanitizeLogMessage(key)} (${result.changes} rows)`);
+      if (key === PREVENT_SLEEP_SETTING_KEY) deps.onPreventSleepChange?.();
+      if (key === VERBOSE_LOGGING_SETTING_KEY) setVerboseLoggingEnabled(value === '1');
       return { changes: Number(result.changes) };
     } catch (err) {
-      console.error('[IPC] appSettings:set failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0111 [IPC] appSettings:set failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -178,6 +195,8 @@ export function registerAppSettingsIpcHandlers(deps: AppSettingsIpcDeps): void {
       .getDatabase()
       .prepareOnce('DELETE FROM app_settings WHERE key = ?')
       .run(key);
+    if (key === PREVENT_SLEEP_SETTING_KEY) deps.onPreventSleepChange?.();
+    if (key === VERBOSE_LOGGING_SETTING_KEY) setVerboseLoggingEnabled(false);
     return { changes: Number(result.changes) };
   });
 }

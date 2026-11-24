@@ -92,6 +92,18 @@ pub struct InterfaceRow {
     /// Host outbound TX mpsc capacity from live stats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_queue_max: Option<u64>,
+    /// Live `GetInterfaceStats` protocol violation counter (None when offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_violations: Option<u64>,
+    /// Live IFAC violation counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifac_violations: Option<u64>,
+    /// Live packet-filter hit counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_filter_hits: Option<u64>,
+    /// Live TX dropped bytes counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_dropped_bytes: Option<u64>,
     /// Host↔BLE RNode link RSSI (dBm) from advertisement / resolve cache.
     /// Only set for online `ble://` RNode rows; not LoRa air SNR/RSSI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,7 +194,8 @@ pub struct DiscoveredPropagationRow {
     pub last_seen: Option<u64>,
     /// Actively serving when true (from PN announce `node_state`).
     pub node_state: bool,
-    pub peering_cost: u8,
+    /// Fractional peering stamp cost from the PN announce (LXMF 1.5 / RNS 1.6).
+    pub peering_cost: f64,
     /// Medium the announce path was learned over, when a path is known.
     ///
     /// Auto ranking deprioritizes RF: a propagation node reachable only over LoRa
@@ -219,6 +232,9 @@ pub struct NomadServeStatsRow {
     pub file_hits: u64,
     pub not_found_count: u64,
     pub last_request_ms: Option<u64>,
+    /// Distinct identities that identified to this node since start (capped upstream).
+    #[serde(default)]
+    pub visitors: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +260,9 @@ pub struct NomadServingStatus {
     /// Stable error code when enabled but not running, or watcher degraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Opt-in: serve Unix `+x` pages via CGI (default false; unsupported on Windows).
+    #[serde(default)]
+    pub allow_executable_pages: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +359,21 @@ pub struct LxmfAudioRequest {
     pub data_base64: String,
 }
 
+/// One native LXMF `FIELD_FILE_ATTACHMENTS` entry (`[name, bytes]`). Not rncp.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LxmfFileAttachmentRequest {
+    pub file_name: String,
+    pub data_base64: String,
+}
+
+/// Native LXMF `FIELD_IMAGE` (`[format, bytes]`) — Ratspeak-style photo.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LxmfImageRequest {
+    /// `png` | `jpeg` | `jpg` | `webp` | `gif` (leading dot / case ignored).
+    pub format: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LxmfSendRequest {
     pub destination_hash: String,
@@ -354,6 +388,12 @@ pub struct LxmfSendRequest {
     /// Optional native LXMF audio field (Ogg/Opus voice memo).
     #[serde(default)]
     pub audio: Option<LxmfAudioRequest>,
+    /// Native LXMF file attachments (`FIELD_FILE_ATTACHMENTS`); size/count capped in sidecar.
+    #[serde(default)]
+    pub attachments: Vec<LxmfFileAttachmentRequest>,
+    /// Native LXMF image (`FIELD_IMAGE`, photo).
+    #[serde(default)]
+    pub image: Option<LxmfImageRequest>,
 }
 
 /// Create an encrypted `lxm://` paper URI (no network send).
@@ -369,6 +409,50 @@ pub struct LxmfReactionRequest {
     pub destination_hash: String,
     pub target_hash: String,
     pub emoji: String,
+}
+
+/// Reject empty or oversized reaction emoji, and a target hash that is not 32 bytes.
+/// Checked before the message is signed so a bad tapback never becomes a content-only DM.
+pub fn validate_lxmf_reaction_request(req: &LxmfReactionRequest) -> Result<(), String> {
+    if req.emoji.is_empty() || req.emoji.len() > 64 {
+        return Err("reaction emoji must be 1..=64 bytes".into());
+    }
+    let hash = req.target_hash.trim();
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("target_hash must be a 32-byte hex hash".into());
+    }
+    Ok(())
+}
+
+/// Outbound RRC reaction marker (rrc-extensions.md v1 `K_REACT_TO` / `K_REACT_OP`).
+#[derive(Debug, Clone)]
+pub struct RrcReactionRequest {
+    /// `K_ID` of the target message, 16 hex characters.
+    pub target_hex: String,
+    pub retract: bool,
+}
+
+#[cfg(test)]
+mod lxmf_reaction_validation_tests {
+    use super::{LxmfReactionRequest, validate_lxmf_reaction_request};
+
+    fn req(emoji: &str, target_hash: &str) -> LxmfReactionRequest {
+        LxmfReactionRequest {
+            destination_hash: "ab".repeat(16),
+            target_hash: target_hash.into(),
+            emoji: emoji.into(),
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_overlong_emoji_and_a_bad_target_hash() {
+        let ok_hash = "cd".repeat(32);
+        assert!(validate_lxmf_reaction_request(&req("👍", &ok_hash)).is_ok());
+        assert!(validate_lxmf_reaction_request(&req("", &ok_hash)).is_err());
+        assert!(validate_lxmf_reaction_request(&req(&"a".repeat(65), &ok_hash)).is_err());
+        assert!(validate_lxmf_reaction_request(&req("👍", "not-a-hash")).is_err());
+        assert!(validate_lxmf_reaction_request(&req("👍", &"ab".repeat(16))).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +501,10 @@ mod tx_queue_serde_tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: HashMap::default(),
         }

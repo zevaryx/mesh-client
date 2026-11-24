@@ -2,7 +2,6 @@ import dns from 'node:dns/promises';
 import https from 'node:https';
 import type { LookupFunction } from 'node:net';
 
-import { Address4, Address6 } from 'ip-address';
 import WebSocket from 'ws';
 
 import {
@@ -14,6 +13,7 @@ import {
   type BeaconJsonObject,
   type RegionalFeedProvider,
 } from '../shared/beacon';
+import { isGlobalIpLiteral, isValidIpLiteral } from '../shared/ipLiteral';
 import { MS_PER_SECOND } from '../shared/timeConstants';
 import {
   coreScopeObserverRegions,
@@ -25,6 +25,7 @@ import {
   isRegionalObject as isObject,
   regionalDirectoryItems as directoryItems,
 } from './regional-feed-data';
+import { sanitizeLogMessage } from './sanitize-log-message';
 
 const FETCH_TIMEOUT_MS = 15 * MS_PER_SECOND;
 const DNS_TIMEOUT_MS = 3 * MS_PER_SECOND;
@@ -60,8 +61,12 @@ export function parseBeaconConnectRequest(value: unknown): BeaconConnectRequest 
   let url: URL;
   try {
     url = new URL(value.baseUrl.trim());
-  } catch {
-    // catch-no-log-ok Return a fixed validation message without echoing URL credentials.
+  } catch (e: unknown) {
+    console.debug(
+      '[main/beacon-feed] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     throw new Error('Enter a valid HTTPS regional map URL.');
   }
   if (
@@ -83,8 +88,7 @@ export function parseBeaconConnectRequest(value: unknown): BeaconConnectRequest 
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    Address4.isValid(host) ||
-    Address6.isValid(host.replace(/^\[|\]$/g, ''))
+    isValidIpLiteral(host)
   ) {
     throw new Error('Regional maps require a public internet hostname.');
   }
@@ -114,9 +118,7 @@ async function resolvePublicAddress(hostname: string): Promise<BeaconAddress> {
         }, DNS_TIMEOUT_MS);
       }),
     ]);
-    const global = Address4.isValid(result.address)
-      ? new Address4(result.address).isGlobal()
-      : Address6.isValid(result.address) && new Address6(result.address).isGlobal();
+    const global = isGlobalIpLiteral(result.address) === true;
     if (!global || (result.family !== 4 && result.family !== 6)) {
       throw new Error('Regional maps require a public internet address.');
     }
@@ -164,8 +166,12 @@ function getJson(url: URL, address: BeaconAddress, signal: AbortSignal): Promise
         response.on('end', () => {
           try {
             resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown);
-          } catch {
-            // catch-no-log-ok Fixed error propagated to connection UI, no remote body logging.
+          } catch (e: unknown) {
+            console.debug(
+              '[main/beacon-feed] catch:',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+            );
+
             reject(new Error('Regional map returned invalid JSON.'));
           }
         });
@@ -293,8 +299,11 @@ export class BeaconFeedClient {
       this.readPages(request, address, signal, 'nodes', MAX_NODES),
       this.readPages(request, address, signal, 'observers', MAX_OBSERVERS),
       this.readSnapshotJson(regionUrl, address, signal),
-      this.readSnapshotJson(messageUrl, address, signal).catch(() => {
-        // catch-no-log-ok Public messages are optional on older Beacon versions.
+      this.readSnapshotJson(messageUrl, address, signal).catch((e: unknown) => {
+        console.debug(
+          '[main/beacon-feed] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
         return [];
       }),
     ]);
@@ -434,8 +443,12 @@ export class BeaconFeedClient {
             ? Buffer.from(data)
             : data;
         message = JSON.parse(bytes.toString('utf8')) as unknown;
-      } catch {
-        // catch-no-log-ok Malformed public messages are ignored without reconnect/log floods.
+      } catch (e: unknown) {
+        console.debug(
+          '[main/beacon-feed] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         return;
       }
       if (!isObject(message)) return;

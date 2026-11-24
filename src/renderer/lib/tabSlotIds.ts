@@ -2,6 +2,7 @@
 export const TAB_SLOT_IDS = [
   'Connection',
   'Chat',
+  'Friends',
   'Games',
   'RRC',
   'NomadNetwork',
@@ -12,6 +13,7 @@ export const TAB_SLOT_IDS = [
   'Modules',
   'Admin',
   'Rooms',
+  'RoomServers',
   'Telemetry',
   'Security',
   'TAK',
@@ -23,6 +25,9 @@ export const TAB_SLOT_IDS = [
   'RF',
   'Graph',
   'Topology',
+  'ScheduledBroadcasts',
+  'TeamContacts',
+  'TeamRoster',
 ] as const;
 
 export type TabSlotId = (typeof TAB_SLOT_IDS)[number];

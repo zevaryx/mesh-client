@@ -4,11 +4,13 @@ import {
   MESHTASTIC_BROADCAST_NODE_NUM,
 } from '@/shared/nodeNameUtils';
 import { MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } from '@/shared/reactionEmoji';
+import { parseReticulumCachedAttachmentsJson } from '@/shared/reticulumCachedAttachment';
 import { parseReticulumDeliveryMethod } from '@/shared/reticulumDeliveryMethod';
 import { isAllowedReticulumReceivedVia } from '@/shared/reticulumMessageTransport';
 
 import type { MessageRecord, MessageTransport } from '../stores/messageStore';
 import type { NodeRecord } from '../stores/nodeStore';
+import { observeSavedChatReceivedAt } from './chatReceiveOrder';
 import type { NeighborInfoEvent, TraceRouteEvent, WaypointEvent } from './protocols/Protocol';
 import {
   firstGraphemeCluster,
@@ -96,6 +98,21 @@ export function groupChatReactionsByParentKey(messages: ChatMessage[]): {
   return { regularMessages: regular, reactionsByParentKey: reactions };
 }
 
+/**
+ * `MessageRecord` objects are immutable once written to `messageStore` (writers always replace
+ * the record object; `upsertMessage` mutates only a fresh spread). That makes a WeakMap keyed
+ * by record safe and turns a per-message O(n) reallocation into O(changed rows).
+ */
+const chatMessageByRecord = new WeakMap<MessageRecord, ChatMessage>();
+
+export function messageRecordToChatMessageCached(record: MessageRecord): ChatMessage {
+  const cached = chatMessageByRecord.get(record);
+  if (cached) return cached;
+  const chat = messageRecordToChatMessage(record);
+  chatMessageByRecord.set(record, chat);
+  return chat;
+}
+
 export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
   const packetId = /^\d+$/.test(record.id) ? Number(record.id) : undefined;
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Runtime guard protects external or callback-mutated state.
@@ -115,9 +132,15 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
     channel: record.channelIndex,
     timestamp: record.timestamp,
     localOrder: record.localOrder,
+    receivedAt: record.receivedAt,
     packetId,
     status: record.status,
-    mqttStatus: record.mqttStatus,
+    mqttStatus:
+      record.mqttStatus === 'sending' ||
+      record.mqttStatus === 'acked' ||
+      record.mqttStatus === 'failed'
+        ? record.mqttStatus
+        : undefined,
     receivedVia: record.receivedVia,
     isHistory: record.isHistory,
     error: record.error,
@@ -131,10 +154,17 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
     replyPreviewText: record.replyPreviewText,
     replyPreviewSender: record.replyPreviewSender,
     ...(rxHops != null ? { rxHops } : {}),
+    ...(record.rxPathHashSizeBytes === 1 ||
+    record.rxPathHashSizeBytes === 2 ||
+    record.rxPathHashSizeBytes === 3
+      ? { rxPathHashSizeBytes: record.rxPathHashSizeBytes }
+      : {}),
     ...(record.rxSnr != null ? { rxSnr: record.rxSnr } : {}),
     ...(record.rxRssi != null ? { rxRssi: record.rxRssi } : {}),
     ...(record.rxRadioTransport ? { rxRadioTransport: record.rxRadioTransport } : {}),
     ...(record.viaStoreForward ? { viaStoreForward: true } : {}),
+    ...(record.ackProofStatus ? { ackProofStatus: record.ackProofStatus } : {}),
+    ...(record.sfppPhase ? { sfppPhase: record.sfppPhase } : {}),
     ...(record.roomServerId != null ? { roomServerId: record.roomServerId } : {}),
     ...(record.channelKey ? { channelKey: record.channelKey } : {}),
     ...(record.radioNodeId != null ? { radioNodeId: record.radioNodeId } : {}),
@@ -144,6 +174,9 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
       : {}),
     ...(record.reticulumAttachmentPath
       ? { reticulumAttachmentPath: record.reticulumAttachmentPath }
+      : {}),
+    ...(record.reticulumAttachments?.length
+      ? { reticulumAttachments: record.reticulumAttachments }
       : {}),
     ...(record.reticulumAttachmentKind
       ? { reticulumAttachmentKind: record.reticulumAttachmentKind }
@@ -156,7 +189,7 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
 }
 
 export function messageRecordsToChatMessages(records: MessageRecord[]): ChatMessage[] {
-  return records.map(messageRecordToChatMessage);
+  return records.map(messageRecordToChatMessageCached);
 }
 
 export function nodeRecordToMeshNode(record: NodeRecord): MeshNode {
@@ -181,11 +214,12 @@ export function nodeRecordToMeshNode(record: NodeRecord): MeshNode {
     heard_via_mqtt: record.heardViaMqtt,
     source: record.source,
     on_radio: record.onRadio,
-    favorited: record.favorited,
+    favorited: record.favorited ?? false,
     voltage: record.voltage,
     channel_utilization: record.channelUtilization,
     air_util_tx: record.airUtilTx,
     env_temperature: record.temperature,
+    env_mcu_temperature: record.mcuTemperature,
     env_humidity: record.relativeHumidity,
     env_pressure: record.barometricPressure,
     env_iaq: record.iaq,
@@ -193,18 +227,33 @@ export function nodeRecordToMeshNode(record: NodeRecord): MeshNode {
     env_lux: record.lux,
     env_wind_speed: record.windSpeed,
     env_wind_direction: record.windDirection,
+    env_wind_gust: record.windGust,
+    env_wind_lull: record.windLull,
+    env_weight: record.weight,
+    env_rainfall_1h: record.rainfall1h,
+    env_rainfall_24h: record.rainfall24h,
     env_lightning_strike_count_1h: record.lightningStrikeCount1h,
     env_lightning_distance_km: record.lightningDistanceKm,
+    env_pm10: record.pm10Standard,
     env_pm25: record.pm25Standard,
+    env_pm40: record.pm40Standard,
+    env_pm100: record.pm100Standard,
+    env_pm_temperature: record.pmTemperature,
+    env_pm_humidity: record.pmHumidity,
+    env_voc_idx: record.pmVocIdx,
+    env_nox_idx: record.pmNoxIdx,
     env_co2: record.co2,
     lastPositionWarning: record.lastPositionWarning,
     num_packets_rx_bad: record.numPacketsRxBad,
     num_rx_dupe: record.numRxDupe,
     num_packets_rx: record.numPacketsRx,
     num_packets_tx: record.numPacketsTx,
+    noise_floor: record.noiseFloor,
+    noise_floor_observed_at: record.noiseFloorObservedAt,
     meshcore_local_stats: record.meshcoreLocalStats,
     key_manually_verified: record.keyManuallyVerified,
     has_xeddsa_signed: record.hasXeddsaSigned,
+    firmware_version: record.firmwareVersion,
     ...(record.publicKeyHex ? { public_key_hex: record.publicKeyHex } : {}),
     ...(record.reticulumDestinationHash
       ? { reticulum_destination_hash: record.reticulumDestinationHash }
@@ -250,20 +299,36 @@ function nodeRecordsShallowEqual(a: NodeRecord, b: NodeRecord): boolean {
     a.lux === b.lux &&
     a.windSpeed === b.windSpeed &&
     a.windDirection === b.windDirection &&
+    a.windGust === b.windGust &&
+    a.windLull === b.windLull &&
+    a.weight === b.weight &&
+    a.rainfall1h === b.rainfall1h &&
+    a.rainfall24h === b.rainfall24h &&
     a.lastPositionWarning === b.lastPositionWarning &&
     a.numPacketsRxBad === b.numPacketsRxBad &&
     a.numRxDupe === b.numRxDupe &&
     a.numPacketsRx === b.numPacketsRx &&
     a.numPacketsTx === b.numPacketsTx &&
+    a.noiseFloor === b.noiseFloor &&
+    a.noiseFloorObservedAt === b.noiseFloorObservedAt &&
     a.meshcoreLocalStats === b.meshcoreLocalStats &&
     a.publicKeyHex === b.publicKeyHex &&
     a.reticulumDestinationHash === b.reticulumDestinationHash &&
     a.lightningStrikeCount1h === b.lightningStrikeCount1h &&
     a.lightningDistanceKm === b.lightningDistanceKm &&
+    a.pm10Standard === b.pm10Standard &&
     a.pm25Standard === b.pm25Standard &&
+    a.pm40Standard === b.pm40Standard &&
+    a.pm100Standard === b.pm100Standard &&
+    a.pmTemperature === b.pmTemperature &&
+    a.pmHumidity === b.pmHumidity &&
+    a.pmVocIdx === b.pmVocIdx &&
+    a.pmNoxIdx === b.pmNoxIdx &&
+    a.mcuTemperature === b.mcuTemperature &&
     a.co2 === b.co2 &&
     a.keyManuallyVerified === b.keyManuallyVerified &&
-    a.hasXeddsaSigned === b.hasXeddsaSigned
+    a.hasXeddsaSigned === b.hasXeddsaSigned &&
+    a.firmwareVersion === b.firmwareVersion
   );
 }
 
@@ -338,6 +403,7 @@ export function meshNodeToNodeRecord(node: MeshNode): NodeRecord {
     channelUtilization: node.channel_utilization,
     airUtilTx: node.air_util_tx,
     temperature: node.env_temperature,
+    mcuTemperature: node.env_mcu_temperature,
     relativeHumidity: node.env_humidity,
     barometricPressure: node.env_pressure,
     iaq: node.env_iaq,
@@ -345,20 +411,35 @@ export function meshNodeToNodeRecord(node: MeshNode): NodeRecord {
     lux: node.env_lux,
     windSpeed: node.env_wind_speed,
     windDirection: node.env_wind_direction,
+    windGust: node.env_wind_gust,
+    windLull: node.env_wind_lull,
+    weight: node.env_weight,
+    rainfall1h: node.env_rainfall_1h,
+    rainfall24h: node.env_rainfall_24h,
     lightningStrikeCount1h: node.env_lightning_strike_count_1h,
     lightningDistanceKm: node.env_lightning_distance_km,
+    pm10Standard: node.env_pm10,
     pm25Standard: node.env_pm25,
+    pm40Standard: node.env_pm40,
+    pm100Standard: node.env_pm100,
+    pmTemperature: node.env_pm_temperature,
+    pmHumidity: node.env_pm_humidity,
+    pmVocIdx: node.env_voc_idx,
+    pmNoxIdx: node.env_nox_idx,
     co2: node.env_co2,
     lastPositionWarning: node.lastPositionWarning,
     numPacketsRxBad: node.num_packets_rx_bad,
     numRxDupe: node.num_rx_dupe,
     numPacketsRx: node.num_packets_rx,
     numPacketsTx: node.num_packets_tx,
+    noiseFloor: node.noise_floor,
+    noiseFloorObservedAt: node.noise_floor_observed_at,
     meshcoreLocalStats: node.meshcore_local_stats,
     publicKeyHex: node.public_key_hex,
     keyManuallyVerified: node.key_manually_verified,
     hasXeddsaSigned: node.has_xeddsa_signed,
     reticulumDestinationHash: node.reticulum_destination_hash,
+    firmwareVersion: node.firmware_version,
   };
 }
 
@@ -373,8 +454,14 @@ export function waypointEventsToMeshWaypointMap(
       longitude: event.longitude,
       name: event.name,
       description: event.description,
+      icon: event.icon,
       lockedTo: event.lockedTo,
       expire: event.expire,
+      geofenceRadius: event.geofenceRadius,
+      boundingBox: event.boundingBox,
+      notifyOnEnter: event.notifyOnEnter,
+      notifyOnExit: event.notifyOnExit,
+      notifyFavoritesOnly: event.notifyFavoritesOnly,
       from: event.from,
       timestamp: event.timestamp,
     });
@@ -430,7 +517,10 @@ export function chatMessageToMessageRecord(msg: ChatMessage): MessageRecord {
     channelIndex: msg.channel,
     timestamp: msg.timestamp,
     localOrder: msg.localOrder,
-    status: msg.status === 'queued' || msg.status === 'blocked' ? undefined : msg.status,
+    receivedAt: msg.receivedAt,
+    // `queued` is outbox-only (not a MessageRecord status). `blocked` is a first-class
+    // chat status (missing key / orphan DM) and must survive round-trip.
+    status: msg.status === 'queued' ? undefined : msg.status,
     mqttStatus: msg.mqttStatus,
     receivedVia: msg.receivedVia,
     isHistory: msg.isHistory,
@@ -440,10 +530,17 @@ export function chatMessageToMessageRecord(msg: ChatMessage): MessageRecord {
     replyPreviewText: msg.replyPreviewText,
     replyPreviewSender: msg.replyPreviewSender,
     ...(msg.rxHops != null ? { rxHops: msg.rxHops } : {}),
+    ...(msg.rxPathHashSizeBytes === 1 ||
+    msg.rxPathHashSizeBytes === 2 ||
+    msg.rxPathHashSizeBytes === 3
+      ? { rxPathHashSizeBytes: msg.rxPathHashSizeBytes }
+      : {}),
     ...(msg.rxSnr != null ? { rxSnr: msg.rxSnr } : {}),
     ...(msg.rxRssi != null ? { rxRssi: msg.rxRssi } : {}),
     ...(msg.rxRadioTransport ? { rxRadioTransport: msg.rxRadioTransport } : {}),
     ...(msg.viaStoreForward ? { viaStoreForward: true } : {}),
+    ...(msg.ackProofStatus ? { ackProofStatus: msg.ackProofStatus } : {}),
+    ...(msg.sfppPhase ? { sfppPhase: msg.sfppPhase } : {}),
     ...(msg.reticulum_message_hash ? { reticulumMessageHash: msg.reticulum_message_hash } : {}),
     ...(msg.reticulum_sender_hash ? { reticulumSenderHash: msg.reticulum_sender_hash } : {}),
     ...(msg.reticulum_reply_to_hash ? { reticulumReplyToHash: msg.reticulum_reply_to_hash } : {}),
@@ -466,11 +563,15 @@ export function reticulumDbRowToMessageRecord(row: {
   delivery_status?: string | null;
   delivery_method?: string | null;
   attachment_path?: string | null;
+  attachments_json?: string | null;
   audio_mode?: number | null;
   audio_duration_sec?: number | null;
+  /** First local receipt in ms; null on rows saved before it was kept (`chatReceiveOrder.ts`). */
+  received_at?: number | null;
 }): MessageRecord {
   const from = reticulumHashToNodeId(row.sender_id);
   registerReticulumDestinationHash(from, row.sender_id);
+  observeSavedChatReceivedAt(row.received_at);
   const messageHash =
     row.message_hash ?? computeReticulumMessageHash(row.sender_id, row.timestamp, row.payload);
   const isTapback = isReticulumTapbackDbRow(row);
@@ -495,6 +596,7 @@ export function reticulumDbRowToMessageRecord(row: {
     payload: row.payload,
     channelIndex: 0,
     timestamp: row.timestamp,
+    ...(row.received_at != null ? { receivedAt: row.received_at } : {}),
     status,
     reticulumMessageHash: messageHash,
     reticulumSenderHash: row.sender_id,
@@ -506,6 +608,22 @@ export function reticulumDbRowToMessageRecord(row: {
     ...(receivedVia ? { receivedVia } : {}),
     ...(deliveryMethod ? { reticulumDeliveryMethod: deliveryMethod } : {}),
     ...(row.attachment_path ? { reticulumAttachmentPath: row.attachment_path } : {}),
+    ...(() => {
+      const attachments = parseReticulumCachedAttachmentsJson(row.attachments_json);
+      if (attachments.length > 0) return { reticulumAttachments: attachments };
+      if (row.attachment_path) {
+        return {
+          reticulumAttachments: [
+            {
+              path: row.attachment_path,
+              fileName: row.attachment_path.split(/[/\\]/).pop() || 'attachment',
+              mimeType: 'application/octet-stream',
+            },
+          ],
+        };
+      }
+      return {};
+    })(),
     ...(row.attachment_path &&
     (row.audio_mode != null ||
       row.attachment_path.toLowerCase().endsWith('.ogg') ||

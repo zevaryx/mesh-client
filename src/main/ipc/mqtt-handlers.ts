@@ -11,12 +11,12 @@ import { ipcMain } from 'electron';
 import { type MQTTSettings, type MQTTStatus } from '../../renderer/lib/types';
 import { type MeshProtocol } from '../../shared/meshProtocol';
 import { isValidHttpHostname } from '../httpHostValidation';
+import { loadValidateMqttPublishWaypointArgs } from '../loadMqttPublishWaypointValidation';
 import { sanitizeLogMessage } from '../log-service';
 import { MeshcoreMqttAdapter } from '../meshcore-mqtt-adapter';
 import { resolveMqttBrokerClientId } from '../mqtt-broker-client-id';
 import { type CachedNode, type MQTTManager, parsePsk } from '../mqtt-manager';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { errorMessageText } from '../sanitize-log-message';
 import type { TakServerManager } from '../tak-server-manager';
 import { assertIpcSender } from '../validate-ipc-sender';
 import { MAX_PAYLOAD_LENGTH } from './db-ipc-validation';
@@ -48,8 +48,14 @@ function validateMqttSettings(settings: unknown): void {
     throw new Error('mqtt:connect: meshcorePacketLoggerEnabled must be a boolean');
   }
   if (s.mqttTransportProtocol != null) {
-    if (s.mqttTransportProtocol !== 'meshtastic' && s.mqttTransportProtocol !== 'meshcore') {
-      throw new Error('mqtt:connect: mqttTransportProtocol must be meshtastic or meshcore');
+    if (
+      s.mqttTransportProtocol !== 'meshtastic' &&
+      s.mqttTransportProtocol !== 'meshcore' &&
+      s.mqttTransportProtocol !== 'meshcom'
+    ) {
+      throw new Error(
+        'mqtt:connect: mqttTransportProtocol must be meshtastic, meshcore, or meshcom',
+      );
     }
   }
 }
@@ -215,73 +221,13 @@ function validateMqttPublishProxyArgs(args: unknown): void {
   }
 }
 
-function validateMqttPublishWaypointArgs(args: unknown): void {
-  if (!args || typeof args !== 'object') {
-    throw new Error('mqtt:publishWaypoint: args must be an object');
-  }
-  const a = args as Record<string, unknown>;
-  if (typeof a.publishJsonMirror !== 'boolean') {
-    throw new Error('mqtt:publishWaypoint: publishJsonMirror must be a boolean');
-  }
-  const from = Number(a.from);
-  if (!Number.isFinite(from) || from <= 0) {
-    throw new Error('mqtt:publishWaypoint: from must be a positive node id');
-  }
-  const to = Number(a.to);
-  if (!Number.isFinite(to) || to < 0) {
-    throw new Error('mqtt:publishWaypoint: to must be a non-negative integer');
-  }
-  const channel = Number(a.channel);
-  if (!Number.isFinite(channel) || channel < 0) {
-    throw new Error('mqtt:publishWaypoint: channel must be a non-negative integer');
-  }
-  if (typeof a.channelName !== 'string' || !a.channelName.trim()) {
-    throw new Error('mqtt:publishWaypoint: channelName must be a non-empty string');
-  }
-  const wp = a.waypoint;
-  if (!wp || typeof wp !== 'object') {
-    throw new Error('mqtt:publishWaypoint: waypoint must be an object');
-  }
-  const w = wp as Record<string, unknown>;
-  const id = Number(w.id);
-  if (!Number.isFinite(id)) throw new Error('mqtt:publishWaypoint: waypoint.id invalid');
-  const latitudeI = Number(w.latitudeI);
-  const longitudeI = Number(w.longitudeI);
-  if (!Number.isFinite(latitudeI) || !Number.isFinite(longitudeI)) {
-    throw new Error('mqtt:publishWaypoint: waypoint latitudeI/longitudeI invalid');
-  }
-  if (typeof w.name !== 'string')
-    throw new Error('mqtt:publishWaypoint: waypoint.name must be a string');
-  if (w.name.length > 256) throw new Error('mqtt:publishWaypoint: waypoint.name too long');
-  if (w.description != null && typeof w.description !== 'string') {
-    throw new Error('mqtt:publishWaypoint: waypoint.description invalid');
-  }
-  if (typeof w.description === 'string' && w.description.length > 1024) {
-    throw new Error('mqtt:publishWaypoint: waypoint.description too long');
-  }
-  if (w.icon != null) {
-    const icon = Number(w.icon);
-    if (!Number.isFinite(icon) || icon < 0)
-      throw new Error('mqtt:publishWaypoint: waypoint.icon invalid');
-  }
-  if (w.lockedTo != null) {
-    const lt = Number(w.lockedTo);
-    if (!Number.isFinite(lt) || lt < 0)
-      throw new Error('mqtt:publishWaypoint: waypoint.lockedTo invalid');
-  }
-  if (w.expire != null) {
-    const ex = Number(w.expire);
-    if (!Number.isFinite(ex) || ex < 0)
-      throw new Error('mqtt:publishWaypoint: waypoint.expire invalid');
-  }
-  validateOptionalPskBase64(a.pskBase64, 'mqtt:publishWaypoint');
-}
-
 const MQTT_MESHCORE_TOKEN_MAX_LENGTH = 8192;
 
 export interface MqttIpcDeps {
   mqttManager: MQTTManager;
   meshcoreMqttAdapter: MeshcoreMqttAdapter;
+  /** MeshCom uses the same generic MQTT.js adapter (MeshCore envelopes are ignored). */
+  meshcomMqttAdapter: MeshcoreMqttAdapter;
   getMainWindow: () => RendererPushTarget | null;
   /** MQTT node updates also feed the TAK bridge when it is running. */
   getTakServerManager: () => Pick<TakServerManager, 'onNodeUpdate'> | null;
@@ -301,7 +247,7 @@ export interface MqttIpcDeps {
    * everyone (`headless/mqttConnectionReuse.ts`).
    */
   keepLiveConnection?: (
-    protocol: 'meshtastic' | 'meshcore',
+    protocol: 'meshtastic' | 'meshcore' | 'meshcom',
     settings: MQTTSettings,
     status: MQTTStatus,
   ) => boolean;
@@ -309,15 +255,16 @@ export interface MqttIpcDeps {
 
 /** Forward MQTT client events and register `mqtt:*`. Channel name literals keep check:ipc-contract aligned. */
 export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
-  const { mqttManager, meshcoreMqttAdapter, getMainWindow } = deps;
+  const { mqttManager, meshcoreMqttAdapter, meshcomMqttAdapter, getMainWindow } = deps;
 
   /** Push to the renderer, or log that it was dropped because no window exists yet. */
   const push = (channel: string, payload: unknown, label: string, detail?: string): void => {
     const mainWindow = getMainWindow();
     if (mainWindow) mainWindow.webContents.send(channel, payload);
-    else if (detail === undefined) console.debug(`[main] ${label} dropped (mainWindow not ready)`);
+    // Literal format string (Semgrep unsafe-formatstring); the label is code, the detail is not.
+    else if (detail === undefined) console.debug('[main] %s dropped (mainWindow not ready)', label);
     else
-      console.debug(`[main] ${label} dropped (mainWindow not ready)`, sanitizeLogMessage(detail));
+      console.debug('[main] %s dropped (mainWindow not ready)', label, sanitizeLogMessage(detail));
   };
 
   mqttManager.on('status', (s: string) => {
@@ -363,19 +310,25 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
     );
   });
 
-  meshcoreMqttAdapter.on('status', (s: string) => {
-    deps.onStatusChange?.();
-    push('mqtt:status', { status: s, protocol: 'meshcore' }, 'mqtt:status (meshcore)', s);
-  });
-  meshcoreMqttAdapter.on('error', (msg: string) => {
-    push('mqtt:error', { error: msg, protocol: 'meshcore' }, 'mqtt:error (meshcore)', msg);
-  });
-  meshcoreMqttAdapter.on('clientId', (id: string) => {
-    push('mqtt:clientId', { clientId: id, protocol: 'meshcore' }, 'mqtt:clientId (meshcore)', id);
-  });
-  meshcoreMqttAdapter.on('subscribeWarning', (msg: string) => {
-    push('mqtt:warning', { warning: msg, protocol: 'meshcore' }, 'mqtt:warning (meshcore)', msg);
-  });
+  // MeshCore and MeshCom share the generic MQTT.js adapter; the same events reach the renderer.
+  for (const [adapter, protocol] of [
+    [meshcoreMqttAdapter, 'meshcore'],
+    [meshcomMqttAdapter, 'meshcom'],
+  ] as const) {
+    adapter.on('status', (s: string) => {
+      deps.onStatusChange?.();
+      push('mqtt:status', { status: s, protocol }, `mqtt:status (${protocol})`, s);
+    });
+    adapter.on('error', (msg: string) => {
+      push('mqtt:error', { error: msg, protocol }, `mqtt:error (${protocol})`, msg);
+    });
+    adapter.on('clientId', (id: string) => {
+      push('mqtt:clientId', { clientId: id, protocol }, `mqtt:clientId (${protocol})`, id);
+    });
+    adapter.on('subscribeWarning', (msg: string) => {
+      push('mqtt:warning', { warning: msg, protocol }, `mqtt:warning (${protocol})`, msg);
+    });
+  }
   meshcoreMqttAdapter.on('chatMessage', (m) => {
     push('mqtt:meshcore-chat', m, 'mqtt:meshcore-chat');
   });
@@ -387,7 +340,7 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       if (mainWindow) {
         mainWindow.webContents.send('mqtt:requestTokenRefresh', serverHost);
       } else {
-        console.warn('[main] proactive token refresh: mainWindow not ready');
+        console.warn('mcL0086 [main] proactive token refresh: mainWindow not ready');
       }
     },
   );
@@ -397,7 +350,7 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
     if (mainWindow) {
       mainWindow.webContents.send('mqtt:requestTokenRefresh', serverHost);
     } else {
-      console.warn('[main] token refresh needed: mainWindow not ready');
+      console.warn('mcL0087 [main] token refresh needed: mainWindow not ready');
     }
   });
 
@@ -408,13 +361,24 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       console.debug('[IPC] mqtt:connect');
       validateMqttSettings(settings);
       const s = settings as { mqttTransportProtocol?: string };
-      const mode = s.mqttTransportProtocol === 'meshcore' ? 'meshcore' : 'meshtastic';
+      const mode =
+        s.mqttTransportProtocol === 'meshcore'
+          ? 'meshcore'
+          : s.mqttTransportProtocol === 'meshcom'
+            ? 'meshcom'
+            : 'meshtastic';
       // Dual-mode: only disconnect the target manager before reconnecting it.
       // The other manager stays connected independently.
       const mqttSettings = settings as MQTTSettings;
       const clientId = resolveMqttBrokerClientId(mode, mqttSettings);
       const settingsWithClientId: MQTTSettings = { ...mqttSettings, clientId };
-      const status = (mode === 'meshcore' ? meshcoreMqttAdapter : mqttManager).getStatus();
+      const status = (
+        mode === 'meshcore'
+          ? meshcoreMqttAdapter
+          : mode === 'meshcom'
+            ? meshcomMqttAdapter
+            : mqttManager
+      ).getStatus();
       if (deps.keepLiveConnection?.(mode, settingsWithClientId, status)) {
         push('mqtt:status', { status, protocol: mode }, 'mqtt:status');
         return;
@@ -422,23 +386,33 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       if (mode === 'meshcore') {
         meshcoreMqttAdapter.disconnect();
         meshcoreMqttAdapter.connect(settingsWithClientId);
+      } else if (mode === 'meshcom') {
+        meshcomMqttAdapter.disconnect();
+        meshcomMqttAdapter.connect(settingsWithClientId);
       } else {
         mqttManager.disconnect();
         mqttManager.connect(settingsWithClientId);
       }
     } catch (err) {
-      console.error('[IPC] mqtt:connect failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0088 [IPC] mqtt:connect failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
   ipcMain.handle('mqtt:disconnect', (event, protocol?: MeshProtocol) => {
     assertIpcSender(event, 'mqtt:disconnect');
     try {
-      console.debug('[IPC] mqtt:disconnect', protocol ?? 'both');
+      console.debug('[IPC] mqtt:disconnect', protocol ?? 'all');
       if (!protocol || protocol === 'meshtastic') mqttManager.disconnect();
       if (!protocol || protocol === 'meshcore') meshcoreMqttAdapter.disconnect();
+      if (!protocol || protocol === 'meshcom') meshcomMqttAdapter.disconnect();
     } catch (err) {
-      console.error('[IPC] mqtt:disconnect failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0089 [IPC] mqtt:disconnect failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -448,8 +422,12 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       console.debug('[IPC] mqtt:powerResume');
       mqttManager.handlePowerResume();
       meshcoreMqttAdapter.handlePowerResume();
+      meshcomMqttAdapter.handlePowerResume();
     } catch (err) {
-      console.error('[IPC] mqtt:powerResume failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0090 [IPC] mqtt:powerResume failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -459,8 +437,12 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       console.debug('[IPC] mqtt:powerSuspend');
       mqttManager.handlePowerSuspend();
       meshcoreMqttAdapter.handlePowerSuspend();
+      meshcomMqttAdapter.handlePowerSuspend();
     } catch (err) {
-      console.error('[IPC] mqtt:powerSuspend failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0091 [IPC] mqtt:powerSuspend failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -469,12 +451,17 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
     try {
       console.debug('[IPC] mqtt:getClientId', protocol);
       if (protocol === 'meshcore') return meshcoreMqttAdapter.getClientId();
+      if (protocol === 'meshcom') return meshcomMqttAdapter.getClientId();
       if (protocol === 'meshtastic') return mqttManager.getClientId();
       // Fallback: return whichever is connected
       if (meshcoreMqttAdapter.getStatus() === 'connected') return meshcoreMqttAdapter.getClientId();
+      if (meshcomMqttAdapter.getStatus() === 'connected') return meshcomMqttAdapter.getClientId();
       return mqttManager.getClientId();
     } catch (err) {
-      console.error('[IPC] mqtt:getClientId failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0092 [IPC] mqtt:getClientId failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -486,8 +473,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       return meshcoreMqttAdapter.getTokenInfo(serverHost);
     } catch (err) {
       console.error(
-        '[IPC] mqtt:refreshMeshcoreToken failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0093 [IPC] mqtt:refreshMeshcoreToken failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -510,8 +497,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
         meshcoreMqttAdapter.updateToken(token, expiresAt);
       } catch (err) {
         console.error(
-          '[IPC] mqtt:updateMeshcoreToken failed:',
-          sanitizeLogMessage(errorMessageText(err)),
+          'mcL0094 [IPC] mqtt:updateMeshcoreToken failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         throw err;
       }
@@ -531,8 +518,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       });
     } catch (err) {
       console.error(
-        '[IPC] mqtt:updateChannelKeys failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0095 [IPC] mqtt:updateChannelKeys failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -546,8 +533,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       mqttManager.updateTopicPrefix(a.topicPrefix);
     } catch (err) {
       console.error(
-        '[IPC] mqtt:updateTopicPrefix failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0096 [IPC] mqtt:updateTopicPrefix failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -580,7 +567,10 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
         publishJsonMirror: a.publishJsonMirror,
       });
     } catch (err) {
-      console.error('[IPC] mqtt:publish failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0097 [IPC] mqtt:publish failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -603,7 +593,10 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
         retained: a.retained,
       });
     } catch (err) {
-      console.error('[IPC] mqtt:publishProxy failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0098 [IPC] mqtt:publishProxy failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -630,8 +623,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       });
     } catch (err) {
       console.error(
-        '[IPC] mqtt:publishMeshcore failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0099 [IPC] mqtt:publishMeshcore failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -667,8 +660,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       });
     } catch (err) {
       console.error(
-        '[IPC] mqtt:publishMeshcorePacketLog failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0100 [IPC] mqtt:publishMeshcorePacketLog failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -679,7 +672,10 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
     try {
       return mqttManager.getCachedNodes();
     } catch (err) {
-      console.error('[IPC] mqtt:getCachedNodes failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0101 [IPC] mqtt:getCachedNodes failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -689,8 +685,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       return mqttManager.getChannelNameToIndex();
     } catch (err) {
       console.error(
-        '[IPC] mqtt:getChannelNameToIndex failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0102 [IPC] mqtt:getChannelNameToIndex failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -733,8 +729,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
         return null;
       }
       console.error(
-        '[IPC] mqtt:publishNodeInfo failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0103 [IPC] mqtt:publishNodeInfo failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -777,8 +773,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       );
     } catch (err) {
       console.error(
-        '[IPC] mqtt:publishPosition failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0104 [IPC] mqtt:publishPosition failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -788,7 +784,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
     assertIpcSender(event, 'mqtt:publishWaypoint');
     try {
       console.debug('[IPC] mqtt:publishWaypoint');
-      validateMqttPublishWaypointArgs(args);
+      // Production: sibling mqtt-publish-waypoint-validation.js (out of measured index.js).
+      loadValidateMqttPublishWaypointArgs()(args);
       const a = args as {
         from: number;
         to: number;
@@ -805,8 +802,19 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
           icon?: number;
           lockedTo?: number;
           expire?: number;
+          geofenceRadius?: number;
+          boundingBox?: {
+            longitudeWestI: number;
+            latitudeSouthI: number;
+            longitudeEastI: number;
+            latitudeNorthI: number;
+          };
+          notifyOnEnter?: boolean;
+          notifyOnExit?: boolean;
+          notifyFavoritesOnly?: boolean;
         };
       };
+      validateOptionalPskBase64(a.pskBase64, 'mqtt:publishWaypoint');
       return mqttManager.publishWaypoint(
         a.from,
         a.to,
@@ -818,8 +826,8 @@ export function registerMqttIpcHandlers(deps: MqttIpcDeps): void {
       );
     } catch (err) {
       console.error(
-        '[IPC] mqtt:publishWaypoint failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0105 [IPC] mqtt:publishWaypoint failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }

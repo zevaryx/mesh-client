@@ -10,10 +10,12 @@ import {
   sanitizeNumericKeyLastRead,
   sanitizeViewKeyLastRead,
 } from './chatLastReadSanitize';
+import { observeSavedChatReceivedAt } from './chatReceiveOrder';
+import { projectConversationMutes } from './conversationMuteStorage';
 import { createDurableRendererSetting } from './durableRendererSetting';
 import { loadPersistedMeshcoreSelfNodeId } from './meshcoreLastSelfNodeId';
 import { parseStoredJson } from './parseStoredJson';
-import type { MeshProtocol } from './types';
+import { type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from './types';
 
 /** Cap persisted flood-scope override map size (view keys). */
 const FLOOD_SCOPE_OVERRIDE_MAX_KEYS = 200;
@@ -28,7 +30,7 @@ const LEGACY_OPEN_DM_TABS_KEY = 'mesh-client:openDmTabs';
 const LEGACY_LAST_READ_KEY = 'mesh-client:lastRead';
 
 const chatLastReadPersistence = Object.fromEntries(
-  (['meshtastic', 'meshcore', 'reticulum'] as const).map((protocol) => [
+  REGISTERED_MESH_PROTOCOLS.map((protocol) => [
     protocol,
     createDurableRendererSetting(
       lastReadStorageKey(protocol),
@@ -45,7 +47,7 @@ const roomsLastReadPersistence = createDurableRendererSetting(
 export async function hydrateChatLastRead(
   settings: Partial<Record<string, string>>,
 ): Promise<void> {
-  const chat = (['meshtastic', 'meshcore', 'reticulum'] as const).map(async (protocol) => {
+  const chat = REGISTERED_MESH_PROTOCOLS.map(async (protocol) => {
     const persistence = chatLastReadPersistence[protocol];
     if (settings[DURABLE_RENDERER_STORAGE_KEYS.chatLastRead[protocol]] === undefined) {
       persistence.write(JSON.stringify(loadPersistedLastReadInitial(protocol)));
@@ -391,15 +393,15 @@ export function clearFloodScopeOverride(protocol: MeshProtocol, viewKey: string)
 export function loadMutedViews(protocol: MeshProtocol): Set<string> {
   try {
     const raw = localStorage.getItem(`mesh-client:mutedViews:${protocol}`);
-    if (!raw) return new Set();
+    if (!raw) return projectConversationMutes(protocol, new Set());
     const parsed = parseStoredJson<unknown>(raw, 'ChatPanel mutedViews');
     if (Array.isArray(parsed) && parsed.every((v): v is string => typeof v === 'string')) {
-      return new Set(parsed);
+      return projectConversationMutes(protocol, new Set(parsed));
     }
   } catch (e) {
     console.debug('[chatPanelProtocolStorage] loadMutedViews failed ' + errLikeToLogString(e));
   }
-  return new Set();
+  return projectConversationMutes(protocol, new Set());
 }
 
 /** Persist muted view keys for this protocol. */
@@ -499,17 +501,39 @@ function isStarredMessage(value: unknown): value is StarredMessage {
 
 const STARRED_LIMIT = 200;
 
+/** A room star id saved before it ended with the post's text: `room:<room>:<second>:<sender>`. */
+const LEGACY_ROOM_STAR_ID = /^room:[0-9]+:[0-9]+:-?[0-9]+$/;
+
+/**
+ * A room star id ends with the post's text (`roomPostRowKey`), so two posts by one author in the
+ * same second keep separate stars. A star saved before that has no text in its id; its saved
+ * `payload` is the starred post's text, so appending it gives the id that post has now.
+ */
+function withCurrentRoomStarId(star: StarredMessage): StarredMessage {
+  if (!LEGACY_ROOM_STAR_ID.test(star.starId)) return star;
+  return { ...star, starId: `${star.starId}:${star.payload}` };
+}
+
+/** Parse a stored starred document (the `mesh-client:starred:<protocol>` value) already read. */
+export function parseStarred(raw: string | null): StarredMessage[] {
+  if (!raw) return [];
+  try {
+    const parsed = parseStoredJson<unknown>(raw, 'ChatPanel starred');
+    if (Array.isArray(parsed)) return parsed.filter(isStarredMessage).map(withCurrentRoomStarId);
+  } catch (e) {
+    console.debug('[chatPanelProtocolStorage] parseStarred failed ' + errLikeToLogString(e));
+  }
+  return [];
+}
+
 /** Load starred messages for this protocol. */
 export function loadStarred(protocol: MeshProtocol): StarredMessage[] {
   try {
-    const raw = localStorage.getItem(`mesh-client:starred:${protocol}`);
-    if (!raw) return [];
-    const parsed = parseStoredJson<unknown>(raw, 'ChatPanel starred');
-    if (Array.isArray(parsed)) return parsed.filter(isStarredMessage);
+    return parseStarred(localStorage.getItem(`mesh-client:starred:${protocol}`));
   } catch (e) {
     console.debug('[chatPanelProtocolStorage] loadStarred failed ' + errLikeToLogString(e));
+    return [];
   }
-  return [];
 }
 
 /** Persist starred messages for this protocol. Enforces STARRED_LIMIT by dropping oldest. */
@@ -815,17 +839,100 @@ export function ensureReticulumChatLastReadSanitized(
   return sanitized;
 }
 
+/** Set once the marks below were converted; a browser preference, so SQLite keeps it too. */
+const READ_MARKS_BY_ARRIVAL_KEY = 'mesh-client:readMarksByArrival';
+
+function lowerMarksAhead<K extends string | number>(
+  marks: Readonly<Record<K, number>>,
+  nowMs: number,
+): Record<K, number> | null {
+  let lowered: Record<K, number> | null = null;
+  for (const [key, mark] of Object.entries(marks) as [K, number][]) {
+    if (typeof mark !== 'number' || !(mark > nowMs)) continue;
+    lowered ??= { ...marks };
+    lowered[key] = nowMs;
+  }
+  return lowered;
+}
+
+/**
+ * Read marks saved before reads went by arrival were the newest read stamp, up to 300 s ahead of
+ * the clock (`MESSAGE_TIMESTAMP_MAX_FUTURE_SKEW_SEC`). Arrivals after an upgrade inside that window
+ * would count as read, so at the first start of this version every Chat and Rooms mark ahead of
+ * the start drops to the start. A line read just before the upgrade whose stamp ran ahead can show
+ * as unread once; that is preferred to hiding a new line. Runs once: later marks come from
+ * receipts, which can sit ahead of this clock after a set-back. Call after durable hydration and
+ * before panels read marks; returns false when it did nothing (already done, or not hydrated).
+ */
+export function convertSavedReadMarksOnce(nowMs = Date.now()): boolean {
+  try {
+    if (localStorage.getItem(READ_MARKS_BY_ARRIVAL_KEY) === '1') return false;
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/chatPanelProtocolStorage] catch:', e);
+
+    return false;
+  }
+  // Never write over a namespace that was not read from the database: an unreadable one keeps its
+  // saved value (its marks cannot be read anyway). With none read, the next start tries again.
+  const protocols = REGISTERED_MESH_PROTOCOLS.filter((protocol) =>
+    chatLastReadPersistence[protocol].isHydrated(),
+  );
+  const roomsHydrated = roomsLastReadPersistence.isHydrated();
+  if (protocols.length === 0 && !roomsHydrated) return false;
+  for (const protocol of protocols) {
+    const lowered = lowerMarksAhead(loadPersistedLastReadInitial(protocol), nowMs);
+    if (lowered) {
+      savePersistedLastRead(protocol, lowered);
+      notifyPersistedLastReadChanged(protocol);
+    }
+  }
+  const rooms = roomsHydrated ? lowerMarksAhead(loadPersistedRoomsLastRead(), nowMs) : null;
+  if (rooms) {
+    savePersistedRoomsLastRead(rooms);
+    notifyPersistedRoomsLastReadChanged();
+  }
+  try {
+    localStorage.setItem(READ_MARKS_BY_ARRIVAL_KEY, '1');
+  } catch (e) {
+    console.debug(
+      '[chatPanelProtocolStorage] set read-mark conversion flag failed ' + errLikeToLogString(e),
+    );
+  }
+  return true;
+}
+
+/**
+ * Chat and Rooms read marks are receipt times, so at every start the receipt clock resumes above
+ * the newest saved one, as it does above the newest saved receipt: a line that arrives while this
+ * clock is set back then lands above the mark and counts as unread, even when the rows that set
+ * the mark are not loaded (a converted mark, or a conversation with no rows in memory). A mark
+ * more than a day ahead is ignored, like such a receipt (`observeSavedChatReceivedAt`). RRC marks
+ * are stamped times and stay out. Call after durable hydration, before panels read marks.
+ */
+export function observeSavedReadMarks(nowMs = Date.now()): void {
+  for (const protocol of REGISTERED_MESH_PROTOCOLS) {
+    if (!chatLastReadPersistence[protocol].isHydrated()) continue;
+    for (const [key, mark] of Object.entries(loadPersistedLastReadInitial(protocol))) {
+      if (key.startsWith('ch:') || key.startsWith('dm:')) observeSavedChatReceivedAt(mark, nowMs);
+    }
+  }
+  if (!roomsLastReadPersistence.isHydrated()) return;
+  for (const mark of Object.values(loadPersistedRoomsLastRead())) {
+    observeSavedChatReceivedAt(mark, nowMs);
+  }
+}
+
 /** Clamp MeshCore room last-read watermarks that exceed post times or client clock. */
 export function sanitizeMeshcoreRoomsLastRead(
   persisted: Readonly<Record<number, number>>,
-  messages: readonly { roomServerId?: number; timestamp: number }[],
+  messages: readonly { roomServerId?: number; timestamp: number; receivedAt?: number }[],
 ): Record<number, number> {
   const maxById = maxRoomPostTimestampByServerId(messages);
   return sanitizeNumericKeyLastRead(persisted, maxById);
 }
 
 export function getSanitizedMeshcoreRoomsLastRead(
-  messages: readonly { roomServerId?: number; timestamp: number }[],
+  messages: readonly { roomServerId?: number; timestamp: number; receivedAt?: number }[],
 ): Record<number, number> {
   return sanitizeMeshcoreRoomsLastRead(loadPersistedRoomsLastRead(), messages);
 }
@@ -863,4 +970,26 @@ export function removePersistedLastReadForChannel(protocol: MeshProtocol, channe
 export function clearPersistedRoomsLastRead(): void {
   savePersistedRoomsLastRead({});
   notifyPersistedRoomsLastReadChanged();
+}
+
+/** Drop the last-read watermark for one MeshCore room server (Chat Rooms dismiss). */
+export function removePersistedRoomsLastReadForRoom(nodeId: number): void {
+  if (!Number.isInteger(nodeId) || nodeId <= 0) return;
+  const drop = nodeId >>> 0;
+  const loaded = loadPersistedRoomsLastRead();
+  if (!(drop in loaded)) return;
+  const next: Record<number, number> = {};
+  for (const [id, ts] of Object.entries(loaded)) {
+    const n = Number(id) >>> 0;
+    if (n !== drop) next[n] = ts;
+  }
+  try {
+    savePersistedRoomsLastRead(next);
+    notifyPersistedRoomsLastReadChanged();
+  } catch (e) {
+    console.debug(
+      '[chatPanelProtocolStorage] removePersistedRoomsLastReadForRoom failed ' +
+        errLikeToLogString(e),
+    );
+  }
 }

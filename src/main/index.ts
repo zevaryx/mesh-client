@@ -7,9 +7,9 @@ import {
   type Event as ElectronEvent,
   ipcMain,
   Menu,
-  MenuItem,
   type NativeImage,
   nativeImage,
+  net,
   Notification,
   powerMonitor,
   powerSaveBlocker,
@@ -37,6 +37,15 @@ import { docsSitePageUrl } from '../shared/docsSite';
 import { findLxmUrlInArgv, isForwardableMeshClientOpenUrl } from '../shared/meshClientDeepLink';
 import type { MeshProtocol } from '../shared/meshProtocol';
 import {
+  DEFAULT_POWER_SAVE_MODE,
+  normalizePowerSaveLinkType,
+  type PowerSaveLinkType,
+  type PowerSaveMode,
+  powerSaveModeFromStored,
+  PREVENT_SLEEP_SETTING_KEY,
+  shouldHoldPowerSaveBlocker,
+} from '../shared/powerSavePolicy';
+import {
   isRendererStorageDeletionSetting,
   RENDERER_INDEX_URL,
   RENDERER_SCHEME,
@@ -48,6 +57,7 @@ import { showCrashReportDialog } from './crash-report-dialog';
 import {
   closeDatabase,
   getDatabase,
+  getDatabaseIfOpen,
   initDatabase,
   isDatabaseSchemaTooNewError,
   isDatabaseSchemaUpgradeDeclinedError,
@@ -56,13 +66,15 @@ import { getDbForIpc } from './db-ipc-lifecycle';
 import { resetDurableRendererData, seedDurableRendererSettings } from './durableRendererSettings';
 import { formatDatabaseSchemaTooNewMessage, showFatalStartupError } from './fatal-startup-dialog';
 import { gattSidecarProxy } from './gatt-sidecar-proxy';
-import { isHarmlessSocketOptionError } from './harmlessSocketOptionError';
+import {
+  isHarmlessSocketOptionError,
+  isHarmlessStdioBrokenPipeError,
+} from './harmlessSocketOptionError';
 import { validateHttpHost } from './httpHostValidation';
 import { seedIncidentsOn } from './incident-database';
 import { registerAiHandlers } from './ipc/ai-handlers';
 import { registerAppSettingsIpcHandlers } from './ipc/app-settings-handlers';
 import { registerBeaconIpcHandlers } from './ipc/beacon-handlers';
-import { registerBluetoothctlIpcHandlers } from './ipc/bluetoothctl-handlers';
 import { registerChatContentIpcHandlers } from './ipc/chat-content-handlers';
 import { registerChatOutboxIpcHandlers } from './ipc/chat-outbox-handlers';
 import { registerMeshcoreDbIpcHandlers } from './ipc/db-meshcore-handlers';
@@ -72,7 +84,7 @@ import {
   registerMeshtasticDbIpcHandlers,
   upsertMeshtasticNodeRow,
 } from './ipc/db-meshtastic-handlers';
-import { registerEnvironmentTelemetryIpcHandlers } from './ipc/environment-telemetry-handlers';
+import { registerElevationIpcHandlers } from './ipc/elevation-handlers';
 import { registerFileDialogIpcHandlers } from './ipc/file-dialog-handlers';
 import { registerFlasherHandlers } from './ipc/flasher-handlers';
 import { registerGattIpcHandlers } from './ipc/gatt-handlers';
@@ -80,7 +92,10 @@ import { registerGeoIpcHandlers } from './ipc/geo-handlers';
 import { registerGpsIpcHandlers } from './ipc/gps-handlers';
 import { connectMeshtasticHttpFromMain, registerHttpBridgeIpcHandlers } from './ipc/http-bridge';
 import { registerIncidentIpcHandlers } from './ipc/incident-handlers';
+import { registerLinuxBluetoothIpcHandlers } from './ipc/linux-bluetooth-handlers';
+import { registerLiveMapWindows } from './ipc/live-map-handlers';
 import { registerLogIpcHandlers } from './ipc/log-handlers';
+import { registerMapOverlayIpcHandlers } from './ipc/map-overlay-handlers';
 import { registerMqttIpcHandlers } from './ipc/mqtt-handlers';
 import { registerNotificationSoundHandlers } from './ipc/notification-sound-handlers';
 import { registerOfflineMapsIpcHandlers } from './ipc/offline-maps-handlers';
@@ -92,6 +107,7 @@ import {
 } from './ipc/reticulum-handlers';
 import { registerReticulumIdentityIpcHandlers } from './ipc/reticulum-identity-handlers';
 import { registerRrcDbIpcHandlers } from './ipc/rrc-db-handlers';
+import { registerScheduledBroadcastIpcHandlers } from './ipc/scheduled-broadcast-handlers';
 import { registerSecureSecretsIpcHandlers } from './ipc/secure-secrets-handlers';
 import { registerServiceAnnouncementIpcHandlers } from './ipc/service-announcement-handlers';
 import { registerTakIpcHandlers } from './ipc/tak-handlers';
@@ -101,6 +117,8 @@ import {
   registerTcpBridgeIpcHandlers,
 } from './ipc/tcp-bridge';
 import { registerTranslationHandlers } from './ipc/translation-handlers';
+import { registerWeatherIpcHandlers } from './ipc/weather-handlers';
+import { loadPaintTrayUnreadDot } from './loadTrayUnreadDot';
 import {
   flushLogBeforeQuit,
   formatRuntimeLogTag,
@@ -109,14 +127,19 @@ import {
   patchMainConsole,
   sanitizeLogMessage,
   setMainWindow,
+  setVerboseLoggingEnabled,
+  VERBOSE_LOGGING_SETTING_KEY,
 } from './log-service';
 import { MeshcoreMqttAdapter } from './meshcore-mqtt-adapter';
 import { loadDesktopMeshtasticHost } from './meshtastic-backend/desktopHostLoader';
 import { ensureMicrophoneAccess, isAllowedMicrophonePrivacySettingsUrl } from './microphoneAccess';
 import { MQTTManager } from './mqtt-manager';
+import { CustomMapSourceStore } from './offline-maps/custom-sources';
+import { CustomMapSourcesService } from './offline-maps/custom-sources-service';
 import { createMeshTilesProtocolHandler } from './offline-maps/protocol';
 import { createTileCache, type TileCache } from './offline-maps/tile-cache';
 import { PermissionDecisionLogger } from './permissionDecisionLog';
+import { createRendererMemoryAutoSampler } from './renderer-memory-auto-sampler';
 import { createRendererHeartbeatWatchdog } from './rendererHeartbeatWatchdog';
 import {
   isAllowedRendererDeviceOrigin,
@@ -128,6 +151,8 @@ import { rendererProcessMemoryBytes } from './rendererProcessMemory';
 import { commitImportedRendererStorageIntents } from './rendererStorageIntentMigration';
 import { resolveRendererLoadUrl } from './resolveRendererLoadUrl';
 import { assertReticulumAttachmentPathJailed } from './reticulum-attachment-path';
+import { reticulumConfigDirHasEnabledLocalRadio } from './reticulum-ble-rnode-config';
+import { reticulumUserConfigDir } from './reticulum-config-validate';
 import { ReticulumSidecarManager } from './reticulum-sidecar-manager';
 import { errorMessageText } from './sanitize-log-message';
 import { createTakServerHost, IDLE_TAK_STATUS, validateTakSettings } from './tak/tak-server-host';
@@ -135,13 +160,22 @@ import type { TakServerManager } from './tak-server-manager';
 import { updateUnreadAppBadge } from './unreadAppBadge';
 import { getCheckNowFromMenu, initUpdater } from './updater';
 import { assertIpcSender, suspendIpcSender, validateIpcSender } from './validate-ipc-sender';
+import { createWeatherProtocolHandler } from './weather/weather-protocol';
 import {
   beginRendererStorageReset,
   checkRendererOriginStorageHealth,
   resumePendingRendererStorageReset,
   runWebStorageOriginMigration,
 } from './webStorageOriginMigration';
+import { attachWindowContextMenu } from './windowContextMenu';
 import { buildWindowsAboutDocumentHtml } from './windows-about-html';
+import {
+  attachWindowStatePersistence,
+  DEFAULT_WINDOW_STATE,
+  isWindowStateOnScreen,
+  readWindowState,
+  writeWindowState,
+} from './windowState';
 
 // Route main-process console through log file + Log panel (must run before other code logs)
 patchMainConsole();
@@ -151,7 +185,10 @@ try {
   crashReporter.start({ uploadToServer: false });
   console.debug('[main] crashReporter started (uploadToServer: false)');
 } catch (e: unknown) {
-  console.warn('[main] crashReporter.start failed:', sanitizeLogMessage(errorMessageText(e)));
+  console.warn(
+    'mcL0039 [main] crashReporter.start failed:',
+    sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+  );
 }
 
 // Custom scheme for offline map tiles (must register before app.whenReady).
@@ -173,6 +210,10 @@ protocol.registerSchemesAsPrivileged([
   },
   {
     scheme: 'mesh-tiles',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+  },
+  {
+    scheme: 'mesh-weather',
     privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
   },
 ]);
@@ -201,60 +242,12 @@ const HELP_URL_GITHUB = 'https://github.com/Colorado-Mesh/mesh-client';
 const HELP_URL_DISCORD = 'https://discord.com/invite/McChKR5NpS';
 
 // ─── Window state persistence ───────────────────────────────────────
-interface WindowState {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
 const WINDOW_STATE_PATH = path.join(app.getPath('userData'), 'window-state.json');
-const DEFAULT_WINDOW_STATE: WindowState = { x: 0, y: 0, width: 1200, height: 800 };
-
-function loadWindowState(): WindowState {
-  try {
-    if (fs.existsSync(WINDOW_STATE_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(WINDOW_STATE_PATH, 'utf-8')) as unknown;
-      if (
-        raw &&
-        typeof raw === 'object' &&
-        typeof (raw as Record<string, unknown>).x === 'number' &&
-        typeof (raw as Record<string, unknown>).y === 'number' &&
-        typeof (raw as Record<string, unknown>).width === 'number' &&
-        typeof (raw as Record<string, unknown>).height === 'number'
-      ) {
-        return raw as WindowState;
-      }
-    }
-  } catch {
-    // catch-no-log-ok: non-critical; fall through to defaults
-  }
-  return DEFAULT_WINDOW_STATE;
-}
-
-function saveWindowState(state: WindowState): void {
-  try {
-    fs.writeFileSync(WINDOW_STATE_PATH, JSON.stringify(state), 'utf-8');
-  } catch {
-    // catch-no-log-ok: non-critical persistence failure
-  }
-}
-
-function isWindowStateOnScreen(state: WindowState): boolean {
-  const displays = screen.getAllDisplays();
-  return displays.some((d) => {
-    const { x, y, width, height } = d.workArea;
-    return (
-      state.x < x + width &&
-      state.x + state.width > x &&
-      state.y < y + height &&
-      state.y + state.height > y
-    );
-  });
-}
 
 const mqttManager = new MQTTManager();
 const meshcoreMqttAdapter = new MeshcoreMqttAdapter();
+/** MeshCom uses the same generic MQTT.js adapter; envelopes are MeshCore-specific and ignored. */
+const meshcomMqttAdapter = new MeshcoreMqttAdapter();
 const takServerHost = createTakServerHost({ getMainWindow: () => mainWindow });
 const ensureTakServerManager = (): Promise<TakServerManager> => takServerHost.ensure();
 
@@ -272,7 +265,11 @@ function ensureReticulumSidecarManager(): ReticulumSidecarManager {
 }
 
 function isAnyMqttConnected(): boolean {
-  return mqttManager.getStatus() === 'connected' || meshcoreMqttAdapter.getStatus() === 'connected';
+  return (
+    mqttManager.getStatus() === 'connected' ||
+    meshcoreMqttAdapter.getStatus() === 'connected' ||
+    meshcomMqttAdapter.getStatus() === 'connected'
+  );
 }
 
 function isReticulumSidecarRunning(): boolean {
@@ -289,16 +286,37 @@ function hasLiveConnection(): boolean {
   );
 }
 
+/** Last computed decision; used only to avoid a debug line per status event. */
+let lastPowerSaveHold: boolean | null = null;
+
 function syncPowerSaveBlocker(): void {
-  if (hasLiveConnection()) startPowerSaveBlocker();
+  const mode = readPowerSaveMode();
+  const sidecarRunning = isReticulumSidecarRunning();
+  const hold = shouldHoldPowerSaveBlocker(mode, {
+    meshtastic: { connected: meshtasticDeviceConnected, link: meshtasticConnectionType },
+    meshcore: { connected: meshcoreDeviceConnected, link: meshcoreConnectionType },
+    mqtt: isAnyMqttConnected(),
+    reticulumSidecar: sidecarRunning,
+    reticulumLocalRadio:
+      sidecarRunning && reticulumConfigDirHasEnabledLocalRadio(reticulumUserConfigDir()),
+  });
+  if (hold !== lastPowerSaveHold) {
+    lastPowerSaveHold = hold;
+    console.debug('[main] power-save policy:', mode, hold ? 'hold' : 'release');
+  }
+  if (hold) startPowerSaveBlocker();
   else stopPowerSaveBlocker();
 }
 
 let mainWindow: BrowserWindow | null = null;
+/** Set when MeshCom UDP bridge sibling chunk loads (out of measured main budget). */
+let destroyRegisteredUdpBridgeSocketsRef: ((reason: string) => void) | null = null;
 let reloadMainRenderer: ((beforeLoad?: () => void) => Promise<void>) | null = null;
 let rendererLoadPromise: Promise<void> | null = null;
+let rendererMemoryAutoSampler: ReturnType<typeof createRendererMemoryAutoSampler> | null = null;
 const rendererHeartbeatWatchdog = createRendererHeartbeatWatchdog();
 let offlineTileCache: TileCache | null = null;
+let customMapSources: CustomMapSourcesService | null = null;
 /** Win32 About: native About panel can hard-crash; use a small HTML BrowserWindow instead (#406). */
 let windowsAboutWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -308,6 +326,8 @@ let trayContextMenu: Menu | null = null;
 let appMenu: Menu | null = null;
 let meshtasticDeviceConnected = false;
 let meshcoreDeviceConnected = false;
+let meshtasticConnectionType: PowerSaveLinkType | null = null;
+let meshcoreConnectionType: PowerSaveLinkType | null = null;
 let isQuitting = false;
 let shutdownDone = false;
 /** Shared quit/relaunch single-flight (app:quit, app:relaunch). */
@@ -325,6 +345,8 @@ async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void>
   isQuitting = true;
   meshtasticDeviceConnected = false;
   meshcoreDeviceConnected = false;
+  meshtasticConnectionType = null;
+  meshcoreConnectionType = null;
   gattSidecarProxy.setQuitting();
   // Drop exclusive hold locally without HTTP so quit never ensurePort()-respawns sidecar.
   gattSidecarProxy.setRnodeBondRecoveryExclusive(false);
@@ -333,7 +355,7 @@ async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void>
       await gattSidecarProxy.disconnectAll();
     } catch (err) {
       console.error(
-        '[main] quitMainProcess GATT disconnectAll failed:',
+        'mcL0040 [main] quitMainProcess GATT disconnectAll failed:',
         sanitizeLogMessage(errorMessageText(err)),
       );
     }
@@ -342,6 +364,7 @@ async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void>
 
     destroyRegisteredTcpBridgeSockets('quitMainProcess TCP socket destroy (ignored)');
     meshtasticDesktopBackend?.dispose();
+    destroyRegisteredUdpBridgeSocketsRef?.('quitMainProcess UDP socket destroy (ignored)');
     stopPowerSaveBlocker();
 
     tray?.destroy();
@@ -351,12 +374,18 @@ async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void>
     }
     app.exit(0);
   } catch (err) {
-    console.error('[main] quitMainProcess failed:', sanitizeLogMessage(errorMessageText(err)));
+    console.error(
+      'mcL0041 [main] quitMainProcess failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
     if (opts.relaunch) {
       try {
         app.relaunch();
-      } catch {
-        // catch-no-log-ok relaunch already best-effort in failure path before quit
+      } catch (e: unknown) {
+        console.debug(
+          '[main/index] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       }
     }
     app.quit();
@@ -387,6 +416,7 @@ async function shutdownAppResources(): Promise<void> {
   try {
     mqttManager.disconnect();
     meshcoreMqttAdapter.disconnect();
+    meshcomMqttAdapter.disconnect();
   } catch (err) {
     console.debug(
       '[main] MQTT disconnect during shutdown (ignored):',
@@ -511,13 +541,21 @@ const OSM_HTTP_REFERRER = 'https://meshtastic-client.app/';
 process.on('uncaughtException', (error) => {
   if (isHarmlessSocketOptionError(error)) {
     console.warn(
-      '[main] Ignoring best-effort socket QoS failure:',
+      'mcL0042 [main] Ignoring best-effort socket QoS failure:',
+      sanitizeLogMessage(error.message),
+    );
+    return;
+  }
+  if (isHarmlessStdioBrokenPipeError(error)) {
+    // Terminal echo lost its pipe (GUI/AppImage); disk log still works (#1492).
+    console.warn(
+      'mcL0043 [main] Ignoring broken stdout/stderr pipe:',
       sanitizeLogMessage(error.message),
     );
     return;
   }
   console.error(
-    '[main] Uncaught exception:',
+    'mcL0044 [main] Uncaught exception:',
     sanitizeLogMessage(error?.stack ?? error?.message ?? String(error)),
   );
   void flushLogBeforeQuit();
@@ -529,13 +567,20 @@ process.on('uncaughtException', (error) => {
 process.on('unhandledRejection', (reason) => {
   if (isHarmlessSocketOptionError(reason)) {
     console.warn(
-      '[main] Ignoring best-effort socket QoS failure:',
+      'mcL0045 [main] Ignoring best-effort socket QoS failure:',
+      sanitizeLogMessage(reason instanceof Error ? reason.message : String(reason)),
+    );
+    return;
+  }
+  if (isHarmlessStdioBrokenPipeError(reason)) {
+    console.warn(
+      'mcL0046 [main] Ignoring broken stdout/stderr pipe:',
       sanitizeLogMessage(errorMessageText(reason)),
     );
     return;
   }
   console.error(
-    '[main] Unhandled rejection:',
+    'mcL0047 [main] Unhandled rejection:',
     sanitizeLogMessage(reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)),
   );
   void flushLogBeforeQuit();
@@ -546,11 +591,14 @@ process.on('unhandledRejection', (reason) => {
 
 // ─── IPC validation helpers (main process boundary) ───────────────────
 // db:* validators live in ipc/db-ipc-validation.ts.
-
 // Enable Web Serial at the process level (LoRa BLE uses sidecar btleplug, not Web Bluetooth).
 app.commandLine.appendSwitch('enable-blink-features', 'Serial');
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-experimental-web-platform-features');
+}
+// OS-specific (#1487): Chromium audio utility can open no WASAPI session on some Win11 USB outs.
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('disable-features', 'AudioServiceOutOfProcess,AudioServiceSandbox');
 }
 
 // ─── Icon Path Helper ──────────────────────────────────────────────
@@ -593,13 +641,16 @@ function buildTrayIcon(hasUnread: boolean): Electron.NativeImage {
       base = nativeImage.createFromPath(trayIconPath).resize({ width: 22, height: 22 });
     }
   } catch (e) {
-    console.error('[main] tray icon load failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0048 [main] tray icon load failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 
   if (!hasUnread) return base;
 
   try {
-    // Overlay the red dot for unread messages
+    // Overlay the red unread dot (BGRA + halo; see paintTrayUnreadDot / #1455).
     // Use getSize() after resize so the dot scales correctly with retina/2x template images.
     // toBitmap() on macOS template images may return a buffer that is not exactly
     // width*height*4 bytes, so we allocate the expected size and copy what we have.
@@ -609,28 +660,14 @@ function buildTrayIcon(hasUnread: boolean): Electron.NativeImage {
     const bitmap = Buffer.alloc(expectedSize, 0);
     rawBitmap.copy(bitmap, 0, 0, Math.min(rawBitmap.length, expectedSize));
 
-    const dotR = Math.max(2, Math.round(actualW / 8));
-    const dotCx = actualW - dotR - 1;
-    const dotCy = dotR + 1;
-
-    for (let py = 0; py < actualH; py++) {
-      for (let px = 0; px < actualW; px++) {
-        const dx = px - dotCx;
-        const dy = py - dotCy;
-        if (dx * dx + dy * dy <= dotR * dotR) {
-          const idx = (py * actualW + px) * 4;
-          bitmap[idx] = 239; // R
-          bitmap[idx + 1] = 68; // G
-          bitmap[idx + 2] = 68; // B
-          bitmap[idx + 3] = 255; // A
-        }
-      }
-    }
-
+    // Production ships `tray-unread-dot.js` beside index.js (out of measured budget).
+    loadPaintTrayUnreadDot()(bitmap, actualW, actualH);
+    // OS-specific: createFromBitmap() builds a fresh NSImage and drops the template flag
+    // set on the base load above. Leave unread non-template so the red badge stays colored.
     return nativeImage.createFromBitmap(bitmap, { width: actualW, height: actualH });
   } catch (e) {
     console.error(
-      '[main] tray unread icon overlay failed:',
+      'mcL0049 [main] tray unread icon overlay failed:',
       sanitizeLogMessage(errorMessageText(e)),
     );
     return base;
@@ -667,6 +704,7 @@ function setupTray(window: BrowserWindow) {
           isQuitting = true;
           mqttManager.disconnect();
           meshcoreMqttAdapter.disconnect();
+          meshcomMqttAdapter.disconnect();
           meshtasticDeviceConnected = false;
           meshcoreDeviceConnected = false;
           mainWindow?.destroy();
@@ -676,7 +714,10 @@ function setupTray(window: BrowserWindow) {
     ]);
     tray.setContextMenu(trayContextMenu);
   } catch (e) {
-    console.error('[main] tray setup failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0050 [main] tray setup failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     tray = null;
     trayContextMenu = null;
   }
@@ -731,19 +772,25 @@ function applyAboutPanelOptions(): void {
       });
     }
   } catch (e: unknown) {
-    console.warn('[main] setAboutPanelOptions failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.warn(
+      'mcL0051 [main] setAboutPanelOptions failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 }
 
 function openHelpExternalLink(rawUrl: string): void {
   const target = parseHttpOrHttpsUrl(rawUrl);
   if (!target) {
-    console.warn('[main] help link: invalid url', sanitizeLogMessage(rawUrl.slice(0, 200)));
+    console.warn('mcL0052 [main] help link: invalid url', sanitizeLogMessage(rawUrl.slice(0, 200)));
     return;
   }
   console.debug(`[main] help link: openExternal url=${sanitizeLogMessage(target.toString())}`);
   void shell.openExternal(target.toString() /* parseHttpOrHttpsUrl */).catch((e: unknown) => {
-    console.error('[main] help link: openExternal failed', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0053 [main] help link: openExternal failed',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   });
 }
 
@@ -847,7 +894,7 @@ function showWindowsAboutFallbackWindow(): void {
 
     void win.loadURL(dataUrl).catch((e: unknown) => {
       console.error(
-        '[main] about: Windows HTML load failed',
+        'mcL0054 [main] about: Windows HTML load failed',
         sanitizeLogMessage(errorMessageText(e)),
       );
       if (!win.isDestroyed()) win.destroy();
@@ -855,7 +902,7 @@ function showWindowsAboutFallbackWindow(): void {
     });
   } catch (e: unknown) {
     console.error(
-      '[main] about: Windows HTML fallback failed',
+      'mcL0055 [main] about: Windows HTML fallback failed',
       sanitizeLogMessage(errorMessageText(e)),
     );
     try {
@@ -863,8 +910,11 @@ function showWindowsAboutFallbackWindow(): void {
         `About ${app.name}`,
         `${app.name}\nVersion ${app.getVersion()}\n\nCould not open the About window.`,
       );
-    } catch {
-      // catch-no-log-ok dialog unavailable; error already logged above
+    } catch (e: unknown) {
+      console.debug(
+        '[main/index] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
   }
 }
@@ -882,13 +932,16 @@ function showAboutDialog(): void {
     }
     app.showAboutPanel();
   } catch (e) {
-    console.error('[main] about dialog failed', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0056 [main] about dialog failed',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
 
     try {
       dialog.showErrorBox(`About ${appName}`, `${appName}\nVersion ${version}`);
     } catch (fallbackError) {
       console.error(
-        '[main] about dialog fallback failed',
+        'mcL0057 [main] about dialog fallback failed',
         sanitizeLogMessage(errorMessageText(fallbackError)),
       );
     }
@@ -935,6 +988,7 @@ function setupAppMenu() {
               isQuitting = true;
               mqttManager.disconnect();
               meshcoreMqttAdapter.disconnect();
+              meshcomMqttAdapter.disconnect();
               app.quit();
             },
           },
@@ -960,6 +1014,7 @@ function setupAppMenu() {
               isQuitting = true;
               mqttManager.disconnect();
               meshcoreMqttAdapter.disconnect();
+              meshcomMqttAdapter.disconnect();
               app.quit();
             },
           },
@@ -999,7 +1054,7 @@ function configureRendererSpellcheck(sess: Session): void {
 
     const available = sess.availableSpellCheckerLanguages;
     if (!Array.isArray(available) || available.length === 0) {
-      console.warn('[main] spellcheck: no dictionaries listed yet (retry after load)');
+      console.warn('mcL0058 [main] spellcheck: no dictionaries listed yet (retry after load)');
       return;
     }
     // Normalize codes for matching (both sides to hyphens) but pass original
@@ -1036,7 +1091,10 @@ function configureRendererSpellcheck(sess: Session): void {
 
     sess.setSpellCheckerLanguages(picked.slice(0, 3));
   } catch (e) {
-    console.warn('[main] configureRendererSpellcheck', sanitizeLogMessage(errorMessageText(e)));
+    console.warn(
+      'mcL0059 [main] configureRendererSpellcheck',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 }
 
@@ -1077,8 +1135,11 @@ function parseHttpOrHttpsUrl(raw: string): URL | null {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed;
-  } catch {
-    // catch-no-log-ok — invalid URL strings should be ignored safely
+  } catch (e: unknown) {
+    console.debug(
+      '[main/index] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
   return null;
 }
@@ -1092,7 +1153,10 @@ function openExternalHttpOrHttpsIfExternal(currentUrl: string, targetUrl: string
   if (current?.origin === target.origin) return false;
 
   shell.openExternal(target.toString()).catch((e: unknown) => {
-    console.error('[main] external link open failed', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0060 [main] external link open failed',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   });
   return true;
 }
@@ -1117,10 +1181,32 @@ function readCloseToTrayEnabled(): boolean {
   }
 }
 
+/**
+ * App → Window keep-awake mode. Main reads only SQLite (the renderer persists via
+ * appSettings:set), so no extra IPC channel is needed. A read error is not a stored
+ * "off"; fall back to the default (radio hardware only).
+ */
+function readPowerSaveMode(): PowerSaveMode {
+  try {
+    const row = getDatabase()
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get(PREVENT_SLEEP_SETTING_KEY) as { value: string } | undefined;
+    return powerSaveModeFromStored(row?.value);
+  } catch (e) {
+    console.debug(
+      '[main] power-save mode read failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+    return DEFAULT_POWER_SAVE_MODE;
+  }
+}
+
 function createWindow() {
   rendererHeartbeatWatchdog.expectVisibleHeartbeat();
-  const savedState = loadWindowState();
-  const bounds = isWindowStateOnScreen(savedState) ? savedState : DEFAULT_WINDOW_STATE;
+  const savedState = readWindowState(WINDOW_STATE_PATH);
+  const bounds = isWindowStateOnScreen(savedState, screen.getAllDisplays())
+    ? savedState
+    : DEFAULT_WINDOW_STATE;
   const center = bounds === DEFAULT_WINDOW_STATE;
 
   const win = new BrowserWindow({
@@ -1149,19 +1235,22 @@ function createWindow() {
     },
   });
   mainWindow = win;
+  rendererMemoryAutoSampler?.stop();
+  rendererMemoryAutoSampler = createRendererMemoryAutoSampler({
+    getWindow: () => mainWindow,
+    getDb: () => getDatabaseIfOpen(),
+    getAppMetrics: () => app.getAppMetrics(),
+    getAppVersion: () => app.getVersion(),
+  });
   let trustedRendererUrl = '';
 
-  let windowStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleSaveWindowState = () => {
-    if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
-    windowStateSaveTimer = setTimeout(() => {
-      if (!win.isMinimized() && !win.isMaximized()) {
-        saveWindowState(win.getBounds());
-      }
-    }, 300);
-  };
-  win.on('move', scheduleSaveWindowState);
-  win.on('resize', scheduleSaveWindowState);
+  // Save listeners first, then restore, so a maximized/full-screen relaunch is persisted.
+  attachWindowStatePersistence(win, {
+    initialState: bounds,
+    writeState: (state) => {
+      writeWindowState(WINDOW_STATE_PATH, state);
+    },
+  });
 
   // External link handling: route http/https websites to the system browser.
   // Failure point: malicious URL schemes attempting protocol-handler abuse.
@@ -1187,70 +1276,27 @@ function createWindow() {
   });
 
   configureRendererSpellcheck(win.webContents.session);
-  win.webContents.once('did-finish-load', () => {
+  win.webContents.on('did-finish-load', () => {
     retryRendererSpellcheck(win.webContents.session);
     flushPendingOpenUrl();
   });
 
-  // Electron does not show any context menu by default — we must call menu.popup().
-  // Spell suggestions only exist on this event (see spellchecker tutorial); always show
-  // cut/copy/paste for text fields so right-click works even with no misspelling.
-  win.webContents.on('context-menu', (event, params) => {
-    const isTextField =
-      params.isEditable ||
-      params.formControlType === 'text-area' ||
-      params.formControlType === 'input-text' ||
-      params.formControlType === 'input-search';
-    if (!isTextField) return;
-
-    event.preventDefault();
-    const ef = params.editFlags;
-    const suggestions = params.dictionarySuggestions ?? [];
-    const misspelledWord = params.misspelledWord ?? '';
-
-    const menu = new Menu();
-    if (suggestions.length > 0) {
-      for (const suggestion of suggestions) {
-        menu.append(
-          new MenuItem({
-            label: suggestion,
-            click: () => {
-              applySpellcheckSuggestion(
-                win,
-                suggestion,
-                misspelledWord,
-                params.selectionStartOffset,
-              );
-            },
-          }),
-        );
-      }
-      menu.append(new MenuItem({ type: 'separator' }));
-    }
-    if (misspelledWord) {
-      menu.append(
-        new MenuItem({
-          label: 'Add to dictionary',
-          click: () => {
-            void win.webContents.session.addWordToSpellCheckerDictionary(misspelledWord);
-          },
-        }),
+  // Electron does not show any context menu by default. Spell suggestions only exist on this
+  // event (see spellchecker tutorial). Text fields get cut/copy/paste even with no misspelling;
+  // selected read-only text (trace results, node details, logs) gets Copy.
+  attachWindowContextMenu(win, (params) => ({
+    replaceMisspelling: (suggestion) => {
+      applySpellcheckSuggestion(
+        win,
+        suggestion,
+        params.misspelledWord ?? '',
+        params.selectionStartOffset,
       );
-      menu.append(new MenuItem({ type: 'separator' }));
-    }
-    menu.append(new MenuItem({ role: 'cut', enabled: ef.canCut }));
-    menu.append(new MenuItem({ role: 'copy', enabled: ef.canCopy }));
-    menu.append(new MenuItem({ role: 'paste', enabled: ef.canPaste }));
-    menu.append(new MenuItem({ type: 'separator' }));
-    menu.append(new MenuItem({ role: 'selectAll', enabled: ef.canSelectAll }));
-
-    menu.popup({
-      window: win,
-      x: params.x,
-      y: params.y,
-      ...(params.frame ? { frame: params.frame } : {}),
-    });
-  });
+    },
+    addToDictionary: (word) => {
+      win.webContents.session.addWordToSpellCheckerDictionary(word);
+    },
+  }));
 
   // ─── Web Serial: Port Selection ────────────────────────────────────
   // Electron requires this handler for navigator.serial.requestPort()
@@ -1273,7 +1319,7 @@ function createWindow() {
 
     // Warn if a previous callback is being replaced (renderer re-triggered before resolving)
     if (pendingSerialCallback) {
-      console.warn('[IPC] select-serial-port: replacing stale pendingSerialCallback');
+      console.warn('mcL0061 [IPC] select-serial-port: replacing stale pendingSerialCallback');
     }
 
     // Store callback so we can resolve it when the user picks a port
@@ -1285,7 +1331,9 @@ function createWindow() {
     // Auto-cancel if the picker is left open too long (flashing can take longer than 60s)
     pendingSerialSelectionTimer = setTimeout(() => {
       if (pendingSerialCallback === callback) {
-        console.warn('[IPC] Serial port selection callback stale after timeout — auto-cancelling');
+        console.warn(
+          'mcL0062 [IPC] Serial port selection callback stale after timeout — auto-cancelling',
+        );
         pendingSerialCallback('');
         pendingSerialCallback = null;
         clearLastSerialPortDiscovery();
@@ -1358,14 +1406,16 @@ function createWindow() {
       );
 
       if (!mainWindow || mainWindow.isDestroyed()) {
-        console.warn('[main] bluetooth-pairing: mainWindow unavailable — aborting pairing');
+        console.warn('mcL0063 [main] bluetooth-pairing: mainWindow unavailable — aborting pairing');
         callback({ confirmed: false });
         return;
       }
 
       const pairingTimeoutId = setTimeout(() => {
         if (pendingPairingCallback) {
-          console.warn('[main] bluetooth-pairing: PIN prompt timed out after 120s — aborting');
+          console.warn(
+            'mcL0064 [main] bluetooth-pairing: PIN prompt timed out after 120s — aborting',
+          );
           pendingPairingCallback({ pin: '', confirmed: false });
           pendingPairingCallback = null;
           pendingPairingRetryCount = 0;
@@ -1460,19 +1510,15 @@ function createWindow() {
 
   // ─── Renderer crash / load failure detection ──────────────────────
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    console.error(
-      '[main] Renderer process gone:',
-      sanitizeLogMessage(details.reason),
-      details.exitCode,
-    );
-    try {
-      dialog.showErrorBox(
-        'Mesh-Client — Renderer Stopped',
-        `The renderer process ended unexpectedly (${details.reason}, exit ${details.exitCode ?? 'n/a'}).\n\nRestart the application. If this keeps happening, export the log from the app (if still usable) or check the log file in your userData folder.`,
-      );
-    } catch {
-      // catch-no-log-ok dialog unavailable; renderer-process-gone already logged
+    if (details.reason === 'clean-exit' || isQuitting) {
+      return;
     }
+    const detail = `reason=${details.reason} exit=${String(details.exitCode ?? 'n/a')}`;
+    console.error('mcL0065 [main] Renderer process gone:', sanitizeLogMessage(detail));
+    showCrashReportDialog({
+      source: 'render-process-gone',
+      error: new Error(`Renderer process gone: ${detail}`),
+    });
   });
 
   mainWindow.webContents.on('unresponsive', () => {
@@ -1484,7 +1530,7 @@ function createWindow() {
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDesc, validatedURL) => {
     console.error(
-      '[main] Failed to load:',
+      'mcL0066 [main] Failed to load:',
       errorCode,
       sanitizeLogMessage(errorDesc),
       sanitizeLogMessage(validatedURL),
@@ -1500,8 +1546,11 @@ function createWindow() {
         'Mesh-Client — Failed to Load',
         `Could not load the application UI (code ${errorCode}: ${errorDesc}).\n\n${hint}\n\nURL: ${validatedURL}`,
       );
-    } catch {
-      // catch-no-log-ok dialog unavailable; did-fail-load already logged above
+    } catch (e: unknown) {
+      console.debug(
+        '[main/index] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
   });
 
@@ -1604,6 +1653,12 @@ function createWindow() {
       await win.loadURL(resolved.url);
     }
     if (win.isDestroyed()) return;
+    // One start baseline + 2h cadence after the trusted app URL (not about:blank repair loads).
+    const loadedUrl = win.webContents.getURL();
+    if (loadedUrl && loadedUrl !== 'about:blank' && !loadedUrl.startsWith('data:')) {
+      rendererMemoryAutoSampler?.stop();
+      rendererMemoryAutoSampler?.start();
+    }
     // Diagnostics must not delay startup or poison the promise awaited by data reset.
     void (async () => {
       let isolated: boolean | 'unknown' = 'unknown';
@@ -1611,8 +1666,11 @@ function createWindow() {
         isolated =
           (await win.webContents.executeJavaScript('globalThis.crossOriginIsolated === true')) ===
           true;
-      } catch {
-        // catch-no-log-ok the startup line below reports unavailable isolation explicitly.
+      } catch (e: unknown) {
+        console.debug(
+          '[main/index] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       }
       console.debug(
         '[Startup] renderer load source:',
@@ -1629,25 +1687,20 @@ function createWindow() {
   rendererLoadPromise = loadRenderer();
   void rendererLoadPromise.catch((e: unknown) => {
     console.error(
-      '[main] Failed to load renderer:',
+      'mcL0067 [main] Failed to load renderer:',
       sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
     );
   });
 
   mainWindow.on('closed', () => {
+    rendererMemoryAutoSampler?.stop();
+    rendererMemoryAutoSampler = null;
     setMainWindow(null);
     mainWindow = null;
     reloadMainRenderer = null;
     rendererLoadPromise = null;
   });
   meshtasticDesktopBackend?.watchWindow(mainWindow);
-  win.on('close', () => {
-    if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
-    if (!win.isMinimized() && !win.isMaximized()) {
-      saveWindowState(win.getBounds());
-    }
-  });
-
   // Handle window close event (prevent-close when device connected).
   // Close-to-tray (default on) hides the window when a tray exists; if tray
   // setup failed, the helper falls back to the legacy hide/minimize behaviour
@@ -1682,17 +1735,48 @@ function createWindow() {
 
   if (!offlineTileCache) {
     offlineTileCache = createTileCache(app.getPath('userData'));
+    // Custom XYZ / MBTiles live outside tile-cache/ so "Clear tile cache" never drops the allowlist.
+    customMapSources = new CustomMapSourcesService(
+      new CustomMapSourceStore(path.join(app.getPath('userData'), 'offline-maps')),
+      () => offlineTileCache,
+      async () => {
+        const opts: Electron.OpenDialogOptions = {
+          properties: ['openFile'],
+          filters: [{ name: 'MBTiles', extensions: ['mbtiles'] }],
+        };
+        const result = mainWindow
+          ? await dialog.showOpenDialog(mainWindow, opts)
+          : await dialog.showOpenDialog(opts);
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+    );
     protocol.handle(
       'mesh-tiles',
       createMeshTilesProtocolHandler({
         cache: offlineTileCache,
         getAppVersion: () => app.getVersion(),
+        customSources: customMapSources,
       }),
     );
     registerOfflineMapsIpcHandlers(
       () => mainWindow,
       () => offlineTileCache,
+      () => customMapSources,
     );
+    registerMapOverlayIpcHandlers(() => mainWindow);
+    protocol.handle(
+      'mesh-weather',
+      createWeatherProtocolHandler({
+        getAppVersion: () => app.getVersion(),
+      }),
+    );
+    registerWeatherIpcHandlers({ getAppVersion: () => app.getVersion() });
+    registerElevationIpcHandlers({
+      getAppVersion: () => app.getVersion(),
+      userDataPath: app.getPath('userData'),
+      getMainWindow: () => mainWindow,
+      isOnline: () => net.isOnline(),
+    });
   }
 }
 
@@ -1730,7 +1814,7 @@ function refreshUnreadAppBadge(): void {
     });
   } catch (e) {
     console.error(
-      '[main] app unread badge update failed:',
+      'mcL0068 [main] app unread badge update failed:',
       sanitizeLogMessage(errorMessageText(e)),
     );
   }
@@ -1738,7 +1822,7 @@ function refreshUnreadAppBadge(): void {
 
 ipcMain.on('set-tray-unread', (event, count: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] set-tray-unread: unauthorized sender');
+    console.warn('mcL0069 [IPC] set-tray-unread: unauthorized sender');
     return;
   }
   try {
@@ -1760,7 +1844,10 @@ ipcMain.on('set-tray-unread', (event, count: unknown) => {
     }
     tray?.setToolTip(hasUnread ? `Mesh-Client (${n} unread)` : 'Mesh-Client');
   } catch (e) {
-    console.error('[main] tray unread update failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0070 [main] tray unread update failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 });
 
@@ -1770,7 +1857,10 @@ function startPowerSaveBlocker(): void {
     powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
     console.debug('[main] powerSaveBlocker started, id =', powerSaveBlockerId);
   } catch (e) {
-    console.error('[main] powerSaveBlocker start failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0071 [main] powerSaveBlocker start failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     powerSaveBlockerId = null;
   }
 }
@@ -1783,7 +1873,10 @@ function stopPowerSaveBlocker(): void {
       console.debug('[main] powerSaveBlocker stopped, id =', powerSaveBlockerId);
     }
   } catch (e) {
-    console.error('[main] powerSaveBlocker stop failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0072 [main] powerSaveBlocker stop failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   } finally {
     powerSaveBlockerId = null;
   }
@@ -1792,13 +1885,13 @@ function stopPowerSaveBlocker(): void {
 // ─── IPC: Serial port selected by user ──────────────────────────────
 ipcMain.on('serial-port-selected', (event, portId: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] serial-port-selected: unauthorized sender');
+    console.warn('mcL0073 [IPC] serial-port-selected: unauthorized sender');
     return;
   }
   if (!pendingSerialCallback) return;
   const id = typeof portId === 'string' ? portId : '';
   if (id !== '' && !lastSerialPortIds.has(id)) {
-    console.warn('[IPC] serial-port-selected: ignoring unknown portId');
+    console.warn('mcL0074 [IPC] serial-port-selected: ignoring unknown portId');
     return;
   }
   if (id === '') {
@@ -1823,7 +1916,7 @@ ipcMain.on('serial-port-selected', (event, portId: unknown) => {
 // ─── IPC: Cancel Serial selection ───────────────────────────────────
 ipcMain.on('serial-port-cancelled', (event) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] serial-port-cancelled: unauthorized sender');
+    console.warn('mcL0075 [IPC] serial-port-cancelled: unauthorized sender');
     return;
   }
   clearPendingSerialSelectionTimer();
@@ -1834,17 +1927,17 @@ ipcMain.on('serial-port-cancelled', (event) => {
   clearLastSerialPortDiscovery();
 });
 
-// ─── IPC: bluetoothctl pairing helpers, Linux (ipc/bluetoothctl-handlers.ts) ──
-registerBluetoothctlIpcHandlers();
+// ─── IPC: Linux BlueZ pairing (D-Bus; see ipc/linux-bluetooth-handlers.ts) ──
+registerLinuxBluetoothIpcHandlers();
 
 // ─── IPC: Provide Bluetooth PIN (Linux) ───────────────────────────────
 ipcMain.on('bluetooth-provide-pin', (event, pin: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] bluetooth-provide-pin: unauthorized sender');
+    console.warn('mcL0076 [IPC] bluetooth-provide-pin: unauthorized sender');
     return;
   }
   if (!pendingPairingCallback) {
-    console.warn('[IPC] bluetooth-provide-pin: no pending pairing callback');
+    console.warn('mcL0077 [IPC] bluetooth-provide-pin: no pending pairing callback');
     return;
   }
   const pinStr = typeof pin === 'string' ? pin : '';
@@ -1858,7 +1951,7 @@ ipcMain.on('bluetooth-provide-pin', (event, pin: unknown) => {
 // ─── IPC: Cancel Bluetooth pairing (Linux) ────────────────────────────
 ipcMain.on('bluetooth-cancel-pairing', (event) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] bluetooth-cancel-pairing: unauthorized sender');
+    console.warn('mcL0078 [IPC] bluetooth-cancel-pairing: unauthorized sender');
     return;
   }
   if (pendingPairingCallback) {
@@ -1874,7 +1967,7 @@ ipcMain.on('bluetooth-cancel-pairing', (event) => {
 // Called when starting a new BLE connection so the first pairing attempt uses the default PIN
 ipcMain.on('ble-reset-pairing-retry-count', (event, sessionKind?: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] ble-reset-pairing-retry-count: unauthorized sender');
+    console.warn('mcL0079 [IPC] ble-reset-pairing-retry-count: unauthorized sender');
     return;
   }
   pendingPairingRetryCount = 0;
@@ -1882,23 +1975,34 @@ ipcMain.on('ble-reset-pairing-retry-count', (event, sessionKind?: unknown) => {
 });
 
 // ─── IPC: Connection status tracking (module-scope, not per-window) ─
-ipcMain.on('device-connected', (event, source: unknown) => {
+ipcMain.on('device-connected', (event, source: unknown, connectionType: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] device-connected: unauthorized sender');
+    console.warn('mcL0080 [IPC] device-connected: unauthorized sender');
     return;
   }
-  if (source === 'meshcore') meshcoreDeviceConnected = true;
-  else meshtasticDeviceConnected = true;
+  const link = normalizePowerSaveLinkType(connectionType);
+  if (source === 'meshcore') {
+    meshcoreDeviceConnected = true;
+    meshcoreConnectionType = link;
+  } else {
+    meshtasticDeviceConnected = true;
+    meshtasticConnectionType = link;
+  }
   console.debug('[main] device-connected');
   syncPowerSaveBlocker();
 });
 ipcMain.on('device-disconnected', (event, source: unknown) => {
   if (!validateIpcSender(event)) {
-    console.warn('[IPC] device-disconnected: unauthorized sender');
+    console.warn('mcL0081 [IPC] device-disconnected: unauthorized sender');
     return;
   }
-  if (source === 'meshcore') meshcoreDeviceConnected = false;
-  else meshtasticDeviceConnected = false;
+  if (source === 'meshcore') {
+    meshcoreDeviceConnected = false;
+    meshcoreConnectionType = null;
+  } else {
+    meshtasticDeviceConnected = false;
+    meshtasticConnectionType = null;
+  }
   console.debug('[main] device-disconnected');
   syncPowerSaveBlocker();
 });
@@ -1929,6 +2033,7 @@ registerGattIpcHandlers({
 registerMqttIpcHandlers({
   mqttManager,
   meshcoreMqttAdapter,
+  meshcomMqttAdapter,
   getMainWindow: () => mainWindow,
   getTakServerManager: () => takServerHost.get(),
   onStatusChange: syncPowerSaveBlocker,
@@ -1936,6 +2041,14 @@ registerMqttIpcHandlers({
 
 registerGeoIpcHandlers();
 registerBeaconIpcHandlers();
+registerLiveMapWindows({
+  getMainWindow: () => mainWindow,
+  preloadPath: path.join(__dirname, '../preload/index.js'),
+  iconPath: getAppIconPath(),
+  statePath: path.join(app.getPath('userData'), 'live-map-window-state.json'),
+  allowDevServer: !app.isPackaged,
+  openExternal: openExternalHttpOrHttpsIfExternal,
+});
 registerGpsIpcHandlers();
 registerNotificationSoundHandlers();
 const disposeAi = registerAiHandlers({
@@ -1950,6 +2063,9 @@ const disposeAi = registerAiHandlers({
       .run(key, value);
   },
   getWebContents: () => mainWindow?.webContents,
+});
+app.on('before-quit', () => {
+  customMapSources?.dispose();
 });
 app.on('before-quit', disposeAi);
 const disposeTranslation = registerTranslationHandlers({
@@ -1983,7 +2099,10 @@ ipcMain.handle('notify:message', (event, title: unknown, body: unknown) => {
       new Notification({ title, body }).show();
     }
   } catch (e) {
-    console.warn('[IPC] notify:message failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.warn(
+      'mcL0106 [IPC] notify:message failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 });
 
@@ -2007,7 +2126,7 @@ ipcMain.handle('app:getRendererLiveness', (event) => {
     rendererMemory = rendererProcessMemoryBytes(app.getAppMetrics(), event.sender.getOSProcessId());
   } catch (error) {
     console.warn(
-      '[IPC] Renderer process memory unavailable:',
+      'mcL0107 [IPC] Renderer process memory unavailable:',
       sanitizeLogMessage(error instanceof Error ? error.message : String(error)),
     );
   }
@@ -2027,7 +2146,10 @@ ipcMain.handle('app:getLoginItem', (event) => {
     const settings = app.getLoginItemSettings();
     return { openAtLogin: settings.openAtLogin };
   } catch (e) {
-    console.error('[IPC] app:getLoginItem failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0108 [IPC] app:getLoginItem failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     throw e;
   }
 });
@@ -2039,7 +2161,10 @@ ipcMain.handle('app:setLoginItem', (event, openAtLogin: unknown) => {
   try {
     app.setLoginItemSettings({ openAtLogin });
   } catch (e) {
-    console.error('[IPC] app:setLoginItem failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.error(
+      'mcL0109 [IPC] app:setLoginItem failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     throw e;
   }
 });
@@ -2051,7 +2176,7 @@ ipcMain.handle('app:rendererHeartbeat', (event, payload?: { ts?: number; hidden?
 });
 
 // ─── IPC: Persistent app settings (SQLite-backed key/value) ────────
-registerAppSettingsIpcHandlers({ getDatabase });
+registerAppSettingsIpcHandlers({ getDatabase, onPreventSleepChange: syncPowerSaveBlocker });
 
 /** Notification click → bring the sender's window forward (restores from minimize / tray). */
 ipcMain.handle('app:focusWindow', (event) => {
@@ -2090,7 +2215,10 @@ ipcMain.handle('app:showEmojiPanel', (event) => {
     try {
       app.showEmojiPanel();
     } catch (e) {
-      console.error('[IPC] app:showEmojiPanel failed:', sanitizeLogMessage(errorMessageText(e)));
+      console.error(
+        'mcL0112 [IPC] app:showEmojiPanel failed:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
       throw e;
     }
   }
@@ -2111,7 +2239,10 @@ ipcMain.handle('clipboard:writeText', async (event, text: unknown) => {
   try {
     await clipboard.writeText(text);
   } catch (e) {
-    console.warn('[IPC] clipboard:writeText failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.warn(
+      'mcL0113 [IPC] clipboard:writeText failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     throw e;
   }
 });
@@ -2133,7 +2264,7 @@ ipcMain.handle('media:ensureMicrophoneAccess', async (event) => {
     });
   } catch (e) {
     console.warn(
-      '[IPC] media:ensureMicrophoneAccess failed:',
+      'mcL0114 [IPC] media:ensureMicrophoneAccess failed:',
       sanitizeLogMessage(errorMessageText(e)),
     );
     return { granted: false, status: 'denied' };
@@ -2156,7 +2287,10 @@ ipcMain.handle('media:ensureCameraAccess', async (event) => {
       },
     });
   } catch (e) {
-    console.warn('[IPC] media:ensureCameraAccess failed:', sanitizeLogMessage(errorMessageText(e)));
+    console.warn(
+      'mcL0115 [IPC] media:ensureCameraAccess failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
     return { granted: false, status: 'denied' };
   }
 });
@@ -2175,7 +2309,7 @@ ipcMain.handle('app:relaunch', async (event) => {
 
 // ─── IPC: SQLite db:* (shared with the headless server) ─────────────
 registerMeshtasticDbIpcHandlers();
-registerMeshcoreDbIpcHandlers();
+void registerMeshcoreDbIpcHandlers();
 
 // ─── IPC: file-dialog handlers (export / import; ipc/file-dialog-handlers.ts) ─
 registerFileDialogIpcHandlers({ getMainWindow: () => mainWindow });
@@ -2208,7 +2342,7 @@ ipcMain.handle('session:clearData', async (event) => {
   } catch (err) {
     if (!resetStarted) resumeIpc?.();
     console.error(
-      '[IPC] session:clearData failed:',
+      'mcL0116 [IPC] session:clearData failed:',
       sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
     );
     dialog.showErrorBox(
@@ -2230,7 +2364,10 @@ ipcMain.handle('chat:showItemInFolder', (event, filePath: unknown) => {
     shell.showItemInFolder(assertReticulumAttachmentPathJailed(filePath));
     return { ok: true };
   } catch (err) {
-    console.error('[IPC] chat:showItemInFolder failed:', sanitizeLogMessage(errorMessageText(err)));
+    console.error(
+      'mcL0126 [IPC] chat:showItemInFolder failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
     throw err;
   }
 });
@@ -2275,7 +2412,6 @@ registerReticulumIpcHandlers({
 });
 registerReticulumDbIpcHandlers({ ipcMain });
 registerRrcDbIpcHandlers({ ipcMain });
-registerEnvironmentTelemetryIpcHandlers({ ipcMain });
 registerReticulumIdentityIpcHandlers({ ipcMain });
 
 // ─── App lifecycle ─────────────────────────────────────────────────
@@ -2324,7 +2460,7 @@ app.on('second-instance', (_event, argv) => {
 
 app.on('child-process-gone', (_event, details) => {
   console.error(
-    '[main] child-process-gone:',
+    'mcL0138 [main] child-process-gone:',
     sanitizeLogMessage(
       `${details.type} ${details.reason ?? ''} exit=${String(details.exitCode ?? 'n/a')}`,
     ),
@@ -2333,15 +2469,16 @@ app.on('child-process-gone', (_event, details) => {
 
 void app
   .whenReady()
-  .then(() => {
+  .then(async () => {
     try {
       initLogFile();
+      // Verbose gate from env is already applied in initLogFile; DB override loaded after initDatabase.
       console.debug(`[Startup] runtime ${formatRuntimeLogTag()}`);
       try {
         console.debug('[main] crashDumps path:', sanitizeLogMessage(app.getPath('crashDumps')));
       } catch (e: unknown) {
         console.warn(
-          '[main] crashDumps path unavailable:',
+          'mcL0139 [main] crashDumps path unavailable:',
           sanitizeLogMessage(errorMessageText(e)),
         );
       }
@@ -2358,15 +2495,145 @@ void app
       if (coldStartUrl) pendingOpenUrl = coldStartUrl;
 
       initDatabase();
+      try {
+        const verboseRow = getDatabase()
+          .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+          .get(VERBOSE_LOGGING_SETTING_KEY) as { value: string } | undefined;
+        if (verboseRow?.value === '1' || process.env.MESH_CLIENT_VERBOSE_LOG === '1') {
+          setVerboseLoggingEnabled(true);
+        } else {
+          setVerboseLoggingEnabled(false);
+        }
+      } catch (e: unknown) {
+        console.warn(
+          'mcL0140 [main] verboseLogging setting load failed:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+      }
       registerIncidentIpcHandlers();
+      registerScheduledBroadcastIpcHandlers();
+      // Production ships `team-roster-handlers.js` beside index.js (out of measured budget).
+      try {
+        const mod = (
+          process.env.VITEST
+            ? await import('./ipc/team-roster-handlers')
+            : await import(pathToFileURL(path.join(__dirname, 'team-roster-handlers.js')).href)
+        ) as {
+          registerTeamRosterIpcHandlers: (deps: {
+            ipcMain: typeof ipcMain;
+            assertIpcSender: typeof assertIpcSender;
+            getDatabase: typeof getDatabase;
+          }) => void;
+        };
+        mod.registerTeamRosterIpcHandlers({ ipcMain, assertIpcSender, getDatabase });
+      } catch (err: unknown) {
+        console.error(
+          'mcL0141 [main] team-roster IPC registration failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+        );
+        const fallbackMod = (
+          process.env.VITEST
+            ? await import('./ipc/team-roster-handlers-fallback')
+            : await import(
+                pathToFileURL(path.join(__dirname, 'team-roster-handlers-fallback.js')).href
+              )
+        ) as {
+          registerTeamRosterIpcFallbackHandlers: (deps: {
+            ipcMain: typeof ipcMain;
+            assertIpcSender: typeof assertIpcSender;
+          }) => void;
+        };
+        fallbackMod.registerTeamRosterIpcFallbackHandlers({ ipcMain, assertIpcSender });
+      }
+      // Production ships `environment-telemetry-handlers.js` beside index.js (out of measured budget).
+      try {
+        const envTelMod = (
+          process.env.VITEST
+            ? await import('./ipc/environment-telemetry-handlers')
+            : await import(
+                pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers.js')).href
+              )
+        ) as {
+          registerEnvironmentTelemetryIpcHandlers: (deps: {
+            ipcMain: typeof ipcMain;
+            assertIpcSender: typeof assertIpcSender;
+          }) => void;
+        };
+        envTelMod.registerEnvironmentTelemetryIpcHandlers({ ipcMain, assertIpcSender });
+      } catch (err: unknown) {
+        console.error(
+          'mcL0142 [main] environment-telemetry IPC registration failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+        );
+        const envTelFallbackMod = (
+          process.env.VITEST
+            ? await import('./ipc/environment-telemetry-handlers-fallback')
+            : await import(
+                pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers-fallback.js'))
+                  .href
+              )
+        ) as {
+          registerEnvironmentTelemetryIpcFallbackHandlers: (deps: {
+            ipcMain: typeof ipcMain;
+            assertIpcSender: typeof assertIpcSender;
+          }) => void;
+        };
+        envTelFallbackMod.registerEnvironmentTelemetryIpcFallbackHandlers({
+          ipcMain,
+          assertIpcSender,
+        });
+      }
+      // Production ships `meshcom-db-handlers.js` beside index.js (out of measured budget).
+      try {
+        const meshcomDbMod = (
+          process.env.VITEST
+            ? await import('./ipc/meshcom-db-handlers')
+            : await import(pathToFileURL(path.join(__dirname, 'meshcom-db-handlers.js')).href)
+        ) as {
+          registerMeshcomDbIpcHandlers: (deps: { ipcMain: typeof ipcMain }) => void;
+        };
+        meshcomDbMod.registerMeshcomDbIpcHandlers({ ipcMain });
+      } catch (err: unknown) {
+        console.error(
+          'mcL0143 [main] meshcom-db IPC registration failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+        );
+        const meshcomDbFallbackMod = (
+          process.env.VITEST
+            ? await import('./ipc/meshcom-db-handlers-fallback')
+            : await import(
+                pathToFileURL(path.join(__dirname, 'meshcom-db-handlers-fallback.js')).href
+              )
+        ) as {
+          registerMeshcomDbIpcFallbackHandlers: (deps: {
+            ipcMain: typeof ipcMain;
+            assertIpcSender: typeof assertIpcSender;
+          }) => void;
+        };
+        meshcomDbFallbackMod.registerMeshcomDbIpcFallbackHandlers({ ipcMain, assertIpcSender });
+      }
+      const loadUdpBridgeMod = (
+        process.env.VITEST
+          ? await import('./ipc/loadMeshcomUdpBridge')
+          : await import(pathToFileURL(path.join(__dirname, 'loadMeshcomUdpBridge.js')).href)
+      ) as {
+        loadMeshcomUdpBridge: (deps: {
+          dirname: string;
+          getMainWindow: () => BrowserWindow | null;
+          validateHost: typeof validateHttpHost;
+        }) => Promise<((reason: string) => void) | null>;
+      };
+      destroyRegisteredUdpBridgeSocketsRef = await loadUdpBridgeMod.loadMeshcomUdpBridge({
+        dirname: __dirname,
+        getMainWindow: () => mainWindow,
+        validateHost: validateHttpHost,
+      });
       protocol.handle(
         RENDERER_SCHEME,
         createRendererOriginProtocolHandler({
           distRoot: path.join(__dirname, '../../dist/renderer'),
         }),
       );
-
-      takServerHost.autoStartFromSavedSettings();
 
       // Force the dock icon in development on macOS
       if (!app.isPackaged && process.platform === 'darwin') {
@@ -2377,7 +2644,13 @@ void app
         app.dock?.setIcon(iconPath);
       }
       meshtasticDesktopBackend?.start();
+      // Window first — TAK restore is not required for first paint.
       createWindow();
+
+      // Auto-restore TAK after window so sync FS/JSON does not delay createWindow.
+      setImmediate(() => {
+        takServerHost.autoStartFromSavedSettings();
+      });
 
       rendererHeartbeatWatchdog.startStallWatchdog(() => {
         const win = mainWindow;
@@ -2404,6 +2677,7 @@ void app
         rendererHeartbeatWatchdog.clearResumeWatchdog();
         mqttManager.handlePowerSuspend();
         meshcoreMqttAdapter.handlePowerSuspend();
+        meshcomMqttAdapter.handlePowerSuspend();
         mainWindow?.webContents.send('power:suspend');
       });
       powerMonitor.on('resume', () => {
@@ -2425,7 +2699,7 @@ void app
         return;
       }
       console.error(
-        '[main] Fatal startup error:',
+        'mcL0148 [main] Fatal startup error:',
         sanitizeLogMessage(error instanceof Error ? (error.stack ?? error.message) : String(error)),
       );
       const isNativeModuleError =
@@ -2446,7 +2720,7 @@ void app
           createWindow();
         } catch (error) {
           console.error(
-            '[main] Window creation error:',
+            'mcL0149 [main] Window creation error:',
             sanitizeLogMessage(errorMessageText(error)),
           );
         }
@@ -2457,7 +2731,7 @@ void app
   })
   .catch((error: unknown) => {
     console.error(
-      '[main] app.whenReady failed:',
+      'mcL0150 [main] app.whenReady failed:',
       sanitizeLogMessage(error instanceof Error ? (error.stack ?? error.message) : String(error)),
     );
     showFatalStartupError(
@@ -2483,7 +2757,10 @@ app.on('before-quit', (event) => {
     try {
       await gattSidecarProxy.disconnectAll();
     } catch (err) {
-      console.error('[main] GATT shutdown failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0151 [main] GATT shutdown failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
     } finally {
       // quit() must run even if shutdown throws: before-quit was prevented, so an
       // escaping rejection here would leave the app running with no path to exit.
@@ -2491,7 +2768,7 @@ app.on('before-quit', (event) => {
         await shutdownAppResources();
       } catch (err) {
         console.error(
-          '[main] shutdownAppResources failed before quit:',
+          'mcL0152 [main] shutdownAppResources failed before quit:',
           sanitizeLogMessage(errorMessageText(err)),
         );
       }
@@ -2532,6 +2809,7 @@ app.on('will-quit', (event) => {
     try {
       mqttManager.disconnect();
       meshcoreMqttAdapter.disconnect();
+      meshcomMqttAdapter.disconnect();
     } catch (err) {
       console.debug(
         '[main] MQTT disconnect during will-quit (ignored):',
@@ -2540,6 +2818,7 @@ app.on('will-quit', (event) => {
     }
     destroyRegisteredTcpBridgeSockets('TCP socket destroy during will-quit (ignored)');
     meshtasticDesktopBackend?.dispose();
+    destroyRegisteredUdpBridgeSocketsRef?.('UDP socket destroy during will-quit (ignored)');
     stopPowerSaveBlocker();
     tray?.destroy();
     tray = null;

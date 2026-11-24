@@ -47,6 +47,7 @@ function setup(reuse: boolean) {
   registerMqttIpcHandlers({
     mqttManager: meshtastic as never,
     meshcoreMqttAdapter: meshcore as never,
+    meshcomMqttAdapter: new FakeClient() as never,
     getMainWindow: () => ({ webContents: { send } }),
     getTakServerManager: () => null,
     ...(reuse ? { keepLiveConnection: createMqttConnectionReuse() } : {}),

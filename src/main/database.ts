@@ -4,7 +4,10 @@ import path from 'path';
 
 import { normalizeLastHeardToUnixSec } from '../shared/lastHeardUnits';
 import { meshcoreContactsAgeCutoffSec } from '../shared/meshcoreContactAgeCutoff';
-import { MESHCORE_CONTACT_TYPE_ROOM } from '../shared/meshcoreContactHwLabels';
+import {
+  MESHCORE_CONTACT_TYPE_ROOM,
+  MESHCORE_ROOM_MESSAGE_CHANNEL,
+} from '../shared/meshcoreContactHwLabels';
 import { MESHCORE_LAST_ADVERT_MIN_PLAUSIBLE_SEC } from '../shared/meshcoreLastAdvertPlausible';
 import {
   MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT,
@@ -21,8 +24,22 @@ import {
   runSchemaUpgrade,
 } from './db-schema-sync';
 import { confirmDatabaseSchemaUpgrade } from './fatal-startup-dialog';
+import {
+  saveNodeRowViaSibling,
+  saveNodesBatchViaSibling,
+  toNodeUpsertParamsViaSibling,
+} from './loadNodeUpsert';
 import { sanitizeLogMessage } from './log-service';
+import { MESHCORE_MESSAGE_CHANNEL_SQL } from './meshcoreMessageChannel';
 import { buildFtsMatchQuery, isMessageFtsReady } from './messageFts';
+import type { NodeUpsertParams } from './nodeUpsert';
+
+/** Cap for a single `nodes.path` JSON blob on `db:saveNode(s)`. */
+export const DB_SAVE_NODE_PATH_MAX_BYTES = 16 * 1024;
+/** Hard cap for one `db:saveNodes` transaction (3×1000 + RF headroom). */
+export const MAX_SAVE_NODES_BATCH = 8000;
+
+export type { NodeUpsertParams };
 
 /** Re-export for callers/tests that track the on-disk `user_version`. */
 export { CURRENT_SCHEMA_VERSION, DatabaseSchemaTooNewError, isDatabaseSchemaTooNewError };
@@ -65,6 +82,13 @@ function isMergeSourceInvalidError(err: unknown): err is MergeSourceInvalidError
 
 let db: NodeSqliteDB | null = null;
 let dbClosed = false;
+/** True when this launch found no schema in the database file (a fresh install). */
+let databaseCreatedThisLaunch = false;
+
+/** Whether `initDatabase` found an empty database (no schema yet) on this launch. */
+export function wasDatabaseCreatedThisLaunch(): boolean {
+  return databaseCreatedThisLaunch;
+}
 
 export const DATABASE_CLOSED_MESSAGE = '[db] Database is closed';
 
@@ -98,6 +122,7 @@ export function initDatabase(): void {
 
     // Confirm irreversible upgrades before any writable DB configuration (chmod / WAL / sync).
     const userVersion = db.pragma('user_version', { simple: true }) as number;
+    databaseCreatedThisLaunch = userVersion === 0;
     if (userVersion > 0 && userVersion < CURRENT_SCHEMA_VERSION) {
       if (!confirmDatabaseSchemaUpgrade(userVersion, CURRENT_SCHEMA_VERSION)) {
         try {
@@ -127,6 +152,8 @@ export function initDatabase(): void {
     db.pragma('synchronous = NORMAL');
     db.pragma('busy_timeout = 5000');
     db.pragma('foreign_keys = ON');
+    // Larger mmap helps cold hydrate reads; keep modest for constrained hosts.
+    db.pragma('mmap_size = 268435456');
 
     const setup = db.transaction(() => {
       const cur = db!.pragma('user_version', { simple: true }) as number;
@@ -151,7 +178,7 @@ export function initDatabase(): void {
       throw error;
     }
     console.error(
-      '[db] Database init failed:',
+      'mcL0012 [db] Database init failed:',
       sanitizeLogMessage(error instanceof Error ? error.message : String(error)),
     );
     throw error;
@@ -285,12 +312,21 @@ export function prunePositionHistoryPerNode(
 export function deleteMeshcoreMessagesForRoomServerIds(
   d: NodeSqliteDB,
   roomServerIds: readonly number[],
+  legacyDmShaped = false,
 ): number {
   if (roomServerIds.length === 0) return 0;
   let deleted = 0;
   const stmt = d.prepareOnce('DELETE FROM meshcore_messages WHERE room_server_id = ?');
   for (const id of roomServerIds) {
     deleted += Number(stmt.run(id).changes);
+  }
+  if (legacyDmShaped) {
+    const legacy = d.prepareOnce(
+      'DELETE FROM meshcore_messages WHERE room_server_id IS NULL AND (sender_id = ? OR to_node = ?)',
+    );
+    for (const id of roomServerIds) {
+      deleted += Number(legacy.run(id, id).changes);
+    }
   }
   return deleted;
 }
@@ -318,7 +354,14 @@ export function deleteOrphanMeshcoreRoomMessages(): number {
  */
 export function deleteMeshcoreContactOn(d: NodeSqliteDB, nodeId: number): { changes: number } {
   return d.transaction(() => {
-    deleteMeshcoreMessagesForRoomServerIds(d, [nodeId]);
+    const row = d
+      .prepareOnce('SELECT contact_type FROM meshcore_contacts WHERE node_id=?')
+      .get(nodeId) as { contact_type: number } | undefined;
+    deleteMeshcoreMessagesForRoomServerIds(
+      d,
+      [nodeId],
+      row?.contact_type === MESHCORE_CONTACT_TYPE_ROOM,
+    );
     const result = d.prepareOnce('DELETE FROM meshcore_contacts WHERE node_id = ?').run(nodeId);
     deleteOrphanMeshcoreRoomMessagesOn(d);
     return { changes: Number(result.changes) };
@@ -337,55 +380,100 @@ function deleteMeshcoreContactsWithRoomMessageCascade(
   deleteContacts: () => number,
 ): number {
   return d.transaction(() => {
-    deleteMeshcoreMessagesForRoomServerIds(d, roomIds);
+    deleteMeshcoreMessagesForRoomServerIds(d, roomIds, true);
     const deleted = deleteContacts();
     deleteOrphanMeshcoreRoomMessagesOn(d);
     return deleted;
   })();
 }
 
-export function deleteMeshcoreContactsNeverAdvertised(): number {
-  const d = getDatabase();
+/**
+ * True for a contact with no stored room posts. The automatic prunes below skip contacts that
+ * hold posts, as they skip favorites: pruning a Room contact deletes its whole post history, and
+ * a room that has not advertised lately (or whose clock is wrong) still has posts worth keeping.
+ * An explicit contact delete (`deleteMeshcoreContactOn`) still removes the posts.
+ *
+ * Older builds stored some room traffic the DM way (`room_server_id` NULL, the room as
+ * `sender_id` or `to_node`). Hydration shows those rows as room posts only while the Room contact
+ * exists (`repairMeshcoreMisfiledRoomDmMessages`), so a Room contact holding them is kept too.
+ * The second clause runs its subquery for Room contacts only.
+ */
+const NO_STORED_ROOM_POSTS_SQL =
+  '(NOT EXISTS (SELECT 1 FROM meshcore_messages WHERE meshcore_messages.room_server_id = meshcore_contacts.node_id)' +
+  ` AND (meshcore_contacts.contact_type IS NOT ${MESHCORE_CONTACT_TYPE_ROOM}` +
+  ' OR NOT EXISTS (SELECT 1 FROM meshcore_messages WHERE meshcore_messages.room_server_id IS NULL' +
+  ' AND (meshcore_messages.sender_id = meshcore_contacts.node_id OR meshcore_messages.to_node = meshcore_contacts.node_id))))';
+
+/** Bulk-clear non-favorited Room contacts and their BBS message rows (IPC `db:clearMeshcoreRooms`). */
+export function clearMeshcoreRoomsOn(d: NodeSqliteDB): { changes: number } {
   const roomIds = selectRoomContactIdsMatching(
     d,
-    'SELECT node_id FROM meshcore_contacts WHERE contact_type = ? AND last_advert IS NULL AND (favorited IS NULL OR favorited = 0)',
+    `SELECT node_id FROM meshcore_contacts WHERE contact_type = ? AND COALESCE(favorited, 0) = 0`,
+    [MESHCORE_CONTACT_TYPE_ROOM],
+  );
+  const changes = deleteMeshcoreContactsWithRoomMessageCascade(d, roomIds, () =>
+    Number(
+      d
+        .prepareOnce(
+          `DELETE FROM meshcore_contacts WHERE contact_type = ? AND COALESCE(favorited, 0) = 0`,
+        )
+        .run(MESHCORE_CONTACT_TYPE_ROOM).changes,
+    ),
+  );
+  return { changes };
+}
+
+export function deleteMeshcoreContactsNeverAdvertisedOn(d: NodeSqliteDB): number {
+  const roomIds = selectRoomContactIdsMatching(
+    d,
+    `SELECT node_id FROM meshcore_contacts WHERE contact_type = ? AND last_advert IS NULL AND (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL}`,
     [MESHCORE_CONTACT_TYPE_ROOM],
   );
   return deleteMeshcoreContactsWithRoomMessageCascade(d, roomIds, () =>
     Number(
       d
         .prepareOnce(
-          'DELETE FROM meshcore_contacts WHERE last_advert IS NULL AND (favorited IS NULL OR favorited = 0)',
+          `DELETE FROM meshcore_contacts WHERE last_advert IS NULL AND (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL}`,
         )
         .run().changes,
     ),
   );
 }
 
+export function deleteMeshcoreContactsNeverAdvertised(): number {
+  return deleteMeshcoreContactsNeverAdvertisedOn(getDatabase());
+}
+
 export { meshcoreContactsAgeCutoffSec } from '../shared/meshcoreContactAgeCutoff';
 
-export function deleteMeshcoreContactsByAge(days: number): number {
-  const d = getDatabase();
+export function deleteMeshcoreContactsByAgeOn(d: NodeSqliteDB, days: number): number {
   const cutoffSec = meshcoreContactsAgeCutoffSec(days);
   if (cutoffSec === null) return 0;
   const roomIds = selectRoomContactIdsMatching(
     d,
-    'SELECT node_id FROM meshcore_contacts WHERE contact_type = ? AND last_advert IS NOT NULL AND last_advert >= ? AND last_advert < ? AND (favorited IS NULL OR favorited = 0)',
+    `SELECT node_id FROM meshcore_contacts WHERE contact_type = ? AND last_advert IS NOT NULL AND last_advert >= ? AND last_advert < ? AND (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL}`,
     [MESHCORE_CONTACT_TYPE_ROOM, MESHCORE_LAST_ADVERT_MIN_PLAUSIBLE_SEC, cutoffSec],
   );
   return deleteMeshcoreContactsWithRoomMessageCascade(d, roomIds, () =>
     Number(
       d
         .prepareOnce(
-          'DELETE FROM meshcore_contacts WHERE last_advert IS NOT NULL AND last_advert >= ? AND last_advert < ? AND (favorited IS NULL OR favorited = 0)',
+          `DELETE FROM meshcore_contacts WHERE last_advert IS NOT NULL AND last_advert >= ? AND last_advert < ? AND (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL}`,
         )
         .run(MESHCORE_LAST_ADVERT_MIN_PLAUSIBLE_SEC, cutoffSec).changes,
     ),
   );
 }
 
+export function deleteMeshcoreContactsByAge(days: number): number {
+  return deleteMeshcoreContactsByAgeOn(getDatabase(), days);
+}
+
 export function pruneMeshcoreContactsByCount(maxCount: number): number {
-  const d = getDatabase();
+  return pruneMeshcoreContactsByCountOn(getDatabase(), maxCount);
+}
+
+export function pruneMeshcoreContactsByCountOn(d: NodeSqliteDB, maxCount: number): number {
   const total = (
     d.prepareOnce('SELECT COUNT(*) as cnt FROM meshcore_contacts').get() as { cnt: number }
   ).cnt;
@@ -393,7 +481,7 @@ export function pruneMeshcoreContactsByCount(maxCount: number): number {
   const deletable = (
     d
       .prepareOnce(
-        'SELECT COUNT(*) as cnt FROM meshcore_contacts WHERE (favorited IS NULL OR favorited = 0)',
+        `SELECT COUNT(*) as cnt FROM meshcore_contacts WHERE (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL}`,
       )
       .get() as { cnt: number }
   ).cnt;
@@ -401,7 +489,7 @@ export function pruneMeshcoreContactsByCount(maxCount: number): number {
   if (toDelete <= 0) return 0;
   const doomed = d
     .prepareOnce(
-      'SELECT node_id, contact_type FROM meshcore_contacts WHERE (favorited IS NULL OR favorited = 0) ' +
+      `SELECT node_id, contact_type FROM meshcore_contacts WHERE (favorited IS NULL OR favorited = 0) AND ${NO_STORED_ROOM_POSTS_SQL} ` +
         'ORDER BY CASE WHEN last_advert IS NULL OR last_advert < ? THEN 1 ELSE 0 END, COALESCE(last_advert, 0) ASC LIMIT ?',
     )
     .all(MESHCORE_LAST_ADVERT_MIN_PLAUSIBLE_SEC, toDelete) as {
@@ -420,6 +508,38 @@ export function pruneMeshcoreContactsByCount(maxCount: number): number {
     }
     return deleted;
   });
+}
+
+/**
+ * A room post is a row the Rooms view loads (`MESHCORE_MESSAGE_CHANNEL_SQL` is the room channel).
+ * `IS` is null-safe: a row with NULL `channel_idx` and no room id is a chat row, never skipped.
+ */
+const MESHCORE_ROOM_POST_SQL = `(${MESHCORE_MESSAGE_CHANNEL_SQL}) IS ${MESHCORE_ROOM_MESSAGE_CHANNEL}`;
+const MESHCORE_CHAT_MESSAGE_SQL = `(${MESHCORE_MESSAGE_CHANNEL_SQL}) IS NOT ${MESHCORE_ROOM_MESSAGE_CHANNEL}`;
+
+/**
+ * MeshCore message retention. Room posts and all other messages each keep their newest `cap`
+ * rows, so busy channel or DM traffic cannot push room history out, and room history stays
+ * bounded. Posts older builds stored as DMs stay with the chat rows: hydration loads them only
+ * through the chat window. Protocol-specific: MeshCore Rooms only (RRC has its own retention).
+ */
+export function pruneMeshcoreMessagesByCountOn(
+  d: NodeSqliteDB,
+  cap: number,
+): { chat: number; room: number } {
+  const prunePool = (poolSql: string): number =>
+    Number(
+      d
+        .prepareOnce(
+          `DELETE FROM meshcore_messages WHERE ${poolSql} AND id NOT IN (` +
+            `SELECT id FROM meshcore_messages WHERE ${poolSql} ORDER BY timestamp DESC, id DESC LIMIT ?)`,
+        )
+        .run(cap).changes,
+    );
+  return d.transaction(() => ({
+    chat: prunePool(MESHCORE_CHAT_MESSAGE_SQL),
+    room: prunePool(MESHCORE_ROOM_POST_SQL),
+  }))();
 }
 
 export interface MeshcoreContactUpsertParams {
@@ -460,11 +580,20 @@ const MESHCORE_CONTACT_UPSERT_SQL =
   'last_synced_from_radio = excluded.last_synced_from_radio';
 
 /** Persist many MeshCore contacts in one SQLite transaction (radio sync hot path). */
-export function saveMeshcoreContactsBatch(contacts: MeshcoreContactUpsertParams[]): number {
-  if (contacts.length === 0) return 0;
+export function saveMeshcoreContactsBatch(
+  contacts: MeshcoreContactUpsertParams[],
+  radioSnapshotBefore?: string,
+): number {
+  if (contacts.length === 0 && !radioSnapshotBefore) return 0;
   const d = getDatabase();
   const stmt = d.prepareOnce(MESHCORE_CONTACT_UPSERT_SQL);
   const run = d.transaction(() => {
+    if (radioSnapshotBefore) {
+      // Keep contact updates received after the snapshot began; rollback flags with upserts.
+      d.prepareOnce(
+        "UPDATE meshcore_contacts SET on_radio=0 WHERE ifnull(last_synced_from_radio,'')<?",
+      ).run(radioSnapshotBefore);
+    }
     for (const c of contacts) {
       stmt.run(c);
     }
@@ -473,12 +602,30 @@ export function saveMeshcoreContactsBatch(contacts: MeshcoreContactUpsertParams[
   return contacts.length;
 }
 
+/** Map a MeshNode-shaped IPC payload via sibling `node-upsert.js` (out of measured index.js). */
+export function toNodeUpsertParams(node: Record<string, unknown>): NodeUpsertParams {
+  return toNodeUpsertParamsViaSibling(node);
+}
+
+/** Single-row nodes upsert (node:sqlite sync) via sibling chunk. */
+export function saveNodeRow(params: NodeUpsertParams): unknown {
+  return saveNodeRowViaSibling(getDatabase(), params);
+}
+
+/**
+ * Persist many nodes in one transaction (WiFi NodeDB / reconnect burst).
+ * Drop-not-abort: one bad row does not lose the rest of the dump.
+ */
+export function saveNodesBatch(nodes: NodeUpsertParams[]): { saved: number; dropped: number } {
+  return saveNodesBatchViaSibling(getDatabase(), nodes);
+}
+
 function createBaseTables(): void {
   try {
     db!.execScript(CANONICAL_CREATE_ALL_DDL);
   } catch (error) {
     console.error(
-      '[db] createBaseTables failed',
+      'mcL0013 [db] createBaseTables failed',
       sanitizeLogMessage(error instanceof Error ? error.message : String(error)),
     );
     throw new Error(
@@ -500,6 +647,10 @@ export function exportDatabase(destPath: string): void {
 
 const MAX_MERGE_FILE_BYTES = 500 * 1024 * 1024; // 500 MB
 
+/**
+ * Merge copies only `nodes` and `messages`. Other tables (including
+ * `scheduled_broadcasts`) are intentionally not merged.
+ */
 export function mergeDatabase(sourcePath: string) {
   try {
     const stat = fs.statSync(sourcePath);
@@ -508,7 +659,7 @@ export function mergeDatabase(sourcePath: string) {
     }
   } catch (err) {
     console.error(
-      '[db] mergeDatabase failed:',
+      'mcL0014 [db] mergeDatabase failed:',
       sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
     );
     if (isMergeSourceInvalidError(err)) throw err;
@@ -563,7 +714,7 @@ export function mergeDatabase(sourcePath: string) {
           const nodeId = Number((node as { node_id?: unknown }).node_id);
           if (!Number.isFinite(nodeId)) {
             console.warn(
-              '[db] mergeDatabase: skipping node row with invalid node_id:',
+              'mcL0015 [db] mergeDatabase: skipping node row with invalid node_id:',
               sanitizeLogMessage(String((node as { node_id?: unknown }).node_id)),
             );
             continue;
@@ -571,7 +722,7 @@ export function mergeDatabase(sourcePath: string) {
           if (insertNode.run(node).changes > 0) nodesAdded++;
         } catch (e) {
           console.warn(
-            '[db] mergeDatabase: skipping node row due to error:',
+            'mcL0016 [db] mergeDatabase: skipping node row due to error:',
             sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
           );
         }
@@ -584,7 +735,7 @@ export function mergeDatabase(sourcePath: string) {
           const payload = (msg as { payload?: unknown }).payload;
           if (!Number.isFinite(Number(timestamp)) || typeof payload !== 'string') {
             console.warn(
-              '[db] mergeDatabase: skipping message row with invalid timestamp/payload:',
+              'mcL0017 [db] mergeDatabase: skipping message row with invalid timestamp/payload:',
               sanitizeLogMessage(JSON.stringify({ senderId, timestamp })),
             );
             continue;
@@ -595,7 +746,7 @@ export function mergeDatabase(sourcePath: string) {
           }
         } catch (e) {
           console.warn(
-            '[db] mergeDatabase: skipping message row due to error:',
+            'mcL0018 [db] mergeDatabase: skipping message row due to error:',
             sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
           );
         }
@@ -605,7 +756,7 @@ export function mergeDatabase(sourcePath: string) {
     })();
   } catch (err) {
     console.error(
-      '[db] Merge failed:',
+      'mcL0019 [db] Merge failed:',
       sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
     );
     throw err;
@@ -620,19 +771,19 @@ export function searchMessages(query: string, limit = 50): unknown[] {
   if (ftsQuery && isMessageFtsReady(db)) {
     return db
       .prepare(
-        `SELECT m.id, m.sender_id, m.sender_name, m.payload, m.channel, m.timestamp, m.to_node
+        `SELECT m.id, m.sender_id, m.sender_name, m.payload, m.channel, m.timestamp, m.to_node, m.received_at
          FROM messages m
          INNER JOIN messages_fts ON messages_fts.rowid = m.id
          WHERE messages_fts MATCH ?
-         ORDER BY m.timestamp DESC LIMIT ?`,
+         ORDER BY COALESCE(m.received_at, m.timestamp) DESC LIMIT ?`,
       )
       .all(ftsQuery, limit);
   }
   const like = `%${escapeSqlLikePattern(query)}%`;
   return db
     .prepare(
-      `SELECT id, sender_id, sender_name, payload, channel, timestamp, to_node
-       FROM messages WHERE payload LIKE ? ESCAPE '\\' ORDER BY timestamp DESC LIMIT ?`,
+      `SELECT id, sender_id, sender_name, payload, channel, timestamp, to_node, received_at
+       FROM messages WHERE payload LIKE ? ESCAPE '\\' ORDER BY COALESCE(received_at, timestamp) DESC LIMIT ?`,
     )
     .all(like, limit);
 }
@@ -643,19 +794,19 @@ export function searchMeshcoreMessages(query: string, limit = 50): unknown[] {
   if (ftsQuery && isMessageFtsReady(db)) {
     return db
       .prepare(
-        `SELECT m.id, m.sender_id, m.sender_name, m.payload, m.channel_idx, m.timestamp, m.to_node
+        `SELECT m.id, m.sender_id, m.sender_name, m.payload, m.channel_idx, m.timestamp, m.to_node, m.received_at
          FROM meshcore_messages m
          INNER JOIN meshcore_messages_fts ON meshcore_messages_fts.rowid = m.id
          WHERE meshcore_messages_fts MATCH ?
-         ORDER BY m.timestamp DESC LIMIT ?`,
+         ORDER BY COALESCE(m.received_at, m.timestamp) DESC LIMIT ?`,
       )
       .all(ftsQuery, limit);
   }
   const like = `%${escapeSqlLikePattern(query)}%`;
   return db
     .prepare(
-      `SELECT id, sender_id, sender_name, payload, channel_idx, timestamp, to_node
-       FROM meshcore_messages WHERE payload LIKE ? ESCAPE '\\' ORDER BY timestamp DESC LIMIT ?`,
+      `SELECT id, sender_id, sender_name, payload, channel_idx, timestamp, to_node, received_at
+       FROM meshcore_messages WHERE payload LIKE ? ESCAPE '\\' ORDER BY COALESCE(received_at, timestamp) DESC LIMIT ?`,
     )
     .all(like, limit);
 }
@@ -745,7 +896,7 @@ export function closeDatabase(): void {
       db.close();
     } catch (err) {
       console.error(
-        '[db] Error closing database:',
+        'mcL0020 [db] Error closing database:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
     } finally {
@@ -967,7 +1118,7 @@ export function getMeshcorePathHistory(nodeId: number): MeshcorePathHistoryRow[]
     .all(nodeId, MESHCORE_PATH_HISTORY_PER_NODE_ROW_LIMIT) as MeshcorePathHistoryRow[];
   if (rows.length >= MESHCORE_PATH_HISTORY_PER_NODE_ROW_LIMIT) {
     console.warn(
-      '[database] getMeshcorePathHistory: row limit reached (results may be truncated)',
+      'mcL0021 [database] getMeshcorePathHistory: row limit reached (results may be truncated)',
       { nodeId, limit: MESHCORE_PATH_HISTORY_PER_NODE_ROW_LIMIT },
     );
   }
@@ -981,7 +1132,7 @@ export function getAllMeshcorePathHistory(): MeshcorePathHistoryRow[] {
     .all(MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT) as MeshcorePathHistoryRow[];
   if (rows.length >= MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT) {
     console.warn(
-      '[database] getAllMeshcorePathHistory: row limit reached; path history is truncated',
+      'mcL0022 [database] getAllMeshcorePathHistory: row limit reached; path history is truncated',
       { limit: MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT },
     );
   }

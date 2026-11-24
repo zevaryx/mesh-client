@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
+import { MESHCORE_BUILTIN_CONTACT_TYPE_CHAT } from '../lib/meshcoreContactGroupUtils';
 import {
   MESHTASTIC_CONTACT_GROUP_BUILTIN_GPS,
   MESHTASTIC_CONTACT_GROUP_BUILTIN_RF_MQTT,
@@ -13,7 +14,7 @@ import {
 import { OFFLINE_MESHTASTIC_IDENTITY_ID } from '../lib/offlineProtocolIdentities';
 import { MESHTASTIC_CAPABILITIES } from '../lib/radio/BaseRadioProvider';
 import type { MeshNode } from '../lib/types';
-import { addMessage, useMessageStore } from '../stores/messageStore';
+import { addMessage, clearMessageIdentity, useMessageStore } from '../stores/messageStore';
 import NodeListPanel from './NodeListPanel';
 
 const HYBRID_MQTT_PATH_ARIA = 'RF and MQTT path';
@@ -102,6 +103,21 @@ vi.mock('./Toast', () => ({
   useToast: () => ({
     addToast: addToastMock,
   }),
+}));
+
+vi.mock('./QrIngestControl', () => ({
+  default: ({ onDecoded, disabled }: { onDecoded: (text: string) => void; disabled?: boolean }) => (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label="mock-qr-ingest"
+      onClick={() => {
+        onDecoded('meshcore://contact/add?name=QrPeer&public_key=' + 'ab'.repeat(32) + '&type=1');
+      }}
+    >
+      ingest
+    </button>
+  ),
 }));
 
 vi.mock('../lib/downloadBlob', () => ({
@@ -304,6 +320,95 @@ describe('NodeListPanel import contacts', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: 'Import Contacts' })).not.toBeInTheDocument();
+  });
+
+  it('shows Scan contact QR when MeshCore import callback is provided', () => {
+    render(
+      <NodeListPanel
+        nodes={new Map()}
+        myNodeNum={0}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcore"
+        onImportContactFromQr={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: 'Scan a contact QR code to add it to Contacts' }),
+    ).toBeInTheDocument();
+  });
+
+  it('hides Scan contact QR when callback is absent', () => {
+    render(
+      <NodeListPanel
+        nodes={new Map()}
+        myNodeNum={0}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcore"
+      />,
+    );
+    expect(
+      screen.queryByRole('button', { name: 'Scan a contact QR code to add it to Contacts' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('imports a contact QR and toasts success', async () => {
+    const user = userEvent.setup();
+    const onImportContactFromQr = vi.fn().mockResolvedValue({
+      ok: true,
+      kind: 'contact',
+      toastKey: 'qrIngest.meshcoreContactImported',
+      nodeId: 1,
+    });
+    render(
+      <NodeListPanel
+        nodes={new Map()}
+        myNodeNum={0}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcore"
+        onImportContactFromQr={onImportContactFromQr}
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Scan a contact QR code to add it to Contacts' }),
+    );
+    await user.click(screen.getByLabelText('mock-qr-ingest'));
+    await waitFor(() => {
+      expect(onImportContactFromQr).toHaveBeenCalled();
+    });
+    expect(addToastMock).toHaveBeenCalledWith('MeshCore contact added from QR', 'success');
+  });
+
+  it('filters MeshCore contacts by Chat type built-in group', () => {
+    const nodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Me', hw_model: 'Chat' })],
+      [2, makeNode({ node_id: 2, long_name: 'ChatPeer', hw_model: 'Chat' })],
+      [3, makeNode({ node_id: 3, long_name: 'RepeaterPeer', hw_model: 'Repeater' })],
+      [4, makeNode({ node_id: 4, long_name: 'RoomPeer', hw_model: 'Room' })],
+    ]);
+    render(
+      <NodeListPanel
+        nodes={nodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcore"
+        selectedGroupId={MESHCORE_BUILTIN_CONTACT_TYPE_CHAT}
+        onGroupChange={vi.fn()}
+        onManageGroups={vi.fn()}
+        groups={[]}
+        groupMemberIds={new Set()}
+      />,
+    );
+    expect(screen.getByText('ChatPeer')).toBeInTheDocument();
+    expect(screen.queryByText('RepeaterPeer')).not.toBeInTheDocument();
+    expect(screen.queryByText('RoomPeer')).not.toBeInTheDocument();
   });
 
   it('filters Meshtastic nodes by GPS built-in group', () => {
@@ -656,24 +761,86 @@ describe('NodeListPanel import contacts', () => {
     expect(screen.getByText(hex)).toBeInTheDocument();
   });
 
-  it('drops the MeshCore ID column (no ID header, no !-prefixed id text)', () => {
-    const nodeId = 0xdeadbeef;
+  it.each(['meshcore', 'meshcom'] as const)(
+    'drops the %s ID column (no ID header, no !-prefixed id text)',
+    (mode) => {
+      const nodeId = 0xdeadbeef;
+      const nodes = new Map<number, MeshNode>([
+        [
+          nodeId,
+          makeNode({
+            node_id: nodeId,
+            long_name: mode === 'meshcom' ? 'OE1ABC-1' : 'Peer',
+            hw_model: mode === 'meshcom' ? 'HELTEC-V3' : 'Chat',
+          }),
+        ],
+      ]);
+      render(
+        <NodeListPanel
+          nodes={nodes}
+          myNodeNum={0}
+          onNodeClick={vi.fn()}
+          locationFilter={defaultFilter}
+          onToggleFavorite={vi.fn()}
+          mode={mode}
+          meshcorePublicKeyHexByNodeId={
+            mode === 'meshcore' ? new Map([[nodeId, 'aa'.repeat(32)]]) : undefined
+          }
+        />,
+      );
+      expect(screen.queryByRole('columnheader', { name: /^ID$/ })).not.toBeInTheDocument();
+      expect(screen.queryByText(/^!/)).not.toBeInTheDocument();
+      expect(screen.queryByText('!deadbeef')).not.toBeInTheDocument();
+    },
+  );
+
+  it('MeshCom Contacts exposes a favorite toggle on peer rows', async () => {
+    const user = userEvent.setup();
+    const onToggleFavorite = vi.fn();
+    const peerId = 0x1111;
     const nodes = new Map<number, MeshNode>([
-      [nodeId, makeNode({ node_id: nodeId, long_name: 'Peer', hw_model: 'Chat' })],
+      [1, makeNode({ node_id: 1, long_name: 'OE1SELF-1', favorited: false })],
+      [
+        peerId,
+        makeNode({
+          node_id: peerId,
+          long_name: 'OE1PEER-1',
+          hw_model: 'HELTEC-V3',
+          favorited: false,
+        }),
+      ],
     ]);
-    render(
+    const { rerender } = render(
       <NodeListPanel
         nodes={nodes}
-        myNodeNum={0}
+        myNodeNum={1}
         onNodeClick={vi.fn()}
         locationFilter={defaultFilter}
-        onToggleFavorite={vi.fn()}
-        mode="meshcore"
-        meshcorePublicKeyHexByNodeId={new Map([[nodeId, 'aa'.repeat(32)]])}
+        onToggleFavorite={onToggleFavorite}
+        mode="meshcom"
       />,
     );
-    expect(screen.queryByRole('columnheader', { name: /^ID$/ })).not.toBeInTheDocument();
-    expect(screen.queryByText(/^!/)).not.toBeInTheDocument();
+    const addBtn = screen.getByRole('button', { name: /add to favorites/i });
+    expect(addBtn).toBeInTheDocument();
+    await user.click(addBtn);
+    expect(onToggleFavorite).toHaveBeenCalledWith(peerId, true);
+
+    const favorited = new Map(nodes);
+    favorited.set(peerId, { ...nodes.get(peerId)!, favorited: true });
+    rerender(
+      <NodeListPanel
+        nodes={favorited}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={onToggleFavorite}
+        mode="meshcom"
+      />,
+    );
+    expect(screen.getByRole('button', { name: /remove from favorites/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
   });
 
   it.each(['Chat', 'Sensor', 'Repeater', 'Room'])(
@@ -1083,6 +1250,32 @@ describe('NodeListPanel History tab', () => {
     expect(screen.queryByText('NeverMessaged')).not.toBeInTheDocument();
   });
 
+  it('merges SQLite DM peers into History while the panel is inactive', async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.electronAPI.db.listMeshtasticDmPeers).mockResolvedValue([
+      { node_id: 9, last_message_at: 1_700_000_100_000 },
+    ]);
+    const nodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Me' })],
+      [9, makeNode({ node_id: 9, long_name: 'FromDb' })],
+    ]);
+    render(
+      <NodeListPanel
+        active={false}
+        nodes={nodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await waitFor(() => {
+      expect(screen.getByText('FromDb')).toBeInTheDocument();
+    });
+  });
+
   it('merges SQLite DM peers into History when not in the message window', async () => {
     const user = userEvent.setup();
     vi.mocked(window.electronAPI.db.listMeshtasticDmPeers).mockResolvedValue([
@@ -1343,6 +1536,151 @@ describe('NodeListPanel History tab', () => {
       expect(screen.getByText('FarPeer')).toBeInTheDocument();
     });
     expect(screen.queryByText('NearNoDm')).not.toBeInTheDocument();
+  });
+
+  it('does not refetch listMeshtasticDmPeers when an in-memory message is appended', async () => {
+    const listSpy = vi.mocked(window.electronAPI.db.listMeshtasticDmPeers);
+    listSpy.mockClear();
+    render(
+      <NodeListPanel
+        nodes={new Map([[1, makeNode({ node_id: 1, long_name: 'Me' })]])}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalled();
+    });
+    const callsAfterMount = listSpy.mock.calls.length;
+    act(() => {
+      addMessage(OFFLINE_MESHTASTIC_IDENTITY_ID, {
+        id: 'dm-live-1',
+        from: 2,
+        senderName: 'LivePeer',
+        to: 1,
+        payload: 'hi',
+        channelIndex: 0,
+        timestamp: Date.now(),
+        status: 'acked',
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(listSpy.mock.calls.length).toBe(callsAfterMount);
+  });
+
+  it('refetches listMeshtasticDmPeers when DB hydration revision bumps', async () => {
+    const { bumpDbHydrationRevision, resetDbHydrationRevisionForTests } =
+      await import('../lib/dbHydrationRevision');
+    onTestFinished(() => {
+      resetDbHydrationRevisionForTests();
+    });
+    const listSpy = vi.mocked(window.electronAPI.db.listMeshtasticDmPeers);
+    listSpy.mockClear();
+    render(
+      <NodeListPanel
+        nodes={new Map([[1, makeNode({ node_id: 1, long_name: 'Me' })]])}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalled();
+    });
+    const callsAfterMount = listSpy.mock.calls.length;
+    act(() => {
+      bumpDbHydrationRevision();
+    });
+    await waitFor(() => {
+      expect(listSpy.mock.calls.length).toBeGreaterThan(callsAfterMount);
+    });
+  });
+
+  it('still includes memory-only DM peers on History after an in-memory append', async () => {
+    const user = userEvent.setup();
+    render(
+      <NodeListPanel
+        nodes={
+          new Map([
+            [1, makeNode({ node_id: 1, long_name: 'Me' })],
+            [9, makeNode({ node_id: 9, long_name: 'MemoryOnly' })],
+          ])
+        }
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    act(() => {
+      addMessage(OFFLINE_MESHTASTIC_IDENTITY_ID, {
+        id: 'dm-mem-only',
+        from: 9,
+        senderName: 'MemoryOnly',
+        to: 1,
+        payload: 'yo',
+        channelIndex: 0,
+        timestamp: Date.now(),
+        status: 'acked',
+      });
+    });
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await waitFor(() => {
+      expect(screen.getByText('MemoryOnly')).toBeInTheDocument();
+    });
+  });
+
+  it('keeps a session-seen DM peer on History after in-memory messages are cleared', async () => {
+    const user = userEvent.setup();
+    render(
+      <NodeListPanel
+        nodes={
+          new Map([
+            [1, makeNode({ node_id: 1, long_name: 'Me' })],
+            [9, makeNode({ node_id: 9, long_name: 'StickyPeer' })],
+          ])
+        }
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    act(() => {
+      addMessage(OFFLINE_MESHTASTIC_IDENTITY_ID, {
+        id: 'dm-sticky-1',
+        from: 9,
+        senderName: 'StickyPeer',
+        to: 1,
+        payload: 'yo',
+        channelIndex: 0,
+        timestamp: Date.now(),
+        status: 'acked',
+      });
+    });
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await waitFor(() => {
+      expect(screen.getByText('StickyPeer')).toBeInTheDocument();
+    });
+    const listSpy = vi.mocked(window.electronAPI.db.listMeshtasticDmPeers);
+    const callsBeforeClear = listSpy.mock.calls.length;
+    act(() => {
+      clearMessageIdentity(OFFLINE_MESHTASTIC_IDENTITY_ID);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('StickyPeer')).toBeInTheDocument();
+    });
+    // Sticky session peers cover eviction; clearing memory must not refetch SQLite.
+    expect(listSpy.mock.calls.length).toBe(callsBeforeClear);
   });
 });
 

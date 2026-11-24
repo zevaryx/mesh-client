@@ -9,14 +9,17 @@ import {
   getIdentity,
   removeIdentity as removeIdentityFromStore,
   removeTransport,
+  replaceIdentityProtocol,
   setActiveIdentity,
   updateIdentity,
 } from '../../stores/identityStore';
 import { clearMessageIdentity } from '../../stores/messageStore';
 import { clearNodeIdentity } from '../../stores/nodeStore';
 import { errLikeToLogString } from '../errLikeToLogString';
+import { flushNodeWrites } from '../ingest/coalescedNodeWrites';
 import { mergeOfflineStoreIntoIdentity } from '../mergeOfflineIdentityStore';
 import { tryReuseOfflineProtocolIdentity } from '../offlineProtocolIdentities';
+import { ensureMeshcomProtocolLoaded } from '../protocols/meshcomProtocolLoader';
 import { meshtasticProtocol } from '../protocols/MeshtasticProtocol';
 import type { DiscoveryInfo, DomainEvent, Protocol } from '../protocols/Protocol';
 import { getProtocolForType } from '../protocols/protocolRegistry';
@@ -54,6 +57,7 @@ function transportTypeToConnectionType(type: TransportType): ConnectionType | nu
     case 'serial':
     case 'http':
     case 'tcp':
+    case 'udp':
       return type;
     default:
       return null;
@@ -88,8 +92,8 @@ export class ConnectionDriver {
       () => gate,
       () => gate,
     );
-    await prev.catch(() => {
-      // catch-no-log-ok prior lifecycle failure must not block the next connect/disconnect
+    await prev.catch((e: unknown) => {
+      console.debug('[renderer/lib/drivers/ConnectionDriver] catch:', e);
     });
     try {
       return await fn();
@@ -160,6 +164,9 @@ export class ConnectionDriver {
     params: TransportParams,
     opts?: { skipDiscoverSelf?: boolean },
   ): Promise<IdentityId> {
+    if (protocolType === 'meshcom') {
+      await ensureMeshcomProtocolLoaded();
+    }
     const protocol = getProtocolForType(protocolType);
     if (!protocol) throw new Error(`Unknown protocol: ${protocolType}`);
 
@@ -171,6 +178,8 @@ export class ConnectionDriver {
       const reusableOffline = tryReuseOfflineProtocolIdentity(protocol.type as MeshProtocol);
       if (reusableOffline && getIdentity(reusableOffline)) {
         identityId = reusableOffline;
+        // MeshCom offline identities start with a type-only stub; swap in the loaded protocol.
+        replaceIdentityProtocol(reusableOffline, protocol);
         updateIdentity(reusableOffline, {
           signature: provisionalKey,
           lastSeenAt: Date.now(),
@@ -205,7 +214,9 @@ export class ConnectionDriver {
           info = await protocol.discoverSelf(handle);
         } catch (err) {
           await protocol.destroyDevice(handle).catch((e: unknown) => {
-            console.warn('[ConnectionDriver] destroy after discoverSelf failure ' + String(e));
+            console.warn(
+              'mcL0820 [ConnectionDriver] destroy after discoverSelf failure ' + String(e),
+            );
           });
           if (createdProvisional) removeIdentityFromStore(identityId);
           throw err;
@@ -240,7 +251,7 @@ export class ConnectionDriver {
           packetRouter.dispatch(event, resolvedIdentityId);
         } catch (err) {
           console.error(
-            '[ConnectionDriver] packetRouter.dispatch failed:',
+            'mcL0821 [ConnectionDriver] packetRouter.dispatch failed:',
             err instanceof Error ? err.message : String(err),
           );
         }
@@ -279,15 +290,17 @@ export class ConnectionDriver {
 
   async disconnect(identityId: IdentityId): Promise<void> {
     await this.withLifecycle(async () => {
+      // Drain coalesced node writes before tearing down so a mid-burst quit keeps integrity.
+      await flushNodeWrites();
       const slotsToRemove = [...this.slots.values()].filter((s) => s.identityId === identityId);
       for (const slot of slotsToRemove) {
         try {
           slot.teardown();
         } catch (e) {
-          console.warn('[ConnectionDriver] teardown error ' + errLikeToLogString(e));
+          console.warn('mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(e));
         }
         await slot.protocol.destroyDevice(slot.handle).catch((e: unknown) => {
-          console.warn('[ConnectionDriver] destroy error ' + errLikeToLogString(e));
+          console.warn('mcL0823 [ConnectionDriver] destroy error ' + errLikeToLogString(e));
         });
         this.slots.delete(slot.transportId);
         removeTransport(identityId, slot.transportId);
@@ -299,6 +312,7 @@ export class ConnectionDriver {
   /** "Forget this device": disconnects + clears every per-identity store slice. */
   async removeIdentity(identityId: IdentityId): Promise<void> {
     await this.disconnect(identityId);
+    await flushNodeWrites();
     removeIdentityFromStore(identityId);
     removeConnection(identityId);
     clearMessageIdentity(identityId);
@@ -346,7 +360,7 @@ export class ConnectionDriver {
       try {
         teardown();
       } catch (e) {
-        console.warn('[ConnectionDriver] external teardown error ' + errLikeToLogString(e));
+        console.warn('mcL0824 [ConnectionDriver] external teardown error ' + errLikeToLogString(e));
       }
       this.slots.delete(transportId);
       removeTransport(identityId, transportId);

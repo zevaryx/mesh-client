@@ -1,13 +1,20 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
+import {
+  resetProtocolSwitchUiForTests,
+  setPendingProtocolSelection,
+} from '@/renderer/lib/protocolSwitchUiStore';
 
 import { ProtocolSwitcher } from './ProtocolSwitcher';
 
 describe('ProtocolSwitcher', () => {
+  beforeEach(() => {
+    resetProtocolSwitchUiForTests();
+  });
   it('renders a pill per registered protocol and switches on click', async () => {
     const user = userEvent.setup();
     const onProtocolChange = vi.fn();
@@ -15,7 +22,7 @@ describe('ProtocolSwitcher', () => {
     render(
       <ProtocolSwitcher
         protocol="meshtastic"
-        unreadByProtocol={{ meshtastic: 0, meshcore: 3, reticulum: 1 }}
+        unreadByProtocol={{ meshtastic: 0, meshcore: 3, reticulum: 1, meshcom: 0 }}
         onProtocolChange={onProtocolChange}
       />,
     );
@@ -43,7 +50,7 @@ describe('ProtocolSwitcher', () => {
     render(
       <ProtocolSwitcher
         protocol="meshcore"
-        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0 }}
+        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0, meshcom: 0 }}
         onProtocolChange={onProtocolChange}
       />,
     );
@@ -69,7 +76,7 @@ describe('ProtocolSwitcher', () => {
       <ProtocolSwitcher
         protocol="meshtastic"
         protocols={['meshtastic', 'reticulum']}
-        unreadByProtocol={{ meshtastic: 0, meshcore: 7, reticulum: 0 }}
+        unreadByProtocol={{ meshtastic: 0, meshcore: 7, reticulum: 0, meshcom: 0 }}
         onProtocolChange={onProtocolChange}
       />,
     );
@@ -91,7 +98,7 @@ describe('ProtocolSwitcher', () => {
     const { rerender, container } = render(
       <ProtocolSwitcher
         protocol="reticulum"
-        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0 }}
+        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0, meshcom: 0 }}
         onProtocolChange={() => {}}
       />,
     );
@@ -101,7 +108,7 @@ describe('ProtocolSwitcher', () => {
       <ProtocolSwitcher
         orientation="horizontal"
         protocol="reticulum"
-        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0 }}
+        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0, meshcom: 0 }}
         onProtocolChange={() => {}}
       />,
     );
@@ -109,6 +116,7 @@ describe('ProtocolSwitcher', () => {
       'Meshtastic',
       'MeshCore',
       'Reticulum',
+      'MeshCom',
     ]);
   });
 
@@ -116,7 +124,7 @@ describe('ProtocolSwitcher', () => {
     render(
       <ProtocolSwitcher
         protocol="reticulum"
-        unreadByProtocol={{ meshtastic: 12, meshcore: 0, reticulum: 5 }}
+        unreadByProtocol={{ meshtastic: 12, meshcore: 0, reticulum: 5, meshcom: 0 }}
         onProtocolChange={() => {}}
       />,
     );
@@ -130,16 +138,49 @@ describe('ProtocolSwitcher', () => {
     );
   });
 
-  it('has no serious axe violations with three protocol pills', async () => {
+  it('has no serious axe violations with four protocol pills', async () => {
     const { container } = render(
       <ProtocolSwitcher
         protocol="meshcore"
-        unreadByProtocol={{ meshtastic: 2, meshcore: 0, reticulum: 4 }}
+        unreadByProtocol={{ meshtastic: 2, meshcore: 0, reticulum: 4, meshcom: 0 }}
         onProtocolChange={() => {}}
       />,
     );
     hydrateAxeThemeColors(container);
     const results = await axe(container);
     expect(results).toHaveNoViolations();
+  });
+
+  it('followPendingSelection highlights the store pending protocol without changing the prop', () => {
+    render(
+      <ProtocolSwitcher
+        followPendingSelection
+        protocol="meshtastic"
+        unreadByProtocol={{ meshtastic: 0, meshcore: 0, reticulum: 0, meshcom: 0 }}
+        onProtocolChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole('radio', { name: 'Switch to Meshtastic' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    act(() => {
+      setPendingProtocolSelection('reticulum');
+    });
+    expect(screen.getByRole('radio', { name: 'Switch to Reticulum' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByRole('radio', { name: 'Switch to Meshtastic' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    act(() => {
+      setPendingProtocolSelection(null);
+    });
+    expect(screen.getByRole('radio', { name: 'Switch to Meshtastic' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
   });
 });

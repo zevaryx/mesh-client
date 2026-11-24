@@ -158,7 +158,7 @@ function persistNode(sql: MeshtasticBackendPersistDb, db: NodeSqliteDB, node: un
   }
   // Renderer parity: a node the radio has heard stays an RF node when MQTT also reports it.
   if (node.source === 'mqtt' && stored?.source === 'rf') node.source = 'rf';
-  return sql.upsertNode(db, node).changes > 0;
+  return Number((sql.upsertNode(db, node) as { changes?: unknown }).changes) > 0;
 }
 
 /** A point is kept only when the node moved at least 10 m from its last stored point. */
@@ -192,9 +192,13 @@ function persistEnvironment(
   const reading = sanitizeEnvironmentReading(record.reading);
   const nodeId = record.nodeId >>> 0;
   if (!reading || nodeId === 0 || !Number.isFinite(record.recordedAt)) return false;
+  // Identity ids are minted in the renderer, so the server cannot know which radio identity this
+  // is. Rows go in unattributed (`''`, the legacy identity), and the renderer claims them for the
+  // connected identity when it shows the charts (`claimLegacyEnvironmentTelemetryIdentity`).
   insertEnvironmentTelemetryOn(
     db,
     'meshtastic',
+    '',
     nodeId,
     Math.floor(record.recordedAt),
     reading,

@@ -4,7 +4,16 @@
  * When companion events 7/8 ingest before raw RF RX (136), or companion pathLen is
  * missing/wrong, patch the matching chat row from a successful RF parse. RF on-air
  * path length is authoritative when it disagrees with a stored hop count.
+ *
+ * The radio logs every reception (event 136) before it drops duplicates, and its message event
+ * carries the first reception's path (MeshCore `Dispatcher::checkRecv`, `Mesh::onRecvPacket`).
+ * So only a packet's first reception may change a row, and a channel packet only changes the
+ * row it decrypts to: the next message's RX log usually arrives while the previous message is
+ * still the newest row. A DM packet cannot be decrypted, so it changes a row only through a
+ * stored packet fingerprint, never by sender and time.
  */
+import { decodeMeshcoreGroupText } from '@/shared/meshcoreGroupText';
+
 import {
   MESHCORE_ROOM_MESSAGE_CHANNEL,
   messageToDbRow,
@@ -12,7 +21,9 @@ import {
 import { getConnection } from '../stores/connectionStore';
 import { upsertMessage, useMessageStore } from '../stores/messageStore';
 import { errLikeToLogString } from './errLikeToLogString';
+import { normalizeMeshcoreIncomingText } from './meshcoreChannelText';
 import { MESHCORE_CHAT_CORRELATE_WINDOW_MS } from './meshcoreRawPacketCorrelate';
+import { sanitizeMeshcoreChatWireText } from './meshcoreUtils';
 import { effectiveMessageTimestampMs } from './nodeStatus';
 import { messageRecordToChatMessage } from './storeRecordAdapters';
 import type { ChatMessage, IdentityId } from './types';
@@ -23,24 +34,44 @@ export const MESHCORE_HOP_CORRECTED_UI_TTL_MS = 2000;
 export interface MeshcoreLateHopCandidate {
   storeId: string;
   sender_id: number;
+  sender_name?: string;
+  payload?: string;
+  /** Raw wire line (`Name: text`) for live rows; not persisted. */
+  meshcoreDedupeKey?: string;
   channel: number;
   timestamp: number;
   rxHops?: number;
+  rxPathHashSizeBytes?: 1 | 2 | 3;
   receivedVia?: ChatMessage['receivedVia'];
   roomServerId?: number;
   rxPacketFingerprintHex?: string;
   status?: ChatMessage['status'];
 }
 
+/** A GRP_TXT packet's decrypted content, used to find the one chat row it belongs to. */
+export interface MeshcoreLateHopGroupText {
+  channel: number;
+  timestampSec: number;
+  /** Sanitized wire line, as stored in a live row's `meshcoreDedupeKey`. */
+  rawText: string;
+  senderName?: string;
+  payload: string;
+}
+
 export interface MeshcoreLateRfHopEnrichmentInput {
   payloadTypeString: 'TXT_MSG' | 'GRP_TXT';
   hopCount: number;
-  fromNodeId: number | null;
+  /** On-air path hash width when known from RF parse. */
+  pathHashSizeBytes?: 1 | 2 | 3;
   messageFingerprintHex: string | null;
   parseOk: boolean;
   now?: number;
   myNodeNum?: number;
   windowMs?: number;
+  /** GRP_TXT: decrypted content. Without it a channel packet changes no row. */
+  groupText?: MeshcoreLateHopGroupText | null;
+  /** Path-invariant payload id; a packet already seen on this connection changes no row. */
+  payloadIdHex?: string | null;
 }
 
 export interface MeshcoreLateRfHopEnrichmentResult {
@@ -63,7 +94,8 @@ function notifyHopCorrectedListeners(): void {
       listener();
     } catch (e) {
       console.warn(
-        '[meshcoreLateRfHopEnrichment] hop-corrected listener failed ' + errLikeToLogString(e),
+        'mcL0907 [meshcoreLateRfHopEnrichment] hop-corrected listener failed ' +
+          errLikeToLogString(e),
       );
     }
   }
@@ -123,24 +155,90 @@ export function resetMeshcoreHopCorrectedMarksForTests(): void {
   notifyHopCorrectedListeners();
 }
 
+/** Bound on remembered packet ids; repeats of one packet arrive within seconds. */
+const MAX_SEEN_PACKET_KEYS = 512;
+const seenPacketKeys: string[] = [];
+const seenPacketKeySet = new Set<string>();
+
+/** Records a packet's first reception on this connection; false when it was already seen. */
+function markMeshcoreLateHopPacketSeen(identityId: IdentityId, payloadIdHex: string): boolean {
+  const key = `${identityId}|${payloadIdHex.toUpperCase()}`;
+  if (seenPacketKeySet.has(key)) return false;
+  seenPacketKeySet.add(key);
+  seenPacketKeys.push(key);
+  while (seenPacketKeys.length > MAX_SEEN_PACKET_KEYS) {
+    const old = seenPacketKeys.shift();
+    if (old != null) seenPacketKeySet.delete(old);
+  }
+  return true;
+}
+
+/** Test helper: forgets which packets were already seen. */
+export function resetMeshcoreLateHopSeenPacketsForTests(): void {
+  seenPacketKeys.length = 0;
+  seenPacketKeySet.clear();
+}
+
+/** Decrypt a GRP_TXT inner payload with the first configured channel key that opens it. */
+export function decodeMeshcoreLateHopGroupText(
+  innerPayload: Uint8Array,
+  secretsByIndex: ReadonlyMap<number, Uint8Array>,
+): MeshcoreLateHopGroupText | null {
+  for (const [channel, secret] of secretsByIndex) {
+    const decoded = decodeMeshcoreGroupText(secret, innerPayload);
+    if (!decoded) continue;
+    const rawText = sanitizeMeshcoreChatWireText(decoded.text);
+    const normalized = normalizeMeshcoreIncomingText(rawText);
+    return {
+      channel,
+      timestampSec: decoded.timestampSec,
+      rawText,
+      ...(normalized.senderName != null ? { senderName: normalized.senderName } : {}),
+      payload: normalized.payload,
+    };
+  }
+  return null;
+}
+
+/** Same channel, sender second and text as the stored row. */
+function groupTextMatchesCandidate(
+  c: MeshcoreLateHopCandidate,
+  text: MeshcoreLateHopGroupText,
+  now: number,
+  windowMs: number,
+): boolean {
+  if (c.channel !== text.channel) return false;
+  const sameText =
+    (c.meshcoreDedupeKey != null && c.meshcoreDedupeKey === text.rawText) ||
+    (c.sender_name === text.senderName && c.payload === text.payload);
+  if (!sameText) return false;
+  if (Math.floor(c.timestamp / 1000) === text.timestampSec) return true;
+  // Rows store receive time when the sender's clock is missing or ahead.
+  const wireMs = text.timestampSec * 1000;
+  if (effectiveMessageTimestampMs(wireMs, now) === wireMs) return false;
+  return Math.abs(now - c.timestamp) <= windowMs;
+}
+
 export function shouldApplyMeshcoreRfHopEnrichment(
   existingRxHops: number | undefined,
   rfHopCount: number,
   parseOk: boolean,
+  existingPathHashSizeBytes?: 1 | 2 | 3,
+  rfPathHashSizeBytes?: 1 | 2 | 3,
 ): boolean {
   if (!parseOk || !Number.isFinite(rfHopCount)) return false;
   const hops = Math.trunc(rfHopCount);
   if (hops < 0 || hops > 63) return false;
-  if (existingRxHops == null) return true;
-  return existingRxHops !== hops;
+  if (existingRxHops == null || existingRxHops !== hops) return true;
+  // Same hop count: still enrich when RF reports a path-hash width the row lacks or disagrees with.
+  if (rfPathHashSizeBytes === 1 || rfPathHashSizeBytes === 2 || rfPathHashSizeBytes === 3) {
+    return existingPathHashSizeBytes !== rfPathHashSizeBytes;
+  }
+  return false;
 }
 
 function isBroadcastChannelCandidate(c: MeshcoreLateHopCandidate): boolean {
   return c.channel >= 0 && c.roomServerId == null && c.channel !== MESHCORE_ROOM_MESSAGE_CHANNEL;
-}
-
-function isDmCandidate(c: MeshcoreLateHopCandidate): boolean {
-  return c.channel === -1 && c.roomServerId == null;
 }
 
 function normalizeFingerprint(hex: string | null | undefined): string | null {
@@ -152,7 +250,8 @@ function normalizeFingerprint(hex: string | null | undefined): string | null {
 
 /**
  * Pick the chat row that late event 136 should enrich.
- * Prefer fingerprint match; else most recent matching channel/DM in the correlate window.
+ * Prefer fingerprint match. A channel packet then needs a row with its decrypted content; a DM
+ * (which cannot be decrypted here) takes its sender's most recent DM in the correlate window.
  */
 export function findMeshcoreLateRfHopEnrichmentTarget(
   candidates: readonly MeshcoreLateHopCandidate[],
@@ -166,7 +265,13 @@ export function findMeshcoreLateRfHopEnrichmentTarget(
   const fp = normalizeFingerprint(input.messageFingerprintHex);
 
   const applicable = (c: MeshcoreLateHopCandidate): boolean =>
-    shouldApplyMeshcoreRfHopEnrichment(c.rxHops, rfHops, true);
+    shouldApplyMeshcoreRfHopEnrichment(
+      c.rxHops,
+      rfHops,
+      true,
+      c.rxPathHashSizeBytes,
+      input.pathHashSizeBytes,
+    );
 
   if (fp) {
     for (let i = candidates.length - 1; i >= 0; i--) {
@@ -178,37 +283,32 @@ export function findMeshcoreLateRfHopEnrichmentTarget(
     }
   }
 
-  const kindOk =
-    input.payloadTypeString === 'GRP_TXT' ? isBroadcastChannelCandidate : isDmCandidate;
-
-  let best: MeshcoreLateHopCandidate | undefined;
-  let bestTs = -Infinity;
-  let bestFromMatch = false;
-
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const c = candidates[i];
-    if (!kindOk(c)) continue;
-    if (myNodeNum !== 0 && c.sender_id === myNodeNum) continue;
-    if (c.status === 'sending') continue;
+  const eligible = (c: MeshcoreLateHopCandidate): boolean => {
+    if (myNodeNum !== 0 && c.sender_id === myNodeNum) return false;
+    if (c.status === 'sending') return false;
     const via = c.receivedVia;
-    if (via != null && via !== 'rf' && via !== 'both' && via !== 'mqtt') continue;
-    const tsMs = effectiveMessageTimestampMs(c.timestamp, now);
-    if (Math.abs(now - tsMs) > windowMs) continue;
-    if (!applicable(c)) continue;
+    return via == null || via === 'rf' || via === 'both' || via === 'mqtt';
+  };
 
-    const fromMatch =
-      input.payloadTypeString === 'TXT_MSG' &&
-      input.fromNodeId != null &&
-      c.sender_id === input.fromNodeId;
-
-    if (!best || (fromMatch && !bestFromMatch) || (fromMatch === bestFromMatch && tsMs > bestTs)) {
-      best = c;
-      bestTs = tsMs;
-      bestFromMatch = fromMatch;
-    }
+  if (input.payloadTypeString !== 'GRP_TXT') {
+    // A DM cannot be decrypted here, and the radio logs it before it delivers the message, so the
+    // sender's newest stored DM is an earlier message (or the one this packet retries). A DM's own
+    // event carries this reception's path; one stored without a count took its preceding log at
+    // ingest (`resolveMeshcoreIngestRxHops`).
+    return undefined;
   }
 
-  return best;
+  // Time proximity alone gave the previous message the next packet's count.
+  const text = input.groupText;
+  if (!text) return undefined;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const c = candidates[i];
+    if (!isBroadcastChannelCandidate(c) || !eligible(c)) continue;
+    if (!groupTextMatchesCandidate(c, text, now, windowMs)) continue;
+    if (!applicable(c)) continue;
+    return c;
+  }
+  return undefined;
 }
 
 function listLateHopCandidates(identityId: IdentityId): MeshcoreLateHopCandidate[] {
@@ -219,9 +319,17 @@ function listLateHopCandidates(identityId: IdentityId): MeshcoreLateHopCandidate
     out.push({
       storeId,
       sender_id: msg.sender_id,
+      sender_name: msg.sender_name,
+      payload: msg.payload,
+      ...(msg.meshcoreDedupeKey != null ? { meshcoreDedupeKey: msg.meshcoreDedupeKey } : {}),
       channel: msg.channel,
       timestamp: msg.timestamp,
       ...(msg.rxHops != null ? { rxHops: msg.rxHops } : {}),
+      ...(msg.rxPathHashSizeBytes === 1 ||
+      msg.rxPathHashSizeBytes === 2 ||
+      msg.rxPathHashSizeBytes === 3
+        ? { rxPathHashSizeBytes: msg.rxPathHashSizeBytes }
+        : {}),
       ...(msg.receivedVia != null ? { receivedVia: msg.receivedVia } : {}),
       ...(msg.roomServerId != null ? { roomServerId: msg.roomServerId } : {}),
       ...(msg.rxPacketFingerprintHex != null
@@ -243,6 +351,10 @@ export function applyMeshcoreLateRfHopEnrichment(
 ): MeshcoreLateRfHopEnrichmentResult | null {
   if (!identityId) return null;
   if (!input.parseOk || !Number.isFinite(input.hopCount)) return null;
+  // Repeats over other paths follow the first reception, which the radio's message already used.
+  if (input.payloadIdHex && !markMeshcoreLateHopPacketSeen(identityId, input.payloadIdHex)) {
+    return null;
+  }
 
   const candidates = listLateHopCandidates(identityId);
   const target = findMeshcoreLateRfHopEnrichmentTarget(candidates, input);
@@ -251,6 +363,10 @@ export function applyMeshcoreLateRfHopEnrichment(
   const nextRxHops = Math.trunc(input.hopCount);
   const previousRxHops = target.rxHops;
   const corrected = previousRxHops != null && previousRxHops !== nextRxHops;
+  const nextPathHashSizeBytes =
+    input.pathHashSizeBytes === 1 || input.pathHashSizeBytes === 2 || input.pathHashSizeBytes === 3
+      ? input.pathHashSizeBytes
+      : target.rxPathHashSizeBytes;
 
   const byIdentity = useMessageStore.getState().messages[identityId];
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
@@ -269,6 +385,9 @@ export function applyMeshcoreLateRfHopEnrichment(
     id: target.storeId,
     rxHops: nextRxHops,
     hopCount: nextRxHops,
+    ...(nextPathHashSizeBytes === 1 || nextPathHashSizeBytes === 2 || nextPathHashSizeBytes === 3
+      ? { rxPathHashSizeBytes: nextPathHashSizeBytes }
+      : {}),
     receivedVia: nextReceivedVia,
   });
 
@@ -277,13 +396,16 @@ export function applyMeshcoreLateRfHopEnrichment(
     id: target.storeId,
     rxHops: nextRxHops,
     hopCount: nextRxHops,
+    ...(nextPathHashSizeBytes === 1 || nextPathHashSizeBytes === 2 || nextPathHashSizeBytes === 3
+      ? { rxPathHashSizeBytes: nextPathHashSizeBytes }
+      : {}),
     receivedVia: nextReceivedVia,
   });
   void window.electronAPI.db
     .saveMeshcoreMessage(messageToDbRow(chat, getConnection(identityId)?.myNodeNum))
     .catch((e: unknown) => {
       console.warn(
-        '[meshcoreLateRfHopEnrichment] saveMeshcoreMessage failed ' + errLikeToLogString(e),
+        'mcL0908 [meshcoreLateRfHopEnrichment] saveMeshcoreMessage failed ' + errLikeToLogString(e),
       );
     });
 

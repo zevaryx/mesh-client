@@ -6,7 +6,7 @@ import { isValidLatLon } from '../../../shared/geoCoords';
 import { meshcoreContactDisplayName } from '../../../shared/meshcoreContactSanitize';
 import { withTimeout } from '../../../shared/withTimeout';
 import { resolveChannelKeyForPersist } from '../../lib/channelIdentity';
-import { MAX_IN_MEMORY_CHAT_MESSAGES, trimChatMessagesToMax } from '../../lib/chatInMemoryBuffer';
+import { observeSavedChatReceivedAt } from '../../lib/chatReceiveOrder';
 import { errLikeToLogString } from '../../lib/errLikeToLogString';
 import { hasStoredStaticGps, overlayStoredStaticGpsOnSelfNode } from '../../lib/gpsSource';
 import type {
@@ -29,6 +29,7 @@ import {
   isMeshcoreLocallyDeletedContact,
   shouldApplyMeshcoreContact,
 } from '../../lib/meshcoreLocallyDeletedContacts';
+import { trimMeshcoreChatMessages } from '../../lib/meshcoreMessageMemoryWindow';
 import { observeMeshcoreMessageLocalOrder } from '../../lib/meshcoreMessageOrder';
 import {
   CONTACT_TYPE_LABELS,
@@ -53,6 +54,7 @@ import {
   MESHCORE_CHANNEL_RF_DEDUP_WINDOW_MS,
   MESHCORE_CROSS_TRANSPORT_DEDUP_WINDOW_MS,
   MESHCORE_DM_RF_DEDUP_WINDOW_MS,
+  MESHCORE_REPEATER_REPLY_CAP_MS,
   MESHCORE_ROOM_POST_DEDUP_WINDOW_MS,
   MESHCORE_TAPBACK_ECHO_DEDUP_WINDOW_MS,
 } from '../../lib/timeConstants';
@@ -71,11 +73,7 @@ export function meshcoreDmAckKeyU32(crc: number): number {
   return crc >>> 0;
 }
 
-/**
- * Firmware `estTimeout` is sometimes only a few seconds; multi-hop / repeater paths often exceed
- * that before event 130. Wait at least this long before marking outbound DM as failed.
- */
-export const MESHCORE_DM_ACK_TIMEOUT_MIN_MS = 45_000;
+export { MESHCORE_DM_ACK_TIMEOUT_MIN_MS } from '../../lib/timeConstants';
 
 /** Register pending DM ACK under every JS number the stack might use for the same CRC (signed vs unsigned). */
 export function meshcorePendingDmAckMapKeys(ackCrc: number): number[] {
@@ -168,6 +166,7 @@ export function messageToDbRow(
     payload: msg.payload,
     channel_idx,
     local_order: msg.localOrder ?? null,
+    received_at: msg.receivedAt ?? null,
     timestamp: effectiveMessageTimestampMs(msg.timestamp),
     status: msg.status ?? 'acked',
     packet_id: msg.packetId ?? null,
@@ -179,6 +178,12 @@ export function messageToDbRow(
     reply_preview_text: msg.replyPreviewText ?? null,
     reply_preview_sender: msg.replyPreviewSender ?? null,
     rx_hops: msg.rxHops != null && Number.isFinite(msg.rxHops) ? Math.trunc(msg.rxHops) : null,
+    rx_path_hash_bytes:
+      msg.rxPathHashSizeBytes === 1 ||
+      msg.rxPathHashSizeBytes === 2 ||
+      msg.rxPathHashSizeBytes === 3
+        ? msg.rxPathHashSizeBytes
+        : null,
     room_server_id: msg.roomServerId ?? null,
     radio_node_id:
       radioNodeId != null && Number.isSafeInteger(radioNodeId) && radioNodeId > 0
@@ -254,8 +259,9 @@ export function serializeErrorLike(value: unknown): string {
     return (value as Record<string, unknown>).message as string;
   try {
     return JSON.stringify(value);
-  } catch {
-    // catch-no-log-ok stringify fallback for arbitrary error payloads
+  } catch (e: unknown) {
+    console.debug('[renderer/hooks/meshcore/meshcoreHookPreamble] catch:', e);
+
     return '[unserializable]';
   }
 }
@@ -264,8 +270,9 @@ export function serializeErrorLike(value: unknown): string {
 export function formatStructuredLogDetail(detail: Record<string, unknown>): string {
   try {
     return sanitizeLogMessage(JSON.stringify(detail));
-  } catch {
-    // catch-no-log-ok stringify fallback for circular / non-serializable log payloads
+  } catch (e: unknown) {
+    console.debug('[renderer/hooks/meshcore/meshcoreHookPreamble] catch:', e);
+
     return sanitizeLogMessage('{}');
   }
 }
@@ -321,12 +328,16 @@ export const INITIAL_STATE: DeviceState = {
 
 export const MAX_DEVICE_LOGS = 500;
 
-/** Repeater RPCs (tracePath, getStatus, getTelemetry, sendBinaryRequest neighbours). */
-const MESHCORE_REPEATER_RPC_TIMEOUT_MS = 120_000;
+/**
+ * Hard cap for Status / Telemetry / Neighbors reply waits (receipt-derived arm uses the same cap).
+ * Trace/ping keeps a separate longer budget via MESHCORE_TRACE_TIMEOUT_MS.
+ */
+const MESHCORE_REPEATER_RPC_TIMEOUT_MS = MESHCORE_REPEATER_REPLY_CAP_MS;
 export const MESHCORE_STATUS_TIMEOUT_MS = MESHCORE_REPEATER_RPC_TIMEOUT_MS;
 export const MESHCORE_TELEMETRY_TIMEOUT_MS = MESHCORE_REPEATER_RPC_TIMEOUT_MS;
 export const MESHCORE_NEIGHBORS_TIMEOUT_MS = MESHCORE_REPEATER_RPC_TIMEOUT_MS;
-export const MESHCORE_TRACE_TIMEOUT_MS = MESHCORE_REPEATER_RPC_TIMEOUT_MS;
+/** @deprecated Import from `src/renderer/lib/timeConstants` — re-exported for existing callers. */
+export { MESHCORE_TRACE_TIMEOUT_MS } from '../../lib/timeConstants';
 /** Neighbors RPC is unlikely to succeed beyond this hop count on USB serial; UI disables the action. */
 export const MESHCORE_NEIGHBORS_MAX_RECOMMENDED_HOPS = 8;
 /** Request page size for GetNeighbours; firmware reply buffers often return fewer rows (~11 at 6-byte prefixes). */
@@ -363,8 +374,9 @@ export function meshcoreTraceRouteRejectReason(e: unknown): string {
   if (typeof e === 'number' || typeof e === 'boolean' || typeof e === 'bigint') return String(e);
   try {
     return JSON.stringify(e);
-  } catch {
-    // catch-no-log-ok JSON.stringify throws on circular/non-serializable values
+  } catch (e: unknown) {
+    console.debug('[renderer/hooks/meshcore/meshcoreHookPreamble] catch:', e);
+
     return 'unknown error';
   }
 }
@@ -783,7 +795,7 @@ function meshcoreLoosePersistenceMatchKey(msg: ChatMessage): string {
   ].join('|');
 }
 
-/** RF/MQTT can deliver lines before `getMeshcoreMessages` resolves; replacing state would drop them. */
+/** RF/MQTT can deliver lines before hydration `getMeshcoreMessagesForHydration` resolves; replacing state would drop them. */
 export function mergeMeshcoreDbHydrationWithLive(
   prev: ChatMessage[],
   fromDb: ChatMessage[],
@@ -795,7 +807,7 @@ export function mergeMeshcoreDbHydrationWithLive(
       if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
       return (a.id ?? 0) - (b.id ?? 0);
     });
-    return trimChatMessagesToMax(sorted, MAX_IN_MEMORY_CHAT_MESSAGES);
+    return trimMeshcoreChatMessages(sorted);
   }
   const dbLoose = new Set(fromDb.map(meshcoreLoosePersistenceMatchKey));
   const inFlight = prev.filter((m) => {
@@ -807,7 +819,7 @@ export function mergeMeshcoreDbHydrationWithLive(
     if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
     return (a.id ?? 0) - (b.id ?? 0);
   });
-  return trimChatMessagesToMax(merged, MAX_IN_MEMORY_CHAT_MESSAGES);
+  return trimMeshcoreChatMessages(merged);
 }
 
 /** Hop metadata row from shared `nodes` table. */
@@ -846,6 +858,8 @@ export function buildMeshcoreNodeMapFromDb(
       longitude: coords.longitude,
       favorited: row.favorited === 1,
       hops_away: row.hops_away ?? undefined,
+      // Preserve DB radio membership so QR re-import does not force on_radio:0.
+      ...(row.on_radio === 1 ? { on_radio: true } : row.on_radio === 0 ? { on_radio: false } : {}),
     };
     initial.set(row.node_id, node);
   }
@@ -873,10 +887,12 @@ export function buildMeshcoreNodeMapFromDb(
   return overlayStoredStaticGpsOnSelfNode(mergedInitial, resolvedSelf);
 }
 
-/** Row shape from `db:getMeshcoreMessages` — shared by initConn, mount load, refreshMessagesFromDb. */
+/** Row shape from MeshCore message DB IPC — shared by initConn, mount load, refreshMessagesFromDb. */
 export interface MeshcoreMessageDbRow {
   id: number;
   local_order?: number | null;
+  /** First local receipt in ms; null on rows saved before it was kept (`chatReceiveOrder.ts`). */
+  received_at?: number | null;
   sender_id: number | null;
   sender_name: string | null;
   payload: string;
@@ -892,6 +908,7 @@ export interface MeshcoreMessageDbRow {
   reply_preview_text?: string | null;
   reply_preview_sender?: string | null;
   rx_hops?: number | null;
+  rx_path_hash_bytes?: number | null;
   room_server_id?: number | null;
   radio_node_id?: number | null;
   channel_key?: string | null;
@@ -950,7 +967,7 @@ export async function resolveMeshcoreNodePubKey(
     }
   } catch (e: unknown) {
     console.warn(
-      '[resolveMeshcoreNodePubKey] getMeshcoreContactById failed ' +
+      'mcL0706 [resolveMeshcoreNodePubKey] getMeshcoreContactById failed ' +
         (e instanceof Error ? e.message : String(e)),
     );
   }
@@ -975,7 +992,7 @@ export async function reloadMeshcorePubKeyIfNodeIdMismatch(
       return resolved;
     }
   } catch (e: unknown) {
-    console.warn(`[${logTag}] pubkey reload failed ` + errLikeToLogString(e));
+    console.warn(`mcL0707 [${logTag}] pubkey reload failed ` + errLikeToLogString(e));
   }
   throw new Error('Room key out of sync — reconnect or refresh contacts.');
 }
@@ -1148,6 +1165,7 @@ export function mapMeshcoreDbRowsToChatMessages(rows: MeshcoreMessageDbRow[]): C
     } = meshcoreDbMessageDisplay(r);
     const localOrder = r.local_order ?? r.id;
     observeMeshcoreMessageLocalOrder(localOrder);
+    observeSavedChatReceivedAt(r.received_at);
     mapped.push({
       id: r.id,
       sender_id: senderId,
@@ -1155,6 +1173,7 @@ export function mapMeshcoreDbRowsToChatMessages(rows: MeshcoreMessageDbRow[]): C
       payload: displayPayload,
       channel: meshcoreMessageChannelIndex(r.channel_idx, r.to_node, r.room_server_id),
       localOrder,
+      ...(r.received_at != null ? { receivedAt: r.received_at } : {}),
       timestamp: effectiveMessageTimestampMs(r.timestamp),
       status: (r.status as ChatMessage['status']) ?? 'acked',
       packetId: r.packet_id ?? undefined,
@@ -1171,6 +1190,10 @@ export function mapMeshcoreDbRowsToChatMessages(rows: MeshcoreMessageDbRow[]): C
       replyPreviewSender:
         typeof r.reply_preview_sender === 'string' ? r.reply_preview_sender : undefined,
       rxHops: coerceOptionalDbInt(r.rx_hops),
+      ...(() => {
+        const bytes = coerceOptionalDbInt(r.rx_path_hash_bytes);
+        return bytes === 1 || bytes === 2 || bytes === 3 ? { rxPathHashSizeBytes: bytes } : {};
+      })(),
       roomServerId: coerceOptionalDbInt(r.room_server_id),
       ...(isChannelIdentityKey(r.channel_key) ? { channelKey: r.channel_key } : {}),
       ...(r.radio_node_id != null && r.radio_node_id > 0 ? { radioNodeId: r.radio_node_id } : {}),
@@ -1178,6 +1201,7 @@ export function mapMeshcoreDbRowsToChatMessages(rows: MeshcoreMessageDbRow[]): C
   }
   return meshcoreChatMessagesForDisplay(
     meshcoreReconcileRoomSenderIds(meshcoreReconcileChannelSenderIds(mapped)),
+    { selfNodeId: loadPersistedMeshcoreSelfNodeId() },
   );
 }
 
@@ -1199,7 +1223,7 @@ export async function persistMeshcoreMessageSenderRepairs(
       await window.electronAPI.db.updateMeshcoreMessageSender(m.id, m.sender_id, m.sender_name);
     } catch (e: unknown) {
       console.warn(
-        '[meshcoreHookPreamble] updateMeshcoreMessageSender failed ' +
+        'mcL0708 [meshcoreHookPreamble] updateMeshcoreMessageSender failed ' +
           (e instanceof Error ? e.message : String(e)),
       );
     }
@@ -1262,7 +1286,8 @@ export async function retryRadioRemoveDeletedContacts(
         continue;
       } catch (e) {
         console.warn(
-          '[meshcore] retry removeContact (tombstoned contact) failed ' + errLikeToLogString(e),
+          'mcL0709 [meshcore] retry removeContact (tombstoned contact) failed ' +
+            errLikeToLogString(e),
         );
       }
     }

@@ -7,17 +7,27 @@ import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
 import { resetMacroComposerRegistryForTests } from '@/renderer/lib/chatMacroKeys';
 import { resetMeshcoreSendRateForTests } from '@/renderer/lib/meshcoreSendRateNotice';
 import {
-  resetChatMacrosStoreForTests,
-  useChatMacrosStore,
-} from '@/renderer/stores/chatMacrosStore';
+  peekPendingRoomMacroTextApply,
+  registerRoomMacroNavigator,
+  resetRoomMacroNavigatorForTests,
+  resetRoomMacroTextApplyForTests,
+  takePendingRoomMacroTextApplyIfMatch,
+} from '@/renderer/lib/roomMacros';
 import {
   CHAT_MACRO_LABEL_MAX,
   CHAT_MACRO_SLOT_COUNT,
   type ChatMacroSize,
+  resetChatMacrosStoreForTests,
+  useChatMacrosStore,
 } from '@/renderer/stores/chatMacrosStore';
 
 import { ChatComposer } from '../ChatComposer';
-import { computeVisibleMacroCount, CONTROL_WIDTH_REM, MIN_BUTTON_WIDTH_REM } from './ChatMacroBar';
+import {
+  computeVisibleMacroCount,
+  CONTROL_WIDTH_REM,
+  macroDisplayLabel,
+  MIN_BUTTON_WIDTH_REM,
+} from './ChatMacroBar';
 
 /** One realistic macro per key, including a max-length label. */
 const FULL_MACROS = [
@@ -105,6 +115,8 @@ describe('ChatMacroBar', () => {
     localStorage.clear();
     resetChatMacrosStoreForTests();
     resetMacroComposerRegistryForTests();
+    resetRoomMacroNavigatorForTests();
+    resetRoomMacroTextApplyForTests();
     resetMeshcoreSendRateForTests();
     // jsdom has no layout, so treat the composer textarea as on screen.
     Element.prototype.checkVisibility = () => true;
@@ -115,11 +127,142 @@ describe('ChatMacroBar', () => {
     globalThis.ResizeObserver = originalResizeObserver;
   });
 
-  it('is collapsed by default: only "Show macros" shows, and F-keys still insert', () => {
+  it('room macro button jumps via navigator and does not insert text when message is blank', () => {
+    const nav = vi.fn(() => true);
+    registerRoomMacroNavigator(nav);
+    useChatMacrosStore.getState().setCollapsed(false);
+    useChatMacrosStore.getState().setSlotLabel(0, 'Wx');
+    useChatMacrosStore.getState().setSlotAction(0, 'room');
+    useChatMacrosStore.getState().setSlotRoom(0, {
+      kind: 'rrc-room',
+      hubDestHash: 'aabb',
+      room: '#weather',
+      label: 'Weather',
+    });
+    renderComposer();
+    const btn = screen.getByRole('button', { name: 'F1: jump to Wx' });
+    expect(btn).toHaveTextContent('Wx');
+    fireEvent.click(btn);
+    expect(nav).toHaveBeenCalledWith(
+      {
+        kind: 'rrc-room',
+        protocol: 'reticulum',
+        hubDestHash: 'aabb',
+        room: '#weather',
+      },
+      0,
+    );
+    expect(peekPendingRoomMacroTextApply()).toBeNull();
+    expect(screen.getByRole('textbox')).toHaveValue('');
+  });
+
+  it('room macro with text jumps and queues pending apply for the destination', () => {
+    const nav = vi.fn(() => true);
+    registerRoomMacroNavigator(nav);
+    useChatMacrosStore.getState().setCollapsed(false);
+    useChatMacrosStore.getState().setSlotLabel(0, 'Test');
+    useChatMacrosStore.getState().setSlotText(0, 'Test');
+    useChatMacrosStore.getState().setSlotAction(0, 'room');
+    useChatMacrosStore.getState().setSlotRoom(0, {
+      kind: 'rrc-room',
+      hubDestHash: 'aabb',
+      room: '#test',
+      label: 'Test room',
+    });
+    // Source composer does not match the destination plan, so text stays queued.
+    renderComposer();
+    fireEvent.click(screen.getByRole('button', { name: 'F1: jump to Test' }));
+    expect(nav).toHaveBeenCalled();
+    expect(peekPendingRoomMacroTextApply()).toMatchObject({
+      slotIndex: 0,
+      text: 'Test',
+      plan: {
+        kind: 'rrc-room',
+        protocol: 'reticulum',
+        hubDestHash: 'aabb',
+        room: '#test',
+      },
+    });
+    expect(screen.getByRole('textbox')).toHaveValue('');
+  });
+
+  it('destination composer consumes pending room-macro text after jump', async () => {
+    const nav = vi.fn(() => true);
+    registerRoomMacroNavigator(nav);
+    useChatMacrosStore.getState().setCollapsed(false);
+    useChatMacrosStore.getState().setSlotLabel(0, 'Test');
+    useChatMacrosStore.getState().setSlotText(0, 'Test');
+    useChatMacrosStore.getState().setSlotAction(0, 'room');
+    useChatMacrosStore.getState().setSlotRoom(0, {
+      kind: 'rrc-room',
+      hubDestHash: 'aabb',
+      room: '#test',
+      label: 'Test room',
+    });
+    render(
+      <>
+        <ShortcutHost />
+        <ChatComposer
+          protocol="reticulum"
+          viewKey="rrc:aabb:#test"
+          isConnected
+          allowOutbox={false}
+          onSendChunk={vi.fn().mockResolvedValue(undefined)}
+          roomMacroMatch={(plan) =>
+            plan.kind === 'rrc-room' && plan.hubDestHash === 'aabb' && plan.room === '#test'
+          }
+        />
+      </>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'F1: jump to Test' }));
+    await waitFor(() => {
+      expect(screen.getByRole('textbox')).toHaveValue('Test');
+    });
+    expect(peekPendingRoomMacroTextApply()).toBeNull();
+    expect(takePendingRoomMacroTextApplyIfMatch(() => true)).toBeNull();
+  });
+
+  it('macroDisplayLabel prefers room.label over retained text when custom label is empty', () => {
+    expect(
+      macroDisplayLabel({
+        label: '  Custom  ',
+        text: 'stale text',
+        action: 'room',
+        room: {
+          kind: 'rrc-room',
+          hubDestHash: 'aa',
+          room: '#x',
+          label: 'Room Name',
+        },
+      }),
+    ).toBe('Custom');
+    expect(
+      macroDisplayLabel({
+        label: '',
+        text: 'stale text',
+        action: 'room',
+        room: {
+          kind: 'rrc-room',
+          hubDestHash: 'aa',
+          room: '#x',
+          label: 'Room Name',
+        },
+      }),
+    ).toBe('Room Name');
+    expect(
+      macroDisplayLabel({
+        label: '',
+        text: 'hello',
+        action: 'text',
+      }),
+    ).toBe('hello');
+  });
+
+  it('is expanded by default: toolbar shows, and F-keys still insert', () => {
     seedMacros();
     renderComposer();
-    expect(screen.getByRole('button', { name: 'Show macros' })).toBeInTheDocument();
-    expect(screen.queryByRole('toolbar', { name: 'Message macros' })).toBeNull();
+    expect(screen.getByRole('toolbar', { name: 'Message macros' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Show macros' })).toBeNull();
 
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', cancelable: true }));
@@ -127,10 +270,9 @@ describe('ChatMacroBar', () => {
     expect(screen.getByRole('textbox')).toHaveValue('On my way, ETA 15 min');
   });
 
-  it('expands, inserts on click without sending, highlights the last used, and collapses', () => {
+  it('inserts on click without sending, highlights the last used, and collapses', () => {
     seedMacros();
     const { onSendChunk } = renderComposer();
-    fireEvent.click(screen.getByRole('button', { name: 'Show macros' }));
     expect(useChatMacrosStore.getState().collapsed).toBe(false);
 
     const roger = screen.getByRole('button', { name: 'F1: Roger' });
@@ -223,8 +365,12 @@ describe('ChatMacroBar', () => {
   });
 
   it('gives the inline Small toolbar the leftover width instead of splitting it with the hint', () => {
-    renderComposer();
     const hintWrap = () => screen.getByText(/Enter to send/).parentElement;
+
+    act(() => {
+      useChatMacrosStore.getState().setCollapsed(true);
+    });
+    renderComposer();
     expect(hintWrap()?.className).toContain('flex-1');
 
     act(() => {
@@ -370,6 +516,9 @@ describe('ChatMacroBar', () => {
 
   it('has no axe violations collapsed and expanded with a highlighted macro', async () => {
     seedMacros();
+    act(() => {
+      useChatMacrosStore.getState().setCollapsed(true);
+    });
     const { container } = renderComposer();
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();

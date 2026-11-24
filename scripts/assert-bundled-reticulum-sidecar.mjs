@@ -2,7 +2,9 @@
  * Shared assertions for packaged Reticulum sidecar binaries in Electron bundles.
  */
 import { existsSync, statSync } from 'fs';
-import path from 'path';
+
+import { joinUnderRoot } from './lib/path-under-root.mjs';
+import { assertBinaryArch } from './binary-arch.mjs';
 import { MIN_SIDECAR_BYTES, sidecarBinaryFileName } from './reticulum-sidecar-staging.mjs';
 
 /** @typedef {'win32' | 'linux' | 'darwin'} ElectronPlatform */
@@ -14,7 +16,7 @@ import { MIN_SIDECAR_BYTES, sidecarBinaryFileName } from './reticulum-sidecar-st
  */
 export function resolveBundledSidecarPath(platform, bundleRoot) {
   if (platform === 'darwin') {
-    return path.join(
+    return joinUnderRoot(
       bundleRoot,
       'Contents',
       'Resources',
@@ -22,7 +24,12 @@ export function resolveBundledSidecarPath(platform, bundleRoot) {
       sidecarBinaryFileName(platform),
     );
   }
-  return path.join(bundleRoot, 'resources', 'reticulum-sidecar', sidecarBinaryFileName(platform));
+  return joinUnderRoot(
+    bundleRoot,
+    'resources',
+    'reticulum-sidecar',
+    sidecarBinaryFileName(platform),
+  );
 }
 
 /**
@@ -31,12 +38,16 @@ export function resolveBundledSidecarPath(platform, bundleRoot) {
  * @param {string} opts.sidecarPath
  * @param {(message: string) => void} opts.fail
  * @param {number} [opts.minBytes]
+ * @param {ElectronPlatform} [opts.platform] Required when `expectedArch` is set.
+ * @param {'x64' | 'arm64' | 'universal'} [opts.expectedArch]
  */
 export function assertBundledReticulumSidecar({
   label,
   sidecarPath,
   fail,
   minBytes = MIN_SIDECAR_BYTES,
+  platform,
+  expectedArch,
 }) {
   if (!existsSync(sidecarPath)) {
     fail(`Missing ${label}: ${sidecarPath}`);
@@ -44,6 +55,18 @@ export function assertBundledReticulumSidecar({
   const size = statSync(sidecarPath).size;
   if (size < minBytes) {
     fail(`${label} too small (${size} bytes, need >= ${minBytes}): ${sidecarPath}`);
+  }
+  if (expectedArch) {
+    if (!platform) {
+      fail(`${label} expectedArch requires platform`);
+    }
+    assertBinaryArch({
+      label,
+      filePath: sidecarPath,
+      expectedArch,
+      platform,
+      fail,
+    });
   }
 }
 
@@ -53,11 +76,20 @@ export function assertBundledReticulumSidecar({
  * @param {ElectronPlatform} opts.platform
  * @param {string} opts.bundleRoot
  * @param {(message: string) => void} opts.fail
+ * @param {'x64' | 'arm64' | 'universal'} [opts.expectedArch]
  */
-export function assertBundledReticulumSidecarInBundle({ label, platform, bundleRoot, fail }) {
+export function assertBundledReticulumSidecarInBundle({
+  label,
+  platform,
+  bundleRoot,
+  fail,
+  expectedArch,
+}) {
   assertBundledReticulumSidecar({
     label,
     sidecarPath: resolveBundledSidecarPath(platform, bundleRoot),
     fail,
+    platform,
+    expectedArch,
   });
 }

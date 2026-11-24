@@ -12,7 +12,11 @@ import { packetRouter, type PacketRouterListener } from '../drivers/PacketRouter
 import { errLikeToLogString } from '../errLikeToLogString';
 import i18n from '../i18n';
 import { isMeshcoreTableFullError } from '../meshcoreRadioErr';
-import { MESHCORE_MAX_CONTACTS, meshcoreContactThresholds } from '../meshcoreUtils';
+import {
+  MESHCORE_MAX_CONTACTS,
+  meshcoreContactThresholds,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
+} from '../meshcoreUtils';
 import { MESHCORE_CONTACTS_FULL_ALARM_DEBOUNCE_MS } from '../timeConstants';
 import type { IdentityId } from '../types';
 
@@ -92,8 +96,9 @@ export function clearMeshcoreFirmwareContactsFullLatch(): void {
 export function readMeshcoreAutoOffloadWhenFull(): boolean {
   try {
     return localStorage.getItem(MESHCORE_AUTO_OFFLOAD_WHEN_FULL_KEY) === 'true';
-  } catch {
-    // catch-no-log-ok localStorage unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/meshcore/meshcoreContactCapacityPush] catch:', e);
+
     return false;
   }
 }
@@ -101,8 +106,8 @@ export function readMeshcoreAutoOffloadWhenFull(): boolean {
 export function writeMeshcoreAutoOffloadWhenFull(value: boolean): void {
   try {
     localStorage.setItem(MESHCORE_AUTO_OFFLOAD_WHEN_FULL_KEY, String(value));
-  } catch {
-    // catch-no-log-ok localStorage
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/meshcore/meshcoreContactCapacityPush] catch:', e);
   }
 }
 
@@ -149,7 +154,8 @@ export async function applyMeshcoreContactDeletedFromRadio(opts: {
     return { markedOffRadio: result.changes > 0 };
   } catch (e) {
     console.warn(
-      '[meshcoreContactCapacityPush] markMeshcoreContactOffRadio failed ' + errLikeToLogString(e),
+      'mcL0885 [meshcoreContactCapacityPush] markMeshcoreContactOffRadio failed ' +
+        errLikeToLogString(e),
     );
     return { markedOffRadio: false };
   }
@@ -174,16 +180,17 @@ export function endMeshcoreOffload(): void {
 async function runContactsFullOffload(): Promise<void> {
   const runner = contactsFullOffloadRunner;
   if (!runner) {
-    console.warn('[meshcoreContactCapacityPush] contacts-full offload requested but no runner');
+    console.warn(
+      'mcL0886 [meshcoreContactCapacityPush] contacts-full offload requested but no runner',
+    );
     return;
   }
   if (!tryBeginMeshcoreOffload()) return;
   try {
     const removed = await runner();
-    setFirmwareContactsFullActive(false);
-    // Zero removals leave the table full. Keeping the alarm timestamp preserves the debounce
-    // so the next count check does not start another offload immediately.
+    // Zero removals leave the table full — keep the firmware-full latch and debounce stamp.
     if (removed !== 0) {
+      setFirmwareContactsFullActive(false);
       lastContactsFullAlarmAt = 0;
     }
   } finally {
@@ -228,7 +235,7 @@ export function requestMeshcoreAutoOffload(
   if (autoOffload) {
     if (!contactsFullOffloadRunner) {
       console.warn(
-        `[meshcoreContactCapacityPush] auto-offload requested but no runner reason=${reason}`,
+        `mcL0887 [meshcoreContactCapacityPush] auto-offload requested but no runner reason=${reason}`,
       );
       return;
     }
@@ -236,7 +243,9 @@ export function requestMeshcoreAutoOffload(
     console.debug(`[meshcoreContactCapacityPush] auto-offload starting reason=${reason}`);
     pushAppToast(i18n.t('radioPanel.contactsFullAutoOffloadStarted'), 'warning', 6000);
     void runContactsFullOffload().catch((e: unknown) => {
-      console.warn('[meshcoreContactCapacityPush] auto-offload failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL0888 [meshcoreContactCapacityPush] auto-offload failed ' + errLikeToLogString(e),
+      );
       pushAppToast(i18n.t('radioPanel.failedOffloadContacts'), 'error');
     });
     return;
@@ -251,7 +260,9 @@ export function requestMeshcoreAutoOffload(
     label: i18n.t('radioPanel.contactsFullAlarmAction'),
     onClick: () => {
       void runContactsFullOffload().catch((e: unknown) => {
-        console.warn('[meshcoreContactCapacityPush] offload CTA failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL0889 [meshcoreContactCapacityPush] offload CTA failed ' + errLikeToLogString(e),
+        );
         pushAppToast(i18n.t('radioPanel.failedOffloadContacts'), 'error');
       });
     },
@@ -273,7 +284,13 @@ export function maybeRequestMeshcoreAutoOffloadForCount(
   now = Date.now(),
 ): boolean {
   if (!readMeshcoreAutoOffloadWhenFull()) return false;
-  const { critical } = meshcoreContactThresholds(getMeshcoreRadioMaxContacts());
+  // Wait until DEVICE_INFO / setMeshcoreRadioMaxContacts established the real max.
+  // Debounced rebuilds during initConn must not fire on the 350 fallback.
+  if (radioMaxContacts == null) return false;
+  const radioMax = getMeshcoreRadioMaxContacts();
+  // DEVICE_INFO saturates at 510; count thresholds are unreliable for larger virtual companions.
+  if (meshcoreReportedMaxContactsIsProtocolCeiling(radioMax)) return false;
+  const { critical } = meshcoreContactThresholds(radioMax);
   if (onRadioCount < critical) return false;
   requestMeshcoreAutoOffload('count_threshold', now);
   return true;

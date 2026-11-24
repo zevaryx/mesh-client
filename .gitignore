@@ -7,7 +7,11 @@
 .DS_Store
 .aider*
 .claude/
-.cursor/
+# Keep Cursor debug logs / local state out of git; share always-on agent rules.
+.cursor/*
+!.cursor/rules/
+!.cursor/rules/**
+.cursor/rules/use-i18n-no-hardcoded-english.mdc
 .claudeignore
 .cursorignore
 .cursorrules
@@ -30,6 +34,7 @@ coverage/
 .eslintcache
 .context-os
 .hermes/
+.ori/
 .rtk
 # Repo-local Ratspeak overlay workspace (clone-ratspeak-stack.sh target)
 .rsstack/
@@ -72,3 +77,15 @@ native/ai/windows/obj/
 .build/
 .swiftpm/
 Package.resolved
+
+# Local CodeGraph index
+.codegraph/
+
+# Local ast-grep project (sg init)
+/sgconfig.yml
+/rules/
+/rule-tests/
+/utils/
+
+# Local OpenCode config
+/opencode.json

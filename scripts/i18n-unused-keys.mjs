@@ -13,7 +13,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Keep in sync with DYNAMIC_T_PREFIXES in check-i18n.mjs */
 export const DYNAMIC_T_PREFIXES = [
+  { prefix: 'internetWeather.conditions.', leafKeys: true },
+  { prefix: 'mapPanel.vectorOverlays.errors.', leafKeys: true },
   { prefix: 'aiSummary.error.', leafKeys: true },
+  { prefix: 'aiSummary.mlxHelperReason.', leafKeys: true },
+  { prefix: 'scheduledBroadcasts.interval.', leafKeys: true },
+  { prefix: 'scheduledBroadcasts.status.', leafKeys: true },
+  { prefix: 'scheduledBroadcasts.reasons.', leafKeys: true },
+  { prefix: 'scheduledBroadcasts.targetKind.', leafKeys: true },
   { prefix: 'chatPanel.fetchStoreForwardHistoryError.', leafKeys: true },
   { prefix: 'liveTraffic.connectionState.', leafKeys: true },
   { prefix: 'liveTraffic.kinds.', leafKeys: true },
@@ -36,6 +43,7 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'radioPanel.btPairingModes.', suffixes: ['label'] },
   { prefix: 'meshcoreTelemetryPrivacy.', leafKeys: true },
   { prefix: 'meshcoreCompanionCli.settings.', leafKeys: true },
+  { prefix: 'telemetryPanel.envWindow.', leafKeys: true },
   { prefix: 'meshcoreCompanionCli.validation.', leafKeys: true },
   { prefix: 'meshcoreCompanionCli.confirm.', leafKeys: true },
   { prefix: 'appPanel.theme.', suffixes: ['label', 'description'] },
@@ -86,6 +94,19 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'gamesPanel.status.', leafKeys: true },
   { prefix: 'gamesPanel.filters.', leafKeys: true },
   { prefix: 'gamesPanel.chess.pieceNames.', leafKeys: true },
+  // Composed in getCapabilityUnavailableReason() then passed to t(key).
+  {
+    prefix: 'capabilityUnavailable.',
+    leafKeys: true,
+    alwaysActive: true,
+  },
+  { prefix: 'remoteShell.phase.', leafKeys: true },
+  { prefix: 'telemetryPanel.cayenne.kind.', leafKeys: true },
+  { prefix: 'messageStatusBadge.ackProof.', leafKeys: true },
+  { prefix: 'messageStatusBadge.sfpp.', leafKeys: true },
+  { prefix: 'channelSecurityBadges.', leafKeys: true },
+  { prefix: 'meshcom.grc.notes.', leafKeys: true },
+  { prefix: 'meshcom.grc.reach.', leafKeys: true },
 ];
 
 export function flatten(obj, prefix = '') {

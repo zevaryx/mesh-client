@@ -24,6 +24,7 @@ import {
   parseTakDmStatus,
   parseTakRetiredRooms,
 } from '../tak/geochat-cot';
+import { parseTakIncidentMarkers } from '../tak/incident-cot';
 import { parseTakNodeUpdate } from '../tak/node-update';
 import {
   clearTakRemoteCredentials,
@@ -162,7 +163,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       await m.start(settings);
     } catch (err) {
       console.error(
-        '[IPC] tak:start failed:',
+        'mcL0206 [IPC] tak:start failed:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
@@ -198,7 +199,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       await m.generateDataPackage();
     } catch (err) {
       console.error(
-        '[IPC] tak:generateDataPackage failed:',
+        'mcL0207 [IPC] tak:generateDataPackage failed:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
@@ -213,7 +214,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       await m.regenerateCertificates();
     } catch (err) {
       console.error(
-        '[IPC] tak:regenerateCertificates failed:',
+        'mcL0208 [IPC] tak:regenerateCertificates failed:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
@@ -324,6 +325,20 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
     m.setDirectPeers(parseTakDirectPeers(peers));
   });
 
+  const incidentMarkerUpdates = createIpcRateLimiter({
+    max: 60,
+    windowMs: MS_PER_MINUTE,
+    label: 'tak:setIncidentMarkers',
+  });
+  ipcMain.handle('tak:setIncidentMarkers', (event, markers: unknown) => {
+    assertIpcSender(event, 'tak:setIncidentMarkers');
+    // As for channels: the renderer sends the list again when a sink starts.
+    const m = getTakServerManager();
+    if (!m) return;
+    incidentMarkerUpdates.checkOrThrow();
+    m.setIncidentMarkers(parseTakIncidentMarkers(markers));
+  });
+
   const dmStatusUpdates = createIpcRateLimiter({
     max: 120,
     windowMs: MS_PER_MINUTE,
@@ -358,7 +373,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       getTakServerManager()?.setStyleSettings(parsed);
       return parsed;
     } catch (err) {
-      console.error('[IPC] tak:setStyleSettings failed:', errorMessage(err));
+      console.error('mcL0209 [IPC] tak:setStyleSettings failed:', errorMessage(err));
       throw err;
     }
   });
@@ -373,7 +388,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       const m = await ensureTakServerManager();
       await m.startRemote(settings);
     } catch (err) {
-      console.error('[IPC] tak:remoteStart failed:', errorMessage(err));
+      console.error('mcL0210 [IPC] tak:remoteStart failed:', errorMessage(err));
       throw err;
     }
   });
@@ -394,7 +409,10 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
     try {
       return loadTakRemoteSettings();
     } catch (err) {
-      console.warn('[IPC] tak:remoteGetSettings: saved settings unreadable:', errorMessage(err));
+      console.warn(
+        'mcL0211 [IPC] tak:remoteGetSettings: saved settings unreadable:',
+        errorMessage(err),
+      );
       return null;
     }
   });
@@ -404,7 +422,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
     try {
       return summarizeTakRemoteCredentials(await loadTakRemoteCredentials());
     } catch (err) {
-      console.error('[IPC] tak:remoteGetCredentials failed:', errorMessage(err));
+      console.error('mcL0212 [IPC] tak:remoteGetCredentials failed:', errorMessage(err));
       throw err;
     }
   });
@@ -449,7 +467,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       );
       return summarizeTakRemoteCredentials(await loadTakRemoteCredentials());
     } catch (err) {
-      console.error('[IPC] tak:remoteImportCredentials failed:', errorMessage(err));
+      console.error('mcL0213 [IPC] tak:remoteImportCredentials failed:', errorMessage(err));
       throw err;
     } finally {
       choosingCredentials = false;
@@ -490,7 +508,7 @@ export function registerTakIpcHandlers(deps: TakIpcDeps): void {
       await getTakServerManager()?.restartRemote();
       return summarizeTakRemoteCredentials(await loadTakRemoteCredentials());
     } catch (err) {
-      console.error('[IPC] tak:remoteEnroll failed:', errorMessage(err));
+      console.error('mcL0214 [IPC] tak:remoteEnroll failed:', errorMessage(err));
       throw err;
     } finally {
       enrolling = false;

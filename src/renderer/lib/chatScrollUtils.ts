@@ -2,6 +2,7 @@ import type { VirtualItem, Virtualizer } from '@tanstack/react-virtual';
 import type { RefObject } from 'react';
 
 import { parseChatMentionSegments } from './chatMentionSegments';
+import { chatReceivedAtMs } from './chatReceiveOrder';
 import { meshcoreMessageMatchesReplyKey } from './meshcoreChannelText';
 import {
   normalizeReticulumMessageHash,
@@ -105,6 +106,17 @@ export function scrollElementWithinContainer(
       ? offsetTop - container.clientHeight / 2 + elementRect.height / 2
       : offsetTop;
   container.scrollTo({ top: Math.max(0, targetTop), behavior });
+}
+
+/** Scroll `container` the least distance that shows `element`, or its top when it is taller. */
+export function revealElementWithinContainer(container: HTMLElement, element: HTMLElement): void {
+  const box = container.getBoundingClientRect();
+  const target = element.getBoundingClientRect();
+  if (target.top < box.top) {
+    container.scrollTop += target.top - box.top;
+  } else if (target.bottom > box.bottom) {
+    container.scrollTop += Math.min(target.bottom - box.bottom, target.top - box.top);
+  }
 }
 
 type ScrollMeasureInstance = Pick<
@@ -222,13 +234,13 @@ export function findMessageIndexByReticulumHash(
   return -1;
 }
 
-/** First message index matching a calendar day key. */
+/** First message index whose arrival falls on a calendar day key (rows are in arrival order). */
 export function findFirstMessageIndexByDayKey(
   messages: readonly ChatMessage[],
   dayKey: string,
 ): number {
   for (let i = 0; i < messages.length; i++) {
-    if (getChatDayKey(messages[i].timestamp) === dayKey) return i;
+    if (getChatDayKey(chatReceivedAtMs(messages[i])) === dayKey) return i;
   }
   return -1;
 }
@@ -244,10 +256,14 @@ export function getChatMessageVirtualizerKey(
     : `${msg.timestamp}-${msg.packetId ?? 'x'}-${index}`;
 }
 
-/** Stable content key for room BBS posts (starred jump, scroll-to-row). */
+/**
+ * Stable content key for room BBS posts (star id, starred jump, scroll-to-row). It ends with the
+ * post's text so two posts by one author in the same second keep separate stars; `loadStarred`
+ * moves stars saved before that to this shape.
+ */
 export function roomPostRowKey(m: ChatMessage): string {
   return m.roomServerId != null
-    ? `room:${m.roomServerId}:${Math.floor(m.timestamp / 1000)}:${m.sender_id}`
+    ? `room:${m.roomServerId}:${Math.floor(m.timestamp / 1000)}:${m.sender_id}:${m.payload}`
     : `${m.timestamp}:${m.sender_id}:${m.payload}`;
 }
 

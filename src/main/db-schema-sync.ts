@@ -15,11 +15,16 @@ import { MESHCORE_LAST_ADVERT_MAX_FUTURE_SKEW_SEC } from '../shared/meshcoreLast
 import { meshProtocolSqlInList } from '../shared/meshProtocol';
 import { MESHTASTIC_ORPHAN_SENDING_WINDOW_MS } from '../shared/meshtasticOrphanSendingWindow';
 import type { NodeSqliteDB } from './db-compat';
+import {
+  ensureScheduledBroadcastsTableViaSibling,
+  promoteOrDropOrphanScheduledBroadcastsNewViaSibling,
+  rebuildScheduledBroadcastsIntervalCheckViaSibling,
+} from './loadScheduledBroadcastsIntervalRebuild';
 import { sanitizeLogMessage } from './log-service';
 import { ensureMessageFtsTables } from './messageFts';
 
 /** Bumped when ensureSchema behavior changes in a non-idempotent way (rare). */
-export const CURRENT_SCHEMA_VERSION = 53;
+export const CURRENT_SCHEMA_VERSION = 55;
 
 /** Thrown when on-disk `user_version` exceeds this build's {@link CURRENT_SCHEMA_VERSION}. */
 export class DatabaseSchemaTooNewError extends Error {
@@ -134,9 +139,41 @@ export const CANONICAL_TABLES_DDL = `
         reply_preview_text TEXT,
         reply_preview_sender TEXT,
         rx_hops INTEGER,
+        rx_path_hash_bytes INTEGER,
         room_server_id INTEGER,
         radio_node_id INTEGER,
         channel_key TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS meshcom_messages (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        identity_id      TEXT    NOT NULL DEFAULT '',
+        msg_id           TEXT,
+        from_call        TEXT,
+        to_call_or_group TEXT,
+        text             TEXT    NOT NULL,
+        channel_idx      INTEGER DEFAULT 0,
+        path             TEXT,
+        rssi             REAL,
+        snr              REAL,
+        hw_id            INTEGER,
+        received_via     TEXT,
+        timestamp        INTEGER NOT NULL,
+        status           TEXT    DEFAULT 'acked',
+        received_at      INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS meshcom_contacts (
+        callsign     TEXT    NOT NULL,
+        identity_id  TEXT    NOT NULL DEFAULT '',
+        node_id      INTEGER NOT NULL,
+        lat          REAL,
+        lon          REAL,
+        batt         INTEGER,
+        hw_id        INTEGER,
+        last_heard   INTEGER,
+        favorited    INTEGER DEFAULT 0,
+        PRIMARY KEY (identity_id, callsign)
       );
 
       CREATE TABLE IF NOT EXISTS position_history (
@@ -149,21 +186,39 @@ export const CANONICAL_TABLES_DDL = `
       );
 
       CREATE TABLE IF NOT EXISTS node_environment_telemetry (
-        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-        protocol            TEXT    NOT NULL DEFAULT 'meshtastic',
-        node_id             INTEGER NOT NULL,
-        recorded_at         INTEGER NOT NULL,
-        temperature         REAL,
-        relative_humidity   REAL,
-        barometric_pressure REAL,
-        iaq                 REAL,
-        gas_resistance      REAL,
-        lux                 REAL,
-        wind_speed          REAL,
-        wind_direction      REAL,
-        pm25_standard       REAL,
-        co2                 REAL,
-        source              TEXT    DEFAULT 'rf'
+        id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+        protocol                   TEXT    NOT NULL DEFAULT 'meshtastic',
+        identity_id                TEXT    NOT NULL DEFAULT '',
+        node_id                    INTEGER NOT NULL,
+        recorded_at                INTEGER NOT NULL,
+        temperature                REAL,
+        mcu_temperature            REAL,
+        relative_humidity          REAL,
+        barometric_pressure        REAL,
+        iaq                        REAL,
+        gas_resistance             REAL,
+        lux                        REAL,
+        wind_speed                 REAL,
+        wind_direction             REAL,
+        wind_gust                  REAL,
+        wind_lull                  REAL,
+        weight                     REAL,
+        rainfall_1h                REAL,
+        rainfall_24h               REAL,
+        lightning_strike_count_1h  REAL,
+        lightning_distance_km      REAL,
+        pm10_standard              REAL,
+        pm25_standard              REAL,
+        pm40_standard              REAL,
+        pm100_standard             REAL,
+        co2                        REAL,
+        pm_temperature             REAL,
+        pm_humidity                REAL,
+        pm_voc_idx                 REAL,
+        pm_nox_idx                 REAL,
+        adc_voltages_json          TEXT,
+        one_wire_temperatures_json TEXT,
+        source                     TEXT    DEFAULT 'rf'
       );
 
       CREATE TABLE IF NOT EXISTS contact_groups (
@@ -352,7 +407,8 @@ export const CANONICAL_TABLES_DDL = `
         group_id TEXT,
         group_index INTEGER,
         group_total INTEGER,
-        priority TEXT NOT NULL DEFAULT 'normal'
+        priority TEXT NOT NULL DEFAULT 'normal',
+        identity_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS renderer_memory_samples (
@@ -361,8 +417,12 @@ export const CANONICAL_TABLES_DDL = `
         bytes INTEGER NOT NULL,
         source TEXT NOT NULL CHECK(source IN ('user-agent','renderer-process')),
         app_version TEXT,
-        session_id TEXT
+        session_id TEXT,
+        js_heap_bytes INTEGER,
+        total_js_heap_bytes INTEGER,
+        dom_nodes INTEGER
       );
+
     `;
 
 /**
@@ -395,6 +455,14 @@ export const INDEX_DDLS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_mc_msgs_ts ON meshcore_messages(timestamp)',
   'CREATE INDEX IF NOT EXISTS idx_mc_msgs_channel_id ON meshcore_messages(channel_idx, id DESC)',
   'CREATE INDEX IF NOT EXISTS idx_mc_msgs_radio_channel_key ON meshcore_messages(radio_node_id, channel_key)',
+  'CREATE INDEX IF NOT EXISTS idx_meshcom_msgs_ts ON meshcom_messages(timestamp)',
+  'CREATE INDEX IF NOT EXISTS idx_meshcom_msgs_identity_ts ON meshcom_messages(identity_id, timestamp DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_meshcom_msgs_channel ON meshcom_messages(channel_idx, id DESC)',
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_meshcom_msg_id
+        ON meshcom_messages(identity_id, msg_id)
+        WHERE msg_id IS NOT NULL`,
+  'CREATE INDEX IF NOT EXISTS idx_meshcom_contacts_node ON meshcom_contacts(node_id)',
+  'CREATE INDEX IF NOT EXISTS idx_meshcom_contacts_last_heard ON meshcom_contacts(last_heard)',
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_mc_msg_dedup
         ON meshcore_messages(sender_id, timestamp, channel_idx, payload, COALESCE(to_node, -1))
         WHERE sender_id IS NOT NULL`,
@@ -403,7 +471,7 @@ export const INDEX_DDLS: readonly string[] = [
         WHERE sender_id IS NULL`,
   'CREATE INDEX IF NOT EXISTS idx_position_history_node_time ON position_history(node_id, recorded_at)',
   'CREATE INDEX IF NOT EXISTS idx_position_history_time ON position_history(recorded_at)',
-  'CREATE INDEX IF NOT EXISTS idx_node_env_telemetry_node_time ON node_environment_telemetry(protocol, node_id, recorded_at)',
+  'CREATE INDEX IF NOT EXISTS idx_node_env_telemetry_node_time ON node_environment_telemetry(protocol, identity_id, node_id, recorded_at)',
   'CREATE INDEX IF NOT EXISTS idx_node_env_telemetry_time ON node_environment_telemetry(recorded_at)',
   'CREATE INDEX IF NOT EXISTS idx_contact_groups_self ON contact_groups(self_node_id)',
   'CREATE INDEX IF NOT EXISTS idx_meshcore_trace_history_node_id ON meshcore_trace_history(node_id)',
@@ -443,6 +511,7 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     via_store_forward: 'INTEGER DEFAULT 0',
     radio_node_id: 'INTEGER',
     channel_key: 'TEXT',
+    received_at: 'INTEGER',
   },
   nodes: {
     long_name: 'TEXT',
@@ -506,9 +575,38 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     reply_preview_text: 'TEXT',
     reply_preview_sender: 'TEXT',
     rx_hops: 'INTEGER',
+    rx_path_hash_bytes: 'INTEGER',
     room_server_id: 'INTEGER',
     radio_node_id: 'INTEGER',
     channel_key: 'TEXT',
+    received_at: 'INTEGER',
+  },
+  meshcom_messages: {
+    identity_id: "TEXT NOT NULL DEFAULT ''",
+    msg_id: 'TEXT',
+    from_call: 'TEXT',
+    to_call_or_group: 'TEXT',
+    text: 'TEXT NOT NULL',
+    channel_idx: 'INTEGER DEFAULT 0',
+    path: 'TEXT',
+    rssi: 'REAL',
+    snr: 'REAL',
+    hw_id: 'INTEGER',
+    received_via: 'TEXT',
+    timestamp: 'INTEGER NOT NULL',
+    status: "TEXT DEFAULT 'acked'",
+    received_at: 'INTEGER',
+  },
+  meshcom_contacts: {
+    callsign: 'TEXT NOT NULL',
+    identity_id: "TEXT NOT NULL DEFAULT ''",
+    node_id: 'INTEGER NOT NULL',
+    lat: 'REAL',
+    lon: 'REAL',
+    batt: 'INTEGER',
+    hw_id: 'INTEGER',
+    last_heard: 'INTEGER',
+    favorited: 'INTEGER DEFAULT 0',
   },
   reticulum_messages: {
     identity_id: 'TEXT NOT NULL',
@@ -525,8 +623,11 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     delivery_attempts: 'INTEGER DEFAULT 0',
     next_delivery_attempt_at: 'INTEGER',
     attachment_path: 'TEXT',
+    /** JSON array of `{ path, fileName, mimeType }` for multi-file LXMF attachments. */
+    attachments_json: 'TEXT',
     audio_mode: 'INTEGER',
     audio_duration_sec: 'REAL',
+    received_at: 'INTEGER',
   },
   rrc_messages: {
     message_id: 'TEXT NOT NULL',
@@ -537,6 +638,9 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     kind: 'TEXT NOT NULL',
     body: 'TEXT NOT NULL',
     timestamp: 'INTEGER NOT NULL',
+    react_to: 'TEXT',
+    react_op: 'INTEGER',
+    received_at: 'INTEGER',
   },
   position_history: {
     node_id: 'INTEGER NOT NULL',
@@ -547,9 +651,11 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
   },
   node_environment_telemetry: {
     protocol: "TEXT NOT NULL DEFAULT 'meshtastic'",
+    identity_id: "TEXT NOT NULL DEFAULT ''",
     node_id: 'INTEGER NOT NULL',
     recorded_at: 'INTEGER NOT NULL',
     temperature: 'REAL',
+    mcu_temperature: 'REAL',
     relative_humidity: 'REAL',
     barometric_pressure: 'REAL',
     iaq: 'REAL',
@@ -557,8 +663,24 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     lux: 'REAL',
     wind_speed: 'REAL',
     wind_direction: 'REAL',
+    wind_gust: 'REAL',
+    wind_lull: 'REAL',
+    weight: 'REAL',
+    rainfall_1h: 'REAL',
+    rainfall_24h: 'REAL',
+    lightning_strike_count_1h: 'REAL',
+    lightning_distance_km: 'REAL',
+    pm10_standard: 'REAL',
     pm25_standard: 'REAL',
+    pm40_standard: 'REAL',
+    pm100_standard: 'REAL',
     co2: 'REAL',
+    pm_temperature: 'REAL',
+    pm_humidity: 'REAL',
+    pm_voc_idx: 'REAL',
+    pm_nox_idx: 'REAL',
+    adc_voltages_json: 'TEXT',
+    one_wire_temperatures_json: 'TEXT',
     source: "TEXT DEFAULT 'rf'",
   },
   contact_groups: {
@@ -610,6 +732,27 @@ export const DESIRED_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
   },
   chat_outbox: {
     priority: "TEXT NOT NULL DEFAULT 'normal'",
+    identity_id: 'TEXT',
+  },
+  renderer_memory_samples: {
+    js_heap_bytes: 'INTEGER',
+    total_js_heap_bytes: 'INTEGER',
+    dom_nodes: 'INTEGER',
+  },
+  scheduled_broadcasts: {
+    label: "TEXT NOT NULL DEFAULT ''",
+    text: "TEXT NOT NULL DEFAULT ''",
+    enabled: 'INTEGER NOT NULL DEFAULT 0',
+    interval: "TEXT NOT NULL DEFAULT 'weekly'",
+    time_of_day_min: 'INTEGER NOT NULL DEFAULT 540',
+    weekday: 'INTEGER',
+    day_of_month: 'INTEGER',
+    anchor_ymd: 'TEXT',
+    next_due_at: 'INTEGER',
+    last_attempt_at: 'INTEGER',
+    last_result_json: 'TEXT',
+    targets_json: "TEXT NOT NULL DEFAULT '[]'",
+    updated_at: 'INTEGER NOT NULL',
   },
 };
 
@@ -630,6 +773,10 @@ function getColumnNames(db: NodeSqliteDB, table: string): Set<string> {
 
 function ensureTablesOnly(db: NodeSqliteDB): void {
   db.execScript(CANONICAL_TABLES_DDL);
+  // Sibling chunk — promote orphan `_new` before CREATE would add an empty main table.
+  promoteOrDropOrphanScheduledBroadcastsNewViaSibling(db, tableExists);
+  // Sibling chunk — create only (rebuild runs after ensureColumns).
+  ensureScheduledBroadcastsTableViaSibling(db);
 }
 
 function ensureColumns(db: NodeSqliteDB): void {
@@ -1028,6 +1175,18 @@ function ensureIndexes(db: NodeSqliteDB): void {
   for (const ddl of INDEX_DDLS) {
     db.execScript(ddl);
   }
+  if (tableExists(db, 'node_environment_telemetry')) {
+    const cols = db.prepareOnce(`PRAGMA index_info('idx_node_env_telemetry_node_time')`).all() as {
+      name: string;
+    }[];
+    if (!cols.some((c) => c.name === 'identity_id')) {
+      db.execScript(
+        `DROP INDEX IF EXISTS idx_node_env_telemetry_node_time;
+         CREATE INDEX IF NOT EXISTS idx_node_env_telemetry_node_time
+         ON node_environment_telemetry(protocol, identity_id, node_id, recorded_at)`,
+      );
+    }
+  }
 }
 
 function seedAppSettings(db: NodeSqliteDB): void {
@@ -1036,6 +1195,8 @@ function seedAppSettings(db: NodeSqliteDB): void {
   seed.run('meshtasticMessageRetentionCount', '4000');
   seed.run('meshcoreMessageRetentionEnabled', '1');
   seed.run('meshcoreMessageRetentionCount', '4000');
+  seed.run('meshcomMessageRetentionEnabled', '1');
+  seed.run('meshcomMessageRetentionCount', '4000');
   seed.run('reticulumMessageRetentionEnabled', '1');
   seed.run('reticulumMessageRetentionCount', '4000');
   seed.run('rrcMessageRetentionEnabled', '1');
@@ -1156,10 +1317,39 @@ function backfillReticulumIsContactFromLastHeard(db: NodeSqliteDB): void {
   ).run();
 }
 
+/**
+ * Remove duplicate MeshCom rows before idx_meshcom_msg_id (partial UNIQUE on identity_id, msg_id).
+ * Idempotent when the index already exists.
+ */
+function ensureMeshcomMessagesDedup(db: NodeSqliteDB): void {
+  const idx = db
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_meshcom_msg_id' LIMIT 1`)
+    .get();
+  if (idx !== undefined) return;
+  if (!tableExists(db, 'meshcom_messages')) return;
+
+  db.prepare(
+    `DELETE FROM meshcom_messages
+         WHERE id NOT IN (
+           SELECT MIN(id) FROM meshcom_messages
+           WHERE msg_id IS NOT NULL
+           GROUP BY identity_id, msg_id
+         )
+         AND msg_id IS NOT NULL`,
+  ).run();
+
+  db.execScript(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_meshcom_msg_id
+           ON meshcom_messages(identity_id, msg_id)
+           WHERE msg_id IS NOT NULL`,
+  );
+}
+
 function structuralUpgrades(db: NodeSqliteDB): void {
   ensureMessagesPacketDedup(db);
   ensureMessagesReactionDedup(db);
   ensureMeshcoreMessagesDedupIndex(db);
+  ensureMeshcomMessagesDedup(db);
   migrateLegacyContactGroups(db);
   rebuildMeshcoreTraceHistoryIfNeeded(db);
   repairNodesLastHeardUnits(db);
@@ -1185,6 +1375,8 @@ export function runSchemaUpgrade(db: NodeSqliteDB): void {
   try {
     ensureTablesOnly(db);
     ensureColumns(db);
+    // Sibling chunk — strip legacy interval CHECK after columns exist for the table copy.
+    rebuildScheduledBroadcastsIntervalCheckViaSibling(db, tableExists);
     // One-time: legacy last_heard-only rows were Contacts before the History split.
     if (cur < 48) {
       backfillReticulumIsContactFromLastHeard(db);
@@ -1204,7 +1396,7 @@ export function runSchemaUpgrade(db: NodeSqliteDB): void {
   } catch (e) {
     if (isDatabaseSchemaTooNewError(e)) throw e;
     console.error(
-      '[db] runSchemaUpgrade failed',
+      'mcL0024 [db] runSchemaUpgrade failed',
       sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
     );
     throw new Error(`runSchemaUpgrade failed: ${e instanceof Error ? e.message : String(e)}`);

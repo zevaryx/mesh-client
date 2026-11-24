@@ -13,11 +13,11 @@ import {
   BleScanBusyError,
   type BleScanOwner,
 } from '../ble-coexistence-coordinator';
-import { gattSidecarProxy } from '../gatt-sidecar-proxy';
+import { gattSidecarProxy, isGattSessionProfile } from '../gatt-sidecar-proxy';
 import { writeGattToRadio } from '../gattIpcWrite';
 import type { RendererPushTarget } from '../rendererPushTarget';
 import type { ReticulumSidecarManager } from '../reticulum-sidecar-manager';
-import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
+import { sanitizeLogMessage } from '../sanitize-log-message';
 import { assertIpcSender } from '../validate-ipc-sender';
 import { registerGattPairingIpcHandlers } from './gatt-pairing-handlers';
 
@@ -86,6 +86,7 @@ export function registerGattIpcHandlers({
   const BLE_PERIPHERAL_OWNERS = new Set<BlePeripheralOwner>([
     'gatt:meshtastic',
     'gatt:meshcore',
+    'gatt:meshcom',
     'reticulum',
   ]);
   const BLE_SCAN_OWNERS = new Set<BleScanOwner>(['gatt', 'reticulum']);
@@ -149,8 +150,8 @@ export function registerGattIpcHandlers({
         };
       }
       console.error(
-        '[main] bleCoexistence:acquireScan failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0082 [main] bleCoexistence:acquireScan failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -169,18 +170,23 @@ export function registerGattIpcHandlers({
     return bleCoexistenceCoordinator.getState();
   });
 
-  ipcMain.handle('gatt:start-scan', async (event, sessionId: unknown) => {
+  ipcMain.handle('gatt:start-scan', async (event, sessionId: unknown, opts?: unknown) => {
     assertIpcSender(event, 'gatt:start-scan');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:start-scan: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:start-scan: sessionId must be meshtastic, meshcore, or meshcom');
     }
     if (isQuitting()) {
       console.debug('[main] gatt:start-scan: ignoring (app is quitting)');
       return { ok: true as const };
     }
+    const rawTimeout =
+      opts && typeof opts === 'object'
+        ? (opts as { timeoutSecs?: unknown }).timeoutSecs
+        : undefined;
+    const scanOpts = typeof rawTimeout === 'number' ? { timeoutSecs: rawTimeout } : undefined;
     try {
       return await bleCoexistenceCoordinator.withScan('gatt', () =>
-        gattSidecarProxy.startScan(sessionId),
+        gattSidecarProxy.startScan(sessionId, scanOpts),
       );
     } catch (err) {
       if (err instanceof BleScanBusyError) {
@@ -191,22 +197,22 @@ export function registerGattIpcHandlers({
   });
   ipcMain.handle('gatt:stop-scan', async (event, sessionId: unknown) => {
     assertIpcSender(event, 'gatt:stop-scan');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:stop-scan: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:stop-scan: sessionId must be meshtastic, meshcore, or meshcom');
     }
     try {
       await gattSidecarProxy.stopScan(sessionId);
     } catch (err) {
       console.error(
-        `[main] gatt:stop-scan failed: session=${sessionId} message=${sanitizeLogMessage(errorMessageText(err))}`,
+        `mcL0083 [main] gatt:stop-scan failed: session=${sessionId} message=${sanitizeLogMessage(err instanceof Error ? err.message : String(err))}`,
       );
       throw err;
     }
   });
   ipcMain.handle('gatt:connect', async (event, sessionId: unknown, peripheralId: unknown) => {
     assertIpcSender(event, 'gatt:connect');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:connect: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:connect: sessionId must be meshtastic, meshcore, or meshcom');
     }
     if (typeof peripheralId !== 'string')
       throw new Error('gatt:connect: peripheralId must be a string');
@@ -226,7 +232,7 @@ export function registerGattIpcHandlers({
         gattSidecarProxy.connect(sessionId, peripheralId),
       );
     } catch (err) {
-      const message = errorMessageText(err);
+      const message = err instanceof Error ? err.message : String(err);
       console.debug(
         `[main] gatt:connect failed: session=${sessionId} peripheral=${peripheralId} message=${sanitizeLogMessage(message)}`,
       );
@@ -240,14 +246,14 @@ export function registerGattIpcHandlers({
   });
   ipcMain.handle('gatt:disconnect', async (event, sessionId: unknown) => {
     assertIpcSender(event, 'gatt:disconnect');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:disconnect: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:disconnect: sessionId must be meshtastic, meshcore, or meshcom');
     }
     try {
       await gattSidecarProxy.disconnect(sessionId);
     } catch (err) {
       console.error(
-        `[main] gatt:disconnect failed: session=${sessionId} message=${sanitizeLogMessage(errorMessageText(err))}`,
+        `mcL0084 [main] gatt:disconnect failed: session=${sessionId} message=${sanitizeLogMessage(err instanceof Error ? err.message : String(err))}`,
       );
       throw err;
     }
@@ -262,7 +268,7 @@ export function registerGattIpcHandlers({
       await gattSidecarProxy.releaseBleCentral();
     } catch (err) {
       console.error(
-        `[main] gatt:release-ble-central failed: message=${sanitizeLogMessage(errorMessageText(err))}`,
+        `mcL0085 [main] gatt:release-ble-central failed: message=${sanitizeLogMessage(err instanceof Error ? err.message : String(err))}`,
       );
       throw err;
     }
@@ -277,15 +283,15 @@ export function registerGattIpcHandlers({
   });
   ipcMain.handle('gatt:is-connected', async (event, sessionId: unknown) => {
     assertIpcSender(event, 'gatt:is-connected');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:is-connected: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:is-connected: sessionId must be meshtastic, meshcore, or meshcom');
     }
     return gattSidecarProxy.isConnected(sessionId);
   });
   ipcMain.handle('gatt:to-radio', async (event, sessionId: unknown, bytes: unknown) => {
     assertIpcSender(event, 'gatt:to-radio');
-    if (sessionId !== 'meshtastic' && sessionId !== 'meshcore') {
-      throw new Error('gatt:to-radio: sessionId must be meshtastic or meshcore');
+    if (!isGattSessionProfile(sessionId)) {
+      throw new Error('gatt:to-radio: sessionId must be meshtastic, meshcore, or meshcom');
     }
     if (isQuitting()) {
       console.debug(`[main] gatt:to-radio: ignoring session=${sessionId} (app is quitting)`);

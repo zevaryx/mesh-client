@@ -110,13 +110,13 @@ describe('update.sh Reticulum stack functionality check', () => {
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).not.toContain('RATSPEAK_STACK_PR_ENTRIES:');
     expect(result.stdout).toContain('RATSPEAK_RELEASE_WATCH_ENTRIES:');
-    expect(result.stdout).toContain('ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.3.0');
+    expect(result.stdout).toContain('ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.4.0');
     expect(result.stdout).toContain('ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.1');
     expect(result.stdout).toContain(
-      'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.0.34',
+      'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.1.0',
     );
     expect(result.stdout).toContain('ratspeak/LXMFace||');
-    expect(result.stdout).toContain('file:js/lxmface.js@308a729d5bf951880633e5e174b3b7628203106b');
+    expect(result.stdout).toContain('file:js/lxmface.js@d1af21c4f4d1c2250991b7fe02a23898fe054851');
     expect(updateScript).toContain('"${stub}" = \'games-parity\'');
     expect(updateScript).toContain('docs/reticulum-games-parity.md');
     expect(updateScript).toContain('reviewed-ref');
@@ -127,7 +127,23 @@ describe('update.sh Reticulum stack functionality check', () => {
     expect(result.stdout).toContain('  lrgp-rs');
     expect(result.stdout).toContain('MECP_UPSTREAM_WATCH_ENTRIES:');
     expect(result.stdout).toContain('MECP_PR_WATCH_ENTRIES:');
-    expect(result.stdout).toContain('xiang-dev-1/MECP|5|M16 medical supply drop|');
+    expect(result.stdout).toContain('file:engine/src@59090c8d1577');
+    expect(result.stdout).toContain('file:languages@2d43243a9f20');
+    expect(result.stdout).toContain('file:freetext@eab95105cad1');
+    expect(result.stdout).not.toContain('xiang-dev-1/MECP|5|M16 medical supply drop|');
+    expect(result.stdout).toContain('MESHCOM_UPSTREAM_WATCH_ENTRIES:');
+    expect(result.stdout).toContain(
+      'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.40a.11.14',
+    );
+  });
+
+  it('wires check_meshcom_upstream after check_mecp_prs', () => {
+    expect(updateScript).toContain('check_meshcom_upstream()');
+    expect(updateScript).toContain('MESHCOM_UPSTREAM_WATCH_ENTRIES');
+    const mecpPrsCall = updateScript.lastIndexOf('\ncheck_mecp_prs\n');
+    const meshcomCall = updateScript.lastIndexOf('\ncheck_meshcom_upstream\n');
+    expect(mecpPrsCall).toBeGreaterThanOrEqual(0);
+    expect(meshcomCall).toBeGreaterThan(mecpPrsCall);
   });
 
   it('tracks ReplyFile and multi-file attachment overlays in RATSPEAK_PATCH_ENTRIES', () => {
@@ -318,17 +334,17 @@ exit 1
     {
       mode: /** @type {const} */ ('merged'),
       expectedWarning: '1',
-      stdoutMatch: /xiang-dev-1\/MECP#5 merged — re-vendor languages/,
+      stdoutMatch: /mecp-org\/MECP#5 merged — re-vendor languages/,
     },
     {
       mode: /** @type {const} */ ('closed'),
       expectedWarning: '1',
-      stdoutMatch: /xiang-dev-1\/MECP#5 closed without merge/,
+      stdoutMatch: /mecp-org\/MECP#5 closed without merge/,
     },
     {
       mode: /** @type {const} */ ('unavailable'),
       expectedWarning: '0',
-      stdoutMatch: /could not query xiang-dev-1\/MECP#5/,
+      stdoutMatch: /could not query mecp-org\/MECP#5/,
     },
   ])(
     'mecp-prs-only maps $mode to HAS_WARNING=$expectedWarning',
@@ -435,7 +451,7 @@ exit 1
     expect(rustIdx).toBeGreaterThan(syncCallIdx);
   });
 
-  const LXMFACE_REVIEWED_SHA = '308a729d5bf951880633e5e174b3b7628203106b';
+  const LXMFACE_REVIEWED_SHA = 'd1af21c4f4d1c2250991b7fe02a23898fe054851';
 
   /**
    * @param {'release' | 'rate-limit' | 'malformed' | 'missing'} mode
@@ -543,9 +559,9 @@ exit 0
     return {
       releases: {
         'ratspeak/rsLXST': {
-          tag_name: 'v0.3.0',
-          published_at: '2026-10-12T22:34:34Z',
-          body: 'rsLXST v0.3.0',
+          tag_name: 'v0.4.0',
+          published_at: '2026-11-08T12:00:00Z',
+          body: 'rsLXST v0.4.0',
         },
         'ratspeak/lrgp-rs': {
           tag_name: 'v0.4.1',
@@ -553,9 +569,9 @@ exit 0
           body: 'lrgp-rs v0.4.1',
         },
         'ratspeak/Ratspeak': {
-          tag_name: 'v1.0.34',
-          published_at: '2026-10-10T23:12:40Z',
-          body: 'Voice messages, Codec2 calls, and Bluetooth discovery cleanup.',
+          tag_name: 'v1.1.0',
+          published_at: '2026-11-08T12:00:00Z',
+          body: 'Ratspeak v1.1.0.',
         },
       },
       commits: {
@@ -616,9 +632,9 @@ exit 0
       PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('v1.0.34');
+    expect(result.stdout).toContain('v1.1.0');
     expect(result.stdout).toContain('reviewed; current');
-    expect(result.stdout).toContain('js/lxmface.js @ 308a729d5bf9 (reviewed; current)');
+    expect(result.stdout).toContain('js/lxmface.js @ d1af21c4f4d1 (reviewed; current)');
     expect(result.stdout).toContain('v0.4.1');
     expect(result.stdout).toContain(
       'Ratspeak upstream watch complete (reviewed baselines current; no new-repo warnings).',
@@ -646,7 +662,7 @@ exit 0
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).toContain('WARNING:');
-    expect(result.stdout).toContain('v1.0.34');
+    expect(result.stdout).toContain('v1.1.0');
     expect(result.stdout).toContain('v9.9.9');
     expect(result.stdout).toContain('docs/reticulum-games-parity.md');
     expect(result.stdout).not.toContain('Four in a Row');
@@ -718,7 +734,7 @@ exit 0
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).toContain('WARNING:');
-    expect(result.stdout).toContain('308a729d5bf9');
+    expect(result.stdout).toContain('d1af21c4f4d1');
     expect(result.stdout).toContain('aaaaaaaaaaaa');
     expect(result.stdout).toContain('compare with mesh-client vendored copy');
   });

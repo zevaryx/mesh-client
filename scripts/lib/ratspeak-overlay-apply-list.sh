@@ -17,6 +17,7 @@ RS_RETICULUM_APPLY_SCRIPTS=(
   apply-rsReticulum-slow-rf-announce-filter.sh
   apply-rsReticulum-ble-rnode-flow-control-ready-timeout.sh
   apply-rsReticulum-ble-rnode-host-rssi-cache.sh
+  apply-rsReticulum-btleplug-0.13.5.sh
   apply-rsReticulum-response-resource-window-fast.sh
   apply-rsReticulum-rncp-picker-pinned-jail.sh
   apply-rsReticulum-rncp-inbound-admission.sh
@@ -35,6 +36,7 @@ RS_LXMF_APPLY_SCRIPTS=(
 
 RS_NOMAD_APPLY_SCRIPTS=(
   apply-rsNomad-picker-pinned-roots.sh
+  apply-rsNomad-request-outcome-reply-value.sh
 )
 
 apply_ratspeak_rns_overlays() {

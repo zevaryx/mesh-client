@@ -60,12 +60,14 @@ import type { OurPosition } from '../lib/gpsSource';
 import { startNetworkDiscovery } from '../lib/networkDiscovery';
 import { useLocationTrust } from '../lib/ourPositionReference';
 import type { ProtocolCapabilities } from '../lib/radio/BaseRadioProvider';
+import { formatTraceRouteHops } from '../lib/traceRouteCopyText';
 import type { DiagnosticRow, MeshNode, MeshProtocol } from '../lib/types';
 import { routingRowToNodeAnomaly } from '../lib/types';
 import DiagnosticsPingPanel from './DiagnosticsPingPanel';
 import MeshCongestionAttributionBlock from './MeshCongestionAttributionBlock';
 import { ReticulumDiagnosticsSection } from './ReticulumDiagnosticsSection';
 import SetLocationCard from './SetLocationCard';
+import { CopyButton } from './ui/CopyButton';
 import { INPUT_BOX_CLASS } from './ui/formClasses';
 import { SettingsSection } from './ui/SettingsSection';
 
@@ -553,7 +555,7 @@ export default function DiagnosticsPanel({
       await onTraceRoute(nodeId);
       // Result arrival is detected via useEffect watching traceRouteResults
     } catch (e) {
-      console.warn('[DiagnosticsPanel] trace route failed ' + errLikeToLogString(e));
+      console.warn('mcL0420 [DiagnosticsPanel] trace route failed ' + errLikeToLogString(e));
       clearTimeout(timer);
       traceTimers.current.delete(nodeId);
       setTracePendingNodes((prev) => {
@@ -794,14 +796,21 @@ export default function DiagnosticsPanel({
                       </span>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleTraceRoute(anomaly.nodeId)}
-                    disabled={!isConnected}
-                    className="bg-secondary-dark text-2xs text-ink-300 hover:bg-ink-600 mt-1 rounded px-2 py-0.5 disabled:opacity-40"
-                  >
-                    {t('diagnosticsPanel.reTrace')}
-                  </button>
+                  <div className="mt-1 flex items-center justify-end gap-1">
+                    <CopyButton
+                      size="sm"
+                      label={t('common.copyRoute')}
+                      text={() => formatTraceRouteHops(traceHops)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleTraceRoute(anomaly.nodeId)}
+                      disabled={!isConnected}
+                      className="bg-secondary-dark text-2xs text-ink-300 hover:bg-ink-600 rounded px-2 py-0.5 disabled:opacity-40"
+                    >
+                      {t('diagnosticsPanel.reTrace')}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <button
@@ -851,7 +860,7 @@ export default function DiagnosticsPanel({
   };
 
   return (
-    <div className="w-full space-y-6">
+    <div data-panel-anchor="Diagnostics" className="w-full space-y-6">
       <div className="flex items-center justify-between">
         <h2 className="text-ink-200 text-xl font-semibold">
           {t('diagnosticsPanel.networkDiagnosticsTitle')}
@@ -1044,6 +1053,9 @@ export default function DiagnosticsPanel({
                       />
                     </LineChart>
                   </ResponsiveContainer>
+                  <p className="text-2xs text-muted mt-2">
+                    {t('diagnosticsPanel.cuHistoryPersistedHint')}
+                  </p>
                 </div>
               );
             })()}

@@ -21,6 +21,7 @@ describe('canTransmitLocation', () => {
     { shareMyLocation: true, protocol: 'meshtastic' as const, role: 0, expected: true },
     { shareMyLocation: true, protocol: 'meshcore' as const, role: null, expected: true },
     { shareMyLocation: true, protocol: 'reticulum' as const, role: null, expected: true },
+    { shareMyLocation: true, protocol: 'meshcom' as const, role: null, expected: true },
   ])(
     'shareMyLocation=$shareMyLocation protocol=$protocol role=$role => $expected',
     ({ shareMyLocation, protocol, role, expected }) => {
@@ -34,10 +35,13 @@ describe('canTransmitLocation', () => {
     },
   );
 
-  it('defaults shareMyLocation to true when unset', () => {
-    vi.spyOn(appSettingsStorage, 'isShareMyLocationEnabled').mockReturnValue(true);
-    expect(canTransmitLocation({ protocol: 'meshcore' })).toBe(true);
-  });
+  it.each(['meshtastic', 'meshcore', 'reticulum', 'meshcom'] as const)(
+    'blocks %s without location consent',
+    (protocol) => {
+      vi.spyOn(appSettingsStorage, 'isShareMyLocationEnabled').mockReturnValue(false);
+      expect(canTransmitLocation({ protocol })).toBe(false);
+    },
+  );
 
   it('blocks meshtastic when applied config role is Client Mute even if NodeDB differs', () => {
     vi.spyOn(appSettingsStorage, 'isShareMyLocationEnabled').mockReturnValue(true);

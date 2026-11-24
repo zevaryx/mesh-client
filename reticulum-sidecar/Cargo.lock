@@ -17,6 +17,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -315,7 +316,27 @@ dependencies = [
  "dbus",
  "dbus-tokio",
  "futures",
- "itertools",
+ "itertools 0.14.0",
+ "log",
+ "serde",
+ "serde-xml-rs",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "bluez-async"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23a32d8f6aedb42c4ec4ed4e39720ee0e807e72c93feb7cd6483f51d08ca1f65"
+dependencies = [
+ "bitflags 2.13.2",
+ "bluez-generated",
+ "dbus",
+ "dbus-tokio",
+ "futures",
+ "itertools 0.15.0",
  "log",
  "serde",
  "serde-xml-rs",
@@ -341,7 +362,7 @@ checksum = "c9a11621cb2c8c024e444734292482b1ad86fb50ded066cf46252e46643c8748"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
- "bluez-async",
+ "bluez-async 0.8.2",
  "dashmap 6.2.1",
  "dbus",
  "futures",
@@ -363,13 +384,13 @@ dependencies = [
 
 [[package]]
 name = "btleplug"
-version = "0.13.4"
+version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f48faeeeb43498bf6f58a610cb92e68ac3ebef7dd723963fd172e67f045b058c"
+checksum = "3d836502de731602ea87cbb307065e8feaed4fd10f0855a75b0b87944ee011dc"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
- "bluez-async",
+ "bluez-async 0.9.0",
  "dashmap 6.2.1",
  "dbus",
  "futures",
@@ -499,6 +520,7 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1405,6 +1427,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1614,11 +1645,13 @@ dependencies = [
 
 [[package]]
 name = "lxmf-core"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "base64",
  "bytes",
  "hex",
+ "jni 0.19.0",
+ "objc2 0.6.4",
  "rand 0.8.6",
  "rmp",
  "rmp-serde",
@@ -1629,24 +1662,26 @@ dependencies = [
  "rns-protocol",
  "rns-transport",
  "rns-wire",
+ "rusqlite",
  "serde",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-general-category",
  "unicode-normalization",
 ]
 
 [[package]]
 name = "lxst-codec2"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "lxst-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "half",
  "opus-rs",
@@ -1656,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "lxst-rns"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "lxst-core",
@@ -1669,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "lxst-telephony"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "lxst-codec2",
@@ -1739,7 +1774,7 @@ dependencies = [
  "axum",
  "base64",
  "btleplug 0.11.8",
- "btleplug 0.13.4",
+ "btleplug 0.13.5",
  "bytes",
  "ciborium",
  "clap",
@@ -2070,9 +2105,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opus-rs"
-version = "0.1.29"
+version = "0.1.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eadaf84d53a021172447a8771d74f805ac3719a61041dafa95720ef86b8e271d"
+checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
 
 [[package]]
 name = "parking_lot"
@@ -2357,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "rns-crypto"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "aes",
  "cbc",
@@ -2375,9 +2410,10 @@ dependencies = [
 
 [[package]]
 name = "rns-identity"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "hex",
+ "libc",
  "rand 0.8.6",
  "rmp-serde",
  "rmpv",
@@ -2385,6 +2421,7 @@ dependencies = [
  "rns-wire",
  "serde",
  "serde_bytes",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",
@@ -2393,10 +2430,10 @@ dependencies = [
 
 [[package]]
 name = "rns-interface"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "bluer",
- "btleplug 0.13.4",
+ "btleplug 0.13.5",
  "bytes",
  "futures",
  "hex",
@@ -2426,9 +2463,10 @@ dependencies = [
 
 [[package]]
 name = "rns-link"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "hex",
+ "libc",
  "rand 0.8.6",
  "rmpv",
  "rns-crypto",
@@ -2436,12 +2474,13 @@ dependencies = [
  "rns-wire",
  "thiserror 2.0.21",
  "tracing",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "rns-protocol"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "bzip2",
  "hex",
@@ -2450,6 +2489,7 @@ dependencies = [
  "rns-crypto",
  "rns-link",
  "rns-wire",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2457,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "rns-ratkey"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "aes",
  "bip39",
@@ -2480,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "rns-runtime"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "bytes",
  "hex",
@@ -2499,6 +2539,7 @@ dependencies = [
  "serde",
  "sha2",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2507,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "rns-transport"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "bytes",
  "hex",
@@ -2517,6 +2558,7 @@ dependencies = [
  "rns-crypto",
  "rns-identity",
  "rns-wire",
+ "rusqlite",
  "serde",
  "subtle",
  "thiserror 2.0.21",
@@ -2526,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "rns-wire"
-version = "1.3.0"
+version = "1.5.1"
 dependencies = [
  "rns-crypto",
  "sha2",
@@ -3295,6 +3337,12 @@ checksum = "4064ed685c487dbc25bd3f0e9548f2e34bab9d18cefc700f9ec2dba74ba1138e"
 dependencies = [
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "unicode-general-category"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2281c8c1d221438e373249e065ca4989c4c36952c211ff21a0ee91c44a3869e7"
 
 [[package]]
 name = "unicode-ident"

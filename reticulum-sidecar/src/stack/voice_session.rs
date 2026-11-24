@@ -9,13 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use lxst_core::{CallRole, Profile, RawAudioFrame, SignallingStatus};
+use lxst_core::{CallRole, Profile, RawAudioFrame, SignallingStatus, TELEPHONY_DESTINATION_NAME};
 use lxst_telephony::{
-    IdentityHash, TelephonyControl, TelephonyService, TelephonyServiceEvent, TelephonyServiceParts,
-    request_answer,
+    IdentityHash, TELEPHONY_STARTUP_ANNOUNCE_RETRIES, TelephonyControl, TelephonyService,
+    TelephonyServiceChannelConfig, TelephonyServiceConfig, TelephonyServiceEvent,
+    TelephonyServiceParts, request_answer, telephony_destination_hash,
 };
+use rns_identity::announce::AnnounceData;
 use rns_identity::identity::Identity;
 use rns_transport::messages::TransportMessage;
+use rns_wire::context::PacketContext;
+use rns_wire::flags::{DestinationType, HeaderType, PacketFlags, PacketType, TransportType};
+use rns_wire::header::PacketHeader;
 use serde_json::json;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
@@ -76,15 +81,44 @@ const VOICE_AUDIO_BROADCAST_CAP: usize = 256;
 
 /// Insert or refresh a dest→identity mapping; evict an arbitrary entry when full.
 fn insert_dest_identity_bounded(cache: &mut HashMap<String, String>, dest: String, id: String) {
-    if cache.len() >= MAX_DEST_TO_IDENTITY_CACHE && !cache.contains_key(&dest) {
-        if let Some(evict) = cache.keys().next().cloned() {
-            cache.remove(&evict);
-        }
+    if cache.len() >= MAX_DEST_TO_IDENTITY_CACHE
+        && !cache.contains_key(&dest)
+        && let Some(evict) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict);
     }
     cache.insert(dest, id);
 }
 
+/// Build a broadcast `lxst.telephony` announce packet (lxmd delivery announce shape).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_telephony_destination_announce_packet(
+    identity: &Identity,
+) -> Result<(Vec<u8>, [u8; 16]), String> {
+    let destination_hash = telephony_destination_hash(&identity.hash);
+    let announce = AnnounceData::create(identity, TELEPHONY_DESTINATION_NAME, None, None)
+        .map_err(|e| format!("Failed to create telephony announce: {e}"))?;
+    let flags = PacketFlags {
+        header_type: HeaderType::Header1,
+        context_flag: false,
+        transport_type: TransportType::Broadcast,
+        destination_type: DestinationType::Single,
+        packet_type: PacketType::Announce,
+    };
+    let header = PacketHeader {
+        flags,
+        hops: 0,
+        transport_id: None,
+        destination_hash,
+        context: PacketContext::None,
+    };
+    let mut raw = header.pack();
+    raw.extend_from_slice(&announce.pack());
+    Ok((raw, destination_hash))
+}
+
 struct ManagerShared {
+    identity: Option<Identity>,
     control_tx: Option<mpsc::Sender<TelephonyControl>>,
     event_tx: broadcast::Sender<String>,
     /// Dedicated bus for `voice.audio` PCM frames (not shared `event_tx` / `/ws`).
@@ -105,11 +139,21 @@ impl VoiceSessionManager {
     /// Register telephony on the live transport and spawn the service + event bridge.
     /// On registration failure returns a disabled manager (stack stays up).
     pub fn spawn(
-        transport_tx: mpsc::Sender<TransportMessage>,
+        transport_tx: &mpsc::Sender<TransportMessage>,
         identity: &Identity,
         event_tx: broadcast::Sender<String>,
     ) -> Self {
-        match TelephonyService::registered(transport_tx, identity) {
+        // Upstream default leaves startup_announce_retries at 0; match lxmd/Python budget.
+        let telephony_config = TelephonyServiceConfig {
+            startup_announce_retries: TELEPHONY_STARTUP_ANNOUNCE_RETRIES,
+            ..TelephonyServiceConfig::default()
+        };
+        match TelephonyService::registered_with_config(
+            transport_tx.clone(),
+            identity,
+            telephony_config,
+            TelephonyServiceChannelConfig::default(),
+        ) {
             Ok(TelephonyServiceParts {
                 service,
                 control_tx,
@@ -117,6 +161,7 @@ impl VoiceSessionManager {
             }) => {
                 let (voice_audio_tx, _) = broadcast::channel::<String>(VOICE_AUDIO_BROADCAST_CAP);
                 let shared = Arc::new(ManagerShared {
+                    identity: Some(identity.clone()),
                     control_tx: Some(control_tx),
                     event_tx: event_tx.clone(),
                     voice_audio_tx,
@@ -130,7 +175,9 @@ impl VoiceSessionManager {
 
                 let tasks = LiveTasks::default();
                 tasks.spawn(service.run());
-
+                // No early TelephonyControl::Announce — that resets
+                // startup_announce_retries_remaining and defers the retry window
+                // for late interfaces. rsLXST's startup retry loop covers attach.
                 let bridge = Arc::clone(&shared);
                 tasks.spawn(async move {
                     while let Some(evt) = event_rx.recv().await {
@@ -150,6 +197,7 @@ impl VoiceSessionManager {
                 Self {
                     tasks: LiveTasks::default(),
                     shared: Arc::new(ManagerShared {
+                        identity: None,
                         control_tx: None,
                         event_tx,
                         voice_audio_tx,
@@ -202,6 +250,24 @@ impl VoiceSessionManager {
         })
     }
 
+    pub async fn announce_now(&self) -> serde_json::Value {
+        if self.shared.identity.is_none() {
+            return json!({ "ok": false, "error": "voice not available" });
+        }
+        self.send_control(TelephonyControl::Announce).await
+    }
+
+    /// Signed `lxst.telephony` announce wire bytes (for tests / manual ingest on a peer).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn telephony_announce_wire_bytes(&self) -> Result<Vec<u8>, String> {
+        let identity = self
+            .shared
+            .identity
+            .as_ref()
+            .ok_or_else(|| "voice not available".to_string())?;
+        build_telephony_destination_announce_packet(identity).map(|(raw, _)| raw)
+    }
+
     pub async fn call(&self, identity_or_dest_hex: &str) -> serde_json::Value {
         let Some(control_tx) = self.shared.control_tx.as_ref() else {
             return json!({ "ok": false, "error": "voice not available" });
@@ -214,6 +280,8 @@ impl VoiceSessionManager {
             .send(TelephonyControl::Call {
                 remote_identity: remote,
                 profile: Some(DEFAULT_CALL_PROFILE),
+                // rsLXST 0.4 / LXST 0.6.0: None = full duplex.
+                mode: None,
                 discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
             })
             .await
@@ -487,16 +555,18 @@ async fn bridge_service_event(shared: &ManagerShared, evt: TelephonyServiceEvent
                     "role": call_role_str(c.role),
                     "status": signalling_status_str(c.status),
                     "profile": c.profile.map(Profile::wire_value),
+                    "mode": c.mode.map(|m| format!("{m:?}")),
                     "answered": c.answered,
+                    "transmit_squelched": c.transmit_squelched,
                 })
             });
             {
                 let mut st = shared.state.write().await;
                 st.active_call = active.clone();
-                if let Some(c) = snap.active_call.as_ref() {
-                    if c.status == SignallingStatus::Established {
-                        mark_audit_established(&mut st);
-                    }
+                if let Some(c) = snap.active_call.as_ref()
+                    && c.status == SignallingStatus::Established
+                {
+                    mark_audit_established(&mut st);
                 }
             }
             emit(
@@ -842,7 +912,7 @@ pub fn decode_samples_b64(samples_b64: &str) -> Result<Vec<f32>, String> {
         return Err("samples_b64 length must be multiple of 4".into());
     }
     let mut samples = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(samples)
@@ -975,7 +1045,7 @@ mod tests {
         let identity = Identity::new();
         let (event_tx, _event_rx) = broadcast::channel::<String>(8);
         tokio::spawn(async move { while transport_rx.recv().await.is_some() {} });
-        let mgr = VoiceSessionManager::spawn(transport_tx, &identity, event_tx);
+        let mgr = VoiceSessionManager::spawn(&transport_tx, &identity, event_tx);
         let status = mgr.status().await;
         assert_eq!(status["available"], true);
         assert_eq!(status["codec"], "opus");
@@ -988,7 +1058,7 @@ mod tests {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
         tokio::spawn(async move { while transport_rx.recv().await.is_some() {} });
         let (event_tx, _) = broadcast::channel::<String>(8);
-        let mgr = VoiceSessionManager::spawn(transport_tx, &Identity::new(), event_tx);
+        let mgr = VoiceSessionManager::spawn(&transport_tx, &Identity::new(), event_tx);
         let mut audio = mgr.subscribe_voice_audio();
         let old_shared = Arc::downgrade(&mgr.shared);
         mgr.shutdown().await;
@@ -1007,7 +1077,7 @@ mod tests {
         let identity = Identity::new();
         let (event_tx, _event_rx) = broadcast::channel::<String>(8);
         tokio::spawn(async move { while transport_rx.recv().await.is_some() {} });
-        let mgr = VoiceSessionManager::spawn(transport_tx, &identity, event_tx);
+        let mgr = VoiceSessionManager::spawn(&transport_tx, &identity, event_tx);
         let resp = mgr.call("not-a-hash").await;
         assert_eq!(resp["ok"], false);
         let err = resp["error"].as_str().unwrap_or("");
@@ -1023,7 +1093,7 @@ mod tests {
         let identity = Identity::new();
         let (event_tx, _event_rx) = broadcast::channel::<String>(8);
         tokio::spawn(async move { while transport_rx.recv().await.is_some() {} });
-        let mgr = VoiceSessionManager::spawn(transport_tx, &identity, event_tx);
+        let mgr = VoiceSessionManager::spawn(&transport_tx, &identity, event_tx);
         let empty = mgr.send_audio(None, 1, "").await;
         assert_eq!(empty["ok"], false);
         let _ = mgr.set_mute(true).await;
@@ -1041,6 +1111,7 @@ mod tests {
         VoiceSessionManager {
             tasks: LiveTasks::default(),
             shared: Arc::new(ManagerShared {
+                identity: None,
                 control_tx: None,
                 event_tx,
                 voice_audio_tx,
@@ -1081,6 +1152,7 @@ mod tests {
         VoiceSessionManager {
             tasks: LiveTasks::default(),
             shared: Arc::new(ManagerShared {
+                identity: None,
                 control_tx: Some(control_tx),
                 event_tx,
                 voice_audio_tx,
@@ -1136,7 +1208,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answer_succeeds_when_control_acks_connecting() {
+    async fn answer_succeeds_when_control_acks_established() {
+        // rsLXST 0.4 / LXST 0.6.0: callee is ESTABLISHED as soon as it answers
+        // (no CONNECTING retry / echo wait).
         let (control_tx, mut control_rx) = mpsc::channel::<TelephonyControl>(4);
         let link = [0x41u8; 16];
         let link_hex = hex::encode(link);
@@ -1160,9 +1234,11 @@ mod tests {
                     link_id: link,
                     remote_identity: [0x22u8; 16],
                     role: CallRole::Incoming,
-                    status: SignallingStatus::Connecting,
+                    status: SignallingStatus::Established,
                     profile: None,
+                    mode: None,
                     answered: true,
+                    transmit_squelched: false,
                 }));
             }
             other => panic!("expected Answer control, got {other:?}"),
@@ -1170,7 +1246,7 @@ mod tests {
         let resp = answer_task.await.expect("join");
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["link_id"], link_hex);
-        assert_eq!(resp["status"], "connecting");
+        assert_eq!(resp["status"], "established");
     }
 
     #[tokio::test]
@@ -1228,6 +1304,7 @@ mod tests {
         let (event_tx, mut event_rx) = broadcast::channel::<String>(16);
         let (voice_audio_tx, mut voice_audio_rx) = broadcast::channel::<String>(16);
         let shared = Arc::new(ManagerShared {
+            identity: None,
             control_tx: None,
             event_tx,
             voice_audio_tx,
@@ -1394,6 +1471,7 @@ mod tests {
         let mgr = VoiceSessionManager {
             tasks: LiveTasks::default(),
             shared: Arc::new(ManagerShared {
+                identity: None,
                 control_tx: Some(control_tx),
                 event_tx,
                 voice_audio_tx,
@@ -1436,6 +1514,7 @@ mod tests {
         let mgr = VoiceSessionManager {
             tasks: LiveTasks::default(),
             shared: Arc::new(ManagerShared {
+                identity: None,
                 control_tx: Some(control_tx),
                 event_tx,
                 voice_audio_tx,

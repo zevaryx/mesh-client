@@ -1,8 +1,10 @@
 import { touch } from '@/shared/touch';
 
 import { isValidLatLon } from '../../shared/geoCoords';
+import { bytesToHex } from '../../shared/hexBytes';
 import {
   meshcorePubkeyPathPrefix,
+  meshcoreRadioContactRoute,
   meshcoreTraceDataHashLayout,
   meshcoreUnpackPathLenByte,
 } from '../../shared/meshcorePathHash';
@@ -34,6 +36,18 @@ export const MESHCORE_AUTO_OFFLOAD_MARGIN =
   MESHCORE_MAX_CONTACTS - MESHCORE_CONTACTS_CRITICAL_THRESHOLD;
 const MESHCORE_CONTACTS_WARNING_MARGIN =
   MESHCORE_MAX_CONTACTS - MESHCORE_CONTACTS_WARNING_THRESHOLD;
+
+/**
+ * DEVICE_INFO reports capacity as a single `max_contacts_div_2` byte, so the largest value a
+ * companion can advertise is 255 × 2 = 510. Virtual hosts (e.g. OpenHop with 1000 slots) saturate
+ * here; treat that report as "at least 510, real limit unknown" for count-based offload/UI.
+ */
+export const MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING = 510;
+
+/** True when `max` is the saturated DEVICE_INFO ceiling (real table size may be larger). */
+export function meshcoreReportedMaxContactsIsProtocolCeiling(max: number): boolean {
+  return max === MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING;
+}
 
 export interface MeshcoreContactThresholds {
   max: number;
@@ -151,12 +165,34 @@ export function meshcoreCompanionRxPathLenToHopCount(pathLen: unknown): number |
 }
 
 /**
+ * Companion ContactMsgRecv / ChannelMsgRecv `pathLen` → on-air path hash width (1/2/3 bytes).
+ * `0xFF` = direct (no path hashes). Flood values use the packed path_length byte
+ * ({@link meshcoreUnpackPathLenByte}). Same validation as hop-count unpacking.
+ */
+export function meshcoreCompanionRxPathLenToHashSizeBytes(pathLen: unknown): 1 | 2 | 3 | undefined {
+  if (typeof pathLen !== 'number' || !Number.isFinite(pathLen)) return undefined;
+  const n = Math.trunc(pathLen);
+  if (n < 0 || n > 255) return undefined;
+  if (n === 0xff) return undefined;
+  // Reserved size code 3 → undefined, matching meshcoreRadioContactRoute.
+  if (((n >> 6) & 0x03) === 3) return undefined;
+  // After rejecting reserved code 3, unpack always yields 1/2/3.
+  return meshcoreUnpackPathLenByte(n).hashSizeBytes;
+}
+
+/**
  * `tracePath` reports `pathLen` as segment count along the route (a direct RF link is often 1).
  * UI hop count (repeaters between us and the peer) is one less; clamp at 0.
+ * Auto-return TRACE paths are `[...out, dest, ...out.reverse()]` (odd segment count); hop count
+ * is the outbound intermediate count `(segments - 1) / 2`.
  */
-export function meshcoreTracePathLenToHops(pathLen: number): number {
+export function meshcoreTracePathLenToHops(pathLen: number, autoReturn = false): number {
   if (!Number.isFinite(pathLen)) return 0;
-  return Math.max(0, Math.trunc(pathLen) - 1);
+  const segments = Math.max(0, Math.trunc(pathLen));
+  if (autoReturn) {
+    return Math.max(0, Math.floor((segments - 1) / 2));
+  }
+  return Math.max(0, segments - 1);
 }
 
 /** Build companion `outPath` bytes from a successful `tracePath` / TraceData response. */
@@ -266,6 +302,11 @@ export function meshcoreSyntheticPlaceholderPubKeyHex(nodeId: number): string {
 export function meshcoreIsSyntheticPlaceholderPubKeyHex(hex: string): boolean {
   const h = hex.replace(/\s/g, '').toLowerCase();
   return h.length === 64 && h.startsWith(SYNTH_PLACEHOLDER_PUBKEY_MARKER_HEX);
+}
+
+/** Same test for a key-prefix hex (`pubKeyPrefixHex`, 6 bytes) as kept in the prefix map. */
+export function meshcoreIsSyntheticPlaceholderPubKeyPrefixHex(prefixHex: string): boolean {
+  return prefixHex.toLowerCase().startsWith(SYNTH_PLACEHOLDER_PUBKEY_MARKER_HEX);
 }
 
 export function minimalMeshcoreChatNode(
@@ -500,6 +541,7 @@ export function meshcoreContactToMeshNode(contact: MeshCoreContact): MeshNode {
   const { lat, lon } = meshcoreScaledAdvLatLonToDeg(contact.advLat, contact.advLon);
   return {
     node_id: nodeId,
+    ...(contact.publicKey.length === 32 ? { public_key_hex: bytesToHex(contact.publicKey) } : {}),
     long_name: contact.advName || `Node-${nodeId.toString(16).toUpperCase()}`,
     short_name: '',
     hw_model: CONTACT_TYPE_LABELS[contact.type] ?? 'Unknown',
@@ -547,6 +589,11 @@ export function meshcoreSliceContactOutPathForTrace(
     return outPath.slice(0, outPathLen + 1);
   }
   if (typeof outPathLen === 'number' && Number.isFinite(outPathLen) && outPathLen < 0) {
+    // A 3-byte-hash length (0x80 and up) arrives from meshcore.js as a negative int8: take its
+    // whole hops, not the bytes an older route left behind them. -1 (unset) still trims.
+    const route = meshcoreRadioContactRoute(outPathLen);
+    const byteLen = route ? route.hopCount * route.hashSizeBytes : 0;
+    if (byteLen > 0) return outPath.slice(0, byteLen);
     return meshcoreTrimTrailingZerosOutPath(outPath);
   }
   if (
@@ -586,6 +633,12 @@ export function meshcoreInferHopsFromOutPath(contact: {
   outPath?: Uint8Array;
 }): number | undefined {
   const len = contact.outPathLen;
+  // A packed 2- or 3-byte length carries the hop count itself; the path holds only relay
+  // hashes, so counting its bytes reads one hop too many (or four, for a negative int8).
+  const packedRoute = meshcoreRadioContactRoute(len);
+  if (packedRoute && packedRoute.hashSizeBytes > 1 && packedRoute.hopCount >= 1) {
+    return packedRoute.hopCount;
+  }
   const sliced = meshcoreSliceContactOutPathForTrace(contact.outPath, contact.outPathLen);
   if (len != null && Number.isFinite(len) && len >= 0 && len <= MESHCORE_OUT_PATH_LEN_MAX) {
     // outPathLen 0 uses slice(0,1) in the trace helper — too short when the buffer still holds a
@@ -756,6 +809,7 @@ export function meshcoreMinimalNodeFromAdvertEvent(
     typeof opts.advName === 'string' && opts.advName.trim() ? opts.advName.trim() : '';
   const node: MeshNode = {
     node_id: nodeId,
+    public_key_hex: bytesToHex(publicKey),
     long_name: advNameTrim || `Node-${nodeId.toString(16).toUpperCase()}`,
     short_name: '',
     hw_model: CONTACT_TYPE_LABELS[contactType] ?? 'Unknown',
@@ -850,6 +904,15 @@ export function mergeHwModelOnContactUpdate(
   existingHwModel: string | undefined,
   incomingHwModel: string,
 ): string {
+  // Preserve Chat (and other meaningful types) over a later device "None" placeholder.
+  if (
+    incomingHwModel === 'None' &&
+    existingHwModel &&
+    existingHwModel !== 'None' &&
+    existingHwModel !== 'Unknown'
+  ) {
+    return existingHwModel;
+  }
   if (
     existingHwModel &&
     existingHwModel !== 'None' &&

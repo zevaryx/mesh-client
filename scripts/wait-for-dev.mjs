@@ -15,6 +15,38 @@ export const DEV_ELECTRON_BUNDLE_PATHS = {
   main: path.join(projectRoot, 'dist-electron/main/index.js'),
   preload: path.join(projectRoot, 'dist-electron/preload/index.js'),
   translation: path.join(projectRoot, 'dist-electron/main/translation-worker.js'),
+  summaryPrompt: path.join(projectRoot, 'dist-electron/main/ai-summary-prompt.js'),
+  followUpPrompt: path.join(projectRoot, 'dist-electron/main/ai-follow-up-prompt.js'),
+  localModels: path.join(projectRoot, 'dist-electron/main/ai-local-models.js'),
+  nativeAiRuntime: path.join(projectRoot, 'dist-electron/main/ai-native-runtime.js'),
+  identityHydration: path.join(projectRoot, 'dist-electron/main/identity-hydration.js'),
+  teamRoster: path.join(projectRoot, 'dist-electron/main/team-roster-handlers.js'),
+  teamRosterFallback: path.join(projectRoot, 'dist-electron/main/team-roster-handlers-fallback.js'),
+  environmentTelemetry: path.join(
+    projectRoot,
+    'dist-electron/main/environment-telemetry-handlers.js',
+  ),
+  environmentTelemetryFallback: path.join(
+    projectRoot,
+    'dist-electron/main/environment-telemetry-handlers-fallback.js',
+  ),
+  trayUnreadDot: path.join(projectRoot, 'dist-electron/main/tray-unread-dot.js'),
+  scheduledBroadcastsRebuild: path.join(
+    projectRoot,
+    'dist-electron/main/scheduled-broadcasts-interval-rebuild.js',
+  ),
+  mqttPublishWaypointValidation: path.join(
+    projectRoot,
+    'dist-electron/main/mqtt-publish-waypoint-validation.js',
+  ),
+  notificationSoundPlayWav: path.join(
+    projectRoot,
+    'dist-electron/main/notification-sound-play-wav.js',
+  ),
+  nodeUpsert: path.join(projectRoot, 'dist-electron/main/node-upsert.js'),
+  meshcomDb: path.join(projectRoot, 'dist-electron/main/meshcom-db-handlers.js'),
+  meshcomDbFallback: path.join(projectRoot, 'dist-electron/main/meshcom-db-handlers-fallback.js'),
+  udpBridge: path.join(projectRoot, 'dist-electron/main/udp-bridge.js'),
 };
 
 /** @param {Record<string, string>} paths @param {typeof fs.statSync} [statSync] */

@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   loadLastConnection: vi.fn(),
   loadLastBleDeviceId: vi.fn(),
   saveLastConnection: vi.fn(),
+  clearLastConnection: vi.fn(),
   clearStoredBleSelection: vi.fn(),
   notifyBleSelectionCleared: vi.fn(),
   reconnectBleWithScan: vi.fn(),
@@ -21,16 +22,22 @@ const mocks = vi.hoisted(() => ({
   awaitNobleBlePrimaryAutoConnectSettled: vi.fn(),
   tryGetMeshtasticSession: vi.fn(),
   tryGetMeshcoreSession: vi.fn(),
+  tryGetMeshcomSession: vi.fn(),
   awaitNobleBleProtocolSettle: vi.fn(),
 }));
 
-vi.mock('@/renderer/lib/lastConnectionStorage', () => ({
-  clearStoredBleSelection: mocks.clearStoredBleSelection,
-  notifyBleSelectionCleared: mocks.notifyBleSelectionCleared,
-  loadLastConnection: mocks.loadLastConnection,
-  loadLastBleDeviceId: mocks.loadLastBleDeviceId,
-  saveLastConnection: mocks.saveLastConnection,
-}));
+vi.mock('@/renderer/lib/lastConnectionStorage', async () => {
+  const actual = await vi.importActual('@/renderer/lib/lastConnectionStorage');
+  return {
+    ...(actual as Record<string, unknown>),
+    clearStoredBleSelection: mocks.clearStoredBleSelection,
+    notifyBleSelectionCleared: mocks.notifyBleSelectionCleared,
+    loadLastConnection: mocks.loadLastConnection,
+    loadLastBleDeviceId: mocks.loadLastBleDeviceId,
+    saveLastConnection: mocks.saveLastConnection,
+    clearLastConnection: mocks.clearLastConnection,
+  };
+});
 
 vi.mock('@/renderer/lib/bleReconnectHelper', () => ({
   reconnectBleWithScan: mocks.reconnectBleWithScan,
@@ -59,6 +66,12 @@ vi.mock('@/renderer/lib/sessions/meshcoreSession', () => ({
   tryGetMeshcoreSession: mocks.tryGetMeshcoreSession,
 }));
 
+vi.mock('@/renderer/lib/sessions/meshcomSession', () => ({
+  tryGetMeshcomSession: mocks.tryGetMeshcomSession,
+}));
+
+import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
+
 import { useProtocolRfAutoConnect } from './useProtocolRfAutoConnect';
 
 const disconnected: DeviceState = {
@@ -85,6 +98,7 @@ describe('useProtocolRfAutoConnect cold-start skip paths', () => {
     mocks.meshcoreTargetsSharedMeshtasticBlePeripheral.mockReturnValue(false);
     mocks.tryGetMeshtasticSession.mockReturnValue({ connectAutomatic: vi.fn() });
     mocks.tryGetMeshcoreSession.mockReturnValue({ connectAutomatic: vi.fn() });
+    mocks.tryGetMeshcomSession.mockReturnValue({ connectAutomatic: vi.fn() });
     mocks.awaitNobleBleProtocolSettle.mockResolvedValue(undefined);
     mocks.awaitNobleBlePrimaryAutoConnectSettled.mockResolvedValue(undefined);
     vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue('darwin');
@@ -254,6 +268,7 @@ describe('useProtocolRfAutoConnect cold-start TCP/HTTP', () => {
     mocks.loadLastBleDeviceId.mockReturnValue(null);
     mocks.clearStoredBleSelection.mockReset();
     mocks.notifyBleSelectionCleared.mockReset();
+    mocks.clearLastConnection.mockReset();
     mocks.awaitReticulumBleCoexistenceClear.mockResolvedValue(undefined);
     mocks.dualNobleBleBothRadiosConfigured.mockReturnValue(false);
     mocks.getNobleBleDualRadioPrimaryProtocol.mockReturnValue(null);
@@ -262,12 +277,63 @@ describe('useProtocolRfAutoConnect cold-start TCP/HTTP', () => {
     mocks.meshcoreTargetsSharedMeshtasticBlePeripheral.mockReturnValue(false);
     mocks.tryGetMeshtasticSession.mockReturnValue({ connectAutomatic: vi.fn() });
     mocks.tryGetMeshcoreSession.mockReturnValue({ connectAutomatic: vi.fn() });
+    mocks.tryGetMeshcomSession.mockReturnValue({ connectAutomatic: vi.fn() });
     mocks.awaitNobleBleProtocolSettle.mockResolvedValue(undefined);
     mocks.awaitNobleBlePrimaryAutoConnectSettled.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('skips MeshCom auto-connect for Meshtastic-only tcp lastConnection and clears it', async () => {
+    const warn = mockConsoleWarn();
+    try {
+      mocks.loadLastConnection.mockReturnValue({
+        type: 'tcp',
+        httpAddress: 'meshtastic.local:4403',
+      });
+      const connectAutomatic = vi.fn().mockResolvedValue(undefined);
+
+      renderHook(() => {
+        useProtocolRfAutoConnect({
+          protocol: 'meshcom',
+          state: disconnected,
+          connectAutomatic,
+        });
+      });
+
+      await waitFor(() => {
+        expect(mocks.clearLastConnection).toHaveBeenCalledWith('meshcom');
+      });
+      expect(connectAutomatic).not.toHaveBeenCalled();
+      expect(warn.spy).toHaveBeenCalledWith(
+        expect.stringContaining('ignoring Meshtastic-only tcp lastConnection'),
+      );
+    } finally {
+      warn.restore();
+    }
+  });
+
+  it('auto-connects MeshCom mistyped tcp lastConnection with a KISS address as http', async () => {
+    mocks.loadLastConnection.mockReturnValue({
+      type: 'tcp',
+      httpAddress: '192.168.1.50:8001',
+    });
+    const connectAutomatic = vi.fn().mockResolvedValue(undefined);
+
+    renderHook(() => {
+      useProtocolRfAutoConnect({
+        protocol: 'meshcom',
+        state: disconnected,
+        connectAutomatic,
+      });
+    });
+
+    await waitFor(() => {
+      expect(connectAutomatic).toHaveBeenCalledWith('http', '192.168.1.50:8001');
+    });
+    expect(mocks.clearLastConnection).not.toHaveBeenCalled();
   });
 
   it.each(['linux', 'darwin', 'win32'] as const)(
@@ -489,7 +555,44 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     });
   });
 
-  it('falls back to Noble BLE when serial auto-connect fails and lastBleDevice exists', async () => {
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'falls back to GATT BLE when serial auto-connect fails and lastBleDevice exists (%s)',
+    async (platform) => {
+      vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue(platform);
+      mocks.loadLastConnection.mockReturnValue({
+        type: 'serial',
+        serialPortId: 'port-1',
+        bleDeviceId: 'ble-fallback',
+        bleDeviceName: 'Radio',
+      });
+      mocks.loadLastBleDeviceId.mockReturnValue('ble-fallback');
+      const connectAutomatic = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Serial auto-connect failed'))
+        .mockResolvedValue(undefined);
+
+      renderHook(() => {
+        useProtocolRfAutoConnect({
+          protocol: 'meshcore',
+          state: disconnected,
+          connectAutomatic,
+        });
+      });
+
+      await waitFor(() => {
+        expect(mocks.saveLastConnection).toHaveBeenCalledWith(
+          'meshcore',
+          expect.objectContaining({ type: 'ble', bleDeviceId: 'ble-fallback' }),
+        );
+      });
+      await waitFor(() => {
+        expect(connectAutomatic).toHaveBeenCalledWith('ble', undefined, undefined, 'ble-fallback');
+      });
+      expect(mocks.awaitReticulumBleCoexistenceClear).toHaveBeenCalled();
+    },
+  );
+
+  it('does not overwrite remembered serial when BLE fallback fails', async () => {
     mocks.loadLastConnection.mockReturnValue({
       type: 'serial',
       serialPortId: 'port-1',
@@ -500,7 +603,42 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     const connectAutomatic = vi
       .fn()
       .mockRejectedValueOnce(new Error('Serial auto-connect failed'))
-      .mockResolvedValue(undefined);
+      .mockRejectedValueOnce(new Error('gatt connect failed'));
+    const warn = mockConsoleWarn();
+
+    try {
+      renderHook(() => {
+        useProtocolRfAutoConnect({
+          protocol: 'meshcore',
+          state: disconnected,
+          connectAutomatic,
+        });
+      });
+
+      await waitFor(() => {
+        expect(connectAutomatic).toHaveBeenCalledWith('ble', undefined, undefined, 'ble-fallback');
+      });
+      await waitFor(() => {
+        expect(warn.spy).toHaveBeenCalledWith(
+          expect.stringMatching(/meshcore ble auto-connect failed/),
+        );
+      });
+      expect(mocks.saveLastConnection).not.toHaveBeenCalled();
+    } finally {
+      warn.restore();
+    }
+  });
+
+  it('does not overwrite remembered serial when the BLE fallback shares a peripheral', async () => {
+    mocks.loadLastConnection.mockReturnValue({
+      type: 'serial',
+      serialPortId: 'port-1',
+      bleDeviceId: 'shared-radio',
+      bleDeviceName: 'Radio',
+    });
+    mocks.loadLastBleDeviceId.mockReturnValue('shared-radio');
+    mocks.meshcoreTargetsSharedMeshtasticBlePeripheral.mockReturnValue(true);
+    const connectAutomatic = vi.fn().mockRejectedValueOnce(new Error('Serial auto-connect failed'));
 
     renderHook(() => {
       useProtocolRfAutoConnect({
@@ -511,19 +649,153 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     });
 
     await waitFor(() => {
-      expect(mocks.saveLastConnection).toHaveBeenCalledWith(
-        'meshcore',
-        expect.objectContaining({ type: 'ble', bleDeviceId: 'ble-fallback' }),
+      expect(mocks.meshcoreTargetsSharedMeshtasticBlePeripheral).toHaveBeenCalledWith(
+        'shared-radio',
       );
     });
+    expect(mocks.reconnectBleWithScan).not.toHaveBeenCalled();
+    expect(mocks.saveLastConnection).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite remembered serial when BLE fallback is cancelled', async () => {
+    mocks.loadLastConnection.mockReturnValue({
+      type: 'serial',
+      serialPortId: 'port-1',
+      bleDeviceId: 'ble-fallback',
+      bleDeviceName: 'Radio',
+    });
+    mocks.loadLastBleDeviceId.mockReturnValue('ble-fallback');
+    let releaseCoexistence: () => void = () => {};
+    mocks.awaitReticulumBleCoexistenceClear.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCoexistence = resolve;
+        }),
+    );
+    const connectAutomatic = vi.fn().mockRejectedValueOnce(new Error('Serial auto-connect failed'));
+
+    const { unmount } = renderHook(() => {
+      useProtocolRfAutoConnect({
+        protocol: 'meshcore',
+        state: disconnected,
+        connectAutomatic,
+      });
+    });
+
+    await waitFor(() => {
+      expect(mocks.awaitReticulumBleCoexistenceClear).toHaveBeenCalled();
+    });
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    unmount();
+    releaseCoexistence();
+    await waitFor(() => {
+      expect(debug).toHaveBeenCalledWith(
+        expect.stringContaining('BLE auto-connect cancelled after coexistence wait'),
+      );
+    });
+    expect(mocks.saveLastConnection).not.toHaveBeenCalled();
+    expect(mocks.reconnectBleWithScan).not.toHaveBeenCalled();
+    debug.mockRestore();
+  });
+
+  it('does not promote serial to BLE when connect is cancelled during the scan', async () => {
+    const { cancelProtocolRfAutoConnect } =
+      await import('@/renderer/lib/protocolRfAutoConnectGate');
+    mocks.loadLastConnection.mockReturnValue({
+      type: 'serial',
+      serialPortId: 'port-1',
+      bleDeviceId: 'ble-fallback',
+      bleDeviceName: 'Radio',
+    });
+    mocks.loadLastBleDeviceId.mockReturnValue('ble-fallback');
+    let releaseScan: () => void = () => {};
+    mocks.reconnectBleWithScan.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseScan = () => {
+            resolve();
+          };
+        }),
+    );
+    const connectAutomatic = vi.fn().mockRejectedValueOnce(new Error('Serial auto-connect failed'));
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    renderHook(() => {
+      useProtocolRfAutoConnect({
+        protocol: 'meshcore',
+        state: disconnected,
+        connectAutomatic,
+      });
+    });
+
+    await waitFor(() => {
+      expect(mocks.reconnectBleWithScan).toHaveBeenCalled();
+    });
+    cancelProtocolRfAutoConnect('meshcore');
+    releaseScan();
+    await waitFor(() => {
+      expect(debug).toHaveBeenCalledWith(
+        expect.stringContaining('BLE auto-connect cancelled after connect'),
+      );
+    });
+    expect(mocks.saveLastConnection).not.toHaveBeenCalled();
+    warn.mockRestore();
+    debug.mockRestore();
+  });
+
+  it('falls back to BLE after serial fails even when prepareRfConnect flips status to connecting', async () => {
+    mocks.loadLastConnection.mockReturnValue({
+      type: 'serial',
+      serialPortId: 'port-1',
+      bleDeviceId: 'ble-fallback',
+      bleDeviceName: 'Radio',
+    });
+    mocks.loadLastBleDeviceId.mockReturnValue('ble-fallback');
+
+    let rejectSerial!: (error: Error) => void;
+    const serialAttempt = new Promise<void>((_resolve, reject) => {
+      rejectSerial = reject;
+    });
+    const connectAutomatic = vi
+      .fn()
+      .mockImplementationOnce(() => serialAttempt)
+      .mockResolvedValue(undefined);
+
+    const { rerender } = renderHook(
+      ({ state }) => {
+        useProtocolRfAutoConnect({
+          protocol: 'meshcore',
+          state,
+          connectAutomatic,
+        });
+      },
+      { initialProps: { state: disconnected } },
+    );
+
+    await waitFor(() => {
+      expect(connectAutomatic).toHaveBeenCalledWith('serial', undefined, 'port-1');
+    });
+
+    // prepareRfConnect sets connecting mid-attempt — must not cancel serial→BLE fallback.
+    rerender({
+      state: {
+        ...disconnected,
+        status: 'connecting',
+        connectionType: 'serial',
+      },
+    });
+
+    rejectSerial(new Error('Serial auto-connect failed'));
+
     await waitFor(() => {
       expect(connectAutomatic).toHaveBeenCalledWith('ble', undefined, undefined, 'ble-fallback');
     });
     expect(mocks.awaitReticulumBleCoexistenceClear).toHaveBeenCalled();
   });
 
-  it.each(['darwin', 'win32'] as const)(
-    'auto-connects primary Noble BLE happy path (%s)',
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'auto-connects primary GATT BLE happy path (%s)',
     async (platform) => {
       vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue(platform);
       mocks.loadLastConnection.mockReturnValue({ type: 'ble', bleDeviceId: 'primary-ble' });
@@ -545,8 +817,8 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     },
   );
 
-  it.each(['darwin', 'win32'] as const)(
-    'settles dual-radio primary gate after Noble BLE auto-connect succeeds (%s)',
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'settles dual-radio primary gate after GATT BLE auto-connect succeeds (%s)',
     async (platform) => {
       vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue(platform);
       mocks.loadLastConnection.mockReturnValue({ type: 'ble', bleDeviceId: 'primary-ble' });
@@ -571,10 +843,10 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     },
   );
 
-  it('skips remembered BLE cold-start on Linux', async () => {
+  it('auto-connects remembered GATT BLE cold start on Linux', async () => {
     vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue('linux');
     mocks.loadLastConnection.mockReturnValue({ type: 'ble', bleDeviceId: 'linux-ble' });
-    const connectAutomatic = vi.fn();
+    const connectAutomatic = vi.fn().mockResolvedValue(undefined);
 
     renderHook(() => {
       useProtocolRfAutoConnect({
@@ -586,12 +858,60 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
 
     await waitFor(() => {
       expect(mocks.tryGetMeshtasticSession).toHaveBeenCalled();
+      expect(connectAutomatic).toHaveBeenCalledWith('ble', undefined, undefined, 'linux-ble');
     });
-    expect(connectAutomatic).not.toHaveBeenCalled();
-    expect(mocks.awaitReticulumBleCoexistenceClear).not.toHaveBeenCalled();
+    expect(mocks.awaitReticulumBleCoexistenceClear).toHaveBeenCalled();
   });
 
-  it.each(['darwin', 'win32'] as const)(
+  it.each(['meshtastic', 'meshcore'] as const)(
+    'auto-connects remembered GATT BLE on Linux for %s',
+    async (protocol) => {
+      vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue('linux');
+      mocks.loadLastConnection.mockReturnValue({ type: 'ble', bleDeviceId: `${protocol}-ble` });
+      const connectAutomatic = vi.fn().mockResolvedValue(undefined);
+
+      renderHook(() => {
+        useProtocolRfAutoConnect({ protocol, state: disconnected, connectAutomatic });
+      });
+
+      await waitFor(() => {
+        expect(connectAutomatic).toHaveBeenCalledWith(
+          'ble',
+          undefined,
+          undefined,
+          `${protocol}-ble`,
+        );
+      });
+    },
+  );
+
+  it('logs Linux BLE auto-connect failure without clearing the stored selection', async () => {
+    vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue('linux');
+    mocks.loadLastConnection.mockReturnValue({ type: 'ble', bleDeviceId: 'linux-ble' });
+    const connectAutomatic = vi.fn().mockRejectedValue(new Error('gatt connect failed'));
+    const warn = mockConsoleWarn();
+
+    try {
+      renderHook(() => {
+        useProtocolRfAutoConnect({
+          protocol: 'meshtastic',
+          state: disconnected,
+          connectAutomatic,
+        });
+      });
+
+      await waitFor(() => {
+        expect(warn.spy).toHaveBeenCalledWith(
+          expect.stringMatching(/meshtastic ble auto-connect failed/),
+        );
+      });
+      expect(mocks.clearStoredBleSelection).not.toHaveBeenCalled();
+    } finally {
+      warn.restore();
+    }
+  });
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
     'secondary waits for primary settle then protocol settle before BLE connect (%s)',
     async (platform) => {
       vi.spyOn(window.electronAPI, 'getPlatform').mockReturnValue(platform);
@@ -649,6 +969,8 @@ describe('useProtocolRfAutoConnect cold-start serial + BLE', () => {
     await waitFor(() => {
       expect(mocks.clearStoredBleSelection).toHaveBeenCalledWith('meshcore');
     });
-    expect(mocks.notifyBleSelectionCleared).toHaveBeenCalledWith('meshcore');
+    expect(mocks.notifyBleSelectionCleared).toHaveBeenCalledWith('meshcore', {
+      bleDeviceId: 'meshcore-ble',
+    });
   });
 });

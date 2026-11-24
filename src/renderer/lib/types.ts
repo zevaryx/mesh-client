@@ -4,21 +4,27 @@ import {
   REGISTERED_MESH_PROTOCOLS,
 } from '@/shared/meshProtocol';
 import type { MeshtasticLoraConfig } from '@/shared/meshtasticUrlEncoder';
+import type { ReticulumCachedAttachment } from '@/shared/reticulumCachedAttachment';
 import type { ReticulumDeliveryMethod } from '@/shared/reticulumDeliveryMethod';
 import type { TAKClientInfo, TAKServerStatus, TAKSettings } from '@/shared/tak-types';
+
+import type {
+  MeshtasticAckProofStatus,
+  MeshtasticSfppPhase,
+} from './meshtastic/meshtasticAckProof';
 
 export type { MeshProtocol };
 export { isMeshProtocol, REGISTERED_MESH_PROTOCOLS };
 
 export type { TAKClientInfo, TAKServerStatus, TAKSettings };
 
-export type ConnectionType = 'ble' | 'serial' | 'http' | 'tcp';
+export type ConnectionType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp';
 
 export type ConnectionStatus =
   'disconnected' | 'connecting' | 'connected' | 'configured' | 'stale' | 'reconnecting';
 
 /** All transports the ConnectionDriver can manage. Superset of `ConnectionType`. */
-export type TransportType = 'ble' | 'serial' | 'http' | 'tcp' | 'mqtt';
+export type TransportType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp' | 'mqtt';
 
 export type TransportStatus =
   'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'stale';
@@ -29,6 +35,7 @@ export type TransportParams =
   | { type: 'serial'; portSignature?: string }
   | { type: 'http'; host: string }
   | { type: 'tcp'; host: string }
+  | { type: 'udp'; host: string }
   | { type: 'mqtt'; broker: string; topic?: string; pubkey?: string };
 
 export interface TransportRef {
@@ -198,10 +205,22 @@ export interface MeshNode {
   num_rx_dupe?: number;
   num_packets_rx?: number;
   num_packets_tx?: number;
+  /**
+   * Last reported receiver noise floor (dBm) for this node's radio. Meshtastic LocalStats
+   * `noise_floor`; MeshCore keeps its value in `meshcore_local_stats`. Session-only — never
+   * persisted to SQLite (no `nodes` column; see `src/main/nodeUpsert.ts`).
+   */
+  noise_floor?: number;
+  /**
+   * Stable observation identity for {@link noise_floor} (Meshtastic telemetry `timestamp`).
+   * Session-only; used so RF history records one sample per report, not per remount.
+   */
+  noise_floor_observed_at?: number;
   // MeshCore local stats (connected node only, from getStats*())
   meshcore_local_stats?: MeshCoreLocalStats;
   // Environmental sensor data (session-only, last received reading)
   env_temperature?: number;
+  env_mcu_temperature?: number;
   env_humidity?: number;
   env_pressure?: number;
   env_iaq?: number;
@@ -209,10 +228,22 @@ export interface MeshNode {
   env_lux?: number;
   env_wind_speed?: number;
   env_wind_direction?: number;
+  env_wind_gust?: number;
+  env_wind_lull?: number;
+  env_weight?: number;
+  env_rainfall_1h?: number;
+  env_rainfall_24h?: number;
   env_lightning_strike_count_1h?: number;
   env_lightning_distance_km?: number;
+  env_pm10?: number;
   env_pm25?: number;
+  env_pm40?: number;
+  env_pm100?: number;
   env_co2?: number;
+  env_pm_temperature?: number;
+  env_pm_humidity?: number;
+  env_voc_idx?: number;
+  env_nox_idx?: number;
   // Neighbor info from MQTT (session-only)
   neighbors?: MeshNeighbor[];
   // PaxCounter from MQTT (combined wifi + ble count)
@@ -225,6 +256,8 @@ export interface MeshNode {
   key_manually_verified?: boolean;
   /** `NodeInfo.has_xeddsa_signed`: radio has verified an XEdDSA signature from this node */
   has_xeddsa_signed?: boolean;
+  /** MeshCom: firmware string from EXTUDP / HELLO when heard on-air (session). */
+  firmware_version?: string;
 }
 
 export type RemoteAdminStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -302,6 +335,8 @@ export interface MeshCoreLocalStats {
   // Computed
   channelUtilization?: number;
   airUtilTx?: number;
+  /** Wall-clock ms when this local stats snapshot was observed. */
+  fetchedAt?: number;
 }
 
 export type RemediationCategory = 'Configuration' | 'Physical' | 'Hardware' | 'Software';
@@ -340,7 +375,7 @@ export interface MQTTSettings {
   channelPsks?: string[];
   /** Broker codec: Meshtastic protobuf vs MeshCore JSON adapter (main process). */
   mqttTransportProtocol?: MeshProtocol;
-  /** Use ws:// or wss:// transport instead of mqtt:// / mqtts:// (required for port 443 on LetsMesh). */
+  /** Use insecure or TLS WebSocket URL schemes instead of mqtt:// / mqtts:// (required for port 443 on LetsMesh). */
   useWebSocket?: boolean;
   /** MQTT keepalive interval in seconds. Defaults to 60 for TCP/TLS, 30 for WebSocket. */
   keepalive?: number;
@@ -384,12 +419,16 @@ export interface ChatMessage {
   sender_id: number;
   /** Reticulum LXMF destination hash when `sender_id` is a synthetic node id mapping. */
   reticulum_sender_hash?: string;
+  /** Reticulum LXMF destination (to) hash when known — used to resolve outbound DM peers. */
+  reticulum_destination_hash?: string;
   /** Stable LXMF message hash for ratspeak.chat.v2 threaded replies. */
   reticulum_message_hash?: string;
   /** Reticulum reply target message hash (hex). */
   reticulum_reply_to_hash?: string;
-  /** Local path when a Reticulum attachment was saved to disk. */
+  /** Local path when a Reticulum attachment was saved to disk; first of multi-file set. */
   reticulumAttachmentPath?: string;
+  /** All cached LXMF file attachments for this row. */
+  reticulumAttachments?: ReticulumCachedAttachment[];
   /** Kind of attachment saved at reticulumAttachmentPath. */
   reticulumAttachmentKind?: 'image' | 'audio';
   /** LXMF FIELD_AUDIO mode (16 = AM_OPUS_OGG). */
@@ -404,6 +443,12 @@ export interface ChatMessage {
   timestamp: number;
   /** First local observation order, independent of packet/ACK IDs. */
   localOrder?: number;
+  /**
+   * When this app first received (or sent) the message, in ms; chat rows are ordered by it.
+   * `timestamp` stays the sender's time shown on the bubble. Absent on rows saved before receipt
+   * times were kept (see `chatReceiveOrder.ts`).
+   */
+  receivedAt?: number;
   // Delivery status tracking
   packetId?: number;
   status?: 'sending' | 'acked' | 'failed' | 'queued' | 'blocked'; // device (RF) transport; queued/blocked for outbox
@@ -440,6 +485,8 @@ export interface ChatMessage {
   replyPreviewSender?: string;
   /** RF-derived hops away for this receive when known (Meshtastic hopStart−hopLimit; MeshCore path hops). */
   rxHops?: number;
+  /** MeshCore on-air path hash width (1/2/3 bytes) for this receive when known. */
+  rxPathHashSizeBytes?: 1 | 2 | 3;
   /** Signal measurements recorded for this message's RF reception, not current node telemetry. */
   rxSnr?: number;
   rxRssi?: number;
@@ -447,6 +494,10 @@ export interface ChatMessage {
   rxRadioTransport?: 'rf' | 'ble';
   /** Message was replayed from a Store & Forward server (Meshtastic only). */
   viaStoreForward?: boolean;
+  /** Meshtastic delivery proof from MeshPacket.ackProofStatus. */
+  ackProofStatus?: MeshtasticAckProofStatus;
+  /** Meshtastic Store & Forward++ phase for this packet id. */
+  sfppPhase?: MeshtasticSfppPhase;
   /** MeshCore room server BBS post (not a DM). */
   roomServerId?: number;
   /** Group-channel identity key (`channelIdentityKey.ts`); remaps history to the live radio slot. */
@@ -547,6 +598,14 @@ export interface LinuxBleCapabilityStatus {
   detail: string;
 }
 
+/** Axis-aligned geofence box in degrees (Meshtastic 2.8 Waypoint.bounding_box). */
+export interface MeshWaypointBoundingBox {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
 export interface MeshWaypoint {
   id: number;
   latitude: number;
@@ -556,6 +615,13 @@ export interface MeshWaypoint {
   icon?: number;
   lockedTo?: number;
   expire?: number;
+  /** Circular geofence radius in meters (0 / omitted = none). Firmware 2.8+. */
+  geofenceRadius?: number;
+  /** Optional rectangular geofence in degrees. Firmware 2.8+. */
+  boundingBox?: MeshWaypointBoundingBox;
+  notifyOnEnter?: boolean;
+  notifyOnExit?: boolean;
+  notifyFavoritesOnly?: boolean;
   from: number;
   timestamp: number;
 }

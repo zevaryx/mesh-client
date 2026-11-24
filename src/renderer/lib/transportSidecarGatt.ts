@@ -52,16 +52,24 @@ export class TransportSidecarGatt implements Types.Transport {
     }
   }
 
-  async disconnect(): Promise<void> {
-    await window.electronAPI.disconnectGatt(this.sessionId);
+  /**
+   * Stop inbound GATT delivery and close the fromDevice pipe without disconnectGatt.
+   * Used when a superseded MeshDevice must retire while a newer owner keeps the session.
+   */
+  retireInbound(): void {
     this.unsubscribeFromRadio();
     if (this._fromDeviceController) {
       try {
         this._fromDeviceController.close();
-      } catch {
-        // catch-no-log-ok ReadableStreamDefaultController already closed if stream was cancelled
+      } catch (e: unknown) {
+        console.debug('[renderer/lib/transportSidecarGatt] catch:', e);
       }
       this._fromDeviceController = null;
     }
+  }
+
+  async disconnect(): Promise<void> {
+    await window.electronAPI.disconnectGatt(this.sessionId);
+    this.retireInbound();
   }
 }

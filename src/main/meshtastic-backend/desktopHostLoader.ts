@@ -20,7 +20,9 @@ export function loadDesktopMeshtasticHost(
   if (!isDesktopMeshtasticBackendEnabled(env)) return null;
   const file = path.join(dir, MESHTASTIC_BACKEND_HOST_FILE);
   if (!fs.existsSync(file)) {
-    console.warn(`[meshtastic-backend] ${MESHTASTIC_BACKEND_HOST_FILE} not built; disabled`);
+    console.warn(
+      `mcL1543 [meshtastic-backend] ${MESHTASTIC_BACKEND_HOST_FILE} not built; disabled`,
+    );
     return null;
   }
   return createRequire(__filename)(file) as typeof DesktopHost;

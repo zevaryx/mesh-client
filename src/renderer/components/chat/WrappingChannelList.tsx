@@ -1,6 +1,8 @@
 import { type ReactNode, useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { CHIP_DRAG_SCROLL_ATTRIBUTE } from '@/renderer/hooks/useChipDragReorder';
+
 interface WrappingChannelListProps {
   activeKey: number | null;
   children: ReactNode;
@@ -119,18 +121,19 @@ export function WrappingChannelList({
 
   /* eslint-disable jsx-a11y/no-noninteractive-tabindex -- A named overflow region needs keyboard focus for native scrolling. */
   return (
-    <div ref={rootRef} className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    <div ref={rootRef} className="flex h-full max-h-[30dvh] min-h-12 min-w-0 flex-1 flex-col">
       <div
         id={id}
         ref={viewportRef}
         role="region"
+        {...{ [CHIP_DRAG_SCROLL_ATTRIBUTE]: '' }}
         aria-label={t(kind === 'dms' ? 'chatPanel.dms' : 'chatPanel.channels')}
         tabIndex={overflow ? 0 : undefined}
         onScroll={measure}
         onFocusCapture={(event) => {
           if (event.target instanceof HTMLButtonElement) reveal(event.target);
         }}
-        className="rounded-control focus-visible:outline-brand-green min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-2"
+        className="rounded-control focus-visible:outline-brand-green min-h-0 overflow-y-auto focus-visible:outline-2"
       >
         <div ref={contentRef} className="flex min-w-0 flex-wrap items-center gap-1 p-0.5">
           {children}

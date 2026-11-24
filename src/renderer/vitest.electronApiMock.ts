@@ -32,6 +32,21 @@ export function createElectronAPIMock(): ElectronAPI {
       disconnect: vi.fn().mockResolvedValue(undefined),
       onUpdate: vi.fn().mockReturnValue(() => {}),
     },
+    liveMap: {
+      available: true,
+      open: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      getOpen: vi.fn().mockResolvedValue([]),
+      publish: vi.fn(),
+      onState: vi.fn().mockReturnValue(() => {}),
+      onNodeSelected: vi.fn().mockReturnValue(() => {}),
+      init: vi.fn().mockResolvedValue(null),
+      onSnapshot: vi.fn().mockReturnValue(() => {}),
+      reportView: vi.fn(),
+      selectNode: vi.fn(),
+      setAlwaysOnTop: vi.fn().mockResolvedValue(false),
+      dock: vi.fn().mockResolvedValue(undefined),
+    },
     ai: {
       getHistory: vi.fn().mockResolvedValue([]),
       getStatus: vi.fn().mockResolvedValue({ enabled: false }),
@@ -45,6 +60,7 @@ export function createElectronAPIMock(): ElectronAPI {
       cancelLocalModel: vi.fn(),
       removeLocalModel: vi.fn(),
       selectLocalModel: vi.fn(),
+      ensureMlxHelper: vi.fn(),
       summarize: vi.fn(),
       cancel: vi.fn(),
       onSummaryChunk: vi.fn().mockReturnValue(() => {}),
@@ -74,13 +90,154 @@ export function createElectronAPIMock(): ElectronAPI {
       onPackProgress: vi.fn().mockReturnValue(() => {}),
     },
     db: {
+      // Existing install: renderer tests never see the first-run picker unless they opt in.
+      wasCreatedThisLaunch: vi.fn().mockResolvedValue(false),
       getIncidents: vi.fn().mockResolvedValue({ incidents: {}, resolvedTombstones: {} }),
       saveIncidents: vi.fn().mockResolvedValue(undefined),
       seedIncidents: vi.fn().mockResolvedValue({ incidents: {}, resolvedTombstones: {} }),
+      listScheduledBroadcasts: vi.fn().mockResolvedValue([]),
+      saveScheduledBroadcast: vi
+        .fn()
+        .mockImplementation(
+          (input: {
+            slot: number;
+            label?: string;
+            text?: string;
+            enabled?: boolean;
+            interval?: string;
+            timeOfDayMin?: number;
+            weekday?: number | null;
+            dayOfMonth?: number | null;
+            anchorYmd?: string | null;
+            nextDueAt?: number | null;
+            lastAttemptAt?: number | null;
+            lastResult?: unknown;
+            targets?: unknown[];
+          }) =>
+            Promise.resolve({
+              slot: input.slot,
+              label: input.label ?? '',
+              text: input.text ?? '',
+              enabled: input.enabled ?? false,
+              interval: input.interval ?? 'weekly',
+              timeOfDayMin: input.timeOfDayMin ?? 540,
+              weekday: input.weekday ?? null,
+              dayOfMonth: input.dayOfMonth ?? null,
+              anchorYmd: input.anchorYmd ?? null,
+              nextDueAt: input.nextDueAt ?? null,
+              lastAttemptAt: input.lastAttemptAt ?? null,
+              lastResult: input.lastResult ?? null,
+              targets: input.targets ?? [],
+              updatedAt: Date.now(),
+            }),
+        ),
+      deleteScheduledBroadcast: vi.fn().mockResolvedValue(undefined),
+      clearScheduledBroadcasts: vi.fn().mockResolvedValue(undefined),
+      claimScheduledBroadcastDue: vi.fn().mockResolvedValue({ claimed: true }),
+      setScheduledBroadcastResult: vi.fn().mockResolvedValue(undefined),
+      listTeamMembers: vi.fn().mockResolvedValue([]),
+      allocateTeamUnitId: vi.fn().mockResolvedValue(1),
+      upsertTeamMember: vi
+        .fn()
+        .mockImplementation(
+          (input: {
+            unitId: number;
+            callsign: string;
+            role?: string | null;
+            isSelf?: boolean;
+            onRoster?: boolean;
+          }) =>
+            Promise.resolve({
+              unitId: input.unitId,
+              callsign: input.callsign,
+              role: input.role ?? null,
+              isSelf: input.isSelf ?? false,
+              onRoster: input.onRoster ?? false,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              links: [],
+            }),
+        ),
+      deleteTeamMember: vi.fn().mockResolvedValue(undefined),
+      setTeamMemberLink: vi
+        .fn()
+        .mockImplementation(
+          (input: {
+            unitId: number;
+            protocol: string;
+            durableKey: string;
+            nodeId?: number | null;
+            longName?: string | null;
+            identityId?: string | null;
+            onRoster?: boolean;
+          }) =>
+            Promise.resolve({
+              unitId: input.unitId,
+              callsign: 'mock',
+              role: null,
+              isSelf: false,
+              onRoster: input.onRoster === true,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              links: [
+                {
+                  protocol: input.protocol,
+                  durableKey: input.durableKey,
+                  nodeId: input.nodeId ?? null,
+                  longName: input.longName ?? null,
+                  identityId: input.identityId ?? null,
+                  onRoster: input.onRoster === true,
+                },
+              ],
+            }),
+        ),
+      setTeamMemberLinkRoster: vi
+        .fn()
+        .mockImplementation(
+          (input: { unitId: number; protocol: string; durableKey: string; onRoster: boolean }) =>
+            Promise.resolve({
+              unitId: input.unitId,
+              callsign: 'mock',
+              role: null,
+              isSelf: false,
+              onRoster: input.onRoster,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              links: [
+                {
+                  protocol: input.protocol,
+                  durableKey: input.durableKey,
+                  nodeId: null,
+                  longName: null,
+                  identityId: null,
+                  onRoster: input.onRoster,
+                },
+              ],
+            }),
+        ),
+      removeTeamMemberLink: vi.fn().mockImplementation((unitId: number) =>
+        Promise.resolve({
+          unitId,
+          callsign: 'mock',
+          role: null,
+          isSelf: false,
+          onRoster: false,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          links: [],
+        }),
+      ),
+      clearTeamMembers: vi.fn().mockResolvedValue(undefined),
       saveMessage: vi.fn().mockResolvedValue(undefined),
       getMessages: vi.fn().mockResolvedValue([]),
+      getMeshtasticIdentityHydration: vi.fn().mockResolvedValue({
+        nodes: [],
+        meshcoreContacts: [],
+        messages: [],
+      }),
       listMeshtasticDmPeers: vi.fn().mockResolvedValue([]),
       saveNode: vi.fn().mockResolvedValue(undefined),
+      saveNodes: vi.fn().mockResolvedValue({ saved: 0, dropped: 0 }),
       saveNodePath: vi.fn().mockResolvedValue(undefined),
       migrateMeshtasticNodeNum: vi.fn().mockResolvedValue({ migrated: false, messagesUpdated: 0 }),
       getNodes: vi.fn().mockResolvedValue([]),
@@ -95,6 +252,8 @@ export function createElectronAPIMock(): ElectronAPI {
       pruneNodesByCount: vi.fn().mockResolvedValue({ changes: 0 }),
       pruneMessagesByCount: vi.fn().mockResolvedValue({ changes: 0 }),
       pruneMeshcoreMessagesByCount: vi.fn().mockResolvedValue({ changes: 0 }),
+      pruneMeshcomMessagesByCount: vi.fn().mockResolvedValue({ changes: 0 }),
+      pruneMeshcomContactsByCount: vi.fn().mockResolvedValue({ changes: 0 }),
       pruneReticulumMessagesByCount: vi.fn().mockResolvedValue({ changes: 0 }),
       listRrcMessages: vi.fn().mockResolvedValue([]),
       insertRrcMessage: vi.fn().mockResolvedValue({ changes: 1 }),
@@ -121,7 +280,9 @@ export function createElectronAPIMock(): ElectronAPI {
         minBytes: null,
         maxBytes: null,
         spanMs: null,
+        samples: [],
       }),
+      onRendererMemoryAutoSample: vi.fn().mockReturnValue(() => {}),
       deleteNodesBySource: vi.fn().mockResolvedValue(0),
       migrateRfStubNodes: vi.fn().mockResolvedValue(0),
       deleteNodesWithoutLongname: vi.fn().mockResolvedValue(0),
@@ -131,6 +292,13 @@ export function createElectronAPIMock(): ElectronAPI {
       updateMessageReceivedVia: vi.fn().mockResolvedValue(undefined),
       updateMessagePacketId: vi.fn().mockResolvedValue(undefined),
       getMeshcoreMessages: vi.fn().mockResolvedValue([]),
+      getMeshcoreMessagesForHydration: vi.fn().mockResolvedValue([]),
+      getMeshcoreIdentityHydration: vi.fn().mockResolvedValue({
+        contacts: [],
+        nodes: [],
+        hopHistory: [],
+        messages: [],
+      }),
       listMeshcoreDmPeers: vi.fn().mockResolvedValue([]),
       getReticulumMessages: vi.fn().mockResolvedValue([]),
       searchReticulumMessages: vi.fn().mockResolvedValue([]),
@@ -162,12 +330,20 @@ export function createElectronAPIMock(): ElectronAPI {
       searchMessages: vi.fn().mockResolvedValue([]),
       searchMeshcoreMessages: vi.fn().mockResolvedValue([]),
       getMeshcoreContacts: vi.fn().mockResolvedValue([]),
+      getMeshcomMessages: vi.fn().mockResolvedValue([]),
+      saveMeshcomMessage: vi.fn().mockResolvedValue({ changes: 1 }),
+      updateMeshcomMessageStatus: vi.fn().mockResolvedValue({ changes: 1 }),
+      getMeshcomContacts: vi.fn().mockResolvedValue([]),
+      getMeshcomDbDegraded: vi.fn().mockResolvedValue({ degraded: false }),
+      saveMeshcomContact: vi.fn().mockResolvedValue({ changes: 1 }),
+      deleteMeshcomContact: vi.fn().mockResolvedValue({ changes: 1 }),
       saveMeshcoreMessage: vi.fn().mockResolvedValue(undefined),
       updateMeshcoreMessageSender: vi.fn().mockResolvedValue(undefined),
       saveMeshcoreContact: vi.fn().mockResolvedValue(undefined),
       saveMeshcoreContactsBatch: vi.fn().mockResolvedValue(0),
       updateMeshcoreContactRfTransport: vi.fn().mockResolvedValue(undefined),
       updateMeshcoreContactAdvert: vi.fn().mockResolvedValue(undefined),
+      forgetMeshcoreContactAdvert: vi.fn().mockResolvedValue({ changes: 1 }),
       updateMeshcoreContactType: vi.fn().mockResolvedValue(undefined),
       updateMeshcoreContactLastRf: vi.fn().mockResolvedValue(undefined),
       updateMeshcoreMessageStatus: vi.fn().mockResolvedValue(undefined),
@@ -182,6 +358,7 @@ export function createElectronAPIMock(): ElectronAPI {
       deleteMeshcoreContactsByAge: vi.fn().mockResolvedValue(0),
       pruneMeshcoreContactsByCount: vi.fn().mockResolvedValue({ changes: 0 }),
       clearMeshcoreRepeaters: vi.fn().mockResolvedValue(undefined),
+      clearMeshcoreRooms: vi.fn().mockResolvedValue(undefined),
       markAllMeshcoreContactsOffRadio: vi.fn().mockResolvedValue(undefined),
       getMeshcoreContactCount: vi.fn().mockResolvedValue(0),
       deleteMeshcoreContactsWithoutPubkey: vi
@@ -197,6 +374,7 @@ export function createElectronAPIMock(): ElectronAPI {
       clearPositionHistory: vi.fn().mockResolvedValue(undefined),
       saveEnvironmentTelemetry: vi.fn().mockResolvedValue({ changes: 1 }),
       getEnvironmentTelemetry: vi.fn().mockResolvedValue([]),
+      claimLegacyEnvironmentTelemetryIdentity: vi.fn().mockResolvedValue({ changes: 0 }),
       clearEnvironmentTelemetry: vi.fn().mockResolvedValue({ changes: 0 }),
       pruneEnvironmentTelemetry: vi.fn().mockResolvedValue(0),
       saveMeshcoreHopHistory: vi.fn().mockResolvedValue(true),
@@ -301,6 +479,9 @@ export function createElectronAPIMock(): ElectronAPI {
       fetch: vi.fn().mockResolvedValue({ status: 'ok', announcements: [] }),
       openUrl: vi.fn().mockResolvedValue(true),
     },
+    mapOverlays: {
+      import: vi.fn().mockResolvedValue({ ok: false, code: 'cancelled' }),
+    },
     offlineMaps: {
       estimate: vi.fn().mockResolvedValue({ tileCount: 0, sizeEstimateBytes: 0, withinCaps: true }),
       download: vi.fn().mockResolvedValue({ jobId: 'test-job' }),
@@ -312,6 +493,13 @@ export function createElectronAPIMock(): ElectronAPI {
         sources: {},
       }),
       clear: vi.fn().mockResolvedValue({ ok: true }),
+      custom: {
+        list: vi.fn().mockResolvedValue([]),
+        addXyz: vi.fn().mockResolvedValue({ ok: false, code: 'io' }),
+        remove: vi.fn().mockResolvedValue({ ok: true }),
+        pickMbtiles: vi.fn().mockResolvedValue({ ok: false, code: 'cancelled' }),
+        importMbtiles: vi.fn().mockResolvedValue({ ok: false, code: 'io' }),
+      },
       onProgress: vi.fn().mockReturnValue(() => {}),
       onDone: vi.fn().mockReturnValue(() => {}),
       onError: vi.fn().mockReturnValue(() => {}),
@@ -398,6 +586,8 @@ export function createElectronAPIMock(): ElectronAPI {
       choose: vi.fn().mockResolvedValue(null),
       save: vi.fn().mockResolvedValue({ id: 'a'.repeat(64), name: 'tone.wav' }),
       read: vi.fn().mockResolvedValue(null),
+      playWav: vi.fn().mockResolvedValue(undefined),
+      stopWav: vi.fn().mockResolvedValue(undefined),
     },
     appSettings: {
       getLoginItem: vi.fn().mockResolvedValue({ openAtLogin: false }),
@@ -431,6 +621,22 @@ export function createElectronAPIMock(): ElectronAPI {
         onDisconnected: vi.fn().mockReturnValue(() => {}),
       },
       openJsonFile: vi.fn().mockResolvedValue(null),
+    },
+    meshcom: {
+      udp: {
+        connect: vi.fn().mockResolvedValue(undefined),
+        write: vi.fn().mockResolvedValue(undefined),
+        disconnect: vi.fn().mockResolvedValue(undefined),
+        onData: vi.fn().mockReturnValue(() => {}),
+        onDisconnected: vi.fn().mockReturnValue(() => {}),
+      },
+      tcp: {
+        connect: vi.fn().mockResolvedValue(undefined),
+        write: vi.fn().mockResolvedValue(undefined),
+        disconnect: vi.fn().mockResolvedValue(undefined),
+        onData: vi.fn().mockReturnValue(() => {}),
+        onDisconnected: vi.fn().mockReturnValue(() => {}),
+      },
     },
     http: {
       preflight: vi.fn().mockResolvedValue(undefined),
@@ -518,6 +724,8 @@ export function createElectronAPIMock(): ElectronAPI {
       clear: vi.fn().mockResolvedValue(undefined),
       export: vi.fn().mockResolvedValue(null),
       onLine: vi.fn().mockReturnValue(() => {}),
+      isVerboseEnabled: vi.fn().mockResolvedValue(false),
+      onVerboseChanged: vi.fn().mockReturnValue(() => {}),
       logDeviceConnection: vi.fn().mockResolvedValue(undefined),
     },
     tak: {
@@ -552,6 +760,7 @@ export function createElectronAPIMock(): ElectronAPI {
       setDirectMessaging: vi.fn().mockResolvedValue(undefined),
       dmStatus: vi.fn().mockResolvedValue(undefined),
       setDirectPeers: vi.fn().mockResolvedValue(undefined),
+      setIncidentMarkers: vi.fn().mockResolvedValue(undefined),
       onInboundChat: vi.fn().mockReturnValue(() => {}),
     },
     bleCoexistence: {
@@ -729,6 +938,36 @@ export function createElectronAPIMock(): ElectronAPI {
     },
     geo: {
       resolvePlace: vi.fn().mockResolvedValue(null),
+    },
+    weather: {
+      pointForecast: vi.fn().mockResolvedValue({
+        ok: false,
+        error: { code: 'offline', message: 'offline' },
+      }),
+      grid: vi.fn().mockResolvedValue({
+        ok: false,
+        error: { code: 'offline', message: 'offline' },
+      }),
+      radarFrames: vi.fn().mockResolvedValue({
+        ok: false,
+        error: { code: 'offline', message: 'offline' },
+      }),
+      clearMemoryCache: vi.fn().mockResolvedValue({ ok: true }),
+    },
+    elevation: {
+      sampleProfile: vi.fn().mockResolvedValue({
+        ok: false,
+        error: { code: 'offline', message: 'offline' },
+      }),
+      estimateHgt: vi.fn().mockResolvedValue({
+        ok: true,
+        data: { tileNames: [], missingTileNames: [], missingBytes: 0 },
+      }),
+      downloadHgt: vi.fn().mockResolvedValue({ ok: true, data: { completed: 0, failed: 0 } }),
+      cancelHgtDownload: vi.fn().mockResolvedValue({ ok: true }),
+      cacheStats: vi.fn().mockResolvedValue({ sampleEntries: 0, hgtTiles: 0, hgtBytes: 0 }),
+      clearCache: vi.fn().mockResolvedValue({ ok: true }),
+      onHgtProgress: vi.fn().mockReturnValue(() => {}),
     },
     gps: {
       exportGpx: vi.fn().mockResolvedValue({ success: false, reason: 'cancelled' }),

@@ -21,12 +21,11 @@
  * "remember my choice" preference is captured as an explicit button instead of a
  * checkbox.
  */
-import { release as osRelease } from 'node:os';
-
 import { app, dialog, shell } from 'electron';
 
 import { getDatabase } from './database';
 import { sanitizeLogMessage } from './log-service';
+import { resolveOsReleaseTag } from './osReleaseTag';
 
 const REPO_OWNER = 'Colorado-Mesh';
 const REPO_NAME = 'mesh-client';
@@ -64,8 +63,12 @@ type ConsentDecision = 'once' | 'always' | 'cancel';
 function getAppVersion(): string {
   try {
     return app.getVersion();
-  } catch {
-    // catch-no-log-ok app not ready during very early crash
+  } catch (e: unknown) {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return 'unknown';
   }
 }
@@ -125,8 +128,12 @@ export function hasStoredCrashReportConsent(): boolean {
       .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
       .get(CRASH_REPORT_CONSENT_SETTING_KEY) as { value: string } | undefined;
     return row?.value === CONSENT_GRANTED_VALUE;
-  } catch {
-    // catch-no-log-ok DB read during early startup / crash
+  } catch (e: unknown) {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return false;
   }
 }
@@ -137,8 +144,11 @@ function storeCrashReportConsent(): void {
     getDatabase()
       .prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)')
       .run(CRASH_REPORT_CONSENT_SETTING_KEY, CONSENT_GRANTED_VALUE);
-  } catch {
-    // catch-no-log-ok DB write during crash; consent simply falls back to per-crash
+  } catch (e: unknown) {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 }
 
@@ -156,7 +166,7 @@ export function describeReportContents(ctx: CrashContext): string {
     'Reporting opens your web browser on a new GitHub issue with these details filled in:',
     '',
     `• Crash source: ${ctx.source}`,
-    `• Operating system: ${platform} ${osRelease()} (${process.arch})`,
+    `• Operating system: ${platform} ${resolveOsReleaseTag()} (${process.arch})`,
     `• App version: ${getAppVersion()} (packaged: ${packaged})`,
     '• Error message and stack trace',
     '',
@@ -181,7 +191,7 @@ function formatErrorForBody(ctx: CrashContext): string {
     '**Crash source:** `' + ctx.source + '`',
     '',
     '**Desktop:**',
-    `- OS: ${platform} ${osRelease()} (${process.arch})`,
+    `- OS: ${platform} ${resolveOsReleaseTag()} (${process.arch})`,
     `- App version: ${getAppVersion()}`,
     `- Packaged: ${packaged}`,
     '',
@@ -275,8 +285,12 @@ function requestReportConsent(ctx: CrashContext): ConsentDecision {
     if (response === 0) return 'always';
     if (response === 1) return 'once';
     return 'cancel';
-  } catch {
-    // catch-no-log-ok dialog unavailable; treat as no consent
+  } catch (e: unknown) {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return 'cancel';
   }
 }
@@ -321,8 +335,12 @@ export function showCrashReportDialog(ctx: CrashContext): boolean {
       noLink: true,
     });
     userWantsToReport = response === 0;
-  } catch {
-    // catch-no-log-ok dialog unavailable during early startup or after app quit
+  } catch (e: unknown) {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return false;
   }
 
@@ -342,8 +360,11 @@ export function showCrashReportDialog(ctx: CrashContext): boolean {
   }
 
   const url = buildCrashReportUrl(ctx);
-  void shell.openExternal(url).catch(() => {
-    // catch-no-log-ok openExternal failed; crash already logged by the caller
+  void shell.openExternal(url).catch((e: unknown) => {
+    console.debug(
+      '[main/crash-report-dialog] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   });
   return true;
 }

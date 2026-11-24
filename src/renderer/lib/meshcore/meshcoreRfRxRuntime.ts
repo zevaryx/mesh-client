@@ -11,11 +11,15 @@ import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 
 import {
   meshCorePathInvariantPayloadId,
+  meshCorePathInvariantPayloadIdHex,
   parseMeshCoreRfPacket,
 } from '../../../shared/meshcoreRfPacketParse';
+import { meshCorePayloadTypeNibble } from '../../../shared/meshcoreRfPath';
 import { MAX_DEVICE_LOGS, MAX_TELEMETRY_POINTS } from '../../hooks/meshcore/meshcoreHookPreamble';
 import { useDiagnosticsStore } from '../../stores/diagnosticsStore';
-import { upsertNode, upsertNodeRecord, useNodeStore } from '../../stores/nodeStore';
+import { upsertNode, useNodeStore } from '../../stores/nodeStore';
+import { usePathHistoryStore } from '../../stores/pathHistoryStore';
+import { BatchedRingBufferAppender } from '../batchedRingBufferAppender';
 import {
   classifyPayload,
   classifyProximity,
@@ -23,9 +27,15 @@ import {
   meshtasticSenderIdForRawLogFallback,
   type PacketClass,
 } from '../foreignLoraDetection';
-import { applyMeshcoreLateRfHopEnrichment } from '../meshcoreLateRfHopEnrichment';
+import { getIdentityNode } from '../identityStoreReads';
+import { enqueueNodeWrite } from '../ingest/coalescedNodeWrites';
+import {
+  applyMeshcoreLateRfHopEnrichment,
+  decodeMeshcoreLateHopGroupText,
+} from '../meshcoreLateRfHopEnrichment';
 import { buildMeshcorePathResolutionFromNodes } from '../meshcorePathChainDisplay';
 import {
+  meshcoreIsDatagramPayloadType,
   meshcoreRawPacketLogFromBytesFallback,
   meshcoreRawPacketResolveFromParsed,
   meshcoreRfIsSelfOriginated,
@@ -34,12 +44,17 @@ import {
 } from '../meshcoreRawPacketSender';
 import { shouldCoalesceSelfFloodAdvert } from '../meshcoreRawSelfFloodAdvertCoalesce';
 import {
+  meshcoreOutboundRelaysFromInboundRfPath,
+  meshcoreTraceStoredPathFromOutbound,
+} from '../meshcoreRepeaterTracePath';
+import {
   CONTACT_TYPE_LABELS,
   mergeHwModelOnContactUpdate,
   meshcoreMergeContactHopsAwayFromPrevious,
   pubkeyToNodeId,
 } from '../meshcoreUtils';
 import { getMeshtasticConnectedMyNodeNum } from '../meshtasticConnectedNodeRef';
+import { perfSpanSync } from '../perfTrace';
 import type { DomainEvent } from '../protocols/Protocol';
 import { MAX_RAW_PACKET_LOG_ENTRIES } from '../rawPacketLogConstants';
 import { getStoredMeshProtocol } from '../storedMeshProtocol';
@@ -47,6 +62,7 @@ import { meshNodeToNodeRecord } from '../storeRecordAdapters';
 import { MESHCORE_RAW_SELF_FLOOD_ADVERT_COALESCE_MS } from '../timeConstants';
 import type { MeshNode, MQTTStatus, TelemetryPoint } from '../types';
 import {
+  getMeshcoreChannelSecretsByIndex,
   hasOpenHeardRepeatWindow,
   recordMeshcoreRfRx,
   resolveMeshcoreHeardRepeaterFromNode,
@@ -82,7 +98,7 @@ export interface MeshcoreRfRxDeps {
 /** Node lookup + identity refs shared by Meshtastic-sender and hops-away RF updates. */
 type MeshcoreRfRxNodeLookupDeps = Pick<
   MeshcoreRfRxDeps,
-  'myNodeNumRef' | 'meshcoreIdentityIdRef' | 'readNodes'
+  'myNodeNumRef' | 'meshcoreIdentityIdRef' | 'readNodes' | 'pubKeyMapRef'
 >;
 
 interface MeshcoreRfParseContext {
@@ -130,7 +146,8 @@ function persistMeshcoreContactRfTransport(
         lastPersistedRfTransportByNodeId.delete(nodeId);
       }
       console.warn(
-        '[meshcoreRfRxRuntime] updateMeshcoreContactRfTransport error ' + errLikeToLogString(e),
+        'mcL0901 [meshcoreRfRxRuntime] updateMeshcoreContactRfTransport error ' +
+          errLikeToLogString(e),
       );
     });
 }
@@ -146,10 +163,15 @@ function persistMeshcoreContactLastRf(
     .updateMeshcoreContactLastRf(nodeId, snr, rssi, hopsAway, nowSec)
     .catch((e: unknown) => {
       console.warn(
-        '[meshcoreRfRxRuntime] updateMeshcoreContactLastRf error ' + errLikeToLogString(e),
+        'mcL0902 [meshcoreRfRxRuntime] updateMeshcoreContactLastRf error ' + errLikeToLogString(e),
       );
     });
 }
+
+/** Min interval between hop-history DB samples per node (burst throttle). */
+export const MESHCORE_HOP_HISTORY_MIN_INTERVAL_MS = 30_000;
+
+const lastHopHistoryWriteByNode = new Map<number, number>();
 
 function persistMeshcoreRfHopHistory(
   nodeId: number,
@@ -158,12 +180,22 @@ function persistMeshcoreRfHopHistory(
   snr: number,
   rssi: number,
 ): void {
+  const last = lastHopHistoryWriteByNode.get(nodeId) ?? 0;
+  if (now - last < MESHCORE_HOP_HISTORY_MIN_INTERVAL_MS) return;
+  lastHopHistoryWriteByNode.set(nodeId, now);
   void useDiagnosticsStore
     .getState()
     .saveMeshcoreHopHistory(nodeId, now, hopsAway, snr, rssi)
     .catch((e: unknown) => {
-      console.warn('[meshcoreRfRxRuntime] saveMeshcoreHopHistory error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL0903 [meshcoreRfRxRuntime] saveMeshcoreHopHistory error ' + errLikeToLogString(e),
+      );
     });
+}
+
+/** Test-only: clear hop-history throttle map. */
+export function resetMeshcoreRfHopHistoryThrottleForTests(): void {
+  lastHopHistoryWriteByNode.clear();
 }
 
 function updateKnownMeshtasticSenderNode(
@@ -174,15 +206,16 @@ function updateKnownMeshtasticSenderNode(
   deps: MeshcoreRfRxNodeLookupDeps,
 ): void {
   if (senderId === deps.myNodeNumRef.current) return;
-  const existing = deps.readNodes().get(senderId);
   const storeId = deps.meshcoreIdentityIdRef.current;
-  if (!existing || !storeId) return;
+  if (!storeId) return;
+  const existing = getIdentityNode(storeId, senderId) ?? deps.readNodes().get(senderId);
+  if (!existing) return;
   const nowSec = Math.floor(now / 1000);
   const nextLastHeard = Math.max(existing.last_heard, nowSec);
   if (existing.last_heard === nextLastHeard && existing.snr === snr && existing.rssi === rssi) {
     return;
   }
-  upsertNodeRecord(
+  enqueueNodeWrite(
     storeId,
     meshNodeToNodeRecord({
       ...existing,
@@ -190,6 +223,7 @@ function updateKnownMeshtasticSenderNode(
       snr,
       rssi,
     }),
+    { persist: true },
   );
 }
 
@@ -248,10 +282,11 @@ function appendMeshcoreRfSignalTelemetry(
 function buildMeshcoreRfParseContext(
   rawU8: Uint8Array,
   pubKeyPrefixMap: Map<string, number>,
+  selfPublicKey: Uint8Array | null,
 ): MeshcoreRfParseContext {
   const parsed = parseMeshCoreRfPacket(rawU8);
   if (parsed.ok) {
-    const fromNodeId = meshcoreRawPacketResolveFromParsed(parsed, pubKeyPrefixMap);
+    const fromNodeId = meshcoreRawPacketResolveFromParsed(parsed, pubKeyPrefixMap, selfPublicKey);
     if (fromNodeId != null && parsed.transportCodes) {
       persistMeshcoreContactRfTransport(fromNodeId, parsed.transportCodes);
     }
@@ -274,7 +309,7 @@ function buildMeshcoreRfParseContext(
     };
   }
 
-  const fb = meshcoreRawPacketLogFromBytesFallback(rawU8, pubKeyPrefixMap);
+  const fb = meshcoreRawPacketLogFromBytesFallback(rawU8, pubKeyPrefixMap, selfPublicKey);
   return {
     parsed,
     routeTypeString: fb?.routeTypeString ?? null,
@@ -294,6 +329,27 @@ function buildMeshcoreRfParseContext(
   };
 }
 
+/** Our own public key; DM-type packets name their sender only when addressed to it. */
+function meshcoreRfSelfPublicKey(
+  deps: Pick<MeshcoreRfRxDeps, 'myNodeNumRef' | 'pubKeyMapRef' | 'selfInfoRef'>,
+): Uint8Array | null {
+  const myNodeNum = deps.myNodeNumRef.current;
+  const fromRegistry = myNodeNum !== 0 ? deps.pubKeyMapRef.current.get(myNodeNum) : undefined;
+  return fromRegistry ?? deps.selfInfoRef.current?.publicKey ?? null;
+}
+
+/**
+ * Sender whose hops away this packet may set. A direct-routed DM-type packet reaches us with the
+ * rest of its route (empty), not the hops it travelled from the sender.
+ */
+function meshcoreRfHopsAwaySenderId(
+  ctx: MeshcoreRfParseContext,
+  isDatagram: boolean,
+): number | null {
+  const flood = ctx.routeTypeString === 'FLOOD' || ctx.routeTypeString === 'TRANSPORT_FLOOD';
+  return isDatagram && !flood ? null : ctx.fromNodeId;
+}
+
 /** Update hops_away/SNR/RSSI on a known MeshCore node from the RF packet's own hop count. */
 export function applyMeshcoreRfHopsAwayUpdate(
   fromNodeId: number | null,
@@ -302,11 +358,14 @@ export function applyMeshcoreRfHopsAwayUpdate(
   snr: number,
   rssi: number,
   deps: MeshcoreRfRxNodeLookupDeps,
+  pathBytes?: readonly number[],
+  pathHashSizeBytes?: 1 | 2 | 3,
 ): void {
   if (fromNodeId === null || fromNodeId === deps.myNodeNumRef.current) return;
-  const existing = deps.readNodes().get(fromNodeId);
   const storeId = deps.meshcoreIdentityIdRef.current;
-  if (!existing || !storeId) return;
+  if (!storeId) return;
+  const existing = getIdentityNode(storeId, fromNodeId) ?? deps.readNodes().get(fromNodeId);
+  if (!existing) return;
 
   const nowSec = Math.floor(now / 1000);
   const mergedHopsAway = meshcoreMergeContactHopsAwayFromPrevious(hopCount, existing.hops_away, 0);
@@ -321,6 +380,24 @@ export function applyMeshcoreRfHopsAwayUpdate(
     via_mqtt: false,
   };
 
+  // Path length must match this packet's hop count, not the merged UI hops_away.
+  if (
+    hopCount >= 1 &&
+    pathBytes &&
+    pathBytes.length > 0 &&
+    pathHashSizeBytes != null &&
+    pathBytes.length === hopCount * pathHashSizeBytes
+  ) {
+    const outbound = meshcoreOutboundRelaysFromInboundRfPath(pathBytes, pathHashSizeBytes);
+    const destPubKey = deps.pubKeyMapRef.current.get(fromNodeId);
+    if (outbound && destPubKey && destPubKey.length >= pathHashSizeBytes) {
+      const stored = meshcoreTraceStoredPathFromOutbound(outbound, destPubKey, pathHashSizeBytes);
+      usePathHistoryStore
+        .getState()
+        .recordPathUpdated(fromNodeId, Array.from(stored), hopCount, false);
+    }
+  }
+
   const unchanged =
     existing.hops_away === updated.hops_away &&
     existing.snr === snr &&
@@ -331,11 +408,12 @@ export function applyMeshcoreRfHopsAwayUpdate(
     existing.via_mqtt === updated.via_mqtt;
   if (unchanged) return;
 
-  upsertNodeRecord(storeId, meshNodeToNodeRecord(updated));
+  perfSpanSync('rf:meshcore:nodeStore', () => {
+    enqueueNodeWrite(storeId, meshNodeToNodeRecord(updated), { persist: true });
+  });
   persistMeshcoreContactLastRf(fromNodeId, snr, rssi, mergedHopsAway ?? hopCount, nowSec);
   persistMeshcoreRfHopHistory(fromNodeId, now, mergedHopsAway ?? hopCount, snr, rssi);
 }
-
 /**
  * Companion push 128 is pubkey-only. Apply the on-air ADVERT name + device role so the contact
  * list / Rooms tab show the advertised identity instead of `Node-XXXXXXXX`.
@@ -386,19 +464,29 @@ function applyMeshcoreRfAdvertToStore(
     publicKey,
   });
 
-  const after = useNodeStore.getState().nodes[identityId][nodeId];
-  const mergedHops = meshcoreMergeContactHopsAwayFromPrevious(ctx.hopCount, after.hopsAway, 0);
-  upsertNodeRecord(identityId, {
-    ...after,
-    hopsAway: mergedHops ?? ctx.hopCount,
-    snr,
-    rssi,
-    source: 'rf',
-    heardViaMqttOnly: false,
-    viaMqtt: false,
-  });
+  // Pending hops-away may still sit ahead of the store upsert; keep advert identity fields.
+  const pendingOrStored = getIdentityNode(identityId, nodeId);
+  if (!pendingOrStored) return;
+  const afterMesh: MeshNode = {
+    ...pendingOrStored,
+    long_name: name || pendingOrStored.long_name,
+    hw_model: hwModel,
+  };
+  const mergedHops = meshcoreMergeContactHopsAwayFromPrevious(ctx.hopCount, afterMesh.hops_away, 0);
+  enqueueNodeWrite(
+    identityId,
+    meshNodeToNodeRecord({
+      ...afterMesh,
+      hops_away: mergedHops ?? ctx.hopCount,
+      snr,
+      rssi,
+      source: 'rf',
+      heard_via_mqtt_only: false,
+      via_mqtt: false,
+    }),
+    { persist: true },
+  );
 }
-
 function buildMeshcoreRfRawPacketEntry(
   ctx: MeshcoreRfParseContext,
   effectiveFromNodeId: number | null,
@@ -445,16 +533,48 @@ function computeNextRawPacketLog(
     : next;
 }
 
+const meshcoreRawPacketAppenders = new WeakMap<
+  Dispatch<SetStateAction<RxPacketEntry[]>>,
+  BatchedRingBufferAppender<RxPacketEntry>
+>();
+
+function meshcoreRawPacketAppenderFor(
+  deps: Pick<MeshcoreRfRxDeps, 'setRawPackets' | 'rawPacketsRef' | 'myNodeNumRef'>,
+): BatchedRingBufferAppender<RxPacketEntry> {
+  let appender = meshcoreRawPacketAppenders.get(deps.setRawPackets);
+  if (!appender) {
+    appender = new BatchedRingBufferAppender(deps.setRawPackets, MAX_RAW_PACKET_LOG_ENTRIES, {
+      syncBeforeCommit: (next) => {
+        // Eager pushMeshcoreRfRawPacketLog may have advanced the ref past this commit
+        // (same-tick hop correlation). Do not replace with an older snapshot.
+        const cur = deps.rawPacketsRef.current;
+        if (cur.length > next.length) return;
+        deps.rawPacketsRef.current = next;
+      },
+      mergeBatch: (prev, batch) => {
+        let next = prev;
+        for (const entry of batch) {
+          next = computeNextRawPacketLog(next, entry, deps.myNodeNumRef.current);
+        }
+        return next;
+      },
+    });
+    meshcoreRawPacketAppenders.set(deps.setRawPackets, appender);
+  }
+  return appender;
+}
+
 function pushMeshcoreRfRawPacketLog(
   deps: Pick<MeshcoreRfRxDeps, 'setRawPackets' | 'rawPacketsRef' | 'myNodeNumRef'>,
   rxEntry: RxPacketEntry,
 ): void {
-  deps.setRawPackets((prev) => {
-    const trimmed = computeNextRawPacketLog(prev, rxEntry, deps.myNodeNumRef.current);
-    // Sync before React commit so same-tick chat ingest sees this row.
-    deps.rawPacketsRef.current = trimmed;
-    return trimmed;
-  });
+  // Eager ref update so same-tick hop correlation sees the packet before rAF React flush.
+  deps.rawPacketsRef.current = computeNextRawPacketLog(
+    deps.rawPacketsRef.current,
+    rxEntry,
+    deps.myNodeNumRef.current,
+  );
+  meshcoreRawPacketAppenderFor(deps).append(rxEntry);
 }
 
 function buildMeshcoreRfMqttPacketLogFields(
@@ -479,8 +599,12 @@ function buildMeshcoreRfMqttPacketLogFields(
 function recordMeshcoreRfNoisePorts(
   ctx: MeshcoreRfParseContext,
   effectiveFromNodeId: number | null,
+  isDatagram: boolean,
 ): void {
   if (effectiveFromNodeId == null || ctx.routeTypeString !== 'FLOOD') return;
+  // A flood DM / request is normal while the sender has no path to us; counting it here
+  // (Discovery flood warns at 3/hr) would flag ordinary chat partners.
+  if (isDatagram) return;
   const port = ctx.parsed.ok && ctx.parsed.advert != null ? 1002 : 1001;
   useDiagnosticsStore.getState().recordNoisePort(effectiveFromNodeId, port);
 }
@@ -678,7 +802,7 @@ function publishMeshcoreRfMqttPacketLog(
       if (t - deps.lastPacketLogPublishFailureLogAtRef.current >= 30_000) {
         deps.lastPacketLogPublishFailureLogAtRef.current = t;
         console.warn(
-          '[meshcoreRfRxRuntime] MQTT packet-log publish failed ' + errLikeToLogString(e),
+          'mcL0904 [meshcoreRfRxRuntime] MQTT packet-log publish failed ' + errLikeToLogString(e),
         );
       }
     });
@@ -772,6 +896,12 @@ function applyMeshcoreHeardRepeatFromRfRx(
  * skips the generic fingerprinting pass and the MQTT publish below it.
  */
 export function handleMeshcoreRfRx(payload: MeshcoreRfRxPayload, deps: MeshcoreRfRxDeps): void {
+  perfSpanSync('rf:meshcore:rfRx', () => {
+    handleMeshcoreRfRxInner(payload, deps);
+  });
+}
+
+function handleMeshcoreRfRxInner(payload: MeshcoreRfRxPayload, deps: MeshcoreRfRxDeps): void {
   const { lastSnr: snr, lastRssi: rssi, raw: rawU8 } = payload;
   const now = Date.now();
   const loraPacketClass = rawU8 ? classifyPayload(rawU8) : null;
@@ -795,8 +925,23 @@ export function handleMeshcoreRfRx(payload: MeshcoreRfRxPayload, deps: MeshcoreR
   let mqttFields: MeshcoreRfMqttPacketLogFields | null = null;
 
   if (rawU8) {
-    const ctx = buildMeshcoreRfParseContext(rawU8, deps.pubKeyPrefixMapRef.current);
-    applyMeshcoreRfHopsAwayUpdate(ctx.fromNodeId, ctx.hopCount, now, snr, rssi, cachedDeps);
+    const isDatagram =
+      rawU8.length > 0 && meshcoreIsDatagramPayloadType(meshCorePayloadTypeNibble(rawU8[0]));
+    const ctx = buildMeshcoreRfParseContext(
+      rawU8,
+      deps.pubKeyPrefixMapRef.current,
+      meshcoreRfSelfPublicKey(deps),
+    );
+    applyMeshcoreRfHopsAwayUpdate(
+      meshcoreRfHopsAwaySenderId(ctx, isDatagram),
+      ctx.hopCount,
+      now,
+      snr,
+      rssi,
+      cachedDeps,
+      ctx.pathBytes,
+      ctx.pathHashSizeBytes,
+    );
     applyMeshcoreRfAdvertToStore(ctx, now, snr, rssi, deps);
 
     const effectiveFromNodeId =
@@ -805,23 +950,36 @@ export function handleMeshcoreRfRx(payload: MeshcoreRfRxPayload, deps: MeshcoreR
     pushMeshcoreRfRawPacketLog(deps, rxEntry);
     applyMeshcoreHeardRepeatFromRfRx(ctx, effectiveFromNodeId, rawU8, snr, rssi, now, cachedDeps);
 
+    const lateHopIdentityId = deps.meshcoreIdentityIdRef.current;
     if (
+      lateHopIdentityId &&
       ctx.parseOk &&
+      ctx.parsed.ok &&
       (ctx.payloadTypeString === 'TXT_MSG' || ctx.payloadTypeString === 'GRP_TXT')
     ) {
-      applyMeshcoreLateRfHopEnrichment(deps.meshcoreIdentityIdRef.current, {
+      const { payloadTypeNibble, innerPayload } = ctx.parsed;
+      applyMeshcoreLateRfHopEnrichment(lateHopIdentityId, {
         payloadTypeString: ctx.payloadTypeString,
         hopCount: ctx.hopCount,
-        fromNodeId: effectiveFromNodeId,
+        pathHashSizeBytes: ctx.pathHashSizeBytes,
         messageFingerprintHex: ctx.messageFingerprintHex,
         parseOk: true,
         now,
         myNodeNum: deps.myNodeNumRef.current,
+        payloadIdHex: meshCorePathInvariantPayloadIdHex(payloadTypeNibble, innerPayload),
+        ...(ctx.payloadTypeString === 'GRP_TXT'
+          ? {
+              groupText: decodeMeshcoreLateHopGroupText(
+                innerPayload,
+                getMeshcoreChannelSecretsByIndex(),
+              ),
+            }
+          : {}),
       });
     }
 
     mqttFields = buildMeshcoreRfMqttPacketLogFields(ctx, rawU8);
-    recordMeshcoreRfNoisePorts(ctx, effectiveFromNodeId);
+    recordMeshcoreRfNoisePorts(ctx, effectiveFromNodeId, isDatagram);
 
     const bridgeResult = bridgeMeshcoreRfToForeignLora(
       ctx,

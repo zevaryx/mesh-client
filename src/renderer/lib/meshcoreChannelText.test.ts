@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { mapMeshcoreDbRowsToChatMessages } from '../hooks/meshcore/meshcoreHookPreamble';
+import {
+  mapMeshcoreDbRowsToChatMessages,
+  type MeshcoreMessageDbRow,
+} from '../hooks/meshcore/meshcoreHookPreamble';
 import {
   buildMeshcoreChannelIncomingMessage,
   buildMeshcoreDmIncomingMessage,
@@ -25,6 +28,7 @@ import {
   resolveMeshcoreOutboundWireText,
   sanitizeMeshcoreWireName,
 } from './meshcoreChannelText';
+import { MESHCORE_LAST_SELF_NODE_LS_KEY } from './meshcoreLastSelfNodeId';
 import { computeMeshcoreOpenReactionHash } from './meshcoreOpenReaction';
 import {
   MESHCORE_UNKNOWN_SENDER_STUB_ID,
@@ -961,6 +965,123 @@ describe('repairMeshcoreDisplayMessages', () => {
     expect(out[1]?.replyPreviewSender).toBe('🛩️ W0STR 01');
   });
 
+  // The repair rebuilds such a row from its text; the rebuilt row must keep when it arrived here,
+  // or it falls back to the sender's time for order and read state.
+  it.each([
+    ['channel', { channel: 8 }],
+    ['direct message', { channel: -1, to: 100 }],
+  ] as const)('keeps the receipt of a %s row repaired from @[Name] text', (_kind, where) => {
+    const parent: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Ann',
+      payload: 'morning',
+      timestamp: 3_000_000,
+      status: 'acked',
+      packetId: 77,
+      ...where,
+    };
+    const stamped: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: '@[Ann] agreed',
+      timestamp: 3_000_001,
+      receivedAt: 9_000_000,
+      status: 'acked',
+      ...where,
+    };
+    const legacy: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: '@[Ann] noted',
+      timestamp: 3_000_002,
+      status: 'acked',
+      ...where,
+    };
+    const out = meshcoreChatMessagesForDisplay([parent, stamped, legacy], { selfNodeId: 100 });
+    const repaired = out.find((m) => m.timestamp === 3_000_001);
+    expect(repaired?.payload).toBe('agreed');
+    expect(repaired?.receivedAt).toBe(9_000_000);
+    const repairedLegacy = out.find((m) => m.timestamp === 3_000_002);
+    expect(repairedLegacy?.payload).toBe('noted');
+    expect(repairedLegacy).not.toHaveProperty('receivedAt');
+  });
+
+  // A parent can reach this app after its reply (another path, a later relay). The repair still
+  // finds it, and the rows stay in the order they arrived.
+  it.each([
+    ['channel', { channel: 8 }],
+    ['direct message', { channel: -1, to: 100 }],
+  ] as const)('finds the parent of a %s reply that arrived before it', (_kind, where) => {
+    const parent: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Ann',
+      payload: 'morning',
+      timestamp: 3_000_000,
+      receivedAt: 9_000_500,
+      status: 'acked',
+      packetId: 77,
+      ...where,
+    };
+    const withPreview: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: 'agreed',
+      timestamp: 3_000_001,
+      receivedAt: 9_000_000,
+      status: 'acked',
+      replyId: 77,
+      replyPreviewText: 'morning',
+      replyPreviewSender: 'Ann',
+      ...where,
+    };
+    const withoutPreview: ChatMessage = {
+      sender_id: 3,
+      sender_name: 'Cy',
+      payload: 'same here',
+      timestamp: 3_000_002,
+      receivedAt: 9_000_100,
+      status: 'acked',
+      replyId: 77,
+      ...where,
+    };
+    const out = meshcoreChatMessagesForDisplay([parent, withPreview, withoutPreview], {
+      selfNodeId: 100,
+    });
+    expect(out.map((m) => m.payload)).toEqual(['agreed', 'same here', 'morning']);
+    for (const reply of out.slice(0, 2)) {
+      expect(reply.replyPreviewSender).toBe('Ann');
+      expect(reply.replyPreviewText).toBe('morning');
+    }
+  });
+
+  // Old DMs (saved before receipt times) within one wire second keep the order this app saw them
+  // in for the repair too, so a bare `@[]` reply never points at a line that came after it.
+  it('repairs old same-second DMs in the order this app saw them', () => {
+    const reply: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: '@[] ok',
+      channel: -1,
+      to: 100,
+      timestamp: 5_000_500,
+      localOrder: 1,
+      status: 'acked',
+    };
+    const later: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Ann',
+      payload: 'question',
+      channel: -1,
+      to: 100,
+      timestamp: 5_000_200,
+      localOrder: 2,
+      status: 'acked',
+    };
+    const out = meshcoreChatMessagesForDisplay([later, reply], { selfNodeId: 100 });
+    expect(out.map((m) => m.payload)).toEqual(['ok', 'question']);
+    expect(out[0]?.replyId).toBeUndefined();
+  });
+
   it('promotes emoji-only reply rows to tapbacks after repair', () => {
     const parent: ChatMessage = {
       sender_id: 1,
@@ -1055,6 +1176,123 @@ describe('repairMeshcoreDisplayMessages', () => {
     const out = meshcoreChatMessagesForDisplay([msg1, msg2, msg3, outboundReply]);
     expect(out[3]?.replyId).toBe(1002);
     expect(out[3]?.replyPreviewText).toBe('message 2');
+  });
+
+  /**
+   * A bot acks my test, then acks Alice's. I reply "Thank you" to the ack addressed to me.
+   * `recordedBy` sets `radioNodeId` on every row, as the store and the DB do for the radio that heard them.
+   */
+  function ownReplyToEarlierMessageThread(recordedBy?: number): ChatMessage[] {
+    const recorded = recordedBy != null ? { radioNodeId: recordedBy } : {};
+    return [
+      {
+        sender_id: 100,
+        sender_name: 'Me',
+        payload: 'Test good, 4 hops',
+        channel: 0,
+        timestamp: 1_000,
+        status: 'acked',
+        ...recorded,
+      },
+      {
+        sender_id: 200,
+        sender_name: 'Alice',
+        payload: 'Copy here',
+        channel: 0,
+        timestamp: 1_500,
+        status: 'acked',
+        receivedVia: 'rf',
+        ...recorded,
+      },
+      {
+        sender_id: 300,
+        sender_name: 'Signal Bot',
+        payload: ', ack: SNR 9.0 dB, 7 hops',
+        channel: 0,
+        timestamp: 2_000,
+        status: 'acked',
+        receivedVia: 'rf',
+        replyId: 1_000,
+        replyPreviewText: 'Test good, 4 hops',
+        replyPreviewSender: 'Me',
+        ...recorded,
+      },
+      {
+        sender_id: 300,
+        sender_name: 'Signal Bot',
+        payload: ', ack: SNR 12.0 dB, 4 hops',
+        channel: 0,
+        timestamp: 3_000,
+        status: 'acked',
+        receivedVia: 'rf',
+        replyId: 1_500,
+        replyPreviewText: 'Copy here',
+        replyPreviewSender: 'Alice',
+        ...recorded,
+      },
+      // Stored the way the channel send path writes it: the composer's replyId, no preview yet.
+      {
+        sender_id: 100,
+        sender_name: 'Me',
+        payload: 'Thank you',
+        channel: 0,
+        timestamp: 4_000,
+        status: 'acked',
+        replyId: 2_000,
+        ...recorded,
+      },
+    ];
+  }
+
+  it('keeps my reply on the message I picked when its sender posts again', () => {
+    const out = meshcoreChatMessagesForDisplay(ownReplyToEarlierMessageThread(), {
+      selfNodeId: 100,
+    });
+    const thanks = out.find((m) => m.payload === 'Thank you');
+    expect(thanks?.replyId).toBe(2_000);
+    expect(thanks?.replyPreviewText).toBe(', ack: SNR 9.0 dB, 7 hops');
+    expect(thanks?.replyPreviewSender).toBe('Signal Bot');
+  });
+
+  it('keeps my reply on the message I picked when only the recording radio is known', () => {
+    const out = meshcoreChatMessagesForDisplay(ownReplyToEarlierMessageThread(100));
+    const thanks = out.find((m) => m.payload === 'Thank you');
+    expect(thanks?.replyId).toBe(2_000);
+    expect(thanks?.replyPreviewText).toBe(', ack: SNR 9.0 dB, 7 hops');
+  });
+
+  it('threads my own row by name when it carries only the target name', () => {
+    // An echo of my keyless reply heard before its parent keeps the name but no replyId.
+    const thread = ownReplyToEarlierMessageThread(100).map((m) =>
+      m.payload === 'Thank you'
+        ? { ...m, replyId: undefined, replyPreviewSender: 'Signal Bot' }
+        : m,
+    );
+    const out = meshcoreChatMessagesForDisplay(thread, { selfNodeId: 100 });
+    const thanks = out.find((m) => m.payload === 'Thank you');
+    expect(thanks?.replyId).toBe(3_000);
+    expect(thanks?.replyPreviewText).toBe(', ack: SNR 12.0 dB, 4 hops');
+  });
+
+  it("still moves someone else's name-only reply to that sender's newest message", () => {
+    const thread = ownReplyToEarlierMessageThread(100);
+    const aliceThanks: ChatMessage = {
+      sender_id: 200,
+      sender_name: 'Alice',
+      payload: 'thanks',
+      channel: 0,
+      timestamp: 5_000,
+      status: 'acked',
+      receivedVia: 'rf',
+      radioNodeId: 100,
+      replyId: 2_000,
+      replyPreviewText: ', ack: SNR 9.0 dB, 7 hops',
+      replyPreviewSender: 'Signal Bot',
+    };
+    const out = meshcoreChatMessagesForDisplay([...thread, aliceThanks], { selfNodeId: 100 });
+    const repaired = out.find((m) => m.payload === 'thanks');
+    expect(repaired?.replyId).toBe(3_000);
+    expect(repaired?.replyPreviewText).toBe(', ack: SNR 12.0 dB, 4 hops');
   });
 
   it('repairs stale incoming bracket reply when parent message arrived after first ingest', () => {
@@ -1373,6 +1611,71 @@ describe('meshcoreReplyBodyReferencesParent', () => {
 });
 
 describe('mapMeshcoreDbRowsToChatMessages reply repair', () => {
+  it('keeps an own reply when the DB row has no radio_node_id', () => {
+    const memory = new Map<string, string>([[MESHCORE_LAST_SELF_NODE_LS_KEY, '100']]);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value);
+      },
+      removeItem: (key: string) => {
+        memory.delete(key);
+      },
+    });
+    try {
+      const row = (
+        partial: Partial<MeshcoreMessageDbRow> & Pick<MeshcoreMessageDbRow, 'id' | 'payload'>,
+      ): MeshcoreMessageDbRow => ({
+        sender_id: 100,
+        sender_name: 'Me',
+        channel_idx: 0,
+        timestamp: partial.id,
+        status: 'acked',
+        packet_id: null,
+        emoji: null,
+        reply_id: null,
+        to_node: null,
+        received_via: 'rf',
+        radio_node_id: null,
+        ...partial,
+      });
+      const mapped = mapMeshcoreDbRowsToChatMessages([
+        row({ id: 1, payload: 'Test good, 4 hops', timestamp: 1_000, sender_name: 'Me' }),
+        row({
+          id: 2,
+          sender_id: 300,
+          sender_name: 'Signal Bot',
+          payload: ', ack: SNR 9.0 dB, 7 hops',
+          timestamp: 2_000,
+          reply_id: 1_000,
+          reply_preview_text: 'Test good, 4 hops',
+          reply_preview_sender: 'Me',
+        }),
+        row({
+          id: 3,
+          sender_id: 300,
+          sender_name: 'Signal Bot',
+          payload: ', ack: SNR 12.0 dB, 4 hops',
+          timestamp: 3_000,
+          reply_id: 1_500,
+        }),
+        row({
+          id: 4,
+          payload: 'Thank you',
+          timestamp: 4_000,
+          reply_id: 2_000,
+          radio_node_id: null,
+        }),
+      ]);
+      const thanks = mapped.find((m) => m.payload === 'Thank you');
+      expect(thanks?.radioNodeId).toBeUndefined();
+      expect(thanks?.replyId).toBe(2_000);
+      expect(thanks?.replyPreviewSender).toBe('Signal Bot');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('repairs Wherewolf reply to b from DB rows (live ingest stale reply_id)', () => {
     const rows = [
       {
@@ -1483,6 +1786,55 @@ describe('mapMeshcoreDbRowsToChatMessages reply repair', () => {
     );
     const wherewolf = roundTripped.find((m) => m.payload === 'reply to b');
     expect(wherewolf?.replyId).toBe(1780240608140);
+  });
+
+  it('keeps my own reply on the message I picked when loading from the DB', () => {
+    const row = (
+      fields: Pick<
+        MeshcoreMessageDbRow,
+        'id' | 'sender_id' | 'sender_name' | 'payload' | 'timestamp' | 'reply_id'
+      > &
+        Partial<MeshcoreMessageDbRow>,
+    ): MeshcoreMessageDbRow => ({
+      channel_idx: 0,
+      status: 'acked',
+      packet_id: null,
+      emoji: null,
+      to_node: null,
+      radio_node_id: 100,
+      ...fields,
+    });
+    const rows = [
+      row({
+        id: 1,
+        sender_id: 300,
+        sender_name: 'Signal Bot',
+        payload: ', ack: SNR 9.0 dB, 7 hops',
+        timestamp: 2_000,
+        reply_id: null,
+        received_via: 'rf',
+      }),
+      row({
+        id: 2,
+        sender_id: 300,
+        sender_name: 'Signal Bot',
+        payload: ', ack: SNR 12.0 dB, 4 hops',
+        timestamp: 3_000,
+        reply_id: null,
+        received_via: 'rf',
+      }),
+      row({
+        id: 3,
+        sender_id: 100,
+        sender_name: 'Me',
+        payload: 'Thank you',
+        timestamp: 4_000,
+        reply_id: 2_000,
+      }),
+    ];
+    const thanks = mapMeshcoreDbRowsToChatMessages(rows).find((m) => m.payload === 'Thank you');
+    expect(thanks?.replyId).toBe(2_000);
+    expect(thanks?.replyPreviewText).toBe(', ack: SNR 9.0 dB, 7 hops');
   });
 });
 

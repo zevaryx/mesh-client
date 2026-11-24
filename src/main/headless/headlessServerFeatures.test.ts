@@ -19,6 +19,10 @@ const { registerLogIpcHandlers } = await import('../ipc/log-handlers');
 const { registerChatContentIpcHandlers } = await import('../ipc/chat-content-handlers');
 const { registerBeaconIpcHandlers } = await import('../ipc/beacon-handlers');
 const { registerTranslationHandlers } = await import('../ipc/translation-handlers');
+const { setTranslationManifestModForTests } =
+  await import('../translation/loadTranslationManifest');
+// Production loads the `translation-manifest.js` sibling bundle; tests inject the source module.
+setTranslationManifestModForTests(await import('../translation/translationManifest'));
 
 const pushed: { channel: string; args: unknown[] }[] = [];
 const sender = new HeadlessSessionSender(1, (channel, args) => pushed.push({ channel, args }));

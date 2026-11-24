@@ -8,14 +8,12 @@ import { Marker, Popup, useMap } from 'react-leaflet';
 import { incidentMarkersFrom } from '@/renderer/components/map/emcommMapLayers';
 import { MAP_CHIP_CLASS } from '@/renderer/components/map/mapControlClasses';
 import { MeshMapShell } from '@/renderer/components/map/MeshMapShell';
+import { DocsSiteLink } from '@/renderer/components/ui/DocsSiteLink';
+import { useMapBasemap } from '@/renderer/hooks/useMapBasemap';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { formatDisplayDateTime } from '@/renderer/lib/formatDisplayTime';
 import { readStoredStaticGps } from '@/renderer/lib/gpsSource';
-import {
-  DEFAULT_MAP_BASEMAP_ID,
-  getMapOverlayColors,
-  MAP_BASEMAPS,
-} from '@/renderer/lib/mapBasemapUtils';
+import { getMapOverlayColors } from '@/renderer/lib/mapBasemapUtils';
 import {
   joinRmapDiscoveryWithPeers,
   matchesRmapInterfaceFilter,
@@ -38,6 +36,7 @@ import { useMapViewportStore } from '@/renderer/stores/mapViewportStore';
 import { useReticulumDiscoveryMapStore } from '@/renderer/stores/reticulumDiscoveryMapStore';
 import { useReticulumPeerStore } from '@/renderer/stores/reticulumPeerStore';
 import { useTimeFormatStore } from '@/renderer/stores/timeFormatStore';
+import { MAPS_DOCS_URL } from '@/shared/docsSite';
 
 import { useToast } from './Toast';
 
@@ -94,7 +93,7 @@ export default function ReticulumMapPanel({
   const { addToast } = useToast();
   const use24HourTime = useTimeFormatStore((s) => s.use24HourTime);
   const basemapId = useMapLayerStore((s) => s.basemapId);
-  const basemap = MAP_BASEMAPS[basemapId] ?? MAP_BASEMAPS[DEFAULT_MAP_BASEMAP_ID];
+  const basemap = useMapBasemap(basemapId);
   const overlayColors = getMapOverlayColors(basemap.isDark);
   const showIncidents = useMapLayerStore((s) => s.showIncidents);
   const incidents = useIncidentStore((s) => s.incidents);
@@ -293,13 +292,14 @@ export default function ReticulumMapPanel({
   }, [filteredMarkers, hasIncidentMarkers, openIncidentMarkers, selfCoords]);
 
   return (
-    <div className="flex h-full min-h-[500px] flex-col gap-3">
+    <div data-panel-anchor="Map" className="flex h-full min-h-[500px] flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2 px-1">
         <div>
           <h2 className="text-ink-100 text-lg font-semibold">{t('reticulumMap.title')}</h2>
           <p className="text-ink-400 text-xs">{t('reticulumMap.subtitle')}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <DocsSiteLink href={MAPS_DOCS_URL} />
           <a
             href={RMAP_GLOBAL_MAP_URL}
             target="_blank"

@@ -64,8 +64,9 @@ export function decodeMeshtasticTextPacket(raw: unknown): DomainEvent[] {
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(data.payload);
-  } catch {
-    // catch-no-log-ok malformed inbound text is dropped before reaching UI or persistence
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/protocols/MeshtasticProtocol] catch:', e);
+
     return [];
   }
   return [

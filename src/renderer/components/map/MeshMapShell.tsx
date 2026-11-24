@@ -3,17 +3,19 @@ import 'leaflet/dist/leaflet.css';
 import { type ReactNode, useEffect, useRef } from 'react';
 import { MapContainer, TileLayer, useMap } from 'react-leaflet';
 
-import {
-  DEFAULT_MAP_BASEMAP_ID,
-  MAP_BASEMAPS,
-  MAP_MAX_ZOOM,
-  meshTilesAvailable,
-} from '@/renderer/lib/mapBasemapUtils';
+import { useMapBasemap } from '@/renderer/hooks/useMapBasemap';
+import { MAP_MAX_ZOOM, meshTilesAvailable } from '@/renderer/lib/mapBasemapUtils';
+import { useInternetWeatherStore } from '@/renderer/stores/internetWeatherStore';
 import { useMapLayerStore } from '@/renderer/stores/mapLayerStore';
 import { useMapViewportStore } from '@/renderer/stores/mapViewportStore';
+import {
+  useTemperatureUnitStore,
+  weatherTempUnitFromStore,
+} from '@/renderer/stores/temperatureUnitStore';
 import type { MeshProtocol } from '@/shared/meshProtocol';
 
 import { IncidentMarkersLayer, MeasureControl, MgrsGridLayer } from './emcommMapLayers';
+import { ImportedOverlaysLayer } from './ImportedOverlaysLayer';
 import {
   ensureMapStyles,
   flyMapToBounds,
@@ -22,7 +24,16 @@ import {
   MapViewportSaver,
 } from './leafletMapControls';
 import { MapLayerControl } from './MapLayerControl';
+import { RadarLayer } from './RadarLayer';
+import { TemperatureLayer } from './TemperatureLayer';
+import { TerrainProfileControl } from './TerrainProfileControl';
+import { TerrainProfileOverlay } from './TerrainProfileOverlay';
 import { WeatherForecastLayer } from './WeatherForecastLayer';
+import { WeatherLegend } from './WeatherLegend';
+import { WeatherOverlayBar } from './WeatherOverlayBar';
+import { WeatherPanes } from './WeatherPanes';
+import { WeatherPopup } from './WeatherPopup';
+import { WindLayer } from './WindLayer';
 
 /**
  * How the map frames its points on first mount when no viewport was saved.
@@ -105,6 +116,8 @@ export interface MeshMapShellProps {
   onForecastSenderClick?: (protocol: MeshProtocol, senderId: number) => void;
   /** The map's own Leaflet layers. */
   children?: ReactNode;
+  /** E2E-only `data-panel-anchor` marker for the tab slot this shell renders as its root. */
+  panelAnchor?: string;
 }
 
 /**
@@ -128,12 +141,22 @@ export function MeshMapShell({
   overlay,
   onForecastSenderClick,
   children,
+  panelAnchor,
 }: MeshMapShellProps) {
   const basemapId = useMapLayerStore((s) => s.basemapId);
   const showIncidents = useMapLayerStore((s) => s.showIncidents);
   const showMgrsGrid = useMapLayerStore((s) => s.showMgrsGrid);
   const showWeatherForecasts = useMapLayerStore((s) => s.showWeatherForecasts);
-  const basemap = MAP_BASEMAPS[basemapId] ?? MAP_BASEMAPS[DEFAULT_MAP_BASEMAP_ID];
+  const showRadar = useMapLayerStore((s) => s.showRadar);
+  const showWeatherTemperature = useMapLayerStore((s) => s.showWeatherTemperature);
+  const showWeatherWind = useMapLayerStore((s) => s.showWeatherWind);
+  const internetWeatherEnabled = useInternetWeatherStore((s) => s.enabled);
+  const radarFrames = useInternetWeatherStore((s) => s.radarFrames);
+  const weatherGrid = useInternetWeatherStore((s) => s.grid);
+  const useFahrenheit = useTemperatureUnitStore((s) => s.useFahrenheit);
+  const tempUnit = weatherTempUnitFromStore(useFahrenheit);
+  const windUnit = useInternetWeatherStore((s) => s.windUnit);
+  const basemap = useMapBasemap(basemapId);
 
   useEffect(() => {
     ensureMapStyles();
@@ -143,6 +166,7 @@ export function MeshMapShell({
   // dialog opened over this tab draws above them.
   return (
     <div
+      data-panel-anchor={panelAnchor}
       className={`border-ink-700/50 relative isolate overflow-hidden rounded-lg border ${frameClassName}`}
       aria-label={ariaLabel}
     >
@@ -161,11 +185,13 @@ export function MeshMapShell({
       >
         <MapResizeInvalidator active />
         {beforeTiles}
+        <WeatherPanes />
         <MapViewportSaver hasAnyPositions={hasAnyPositions} />
         <MapFocusController />
         <MapFitter fit={fit} defaultCenter={defaultCenter} defaultZoom={defaultZoom} />
         <LocateMeControl onLocateMe={onLocateMe} />
         <MeasureControl />
+        <TerrainProfileControl />
         {meshTilesAvailable() && (
           <TileLayer
             key={basemapId}
@@ -177,14 +203,32 @@ export function MeshMapShell({
             updateWhenIdle
           />
         )}
+        {internetWeatherEnabled && showRadar && radarFrames ? (
+          <RadarLayer frames={radarFrames} />
+        ) : null}
+        {internetWeatherEnabled && showWeatherTemperature && weatherGrid ? (
+          <TemperatureLayer grid={weatherGrid} unit={tempUnit} />
+        ) : null}
+        {internetWeatherEnabled && showWeatherWind && weatherGrid ? (
+          <WindLayer grid={weatherGrid} unit={windUnit} />
+        ) : null}
+        {internetWeatherEnabled ? <WeatherPopup /> : null}
         {showMgrsGrid ? <MgrsGridLayer /> : null}
         {showWeatherForecasts ? (
           <WeatherForecastLayer onSenderClick={onForecastSenderClick} />
         ) : null}
+        <ImportedOverlaysLayer />
         {children}
         {showIncidents ? <IncidentMarkersLayer /> : null}
       </MapContainer>
 
+      {internetWeatherEnabled ? (
+        <div className="absolute bottom-8 left-3 z-[500] flex max-w-sm flex-col items-stretch gap-2">
+          <WeatherLegend />
+          {showRadar ? <WeatherOverlayBar /> : null}
+        </div>
+      ) : null}
+      <TerrainProfileOverlay />
       {overlay}
     </div>
   );

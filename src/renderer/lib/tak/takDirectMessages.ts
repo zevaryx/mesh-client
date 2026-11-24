@@ -18,9 +18,12 @@ import { getTakRadio } from '../../stores/takChannelStore';
 import { getTakRelayPrefs, type TakRelayIdentityPrefs } from '../../stores/takRelayPrefsStore';
 import { isTakSinkActive } from '../../stores/takSinkStore';
 import { errLikeToLogString } from '../errLikeToLogString';
+import { normalizeMeshcomCallsign } from '../meshcom/meshcomCallsign';
 import { isMeshcoreDmExcludedHwModel } from '../meshcoreUtils';
 import { resolveReticulumChatLxmfDestination } from '../reticulum/resolveReticulumChatLxmfDest';
 import type { IdentityId, MeshNode } from '../types';
+import { takMecpText } from './takMecpText';
+import { capTakText } from './takReplyText';
 import { isFirstSeen } from './takSeenOnce';
 
 /**
@@ -49,6 +52,10 @@ export function canTakDirectMessage(node: MeshNode, protocol: MeshProtocol): boo
   if (!identityId || node.node_id === getConnection(identityId)?.myNodeNum) return false;
   if (protocol === 'meshtastic') return !isMeshtasticBroadcastNodeNum(node.node_id);
   if (protocol === 'reticulum') return hasOwnLxmfDestination(node.node_id);
+  if (protocol === 'meshcom') {
+    const label = node.long_name || node.short_name || '';
+    return Boolean(normalizeMeshcomCallsign(label));
+  }
   return !isMeshcoreDmExcludedHwModel(node.hw_model) && hasMeshcoreContactKey(identityId, node);
 }
 
@@ -138,11 +145,12 @@ export function relayDirectMessageToTak(
       protocol,
       nodeId: msg.nodeId,
       senderCallsign,
-      text,
+      // An MECP report is shown in words, with its code line below.
+      text: capTakText(takMecpText(text) ?? text, TAK_GEOCHAT_TEXT_MAX_LEN),
       timeMs: msg.timestampMs,
     })
     .catch((e: unknown) => {
-      console.warn('[TakDirectMessages] pushDirectMessage failed ' + errLikeToLogString(e));
+      console.warn('mcL1165 [TakDirectMessages] pushDirectMessage failed ' + errLikeToLogString(e));
     });
 }
 

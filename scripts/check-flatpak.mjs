@@ -314,8 +314,15 @@ function checkManifestBranchAndElectronPayload(pkg) {
   if (!yaml.includes('--allow=bluetooth')) {
     violations.push({
       file: rel,
+      message: 'manifest finish-args must include --allow=bluetooth for BLE (AF_BLUETOOTH)',
+    });
+  }
+
+  if (!yaml.includes('--system-talk-name=org.bluez')) {
+    violations.push({
+      file: rel,
       message:
-        'manifest finish-args must include --allow=bluetooth for Web Bluetooth (AF_BLUETOOTH)',
+        'manifest finish-args must include --system-talk-name=org.bluez for BlueZ D-Bus pairing/GATT',
     });
   }
 
@@ -578,6 +585,59 @@ export function manifestCiBuildInfoExportViolations(doc, fileLabel) {
 }
 
 /**
+ * True when a step `run` script performs an executable (non-comment) `cp -a`
+ * whose source is `/var/lib/flatpak` (or a `for` loop variable over that dir /
+ * `$HOME/.local/share/flatpak`). Commented-out decoys and unrelated copies must
+ * not satisfy the gate.
+ *
+ * @param {string} run
+ * @returns {boolean}
+ */
+export function flatpakStepRunCopiesImageRuntimes(run) {
+  if (typeof run !== 'string' || !run) return false;
+  const activeLines = run
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  if (activeLines.length === 0) return false;
+
+  /** @type {Set<string>} */
+  const loopVarsOverFlatpak = new Set();
+  for (const line of activeLines) {
+    // for d in /var/lib/flatpak "$HOME/.local/share/flatpak"; do
+    const forMatch = /^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b(.*)$/.exec(line);
+    if (!forMatch) continue;
+    const list = forMatch[2] ?? '';
+    if (
+      list.includes('/var/lib/flatpak') ||
+      list.includes('$HOME/.local/share/flatpak') ||
+      list.includes('${HOME}/.local/share/flatpak')
+    ) {
+      loopVarsOverFlatpak.add(forMatch[1] ?? '');
+    }
+  }
+
+  for (const line of activeLines) {
+    // cp -a SOURCE DEST… (start of line or after a shell separator)
+    const cpMatch = /(?:^|[;|&])\s*cp\s+-a\s+(\S+)/.exec(`;${line}`);
+    if (!cpMatch?.[1]) continue;
+    const src = cpMatch[1].replace(/^["']|["']$/g, '');
+    if (
+      src === '/var/lib/flatpak' ||
+      src === '$HOME/.local/share/flatpak' ||
+      src === '${HOME}/.local/share/flatpak'
+    ) {
+      return true;
+    }
+    const varMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(src);
+    if (varMatch?.[1] && loopVarsOverFlatpak.has(varMatch[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * @param {unknown} doc
  * @param {string} fileLabel
  * @returns {{ file: string, message: string }[]}
@@ -615,14 +675,25 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
   }
 
   let sawBuildInfoWriter = false;
+  let sawRuntimeWritableCopy = false;
   let sawDeferredUpload = false;
   let sawDispatchRename = false;
+  let sawArchNamedBundle = false;
+  let sawDirectFlatpakUpload = false;
+  let builderStepIndex = -1;
+  let runtimeCopyStepIndex = -1;
 
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
     if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
     const run = typeof step.run === 'string' ? step.run : '';
     if (/(?:^|\n)\s*node\s+scripts\/write-flatpak-ci-build-info\.mjs\b/.test(run)) {
       sawBuildInfoWriter = true;
+    }
+    // Overlayfs EXDEV: require an executable (non-comment) cp -a of the image runtimes.
+    if (flatpakStepRunCopiesImageRuntimes(run)) {
+      sawRuntimeWritableCopy = true;
+      if (runtimeCopyStepIndex === -1) runtimeCopyStepIndex = i;
     }
     if (
       /(?:^|\n)\s*node\s+scripts\/rename-test-build-artifacts\.mjs\b/.test(run) &&
@@ -631,6 +702,13 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
       step.if.includes('workflow_dispatch')
     ) {
       sawDispatchRename = true;
+    }
+    if (
+      typeof step.name === 'string' &&
+      step.name.includes('Name Flatpak bundle for direct download') &&
+      run.includes('FLATPAK_ARCH')
+    ) {
+      sawArchNamedBundle = true;
     }
     const withBlock =
       step.with && typeof step.with === 'object' && !Array.isArray(step.with) ? step.with : null;
@@ -641,6 +719,17 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
       (withBlock['upload-artifact'] === false || withBlock['upload-artifact'] === 'false')
     ) {
       sawDeferredUpload = true;
+      builderStepIndex = i;
+    }
+    if (
+      typeof step.uses === 'string' &&
+      step.uses.includes('upload-artifact@') &&
+      withBlock &&
+      (withBlock.archive === false || withBlock.archive === 'false') &&
+      typeof withBlock.path === 'string' &&
+      withBlock.path.includes('flatpak_bundle.outputs.bundle')
+    ) {
+      sawDirectFlatpakUpload = true;
     }
   }
 
@@ -649,6 +738,22 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
       file: fileLabel,
       message:
         'flatpak.yaml must write flatpak/ci-build-info.json via write-flatpak-ci-build-info.mjs',
+    });
+  }
+  if (!sawRuntimeWritableCopy) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder (overlayfs EXDEV / Invalid cross-device link)',
+    });
+  } else if (
+    builderStepIndex !== -1 &&
+    (runtimeCopyStepIndex === -1 || runtimeCopyStepIndex > builderStepIndex)
+  ) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder',
     });
   }
   if (!sawDeferredUpload) {
@@ -663,6 +768,20 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
       file: fileLabel,
       message:
         'flatpak.yaml must rename dispatch bundles with rename-test-build-artifacts.mjs --flatpak gated on workflow_dispatch',
+    });
+  }
+  if (!sawArchNamedBundle) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must arch-suffix the bundle basename before archive:false upload (unique per matrix arch)',
+    });
+  }
+  if (!sawDirectFlatpakUpload) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must upload the named bundle with upload-artifact archive: false for direct UI download',
     });
   }
   return violations;

@@ -27,6 +27,7 @@ import type {
   TraceRouteEvent,
   WaypointEvent,
 } from '../lib/protocols/Protocol';
+import { isPlausibleNoiseFloorDbm } from '../lib/rfNoiseFloor';
 import {
   MAX_MESHCORE_CLI_HISTORY_ENTRIES,
   MAX_TRACE_ROUTES_PER_IDENTITY,
@@ -68,9 +69,22 @@ export interface NodeRecord {
   lux?: number;
   windSpeed?: number;
   windDirection?: number;
+  windGust?: number;
+  windLull?: number;
+  weight?: number;
+  rainfall1h?: number;
+  rainfall24h?: number;
   lightningStrikeCount1h?: number;
   lightningDistanceKm?: number;
+  pm10Standard?: number;
   pm25Standard?: number;
+  pm40Standard?: number;
+  pm100Standard?: number;
+  pmTemperature?: number;
+  pmHumidity?: number;
+  pmVocIdx?: number;
+  pmNoxIdx?: number;
+  mcuTemperature?: number;
   co2?: number;
   telemetryTimestamp?: number;
   snr?: number;
@@ -95,11 +109,17 @@ export interface NodeRecord {
   detectionText?: string;
   neighbors?: MeshNeighbor[];
   meshcoreLocalStats?: MeshCoreLocalStats;
+  /** Session-only radio noise floor (dBm); see MeshNode.noise_floor. */
+  noiseFloor?: number;
+  /** Session-only observation identity for {@link noiseFloor} (telemetry timestamp ms). */
+  noiseFloorObservedAt?: number;
   publicKey?: Uint8Array;
   /** Meshtastic PKC public key hex from NodeInfo/User (remote admin destination key). */
   publicKeyHex?: string;
   keyManuallyVerified?: boolean;
   hasXeddsaSigned?: boolean;
+  /** MeshCom: firmware string from EXTUDP / HELLO when heard on-air (session). */
+  firmwareVersion?: string;
   // MeshCore per-node op state (results of on-demand requests for repeaters /
   // remote nodes). Optional fields; non-MeshCore nodes leave them undefined.
   meshcoreNodeStatus?: StatusResult;
@@ -347,6 +367,25 @@ export function patchNodeFavorited(
   });
 }
 
+/** Mirror `NodeInfo.is_key_manually_verified` after a successful Meshtastic key verification. */
+export function patchNodeKeyManuallyVerified(
+  identityId: IdentityId,
+  nodeId: number,
+  keyManuallyVerified: boolean,
+): void {
+  useNodeStore.setState((s) => {
+    const byId = s.nodes[identityId] ?? {};
+    const existing = byId[nodeId];
+    if (!existing) return s;
+    return {
+      nodes: {
+        ...s.nodes,
+        [identityId]: { ...byId, [nodeId]: mergeNode(existing, nodeId, { keyManuallyVerified }) },
+      },
+    };
+  });
+}
+
 /** Bump MeshCore `lastHeardAt` in the identity store (path-updated / RPC reachability). */
 export function patchMeshcoreNodeLastHeardAt(
   identityId: IdentityId,
@@ -467,10 +506,12 @@ export function updateTelemetry(identityId: IdentityId, event: TelemetryEvent): 
       relativeHumidity,
       barometricPressure,
       iaq,
+      noiseFloor,
     } = event;
     const existing = byId[nodeId];
     const lastHeardAt = meshtasticLastHeardPatch(identityId, timestamp, existing?.lastHeardAt);
     maybeTouchMeshtasticNodeDbConfigureProgress(identityId);
+    const plausibleNoise = isPlausibleNoiseFloorDbm(noiseFloor);
     return {
       nodes: {
         ...s.nodes,
@@ -486,6 +527,8 @@ export function updateTelemetry(identityId: IdentityId, event: TelemetryEvent): 
             relativeHumidity,
             barometricPressure,
             iaq,
+            // Never write protobuf default 0 — that would wipe a prior LocalStats reading.
+            ...(plausibleNoise ? { noiseFloor, noiseFloorObservedAt: timestamp } : {}),
             telemetryTimestamp: timestamp,
             ...(lastHeardAt != null ? { lastHeardAt } : {}),
           }),

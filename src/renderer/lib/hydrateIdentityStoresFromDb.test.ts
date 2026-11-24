@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MESHCORE_ROOM_MESSAGE_CHANNEL } from '../hooks/meshcore/meshcoreHookPreamble';
 import { upsertMessageRecordsForIdentity, useMessageStore } from '../stores/messageStore';
 import { upsertNodeRecordsForIdentity, useNodeStore } from '../stores/nodeStore';
+import { chatReadClockMs, resetChatReceiptClockForTests } from './chatReceiveOrder';
 import { totalUnreadCount } from './chatUnreadCounts';
 import {
   hydrateIdentityStoresFromDb,
@@ -11,7 +12,6 @@ import {
   hydrateMeshtasticMessagesFromDb,
   hydrateMeshtasticNodesFromDb,
   mergeMeshcoreDbMessageRowsForHydration,
-  MESHCORE_DB_ROOM_MESSAGE_LOAD_LIMIT,
   meshcoreHydratedMessageRecords,
   replaceNodesMapInIdentityStore,
   syncNodesMapToIdentityStore,
@@ -144,14 +144,48 @@ describe('hydrateIdentityStoresFromDb', () => {
 
   it('hydrateMeshcoreNodesFromDb replace mode clears nodes when contacts are empty', async () => {
     upsertNodeRecordsForIdentity(ID_MC, [{ nodeId: 0xabc, longName: 'Stale-MC' }]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getAllMeshcoreHopHistory').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockResolvedValue([]);
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: [],
+    });
 
     await hydrateMeshcoreNodesFromDb(ID_MC, 'replace');
 
     expect(useNodeStore.getState().nodes[ID_MC]).toEqual({});
+  });
+
+  // Mapping saved rows resumes the receipt clock; a run for an identity that is no longer current
+  // returns before it maps anything.
+  it('hydrateMeshcoreNodesFromDb maps nothing for an identity that is no longer current', async () => {
+    resetChatReceiptClockForTests();
+    const now = Date.now();
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: [
+        {
+          id: 8,
+          sender_id: 0xdef,
+          sender_name: 'Alice',
+          payload: 'saved ahead',
+          channel_idx: 1,
+          timestamp: now,
+          received_at: now + 3_600_000,
+          status: 'acked',
+        },
+      ],
+    });
+    try {
+      await hydrateMeshcoreNodesFromDb(ID_MC, 'upsert', () => false);
+      expect(chatReadClockMs(now)).toBe(now);
+      await hydrateMeshcoreNodesFromDb(ID_MC, 'upsert', () => true);
+      expect(chatReadClockMs(now)).toBe(now + 3_600_000);
+    } finally {
+      resetChatReceiptClockForTests();
+    }
   });
 
   it('drops a stale empty node replace when a newer hydration finishes first', async () => {
@@ -230,63 +264,67 @@ describe('hydrateIdentityStoresFromDb', () => {
     ]);
     upsertNodeRecordsForIdentity(ID_MT, [{ nodeId: 1, longName: 'Prior' }]);
 
-    type SavedMsg = Awaited<ReturnType<typeof window.electronAPI.db.getMessages>>[number];
-    let resolveStaleMsgs!: (rows: SavedMsg[]) => void;
-    const staleMsgs = new Promise<SavedMsg[]>((resolve) => {
-      resolveStaleMsgs = resolve;
+    type HydrationSnap = Awaited<
+      ReturnType<typeof window.electronAPI.db.getMeshtasticIdentityHydration>
+    >;
+    let resolveStale!: (snap: HydrationSnap) => void;
+    const staleSnap = new Promise<HydrationSnap>((resolve) => {
+      resolveStale = resolve;
     });
-    let getMessagesCalls = 0;
-    vi.spyOn(window.electronAPI.db, 'getMessages').mockImplementation(() => {
-      getMessagesCalls += 1;
-      if (getMessagesCalls === 1) return staleMsgs;
-      return Promise.resolve([
-        {
-          id: 20,
-          sender_id: 9,
-          sender_name: 'Fresh',
-          payload: 'fresh',
-          channel: 0,
-          timestamp: 3000,
-          packetId: null,
-          status: 'acked',
-          error: null,
-          emoji: null,
-          replyId: null,
-          to: undefined,
-          mqttStatus: null,
-          receivedVia: null,
-        },
-      ]);
+    const freshNode = {
+      node_id: 9,
+      long_name: 'Fresh',
+      short_name: 'F9',
+      hw_model: 'Heltec',
+      battery: 50,
+      snr: 0,
+      rssi: -90,
+      last_heard: 1,
+      latitude: null,
+      longitude: null,
+      role: null,
+      hops_away: null,
+      via_mqtt: null,
+      voltage: null,
+      channel_utilization: null,
+      air_util_tx: null,
+      altitude: null,
+      favorited: 0,
+      source: 'rf',
+      num_packets_rx_bad: null,
+      num_rx_dupe: null,
+      num_packets_rx: null,
+      num_packets_tx: null,
+      hops: null,
+      path: null,
+    };
+    let hydrateCalls = 0;
+    vi.spyOn(window.electronAPI.db, 'getMeshtasticIdentityHydration').mockImplementation(() => {
+      hydrateCalls += 1;
+      if (hydrateCalls === 1) return staleSnap;
+      return Promise.resolve({
+        nodes: [freshNode],
+        meshcoreContacts: [],
+        messages: [
+          {
+            id: 20,
+            sender_id: 9,
+            sender_name: 'Fresh',
+            payload: 'fresh',
+            channel: 0,
+            timestamp: 3000,
+            packetId: null,
+            status: 'acked',
+            error: null,
+            emoji: null,
+            replyId: null,
+            to: undefined,
+            mqttStatus: null,
+            receivedVia: null,
+          },
+        ],
+      });
     });
-    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([
-      {
-        node_id: 9,
-        long_name: 'Fresh',
-        short_name: 'F9',
-        hw_model: 'Heltec',
-        battery: 50,
-        snr: 0,
-        rssi: -90,
-        last_heard: 1,
-        latitude: null,
-        longitude: null,
-        role: null,
-        hops_away: null,
-        via_mqtt: null,
-        voltage: null,
-        channel_utilization: null,
-        air_util_tx: null,
-        altitude: null,
-        favorited: 0,
-        source: 'rf',
-        num_packets_rx_bad: null,
-        num_rx_dupe: null,
-        num_packets_rx: null,
-        num_packets_tx: null,
-        hops: null,
-        path: null,
-      },
-    ]);
 
     const stale = hydrateIdentityStoresFromDb('meshtastic', ID_MT, {
       nodes: true,
@@ -307,24 +345,56 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(freshMsgIds[0]).not.toBe('prior');
     expect(useNodeStore.getState().nodes[ID_MT][9].longName).toBe('Fresh');
 
-    resolveStaleMsgs([
-      {
-        id: 99,
-        sender_id: 1,
-        sender_name: 'Stale',
-        payload: 'stale',
-        channel: 0,
-        timestamp: 1500,
-        packetId: null,
-        status: 'acked',
-        error: null,
-        emoji: null,
-        replyId: null,
-        to: undefined,
-        mqttStatus: null,
-        receivedVia: null,
-      },
-    ]);
+    resolveStale({
+      nodes: [
+        {
+          node_id: 1,
+          long_name: 'Stale',
+          short_name: 'S1',
+          hw_model: 'Heltec',
+          battery: 10,
+          snr: 0,
+          rssi: -90,
+          last_heard: 1,
+          latitude: null,
+          longitude: null,
+          role: null,
+          hops_away: null,
+          via_mqtt: null,
+          voltage: null,
+          channel_utilization: null,
+          air_util_tx: null,
+          altitude: null,
+          favorited: 0,
+          source: 'rf',
+          num_packets_rx_bad: null,
+          num_rx_dupe: null,
+          num_packets_rx: null,
+          num_packets_tx: null,
+          hops: null,
+          path: null,
+        },
+      ],
+      meshcoreContacts: [],
+      messages: [
+        {
+          id: 99,
+          sender_id: 1,
+          sender_name: 'Stale',
+          payload: 'stale',
+          channel: 0,
+          timestamp: 1500,
+          packetId: null,
+          status: 'acked',
+          error: null,
+          emoji: null,
+          replyId: null,
+          to: undefined,
+          mqttStatus: null,
+          receivedVia: null,
+        },
+      ],
+    });
     await stale;
     expect(Object.keys(useMessageStore.getState().messages[ID_MT] ?? {})).toEqual(freshMsgIds);
     expect(useNodeStore.getState().nodes[ID_MT][9].longName).toBe('Fresh');
@@ -344,33 +414,37 @@ describe('hydrateIdentityStoresFromDb', () => {
       },
     ]);
 
-    type SavedMcMsg = Awaited<ReturnType<typeof window.electronAPI.db.getMeshcoreMessages>>[number];
-    let resolveStaleMsgs!: (rows: SavedMcMsg[]) => void;
-    const staleMsgs = new Promise<SavedMcMsg[]>((resolve) => {
-      resolveStaleMsgs = resolve;
+    type HydrationSnap = Awaited<
+      ReturnType<typeof window.electronAPI.db.getMeshcoreIdentityHydration>
+    >;
+    let resolveStale!: (snap: HydrationSnap) => void;
+    const staleSnap = new Promise<HydrationSnap>((resolve) => {
+      resolveStale = resolve;
     });
-    let serveFreshMessages = false;
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockImplementation(() => {
-      if (!serveFreshMessages) return staleMsgs;
-      return Promise.resolve([
-        {
-          id: 20,
-          sender_id: 0xdef,
-          sender_name: 'Fresh',
-          payload: 'fresh',
-          channel_idx: 0,
-          timestamp: 3000,
-          status: 'acked',
-          packet_id: null,
-          emoji: null,
-          reply_id: null,
-          to_node: null,
-        },
-      ]);
+    let serveFresh = false;
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockImplementation(() => {
+      if (!serveFresh) return staleSnap;
+      return Promise.resolve({
+        contacts: [],
+        nodes: [],
+        hopHistory: [],
+        messages: [
+          {
+            id: 20,
+            sender_id: 0xdef,
+            sender_name: 'Fresh',
+            payload: 'fresh',
+            channel_idx: 0,
+            timestamp: 3000,
+            status: 'acked',
+            packet_id: null,
+            emoji: null,
+            reply_id: null,
+            to_node: null,
+          },
+        ],
+      });
     });
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getAllMeshcoreHopHistory').mockResolvedValue([]);
 
     const stale = hydrateIdentityStoresFromDb('meshcore', ID_MC, {
       nodes: true,
@@ -378,10 +452,10 @@ describe('hydrateIdentityStoresFromDb', () => {
       nodesMode: 'replace',
       messagesMode: 'replace',
     });
-    // Let the stale hydrator's DB awaits park on the deferred message load.
+    // Let the stale hydrator's DB awaits park on the deferred snapshot load.
     await Promise.resolve();
     await Promise.resolve();
-    serveFreshMessages = true;
+    serveFresh = true;
     const fresh = hydrateIdentityStoresFromDb('meshcore', ID_MC, {
       nodes: true,
       messages: true,
@@ -394,61 +468,67 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(freshMsgIds).toHaveLength(1);
     expect(freshMsgIds[0]).not.toBe('prior-mc');
 
-    resolveStaleMsgs([
-      {
-        id: 99,
-        sender_id: 0xabc,
-        sender_name: 'Stale',
-        payload: 'stale',
-        channel_idx: 0,
-        timestamp: 1500,
-        status: 'acked',
-        packet_id: null,
-        emoji: null,
-        reply_id: null,
-        to_node: null,
-      },
-    ]);
+    resolveStale({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: [
+        {
+          id: 99,
+          sender_id: 0xabc,
+          sender_name: 'Stale',
+          payload: 'stale',
+          channel_idx: 0,
+          timestamp: 1500,
+          status: 'acked',
+          packet_id: null,
+          emoji: null,
+          reply_id: null,
+          to_node: null,
+        },
+      ],
+    });
     await stale;
     expect(Object.keys(useMessageStore.getState().messages[ID_MC] ?? {})).toEqual(freshMsgIds);
   });
 
   it('hydrates MeshCore contacts and messages into identity-scoped stores', async () => {
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([
-      {
-        node_id: 0xabc,
-        public_key: 'aa'.repeat(32),
-        adv_name: 'Repeater',
-        contact_type: 2,
-        last_advert: 5000,
-        adv_lat: null,
-        adv_lon: null,
-        last_snr: 2,
-        last_rssi: -70,
-        favorited: 0,
-        nickname: null,
-        contact_flags: null,
-        hops_away: 1,
-        on_radio: 0,
-        last_synced_from_radio: null,
-      },
-    ]);
-    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockResolvedValue([
-      {
-        id: 3,
-        sender_id: 0xabc,
-        sender_name: 'Repeater',
-        payload: 'ping',
-        channel_idx: 0,
-        timestamp: 6000,
-        status: 'acked',
-        packet_id: null,
-        emoji: null,
-        reply_id: null,
-        to_node: null,
-      },
-    ]);
+    const contact = {
+      node_id: 0xabc,
+      public_key: 'aa'.repeat(32),
+      adv_name: 'Repeater',
+      contact_type: 2,
+      last_advert: 5000,
+      adv_lat: null,
+      adv_lon: null,
+      last_snr: 2,
+      last_rssi: -70,
+      favorited: 0,
+      nickname: null,
+      contact_flags: null,
+      hops_away: 1,
+      on_radio: 0,
+      last_synced_from_radio: null,
+    };
+    const message = {
+      id: 3,
+      sender_id: 0xabc,
+      sender_name: 'Repeater',
+      payload: 'ping',
+      channel_idx: 0,
+      timestamp: 6000,
+      status: 'acked',
+      packet_id: null,
+      emoji: null,
+      reply_id: null,
+      to_node: null,
+    };
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [contact],
+      nodes: [],
+      hopHistory: [],
+      messages: [message],
+    });
 
     await hydrateMeshcoreNodesFromDb(ID_MC);
     await hydrateMeshcoreMessagesFromDb(ID_MC);
@@ -458,23 +538,26 @@ describe('hydrateIdentityStoresFromDb', () => {
   });
 
   it('MeshCore DB hydration preserves unread eligibility (no isHistory on persisted rows)', async () => {
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockResolvedValue([
-      {
-        id: 7,
-        sender_id: 0xdef,
-        sender_name: 'Alice',
-        payload: 'unread after restart',
-        channel_idx: 1,
-        timestamp: 9000,
-        status: 'acked',
-        packet_id: null,
-        emoji: null,
-        reply_id: null,
-        to_node: null,
-      },
-    ]);
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: [
+        {
+          id: 7,
+          sender_id: 0xdef,
+          sender_name: 'Alice',
+          payload: 'unread after restart',
+          channel_idx: 1,
+          timestamp: 9000,
+          status: 'acked',
+          packet_id: null,
+          emoji: null,
+          reply_id: null,
+          to_node: null,
+        },
+      ],
+    });
 
     await hydrateMeshcoreMessagesFromDb(ID_MC);
 
@@ -518,12 +601,12 @@ describe('hydrateIdentityStoresFromDb', () => {
 
     expect(mergeMeshcoreDbMessageRowsForHydration(channelRows, roomRows)).toHaveLength(610);
 
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockImplementation((channelIdx) => {
-      if (channelIdx === MESHCORE_ROOM_MESSAGE_CHANNEL) {
-        return Promise.resolve(roomRows.slice(0, MESHCORE_DB_ROOM_MESSAGE_LOAD_LIMIT));
-      }
-      return Promise.resolve(channelRows);
+    // Fair hydrate IPC already returns global ∪ room (and per-channel) rows.
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: mergeMeshcoreDbMessageRowsForHydration(channelRows, roomRows),
     });
 
     await hydrateMeshcoreMessagesFromDb(ID_MC);
@@ -536,6 +619,91 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(roomPosts[0]?.payload).toBe('room-post-0');
   });
 
+  it('hydrates quiet group-channel rows that fall outside the global load window', async () => {
+    const publicRows = Array.from({ length: 500 }, (_, i) => ({
+      id: i + 1,
+      sender_id: 0xabc,
+      sender_name: 'Public',
+      payload: `public-${i}`,
+      channel_idx: 0,
+      timestamp: 10_000 + i,
+      status: 'acked',
+      packet_id: null,
+      emoji: null,
+      reply_id: null,
+      to_node: null,
+    }));
+    const emergencyRows = [
+      {
+        id: 50,
+        sender_id: 0x11,
+        sender_name: 'Ops',
+        payload: 'emergency history outside global window',
+        channel_idx: 1,
+        timestamp: 5_000,
+        status: 'acked',
+        packet_id: null,
+        emoji: null,
+        reply_id: null,
+        to_node: null,
+      },
+    ];
+
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: mergeMeshcoreDbMessageRowsForHydration(publicRows, emergencyRows),
+    });
+
+    await hydrateMeshcoreMessagesFromDb(ID_MC);
+
+    const messages = messageRecordsToChatMessages(
+      Object.values(useMessageStore.getState().messages[ID_MC] ?? {}),
+    );
+    const emergency = messages.filter((m) => m.channel === 1);
+    expect(emergency).toHaveLength(1);
+    expect(emergency[0]?.payload).toBe('emergency history outside global window');
+  });
+
+  it('keeps quiet channels when fair hydration and replace exceed 2000 rows', async () => {
+    const rows = [];
+    for (let channel = 0; channel < 21; channel++) {
+      for (let i = 0; i < 100; i++) {
+        rows.push({
+          id: channel * 100 + i + 1,
+          sender_id: 0xabc,
+          sender_name: 'Ops',
+          payload: `ch${channel}-${i}`,
+          channel_idx: channel,
+          timestamp: channel * 1_000 + i,
+          status: 'acked',
+          packet_id: null,
+          emoji: null,
+          reply_id: null,
+          to_node: null,
+        });
+      }
+    }
+    expect(rows).toHaveLength(2100);
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: rows,
+    });
+
+    await hydrateMeshcoreMessagesFromDb(ID_MC, 'replace');
+
+    const messages = messageRecordsToChatMessages(
+      Object.values(useMessageStore.getState().messages[ID_MC] ?? {}),
+    );
+    const quiet = messages.filter((message) => message.channel === 0);
+    expect(quiet).toHaveLength(100);
+    expect(quiet.some((message) => message.payload === 'ch0-0')).toBe(true);
+    expect(messages.length).toBeGreaterThan(2000);
+  });
+
   it('assigns author-inclusive canonical ids to hydrated room posts', async () => {
     const roomMsg = buildMeshcoreRoomIncomingMessage({
       rawText: 'persisted room post',
@@ -545,23 +713,27 @@ describe('hydrateIdentityStoresFromDb', () => {
       timestamp: 1_700_000_300_000,
       receivedVia: 'rf',
     });
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreContacts').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockResolvedValue([
-      {
-        id: 99,
-        sender_id: roomMsg.sender_id,
-        sender_name: roomMsg.sender_name,
-        payload: roomMsg.payload,
-        channel_idx: MESHCORE_ROOM_MESSAGE_CHANNEL,
-        timestamp: roomMsg.timestamp,
-        status: 'acked',
-        packet_id: null,
-        emoji: null,
-        reply_id: null,
-        to_node: 0xac200e59,
-        room_server_id: 0xac200e59,
-      },
-    ]);
+    vi.spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration').mockResolvedValue({
+      contacts: [],
+      nodes: [],
+      hopHistory: [],
+      messages: [
+        {
+          id: 99,
+          sender_id: roomMsg.sender_id,
+          sender_name: roomMsg.sender_name,
+          payload: roomMsg.payload,
+          channel_idx: MESHCORE_ROOM_MESSAGE_CHANNEL,
+          timestamp: roomMsg.timestamp,
+          status: 'acked',
+          packet_id: null,
+          emoji: null,
+          reply_id: null,
+          to_node: 0xac200e59,
+          room_server_id: 0xac200e59,
+        },
+      ],
+    });
 
     await hydrateMeshcoreMessagesFromDb(ID_MC);
 
@@ -621,18 +793,27 @@ describe('hydrateIdentityStoresFromDb', () => {
   });
 
   it('dispatches by protocol via hydrateIdentityStoresFromDb', async () => {
-    const getNodes = vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
-    const getMeshcoreContacts = vi
-      .spyOn(window.electronAPI.db, 'getMeshcoreContacts')
-      .mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMessages').mockResolvedValue([]);
-    vi.spyOn(window.electronAPI.db, 'getMeshcoreMessages').mockResolvedValue([]);
+    const getMt = vi
+      .spyOn(window.electronAPI.db, 'getMeshtasticIdentityHydration')
+      .mockResolvedValue({
+        nodes: [],
+        meshcoreContacts: [],
+        messages: [],
+      });
+    const getMc = vi
+      .spyOn(window.electronAPI.db, 'getMeshcoreIdentityHydration')
+      .mockResolvedValue({
+        contacts: [],
+        nodes: [],
+        hopHistory: [],
+        messages: [],
+      });
 
     await hydrateIdentityStoresFromDb('meshtastic', ID_MT, { nodes: true, messages: true });
     await hydrateIdentityStoresFromDb('meshcore', ID_MC, { nodes: true, messages: true });
 
-    expect(getNodes).toHaveBeenCalled();
-    expect(getMeshcoreContacts).toHaveBeenCalled();
+    expect(getMt).toHaveBeenCalled();
+    expect(getMc).toHaveBeenCalled();
   });
 
   it('syncNodesMapToIdentityStore upserts MeshCore runtime node map into Zustand', () => {

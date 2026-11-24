@@ -2,7 +2,7 @@
  * Where the renderer runs: the Electron app, or a browser tab served by the headless server.
  * Browser tabs have no app window, tray or OS session, so window-only controls hide there.
  */
-import { meshTilesUrlToWebPath } from '@/shared/webBridgeProtocol';
+import { meshTilesUrlToWebPath, meshWeatherUrlToWebPath } from '@/shared/webBridgeProtocol';
 
 /**
  * Safe at module load (module-level constants such as `MAP_BASEMAPS` call it): reads the bridge
@@ -27,4 +27,9 @@ export function usesInlineEmojiPicker(): boolean {
  */
 export function hostMeshTilesUrl(url: string): string {
   return isWebHost() ? meshTilesUrlToWebPath(url) : url;
+}
+
+/** Weather radar tile URL for this host (`mesh-weather:` on desktop, `/tiles/@weather/…` in a browser). */
+export function hostMeshWeatherUrl(url: string): string {
+  return isWebHost() ? meshWeatherUrlToWebPath(url) : url;
 }

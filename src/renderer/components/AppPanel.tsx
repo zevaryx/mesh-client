@@ -11,9 +11,12 @@ import { exportSupportBundleToDisk } from '@/renderer/lib/exportSupportBundle';
 import type { MessageClearRefreshOptions } from '@/renderer/lib/hydrateIdentityStoresFromDb';
 import { DetailsChevron } from '@/renderer/lib/icons/detailsChevron';
 import { isLoraBlocklistProtocol } from '@/renderer/lib/loraBlocklist';
+import { MECP_PROTOCOL_VERSION } from '@/renderer/lib/mecp/mecpMessages';
 import { autoUpdateDownloadEnabledFromStored } from '@/shared/autoUpdateDownload';
 import { closeToTrayEnabledFromStored } from '@/shared/closeToTray';
 import { parseDatabaseSchemaTooNewFromMessage } from '@/shared/databaseSchemaTooNew';
+import { SETTINGS_DOCS_URL } from '@/shared/docsSite';
+import { powerSaveModeFromStored } from '@/shared/powerSavePolicy';
 import type { SupportBundleMode } from '@/shared/support-bundle.types';
 
 import type { LocationFilter } from '../App';
@@ -40,6 +43,10 @@ import {
 import type { OurPosition } from '../lib/gpsSource';
 import { getIdentityIdForProtocol } from '../lib/identityByProtocol';
 import {
+  acknowledgeMeshcomLicense,
+  isMeshcomLicenseAcknowledged,
+} from '../lib/meshcom/meshcomLicenseAck';
+import {
   DEFAULT_MESSAGE_RETENTION,
   MESSAGE_RETENTION_KEYS,
   MESSAGE_RETENTION_MAX_COUNT,
@@ -53,6 +60,7 @@ import { PROTOCOL_THEME } from '../lib/protocolTheme';
 import { useRadioProvider } from '../lib/radio/providerFactory';
 import { writeReduceMotion } from '../lib/reduceMotionPreference';
 import { getActiveSavedLocation, useSavedLocations } from '../lib/savedLocations';
+import { SCHEDULED_BROADCASTS_ENABLED_SETTING } from '../lib/scheduledBroadcasts/constants';
 import { nodeRecordsToMeshNodeMap } from '../lib/storeRecordAdapters';
 import {
   applyThemeColors,
@@ -83,22 +91,27 @@ import {
 import { type MeshNode, type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from '../lib/types';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
+import { useEnvironmentTelemetryStore } from '../stores/environmentTelemetryStore';
 import { getLiveChannelKey } from '../stores/liveChannelKeyStore';
 import { useNodeStore } from '../stores/nodeStore';
 import { usePositionHistoryStore } from '../stores/positionHistoryStore';
 import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
+import { useScheduledBroadcastsStore } from '../stores/scheduledBroadcastsStore';
 import { useTimeFormatStore } from '../stores/timeFormatStore';
 import { AppAiSection } from './AppAiSection';
 import { AppSupportSection } from './AppSupportSection';
 import { AppTranslationSection } from './AppTranslationSection';
+import { ChatNotificationPolicySettings } from './ChatNotificationPolicySettings';
 import { ConfirmModal } from './ConfirmModal';
 import { HelpTooltip } from './HelpTooltip';
+import { MeshComCallsignWatchlistSettings } from './MeshComCallsignWatchlistSettings';
 import NotificationSoundSettings from './NotificationSoundSettings';
 import SavedLocationsSection from './SavedLocationsSection';
 import { ThemePicker } from './ThemePicker';
 import { useToast } from './Toast';
 import { buttonClassName, DANGER_ROW_CLASS } from './ui/Button';
-import { INPUT_BOX_CLASS, SELECT_BOX_CLASS } from './ui/formClasses';
+import { DocsSiteLink } from './ui/DocsSiteLink';
+import { CHECKBOX_CLASS, INPUT_BOX_CLASS, SELECT_BOX_CLASS } from './ui/formClasses';
 import { SettingsCollapsible } from './ui/SettingsSection';
 
 /** Sentinel for "clear all channels" so MeshCore DM (`channel_idx === -1`) does not collide with "All". */
@@ -108,6 +121,7 @@ type DangerActionId =
   | 'resetDiagnostics'
   | 'clearGpsData'
   | 'clearPositionHistory'
+  | 'clearEnvironmentHistory'
   | 'deleteOldNodes'
   | 'pruneMqttOnlyNodes'
   | 'pruneUnnamedNodes'
@@ -119,6 +133,7 @@ type DangerActionId =
   | 'clearReticulumContacts'
   | 'clearMessages'
   | 'clearAllRepeaters'
+  | 'clearAllRooms'
   | 'clearAllData';
 
 const NODE_PRUNE_ACTIONS: DangerActionId[] = [
@@ -163,6 +178,8 @@ function gpsIntervalLabel(t: (key: string) => string, secs: number): string {
 interface AppSettings {
   autoPruneEnabled: boolean;
   autoPruneDays: number;
+  /** Danger Zone one-shot "delete nodes older than N days" preference. */
+  deleteNodesDays: number;
   pruneEmptyNamesEnabled: boolean;
   nodeCapEnabled: boolean;
   nodeCapCount: number;
@@ -200,6 +217,8 @@ interface AppSettings {
   autoUpdateDownloadEnabled: boolean;
   /** Closing the window while connected hides it to the tray; App → Window toggle. */
   closeToTray: boolean;
+  /** App → Window: keep the computer awake while connected. */
+  preventSleepWhileConnected: 'off' | 'rf' | 'always';
   meshcoreOpenWireCompatEnabled: boolean;
   meshcorePathHashMode: 0 | 1 | 2;
   rrcUnreadAllRoomMessages: boolean;
@@ -207,6 +226,7 @@ interface AppSettings {
   nodeSilenceAlertMinutes: number | null;
   nodeBatteryLowThreshold: number;
   notifyOnLinkDown: boolean;
+  notifyOnDiagnosticErrors: boolean;
   mecpStandingAlertEnabled: boolean;
   mecpRepeatAlertMinutes: number | null;
   hiddenProtocols: MeshProtocol[];
@@ -214,6 +234,7 @@ interface AppSettings {
 
 const DEFAULT_SETTINGS: AppSettings = {
   ...DEFAULT_APP_SETTINGS_SHARED,
+  deleteNodesDays: 90,
   filterMqttOnly: false,
   messageLimitEnabled: true,
   messageLimitCount: 1000,
@@ -226,9 +247,25 @@ function loadSettings(): AppSettings {
     'AppPanel loadSettings',
   );
   if (!parsed) return DEFAULT_SETTINGS;
+  const rawDeleteDays: unknown = parsed.deleteNodesDays;
+  const deleteNodesDays =
+    typeof rawDeleteDays === 'number' && Number.isFinite(rawDeleteDays) && rawDeleteDays >= 1
+      ? Math.trunc(rawDeleteDays)
+      : typeof rawDeleteDays === 'string'
+        ? (() => {
+            const trimmed = rawDeleteDays.trim();
+            const n = parseInt(trimmed, 10);
+            if (!Number.isFinite(n) || n < 1 || String(n) !== trimmed) {
+              return DEFAULT_SETTINGS.deleteNodesDays;
+            }
+            return n;
+          })()
+        : DEFAULT_SETTINGS.deleteNodesDays;
   return {
     ...DEFAULT_SETTINGS,
     ...parsed,
+    deleteNodesDays,
+    shareMyLocation: parsed.shareMyLocation === true,
     hiddenProtocols: sanitizeHiddenProtocols(parsed.hiddenProtocols),
     mecpStandingAlertEnabled: getOperationalAlertSettings().mecpStandingAlertEnabled,
   };
@@ -256,6 +293,7 @@ interface Props {
   /** The panel is on screen. It stays mounted once visited, so lists reload on each visit. */
   isActive?: boolean;
   onClearMeshcoreRepeaters?: () => Promise<void>;
+  onClearMeshcoreRooms?: () => Promise<void>;
   onAutoFloodAdvertIntervalChange?: (hours: number) => void;
   onAutoFloodAdvertTypeChange?: (type: 'flood' | 'zeroHop') => void;
   onChatCompactModeChange?: (compact: boolean) => void;
@@ -309,6 +347,7 @@ export default function AppPanel({
   onMessagesPruned,
   isActive = true,
   onClearMeshcoreRepeaters,
+  onClearMeshcoreRooms,
   onAutoFloodAdvertIntervalChange,
   onAutoFloodAdvertTypeChange,
   onChatCompactModeChange,
@@ -324,12 +363,43 @@ export default function AppPanel({
     localStorage.setItem('mesh-client:notifMuted', soundNotifEnabled ? '0' : '1');
   }, [soundNotifEnabled]);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
+  const [meshcomLicensePending, setMeshcomLicensePending] = useState(false);
   const [supportBundleExporting, setSupportBundleExporting] = useState<SupportBundleMode | null>(
     null,
   );
   const [mecpExportBusy, setMecpExportBusy] = useState(false);
+  const [verboseLogging, setVerboseLogging] = useState(false);
   const { addToast } = useToast();
   const { t } = useTranslation();
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const enabled = await window.electronAPI.log.isVerboseEnabled();
+        if (!cancelled) setVerboseLogging(enabled);
+      } catch (e) {
+        console.debug('[AppPanel] isVerboseEnabled failed: ' + errLikeToLogString(e));
+      }
+    })();
+    const off = window.electronAPI.log.onVerboseChanged((enabled) => {
+      setVerboseLogging(enabled);
+    });
+    return () => {
+      cancelled = true;
+      off();
+    };
+  }, []);
+
+  const onVerboseLoggingChange = useCallback(async (checked: boolean) => {
+    setVerboseLogging(checked);
+    try {
+      await window.electronAPI.appSettings.set('verboseLogging', checked ? '1' : '0');
+    } catch (e) {
+      console.warn('mcL0376 [AppPanel] verboseLogging persist failed ' + errLikeToLogString(e));
+      setVerboseLogging(!checked);
+    }
+  }, []);
   const resolveNodes = useCallback(
     (): Map<number, MeshNode> => nodesProp ?? readNodesMapForProtocol(protocol),
     [nodesProp, protocol],
@@ -346,6 +416,7 @@ export default function AppPanel({
   const historyWindowHours = usePositionHistoryStore((s) => s.historyWindowHours);
   const setHistoryWindow = usePositionHistoryStore((s) => s.setHistoryWindow);
   const clearHistory = usePositionHistoryStore((s) => s.clearHistory);
+  const clearEnvironmentHistory = useEnvironmentTelemetryStore((s) => s.clearHistory);
   const coordinateFormat = useCoordFormatStore((s) => s.coordinateFormat);
   const reticulumContactCount = useReticulumPeerStore((s) => s.contacts.size);
   const clearAllReticulumContacts = useReticulumPeerStore((s) => s.clearAllContacts);
@@ -376,13 +447,16 @@ export default function AppPanel({
   const closeToTrayConfirmedRef = useRef<boolean>(DEFAULT_APP_SETTINGS_SHARED.closeToTray);
   /** User toggled close-to-tray before the mount getAll() resolved; skip its stale value. */
   const closeToTrayTouchedRef = useRef(false);
+  const preventSleepConfirmedRef = useRef<AppSettings['preventSleepWhileConnected']>(
+    DEFAULT_APP_SETTINGS_SHARED.preventSleepWhileConnected,
+  );
+  const preventSleepTouchedRef = useRef(false);
   const [themeColors, setThemeColors] = useState<Record<ThemeColorKey, string>>(loadThemeColors);
   const [themeSurfaceId, setThemeSurfaceId] = useState<ThemeSurfaceId>(loadThemeSurfaceId);
   const [hasSavedThemeSnapshot, setHasSavedThemeSnapshot] = useState<boolean>(hasThemeSnapshot);
   const [messageActionsBarBgVisible, setMessageActionsBarBgVisibleState] = useState<boolean>(
     isMessageActionsBarBgVisible(),
   );
-  const [deleteAgeDays, setDeleteAgeDays] = useState(90);
   const [fontScale, setFontScale] = useState<number>(loadFontScale);
 
   const updateFontScale = useCallback((next: number) => {
@@ -449,7 +523,7 @@ export default function AppPanel({
       setHasSavedThemeSnapshot(true);
       addToast(t('appPanel.themeSaved'), 'success');
     } catch (err) {
-      console.warn('[AppPanel] saveThemeSnapshot failed ' + errLikeToLogString(err));
+      console.warn('mcL0358 [AppPanel] saveThemeSnapshot failed ' + errLikeToLogString(err));
       addToast(t('appPanel.themeSaveFailed'), 'error');
     }
   }, [addToast, t]);
@@ -462,7 +536,7 @@ export default function AppPanel({
       setMessageActionsBarBgVisibleState(isMessageActionsBarBgVisible());
       addToast(t('appPanel.themeRestored'), 'success');
     } catch (err) {
-      console.warn('[AppPanel] restoreThemeSnapshot failed ' + errLikeToLogString(err));
+      console.warn('mcL0359 [AppPanel] restoreThemeSnapshot failed ' + errLikeToLogString(err));
       addToast(t('appPanel.themeRestoreFailed'), 'error');
     }
   }, [addToast, t]);
@@ -477,7 +551,7 @@ export default function AppPanel({
       setMessageActionsBarBgVisibleState(false);
       addToast(t('appPanel.colorsReset'), 'success');
     } catch (err) {
-      console.warn('[AppPanel] resetThemeColors failed ' + errLikeToLogString(err));
+      console.warn('mcL0360 [AppPanel] resetThemeColors failed ' + errLikeToLogString(err));
       addToast(t('appPanel.themeResetFailed'), 'error');
     }
   }, [addToast, t]);
@@ -493,7 +567,7 @@ export default function AppPanel({
           addToast(t('appPanel.exportedTo', { path: exportPath }), 'success');
         }
       } catch (err) {
-        console.warn('[AppPanel] support bundle export failed ' + errLikeToLogString(err));
+        console.warn('mcL0361 [AppPanel] support bundle export failed ' + errLikeToLogString(err));
         addToast(
           t('appPanel.exportSupportBundleFailed', {
             message: err instanceof Error ? err.message : t('appPanel.unknownError'),
@@ -544,7 +618,8 @@ export default function AppPanel({
         })
         .catch((err: unknown) => {
           console.warn(
-            '[AppPanel] autoUpdateDownloadEnabled persist failed ' + errLikeToLogString(err),
+            'mcL0362 [AppPanel] autoUpdateDownloadEnabled persist failed ' +
+              errLikeToLogString(err),
           );
           // Main reads only SQLite, so roll the UI back to what the updater will actually use.
           const confirmed = autoUpdateDownloadConfirmedRef.current;
@@ -565,12 +640,35 @@ export default function AppPanel({
           closeToTrayConfirmedRef.current = enabled;
         })
         .catch((err: unknown) => {
-          console.warn('[AppPanel] closeToTray persist failed ' + errLikeToLogString(err));
+          console.warn('mcL0363 [AppPanel] closeToTray persist failed ' + errLikeToLogString(err));
           // Main reads only SQLite, so roll the UI back to what the close handler will use.
           const confirmed = closeToTrayConfirmedRef.current;
           setSettings((prev) => ({ ...prev, closeToTray: confirmed }));
           mergeAppSetting('closeToTray', confirmed, 'AppPanel updateSetting');
           addToast(t('appPanel.closeToTraySaveFailed'), 'error');
+        });
+    },
+    [addToast, t],
+  );
+
+  const persistPreventSleep = useCallback(
+    (mode: AppSettings['preventSleepWhileConnected']) => {
+      preventSleepTouchedRef.current = true;
+      void window.electronAPI.appSettings
+        .set('preventSleepWhileConnected', mode)
+        .then(() => {
+          preventSleepConfirmedRef.current = mode;
+        })
+        .catch((err: unknown) => {
+          console.warn(
+            'mcL0364 [AppPanel] preventSleepWhileConnected persist failed ' +
+              errLikeToLogString(err),
+          );
+          // Main reads only SQLite, so roll the UI back to the persisted policy.
+          const confirmed = preventSleepConfirmedRef.current;
+          setSettings((prev) => ({ ...prev, preventSleepWhileConnected: confirmed }));
+          mergeAppSetting('preventSleepWhileConnected', confirmed, 'AppPanel updateSetting');
+          addToast(t('appPanel.preventSleepSaveFailed'), 'error');
         });
     },
     [addToast, t],
@@ -584,14 +682,16 @@ export default function AppPanel({
       void window.electronAPI.appSettings
         .set('reduceMotion', value ? 'true' : 'false')
         .catch((err: unknown) => {
-          console.warn('[AppPanel] reduceMotion persist failed ' + errLikeToLogString(err));
+          console.warn('mcL0365 [AppPanel] reduceMotion persist failed ' + errLikeToLogString(err));
         });
     }
     if (key === 'use24HourTime') {
       void window.electronAPI.appSettings
         .set('use24HourTime', value ? 'true' : 'false')
         .catch((err: unknown) => {
-          console.warn('[AppPanel] use24HourTime persist failed ' + errLikeToLogString(err));
+          console.warn(
+            'mcL0366 [AppPanel] use24HourTime persist failed ' + errLikeToLogString(err),
+          );
         });
     }
     if (key === 'autoUpdateDownloadEnabled') {
@@ -599,6 +699,9 @@ export default function AppPanel({
     }
     if (key === 'closeToTray') {
       persistCloseToTray(Boolean(value));
+    }
+    if (key === 'preventSleepWhileConnected') {
+      persistPreventSleep(value as AppSettings['preventSleepWhileConnected']);
     }
   };
 
@@ -633,12 +736,21 @@ export default function AppPanel({
             prev.closeToTray === enabled ? prev : { ...prev, closeToTray: enabled },
           );
         }
+        if (!preventSleepTouchedRef.current) {
+          const mode = powerSaveModeFromStored(raw?.preventSleepWhileConnected);
+          preventSleepConfirmedRef.current = mode;
+          setSettings((prev) =>
+            prev.preventSleepWhileConnected === mode
+              ? prev
+              : { ...prev, preventSleepWhileConnected: mode },
+          );
+        }
         const loaded = parseMessageRetention(raw);
         setRetention(loaded);
         lastSavedRetentionRef.current = loaded;
       })
       .catch((err: unknown) => {
-        console.warn('[AppPanel] app settings hydrate failed ' + errLikeToLogString(err));
+        console.warn('mcL0367 [AppPanel] app settings hydrate failed ' + errLikeToLogString(err));
         if (cancelled) return;
         if (!autoUpdateDownloadTouchedRef.current) {
           autoUpdateDownloadConfirmedRef.current = false;
@@ -650,6 +762,16 @@ export default function AppPanel({
           // Main falls back to the default (on) when the flag cannot be read.
           closeToTrayConfirmedRef.current = true;
           setSettings((prev) => (prev.closeToTray ? prev : { ...prev, closeToTray: true }));
+        }
+        if (!preventSleepTouchedRef.current) {
+          // Main falls back to the default (`rf`) when the flag cannot be read.
+          const fallback = DEFAULT_APP_SETTINGS_SHARED.preventSleepWhileConnected;
+          preventSleepConfirmedRef.current = fallback;
+          setSettings((prev) =>
+            prev.preventSleepWhileConnected === fallback
+              ? prev
+              : { ...prev, preventSleepWhileConnected: fallback },
+          );
         }
       });
     return () => {
@@ -669,7 +791,9 @@ export default function AppPanel({
           lastSavedRetentionRef.current = { ...lastSavedRetentionRef.current, [key]: value };
         },
         (err: unknown) => {
-          console.error('[AppPanel] persist message retention failed ' + errLikeToLogString(err));
+          console.error(
+            'mcL0368 [AppPanel] persist message retention failed ' + errLikeToLogString(err),
+          );
           addToast(t('appPanel.failedSaveRetention'), 'error');
           setRetention(previous);
         },
@@ -679,7 +803,7 @@ export default function AppPanel({
   );
 
   const updateRetentionEnabled = useCallback(
-    (which: 'meshtastic' | 'meshcore' | 'reticulum' | 'rrc', enabled: boolean) => {
+    (which: 'meshtastic' | 'meshcore' | 'meshcom' | 'reticulum' | 'rrc', enabled: boolean) => {
       const previous = retention;
       const next = { ...previous, [`${which}Enabled`]: enabled };
       setRetention(next);
@@ -689,7 +813,7 @@ export default function AppPanel({
   );
 
   const updateRetentionCount = useCallback(
-    (which: 'meshtastic' | 'meshcore' | 'reticulum' | 'rrc', count: number) => {
+    (which: 'meshtastic' | 'meshcore' | 'meshcom' | 'reticulum' | 'rrc', count: number) => {
       const clamped = Math.max(
         MESSAGE_RETENTION_MIN_COUNT,
         Math.min(MESSAGE_RETENTION_MAX_COUNT, Math.floor(count) || MESSAGE_RETENTION_MIN_COUNT),
@@ -848,7 +972,7 @@ export default function AppPanel({
         'success',
       );
     } catch (err) {
-      console.warn('[AppPanel] pending action failed ' + errLikeToLogString(err));
+      console.warn('mcL0369 [AppPanel] pending action failed ' + errLikeToLogString(err));
       addToast(
         t('appPanel.actionFailed', {
           message: err instanceof Error ? err.message : t('appPanel.unknownError'),
@@ -859,12 +983,22 @@ export default function AppPanel({
   }, [pendingAction, myNodeNum, addToast, loadMsgChannels, onNodesPruned, onMessagesPruned, t]);
 
   return (
-    <div className="w-full space-y-6">
-      <h2 className="text-ink-200 text-xl font-semibold">{t('appPanel.title')}</h2>
+    <div data-panel-anchor="App" className="w-full space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-ink-200 text-xl font-semibold">{t('appPanel.title')}</h2>
+        <DocsSiteLink href={SETTINGS_DOCS_URL} />
+      </div>
 
       <SettingsCollapsible
         title={t('appPanel.protocolsSection')}
-        summaryExtra={<HelpTooltip text={t('appPanel.protocolsEnabledDesc')} />}
+        summaryExtra={
+          // Inside <summary>: must not be a nested focusable control (axe nested-interactive).
+          <HelpTooltip text={t('appPanel.protocolsEnabledDesc')} nonFocusableWrapper>
+            <span className="text-muted cursor-help text-xs select-none" aria-hidden="true">
+              ⓘ
+            </span>
+          </HelpTooltip>
+        }
       >
         <div data-setting-anchor="app.protocols.enabled" className="space-y-2">
           {REGISTERED_MESH_PROTOCOLS.map((proto) => {
@@ -881,6 +1015,15 @@ export default function AppPanel({
                   checked={enabled}
                   disabled={isLastEnabled}
                   onChange={(e) => {
+                    if (
+                      e.target.checked &&
+                      proto === 'meshcom' &&
+                      !isMeshcomLicenseAcknowledged()
+                    ) {
+                      e.target.checked = false;
+                      setMeshcomLicensePending(true);
+                      return;
+                    }
                     const next = e.target.checked
                       ? settings.hiddenProtocols.filter((p) => p !== proto)
                       : [...settings.hiddenProtocols, proto];
@@ -903,9 +1046,9 @@ export default function AppPanel({
         </div>
       </SettingsCollapsible>
 
-      {/* Log panel visibility */}
-      {onLogPanelVisibleChange && (
-        <SettingsCollapsible title={t('appPanel.logPanelSection')}>
+      {/* Log panel visibility + on-disk debug/info gate */}
+      <SettingsCollapsible title={t('appPanel.logPanelSection')}>
+        {onLogPanelVisibleChange && (
           <div data-setting-anchor="app.logPanel.showLogPanel">
             <div className="flex items-center gap-2">
               <input
@@ -927,8 +1070,28 @@ export default function AppPanel({
             </div>
             <p className="text-muted mt-2 text-xs">{t('appPanel.logPanelHelp')}</p>
           </div>
-        </SettingsCollapsible>
-      )}
+        )}
+        <div
+          data-setting-anchor="app.logPanel.verboseLogging"
+          className={onLogPanelVisibleChange ? 'mt-3 space-y-1' : 'space-y-1'}
+        >
+          <label className="text-ink-300 flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className={CHECKBOX_CLASS}
+              checked={verboseLogging}
+              onChange={(e) => {
+                void onVerboseLoggingChange(e.target.checked);
+              }}
+              aria-describedby="app-log-panel-verbose-logging-desc"
+            />
+            {t('appPanel.verboseLogging')}
+          </label>
+          <p id="app-log-panel-verbose-logging-desc" className="text-muted text-xs">
+            {t('appPanel.verboseLoggingDesc')}
+          </p>
+        </div>
+      </SettingsCollapsible>
 
       {/* Flood Advert schedule (MeshCore only) */}
       {protocol === 'meshcore' && (
@@ -1639,43 +1802,92 @@ export default function AppPanel({
               <span className="text-ink-300 text-sm">{t('common.messages')}</span>
             </div>
             {protocol === 'meshcore' ? (
+              <>
+                <div
+                  data-setting-anchor="app.retention.meshcoreMessageCap"
+                  className="border-ink-700 flex items-center gap-2 border-t pt-2"
+                >
+                  <input
+                    type="checkbox"
+                    id="messageRetentionMeshcore"
+                    checked={retention.meshcoreEnabled}
+                    onChange={(e) => {
+                      updateRetentionEnabled('meshcore', e.target.checked);
+                    }}
+                    aria-label={t('appPanel.capStoredMessages')}
+                    className="accent-brand-green"
+                  />
+                  <label
+                    id="apppanel-message-retention-meshcore-label"
+                    htmlFor="messageRetentionMeshcore"
+                    className="text-ink-300 flex-1 cursor-pointer text-sm"
+                  >
+                    {t('appPanel.capStoredMessagesLabel')}
+                  </label>
+                  <input
+                    id="apppanel-message-retention-meshcore-count"
+                    type="number"
+                    min={MESSAGE_RETENTION_MIN_COUNT}
+                    max={MESSAGE_RETENTION_MAX_COUNT}
+                    value={retention.meshcoreCount}
+                    onChange={(e) => {
+                      updateRetentionCount(
+                        'meshcore',
+                        parseInt(e.target.value, 10) || MESSAGE_RETENTION_MIN_COUNT,
+                      );
+                    }}
+                    disabled={!retention.meshcoreEnabled}
+                    aria-labelledby="apppanel-message-retention-meshcore-label"
+                    aria-label={t('appPanel.capStoredMessagesCountAria', {
+                      count: retention.meshcoreCount,
+                    })}
+                    className={`${INPUT_BOX_CLASS} w-24 text-right`}
+                  />
+                  <span className="text-ink-300 text-sm">{t('common.messages')}</span>
+                </div>
+                {/* Protocol-specific: only MeshCore has Rooms in this cap (RRC has its own row). */}
+                <p className="text-muted pl-6 text-xs">
+                  {t('appPanel.meshcoreRoomPostRetentionHint')}
+                </p>
+              </>
+            ) : protocol === 'meshcom' ? (
               <div
-                data-setting-anchor="app.retention.meshcoreMessageCap"
+                data-setting-anchor="app.retention.meshcomMessageCap"
                 className="border-ink-700 flex items-center gap-2 border-t pt-2"
               >
                 <input
                   type="checkbox"
-                  id="messageRetentionMeshcore"
-                  checked={retention.meshcoreEnabled}
+                  id="messageRetentionMeshcom"
+                  checked={retention.meshcomEnabled}
                   onChange={(e) => {
-                    updateRetentionEnabled('meshcore', e.target.checked);
+                    updateRetentionEnabled('meshcom', e.target.checked);
                   }}
                   aria-label={t('appPanel.capStoredMessages')}
                   className="accent-brand-green"
                 />
                 <label
-                  id="apppanel-message-retention-meshcore-label"
-                  htmlFor="messageRetentionMeshcore"
+                  id="apppanel-message-retention-meshcom-label"
+                  htmlFor="messageRetentionMeshcom"
                   className="text-ink-300 flex-1 cursor-pointer text-sm"
                 >
                   {t('appPanel.capStoredMessagesLabel')}
                 </label>
                 <input
-                  id="apppanel-message-retention-meshcore-count"
+                  id="apppanel-message-retention-meshcom-count"
                   type="number"
                   min={MESSAGE_RETENTION_MIN_COUNT}
                   max={MESSAGE_RETENTION_MAX_COUNT}
-                  value={retention.meshcoreCount}
+                  value={retention.meshcomCount}
                   onChange={(e) => {
                     updateRetentionCount(
-                      'meshcore',
+                      'meshcom',
                       parseInt(e.target.value, 10) || MESSAGE_RETENTION_MIN_COUNT,
                     );
                   }}
-                  disabled={!retention.meshcoreEnabled}
-                  aria-labelledby="apppanel-message-retention-meshcore-label"
+                  disabled={!retention.meshcomEnabled}
+                  aria-labelledby="apppanel-message-retention-meshcom-label"
                   aria-label={t('appPanel.capStoredMessagesCountAria', {
-                    count: retention.meshcoreCount,
+                    count: retention.meshcomCount,
                   })}
                   className={`${INPUT_BOX_CLASS} w-24 text-right`}
                 />
@@ -1869,7 +2081,7 @@ export default function AppPanel({
                         .set('storeForwardAutoFetchHistory', enabled ? 'true' : 'false')
                         .catch((err: unknown) => {
                           console.warn(
-                            '[AppPanel] storeForwardAutoFetchHistory persist failed ' +
+                            'mcL0370 [AppPanel] storeForwardAutoFetchHistory persist failed ' +
                               errLikeToLogString(err),
                           );
                         });
@@ -1904,7 +2116,7 @@ export default function AppPanel({
                           .set('storeForwardHistoryProfile', value)
                           .catch((err: unknown) => {
                             console.warn(
-                              '[AppPanel] storeForwardHistoryProfile persist failed ' +
+                              'mcL0371 [AppPanel] storeForwardHistoryProfile persist failed ' +
                                 errLikeToLogString(err),
                             );
                           });
@@ -1967,6 +2179,27 @@ export default function AppPanel({
             {t('appPanel.closeToTray')}
           </label>
           <HelpTooltip text={t('appPanel.closeToTrayDesc')} />
+        </div>
+        <div data-setting-anchor="app.window.preventSleep" className="flex items-center gap-2">
+          <label htmlFor="preventSleepWhileConnected" className="text-ink-300 text-sm">
+            {t('appPanel.preventSleep')}
+          </label>
+          <select
+            id="preventSleepWhileConnected"
+            value={settings.preventSleepWhileConnected}
+            onChange={(e) => {
+              const value =
+                e.target.value === 'always' ? 'always' : e.target.value === 'off' ? 'off' : 'rf';
+              updateSetting('preventSleepWhileConnected', value);
+            }}
+            aria-label={t('appPanel.preventSleepAria')}
+            className={SELECT_BOX_CLASS}
+          >
+            <option value="rf">{t('appPanel.preventSleepOptionRf')}</option>
+            <option value="always">{t('appPanel.preventSleepOptionAlways')}</option>
+            <option value="off">{t('appPanel.preventSleepOptionOff')}</option>
+          </select>
+          <HelpTooltip text={t('appPanel.preventSleepHint')} />
         </div>
       </SettingsCollapsible>
 
@@ -2128,8 +2361,11 @@ export default function AppPanel({
                       {t(meta.descriptionKey)}
                     </div>
                   </div>
+                  {/* Phones (under md, SHELL_COMPACT_QUERY): wraps rather than scrolling on its
+                      own (no nested strips, #356), and the 18rem basis drops the swatches below
+                      the label. From md up the row stays on one line, as on desktop before. */}
                   <div
-                    className="flex max-w-full min-w-0 flex-1 [scrollbar-width:thin] flex-nowrap gap-1 py-0.5"
+                    className="flex max-w-full min-w-0 flex-[1_1_18rem] flex-wrap gap-1 py-0.5 md:flex-1 md:flex-nowrap"
                     role="group"
                     aria-labelledby={`theme-color-heading-${meta.key}`}
                   >
@@ -2229,8 +2465,20 @@ export default function AppPanel({
             {t('appPanel.soundNotifications')}
           </label>
         </div>
+        <div data-setting-anchor="app.notifications.mode">
+          <ChatNotificationPolicySettings />
+        </div>
         <div data-setting-anchor="app.notifications.sounds">
           <NotificationSoundSettings />
+        </div>
+        <div
+          className="border-ink-700/60 space-y-2 border-t pt-2"
+          data-setting-anchor="app.notifications.meshcomWatchlist"
+        >
+          <h4 className="text-muted text-xs font-medium">
+            {t('appPanel.meshcomWatchlistHeading')}
+          </h4>
+          <MeshComCallsignWatchlistSettings />
         </div>
         <div className="border-ink-700/60 space-y-2 border-t pt-2">
           <h4 className="text-muted text-xs font-medium">{t('appPanel.opsAlertsHeading')}</h4>
@@ -2295,6 +2543,28 @@ export default function AppPanel({
               {t('appPanel.notifyOnLinkDown')}
             </label>
           </div>
+          <div
+            data-setting-anchor="app.notifications.diagnosticErrors"
+            className="flex items-center gap-3"
+          >
+            <input
+              type="checkbox"
+              id="notifyOnDiagnosticErrors"
+              checked={settings.notifyOnDiagnosticErrors}
+              onChange={(e) => {
+                updateSetting('notifyOnDiagnosticErrors', e.target.checked);
+              }}
+              aria-label={t('appPanel.notifyOnDiagnosticErrors')}
+              className="accent-brand-green h-4 w-4 rounded"
+            />
+            <label
+              htmlFor="notifyOnDiagnosticErrors"
+              className="text-ink-300 cursor-pointer text-sm"
+            >
+              {t('appPanel.notifyOnDiagnosticErrors')}
+            </label>
+          </div>
+          <p className="text-muted text-xs">{t('appPanel.notifyOnDiagnosticErrorsHint')}</p>
         </div>
         {hasRrcPanel && (
           <div data-setting-anchor="app.notifications.rrcUnreadAll" className="space-y-1">
@@ -2344,7 +2614,7 @@ export default function AppPanel({
                   addToast(t('appPanel.exportedTo', { path }), 'success');
                 }
               } catch (err) {
-                console.warn('[AppPanel] export failed ' + errLikeToLogString(err));
+                console.warn('mcL0372 [AppPanel] export failed ' + errLikeToLogString(err));
                 addToast(
                   t('appPanel.exportFailed', {
                     message: err instanceof Error ? err.message : t('appPanel.unknownError'),
@@ -2371,7 +2641,7 @@ export default function AppPanel({
                   addToast(t('appPanel.debugSnapshotFailed'), 'error');
                 }
               } catch (err) {
-                console.warn('[AppPanel] debug snapshot failed ' + errLikeToLogString(err));
+                console.warn('mcL0373 [AppPanel] debug snapshot failed ' + errLikeToLogString(err));
                 addToast(t('appPanel.debugSnapshotFailed'), 'error');
               }
             }}
@@ -2398,7 +2668,7 @@ export default function AppPanel({
                   );
                 }
               } catch (err) {
-                console.warn('[AppPanel] import failed ' + errLikeToLogString(err));
+                console.warn('mcL0374 [AppPanel] import failed ' + errLikeToLogString(err));
                 const schemaTooNew =
                   err instanceof Error ? parseDatabaseSchemaTooNewFromMessage(err.message) : null;
                 addToast(
@@ -2437,6 +2707,9 @@ export default function AppPanel({
         <div className="space-y-3 border-t border-red-900/40 px-4 pt-3 pb-4">
           <div className="space-y-1">
             <p className="text-muted text-xs leading-relaxed">{t('mecp.section.hint')}</p>
+            <p className="text-muted text-xs">
+              {t('mecp.section.protocolVersion', { version: MECP_PROTOCOL_VERSION })}
+            </p>
             <div className="flex flex-wrap gap-x-3 gap-y-1">
               <a
                 href="https://mecp.radio/"
@@ -2448,7 +2721,7 @@ export default function AppPanel({
                 {t('mecp.section.learnMore')}
               </a>
               <a
-                href="https://github.com/xiang-dev-1/MECP"
+                href="https://github.com/mecp-org/MECP"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-muted text-xs underline-offset-2 hover:underline"
@@ -2560,7 +2833,7 @@ export default function AppPanel({
                 })
                 .catch((err: unknown) => {
                   console.warn(
-                    '[AppPanel] MECP export failed',
+                    'mcL0375 [AppPanel] MECP export failed',
                     err instanceof Error ? err.message : err,
                   );
                   addToast(t('mecp.exportLogFailed'), 'error');
@@ -2674,6 +2947,35 @@ export default function AppPanel({
           </button>
         </div>
 
+        <div className="space-y-2 border-t border-red-900/50 pt-4">
+          <div className="text-xs font-medium text-red-400/90">
+            {t('appPanel.dangerZoneEnvironmentHistoryHeading')}
+          </div>
+          <p className="text-muted text-xs leading-relaxed">
+            {t('appPanel.dangerZoneEnvironmentHistoryDesc')}
+          </p>
+          <button
+            data-setting-anchor="app.danger.clearEnvironmentHistory"
+            type="button"
+            aria-label={t('appPanel.clearEnvironmentHistory')}
+            onClick={() => {
+              executeWithConfirmation({
+                actionId: 'clearEnvironmentHistory',
+                title: t('appPanel.clearEnvironmentHistory'),
+                message: t('appPanel.clearEnvironmentHistoryConfirm'),
+                confirmLabel: t('appPanel.clearEnvironmentHistory'),
+                danger: true,
+                action: async () => {
+                  await clearEnvironmentHistory();
+                },
+              });
+            }}
+            className={buttonClassName('danger', 'md')}
+          >
+            {t('appPanel.clearEnvironmentHistory')}
+          </button>
+        </div>
+
         {/* Nodes */}
         <div className="space-y-3 border-t border-red-900/50 pt-4">
           <div className="text-xs font-medium text-red-400/90">
@@ -2687,11 +2989,13 @@ export default function AppPanel({
               id="apppanel-delete-age-days"
               type="number"
               min={1}
-              value={deleteAgeDays}
+              value={settings.deleteNodesDays}
               onChange={(e) => {
-                setDeleteAgeDays(Math.max(1, parseInt(e.target.value) || 1));
+                updateSetting('deleteNodesDays', Math.max(1, parseInt(e.target.value) || 1));
               }}
-              aria-label={t('appPanel.deleteNodesOlderThanAria', { days: deleteAgeDays })}
+              aria-label={t('appPanel.deleteNodesOlderThanAria', {
+                days: settings.deleteNodesDays,
+              })}
               className="bg-app-bg text-body text-ink-200 h-8 w-20 rounded-lg border border-red-800/60 px-2.5 text-right focus:border-red-500 focus:outline-none pointer-coarse:h-10"
             />
             <span className="text-ink-300 text-sm">{t('common.days')}</span>
@@ -2704,13 +3008,13 @@ export default function AppPanel({
                   actionId: 'deleteOldNodes',
                   title: t('appPanel.deleteOldNodes'),
                   message: t('appPanel.deleteOldNodesConfirm', {
-                    days: deleteAgeDays,
-                    count: deleteAgeDays,
+                    days: settings.deleteNodesDays,
+                    count: settings.deleteNodesDays,
                   }),
                   confirmLabel: t('appPanel.deleteOldNodes'),
                   danger: true,
                   action: async () => {
-                    await window.electronAPI.db.deleteNodesByAge(deleteAgeDays);
+                    await window.electronAPI.db.deleteNodesByAge(settings.deleteNodesDays);
                   },
                 });
               }}
@@ -3106,29 +3410,51 @@ export default function AppPanel({
         </div>
 
         {/* MeshCore */}
-        {onClearMeshcoreRepeaters && (
+        {(onClearMeshcoreRepeaters || onClearMeshcoreRooms) && (
           <div className="space-y-2 border-t border-red-900/50 pt-4">
             <div className="text-xs font-medium text-red-400">
               {t('appPanel.dangerZoneMeshcoreHeading')}
             </div>
-            <button
-              data-setting-anchor="app.danger.clearAllRepeaters"
-              type="button"
-              aria-label={t('appPanel.clearAllRepeaters')}
-              onClick={() => {
-                executeWithConfirmation({
-                  actionId: 'clearAllRepeaters',
-                  title: t('appPanel.clearAllRepeaters'),
-                  message: t('appPanel.clearAllRepeatersConfirm'),
-                  confirmLabel: t('appPanel.clearAllRepeaters'),
-                  danger: true,
-                  action: onClearMeshcoreRepeaters,
-                });
-              }}
-              className={buttonClassName('danger', 'md')}
-            >
-              {t('appPanel.clearAllRepeaters')}
-            </button>
+            {onClearMeshcoreRepeaters ? (
+              <button
+                data-setting-anchor="app.danger.clearAllRepeaters"
+                type="button"
+                aria-label={t('appPanel.clearAllRepeaters')}
+                onClick={() => {
+                  executeWithConfirmation({
+                    actionId: 'clearAllRepeaters',
+                    title: t('appPanel.clearAllRepeaters'),
+                    message: t('appPanel.clearAllRepeatersConfirm'),
+                    confirmLabel: t('appPanel.clearAllRepeaters'),
+                    danger: true,
+                    action: onClearMeshcoreRepeaters,
+                  });
+                }}
+                className={buttonClassName('danger', 'md')}
+              >
+                {t('appPanel.clearAllRepeaters')}
+              </button>
+            ) : null}
+            {onClearMeshcoreRooms ? (
+              <button
+                data-setting-anchor="app.danger.clearAllRooms"
+                type="button"
+                aria-label={t('appPanel.clearAllRooms')}
+                onClick={() => {
+                  executeWithConfirmation({
+                    actionId: 'clearAllRooms',
+                    title: t('appPanel.clearAllRooms'),
+                    message: t('appPanel.clearAllRoomsConfirm'),
+                    confirmLabel: t('appPanel.clearAllRooms'),
+                    danger: true,
+                    action: onClearMeshcoreRooms,
+                  });
+                }}
+                className={buttonClassName('danger', 'md')}
+              >
+                {t('appPanel.clearAllRooms')}
+              </button>
+            ) : null}
           </div>
         )}
 
@@ -3161,6 +3487,19 @@ export default function AppPanel({
                     await window.electronAPI.db.clearMessages();
                   }
                   await window.electronAPI.db.clearNodes();
+                  // Disable the master switch first so the scheduler cannot fire mid-clear.
+                  mergeAppSetting(
+                    SCHEDULED_BROADCASTS_ENABLED_SETTING,
+                    false,
+                    'AppPanel clearAllLocalData',
+                  );
+                  await window.electronAPI.appSettings.set(
+                    SCHEDULED_BROADCASTS_ENABLED_SETTING,
+                    'false',
+                  );
+                  await useScheduledBroadcastsStore.getState().clearAll();
+                  const { useTeamRosterStore } = await import('../stores/teamRosterStore');
+                  await useTeamRosterStore.getState().clearAll();
                   await window.electronAPI.clearSessionData();
                 },
               });
@@ -3182,6 +3521,24 @@ export default function AppPanel({
           onConfirm={handleConfirm}
           onCancel={() => {
             setPendingAction(null);
+          }}
+        />
+      )}
+      {meshcomLicensePending && (
+        <ConfirmModal
+          title={t('meshcom.licenseNoticeTitle')}
+          message={t('meshcom.licenseNoticeBody')}
+          confirmLabel={t('meshcom.licenseNoticeAccept')}
+          onConfirm={() => {
+            acknowledgeMeshcomLicense();
+            setMeshcomLicensePending(false);
+            updateSetting(
+              'hiddenProtocols',
+              sanitizeHiddenProtocols(settings.hiddenProtocols.filter((p) => p !== 'meshcom')),
+            );
+          }}
+          onCancel={() => {
+            setMeshcomLicensePending(false);
           }}
         />
       )}

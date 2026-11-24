@@ -67,6 +67,8 @@ export async function buildMainProcess(opts = {}) {
     format: 'cjs',
     define: {
       __MESH_CLIENT_BUILD_INFO__: JSON.stringify(buildInfoRaw),
+      // Drop Vitest-only Catch up prompt imports from the production main bundle.
+      'process.env.VITEST': 'undefined',
     },
     minify,
     metafile: Boolean(metafilePath),
@@ -80,6 +82,234 @@ export async function buildMainProcess(opts = {}) {
     platform: 'node',
     format: 'cjs',
     outfile: path.join(path.dirname(outfile), 'translation-worker.js'),
+    minify,
+    logLevel: 'info',
+  });
+
+  // Keep Catch up prompt text out of the measured main `index.js` budget.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/shared/aiSummaryPrompt.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'ai-summary-prompt.js'),
+    minify,
+    logLevel: 'info',
+  });
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/shared/aiFollowUpPrompt.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'ai-follow-up-prompt.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Offline model catalog (HF pins) — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ai/local/modelCatalogData.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'ai-local-models.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // OS AI / MLX Metal ensure+spawn — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ai/nativeRuntime.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'ai-native-runtime.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Combined identity hydration SQL — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/identityHydrationSnapshot.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'identity-hydration.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Team roster IPC — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/team-roster-handlers.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'team-roster-handlers.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Team roster IPC failure stubs — sibling chunk loaded only when the primary bundle fails.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/team-roster-handlers-fallback.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'team-roster-handlers-fallback.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Environment telemetry IPC — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/environment-telemetry-handlers.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'environment-telemetry-handlers.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  // Environment telemetry IPC failure stubs — sibling chunk loaded only when the primary bundle fails.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/environment-telemetry-handlers-fallback.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'environment-telemetry-handlers-fallback.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  // Tray unread BGRA overlay — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/trayUnreadDot.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'tray-unread-dot.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Scheduled-broadcasts interval CHECK strip — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/scheduledBroadcastsIntervalRebuild.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'scheduled-broadcasts-interval-rebuild.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // MQTT publishWaypoint arg validation (incl. 2.8 geofence) — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/mqttPublishWaypointValidation.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'mqtt-publish-waypoint-validation.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Windows notification SoundPlayer (#1487) — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/notificationSoundPlayWav.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'notification-sound-play-wav.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // Shared nodes upsert SQL + batch helpers — keep out of measured main `index.js`.
+  // Externalize electron: meshtasticNodeRenumber → log-service imports `app`; bundling the
+  // npm launcher into this sibling makes require() run install.js / throw in packaged main.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/nodeUpsert.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'node-upsert.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  // Mozilla translation CDN pins — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/translation/translationManifest.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'translation-manifest.js'),
+    minify,
+    logLevel: 'info',
+  });
+  // MeshCom SQLite IPC — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/meshcom-db-handlers.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'meshcom-db-handlers.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  // MeshCom SQLite IPC failure stubs — sibling chunk loaded only when the primary bundle fails.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/meshcom-db-handlers-fallback.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'meshcom-db-handlers-fallback.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  // MeshCom EXTUDP bridge — keep out of measured main `index.js`.
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/udp-bridge.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'udp-bridge.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/loadMeshcomUdpBridge.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'loadMeshcomUdpBridge.js'),
+    external: ['electron'],
+    minify,
+    logLevel: 'info',
+  });
+  await esbuild.build({
+    absWorkingDir,
+    entryPoints: ['src/main/ipc/udp-bridge-fallback.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: path.join(path.dirname(outfile), 'udp-bridge-fallback.js'),
+    external: ['electron'],
     minify,
     logLevel: 'info',
   });

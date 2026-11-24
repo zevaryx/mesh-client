@@ -4,11 +4,6 @@
  * server through `db-meshtastic-handlers.ts` / `db-meshcore-handlers.ts`.
  */
 import { isChannelIdentityKey } from '../../shared/channelIdentityKey';
-import {
-  sanitizeMeshcoreAdvLatLonForDb,
-  sanitizeMeshcoreLastAdvertForDb,
-} from '../../shared/meshcoreContactSanitize';
-import { type MeshcoreContactUpsertParams } from '../database';
 import { validateMeshcoreMessageLocalOrder } from '../meshcoreMessageChannel';
 
 export const MAX_PAYLOAD_LENGTH = 1024 * 1024; // 1MB cap for message payload
@@ -30,6 +25,12 @@ export function safeNonNegativeSafeInteger(value: unknown): number {
     throw new Error('Invalid non-negative safe integer');
   }
   return value;
+}
+
+/** Optional non-negative safe integer; `undefined` / `null` → null. */
+export function optionalNonNegativeSafeInteger(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  return safeNonNegativeSafeInteger(value);
 }
 
 /** MeshCore chat channel index (-2 Rooms, -1 DMs, 0+ group channels). */
@@ -248,39 +249,9 @@ export function validateSaveMeshcoreContact(contact: unknown): asserts contact i
   }
 }
 
-export function meshcoreContactInputToUpsertParams(
-  c: Record<string, unknown>,
-): MeshcoreContactUpsertParams {
-  const coords = sanitizeMeshcoreAdvLatLonForDb(
-    c.adv_lat != null ? Number(c.adv_lat) : null,
-    c.adv_lon != null ? Number(c.adv_lon) : null,
-  );
-  return {
-    node_id: Number(c.node_id),
-    public_key: c.public_key as string,
-    adv_name: typeof c.adv_name === 'string' ? c.adv_name : null,
-    contact_type: c.contact_type != null ? Number(c.contact_type) : 0,
-    last_advert: sanitizeMeshcoreLastAdvertForDb(
-      c.last_advert != null ? Number(c.last_advert) : null,
-    ),
-    adv_lat: coords.adv_lat,
-    adv_lon: coords.adv_lon,
-    last_snr: c.last_snr != null ? Number(c.last_snr) : null,
-    last_rssi: c.last_rssi != null ? Number(c.last_rssi) : null,
-    nickname: typeof c.nickname === 'string' ? c.nickname : null,
-    contact_flags: c.contact_flags != null ? Number(c.contact_flags) : 0,
-    hops_away: c.hops_away != null ? Number(c.hops_away) : null,
-    on_radio: c.on_radio != null ? Number(c.on_radio) : null,
-    last_synced_from_radio:
-      typeof c.last_synced_from_radio === 'string' ? c.last_synced_from_radio : null,
-  };
-}
-
 export function capStatusString(label: string, value: string | undefined | null): string | null {
   if (value == null) return null;
   if (value.length > MAX_STATUS_STRING)
     throw new Error(`${label} exceeds maximum length (${MAX_STATUS_STRING})`);
   return value;
 }
-
-export const DB_SAVE_NODE_PATH_MAX_BYTES = 16 * 1024;

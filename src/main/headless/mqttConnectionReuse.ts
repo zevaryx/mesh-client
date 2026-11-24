@@ -7,7 +7,7 @@
 import type { MQTTSettings, MQTTStatus } from '../../renderer/lib/types';
 
 export function createMqttConnectionReuse(): (
-  protocol: 'meshtastic' | 'meshcore',
+  protocol: 'meshtastic' | 'meshcore' | 'meshcom',
   settings: MQTTSettings,
   status: MQTTStatus,
 ) => boolean {

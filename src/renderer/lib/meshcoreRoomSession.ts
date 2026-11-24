@@ -1,23 +1,30 @@
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 
-import { serializeMeshcoreUserMessage } from './meshcore/meshcoreMessageI18n';
+import {
+  deserializeMeshcoreUserMessage,
+  serializeMeshcoreUserMessage,
+} from './meshcore/meshcoreMessageI18n';
 import { resolveRoomAdminPassword } from './meshcoreInfraAdminSecrets';
+import { isMeshcoreNotFoundError, isMeshcoreTableFullError } from './meshcoreRadioErr';
 import type { MeshcoreRadioConnection } from './meshcoreRepeaterRpcCommon';
-import { meshcoreLoginErrorIsAuthFailure } from './meshcoreRepeaterRpcCommon';
 import type { MeshcoreRepeaterRunSerialized } from './meshcoreRepeaterRpcQueuedSend';
 import type { MeshcoreRepeaterLoginConn } from './meshcoreRepeaterSession';
 import { assertMeshcoreRepeaterLoginOk, meshcoreRepeaterTryLogin } from './meshcoreRepeaterSession';
+import { getMeshcoreRoomCredential } from './meshcoreRoomCredentialStorage';
 import {
   clearMeshcoreRoomLoginQueue,
   dequeueMeshcoreRoomLogin,
   enqueueMeshcoreRoomLogin,
   resetMeshcoreRoomLoginQueue,
 } from './meshcoreRoomLoginQueue';
-import { MESHCORE_ROOM_LOGIN_ABORT_MESSAGE, runMeshcoreRoomLogin } from './meshcoreRoomLoginRpc';
+import {
+  MESHCORE_ROOM_LOGIN_ABORT_MESSAGE,
+  MESHCORE_ROOM_LOGIN_REJECTED_MESSAGE,
+  runMeshcoreRoomLogin,
+} from './meshcoreRoomLoginRpc';
 import { runMeshcoreRoomLogout } from './meshcoreRoomLogoutRpc';
 import { getMeshcoreRoomLastPostAt } from './meshcoreRoomSyncStorage';
 import {
-  MESHCORE_REPEATER_ZERO_HOP_LOGIN_EXTRA_TIMEOUT_MS,
   MESHCORE_ROOM_LOGIN_MAX_ATTEMPTS,
   MESHCORE_ROOM_LOGIN_RETRY_DELAY_MS,
   type MeshcoreCompanionTransport,
@@ -325,8 +332,24 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
+/** User messages {@link meshcoreRoomLoginFailureMessage} gives a LoginFail, and nothing else. */
+const MESHCORE_ROOM_LOGIN_REJECTED_KEYS: ReadonlySet<string> = new Set([
+  'meshcore.errors.roomLogin.rejectedBlankGuest',
+  'meshcore.errors.roomLogin.rejectedDefaultGuest',
+  'meshcore.errors.roomLogin.rejectedCheckPassword',
+]);
+
+/**
+ * True only when the room server refused the password or ACL: the LoginFail error from
+ * `runMeshcoreRoomLogin`, or the message `meshcoreRoomLogin` throws for it after its retries.
+ * Companion refusals ("radio rejected ..."), timeouts and route errors are not auth failures, even
+ * though their text may say "rejected".
+ */
 export function meshcoreRoomLoginErrorIsAuthFailure(err: unknown): boolean {
-  return meshcoreLoginErrorIsAuthFailure(err);
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (message === MESHCORE_ROOM_LOGIN_REJECTED_MESSAGE) return true;
+  const ref = deserializeMeshcoreUserMessage(message);
+  return typeof ref === 'object' && 'key' in ref && MESHCORE_ROOM_LOGIN_REJECTED_KEYS.has(ref.key);
 }
 
 export function meshcoreRoomLoginErrorIsNoRoute(err: unknown): boolean {
@@ -346,6 +369,12 @@ export function meshcoreRoomLoginFailureMessage(
       return { key: 'meshcore.errors.roomLogin.rejectedDefaultGuest' };
     }
     return { key: 'meshcore.errors.roomLogin.rejectedCheckPassword' };
+  }
+  if (isMeshcoreNotFoundError(err)) {
+    return { key: 'meshcore.errors.radioContactMissing' };
+  }
+  if (isMeshcoreTableFullError(err)) {
+    return { key: 'meshcore.errors.radioContactTableFull' };
   }
   if (msg.includes('timeout') || msg.includes('loginRoom') || msg.includes('program the route')) {
     if (password.length === 0) {
@@ -420,12 +449,12 @@ export async function meshcoreRoomLogin(
           const errMsg = errLikeToLogString(e);
           if (attempt < MESHCORE_ROOM_LOGIN_MAX_ATTEMPTS) {
             console.warn(
-              `[meshcoreRoomSession] room login attempt ${attempt}/${MESHCORE_ROOM_LOGIN_MAX_ATTEMPTS} failed ${errMsg}`,
+              `mcL0934 [meshcoreRoomSession] room login attempt ${attempt}/${MESHCORE_ROOM_LOGIN_MAX_ATTEMPTS} failed ${errMsg}`,
             );
             throwIfRoomLoginAborted(signal);
             await meshcoreAbortablePromise(sleepMs(MESHCORE_ROOM_LOGIN_RETRY_DELAY_MS), signal);
           } else {
-            console.warn('[meshcoreRoomSession] room login failed ' + errMsg);
+            console.warn('mcL0935 [meshcoreRoomSession] room login failed ' + errMsg);
           }
         }
       }
@@ -509,6 +538,75 @@ export async function meshcoreRoomTryRelogin(
   return roleOk;
 }
 
+/**
+ * Ensure a postable room session before post (e.g. scheduled broadcast).
+ *
+ * Order: existing can-post session → session guest password SendLogin → saved
+ * guest credential SendLogin. Skips the credential attempt when session login
+ * was explicitly rejected and the saved guest password matches (same password
+ * would not help). Still retries the saved credential after transient session
+ * failures, or when the saved guest password differs. Admin-only credentials
+ * are ignored (no guestPassword key).
+ */
+export async function meshcoreRoomTryEnsureCanPost(
+  conn: MeshcoreRoomLoginConn,
+  nodeId: number,
+  pubKey: Uint8Array,
+  opts?: {
+    hopsAway?: number;
+    companionTransport?: MeshcoreCompanionTransport;
+  },
+): Promise<boolean> {
+  if (meshcoreRoomCanPost(nodeId)) return true;
+
+  const session = sessions.get(nodeId);
+  let sessionGuestTried: string | undefined;
+  let sessionAuthRejected = false;
+
+  if (session) {
+    sessionGuestTried = meshcoreRoomEffectiveGuestPassword(session.guestPassword);
+    try {
+      await meshcoreRoomLogin(conn, nodeId, pubKey, sessionGuestTried, {
+        adminPassword: session.adminPassword,
+        guestPassword: session.guestPassword,
+        hopsAway: opts?.hopsAway,
+        companionTransport: opts?.companionTransport,
+        forceRelogin: true,
+      });
+      if (meshcoreRoomCanPost(nodeId)) return true;
+    } catch (e: unknown) {
+      if (meshcoreIsRoomLoginAbortError(e)) throw e;
+      if (meshcoreRoomLoginErrorIsAuthFailure(e)) {
+        sessionAuthRejected = true;
+      }
+      // Transient failure: fall through; saved credential may retry (possibly same password).
+    }
+  }
+
+  const cred = getMeshcoreRoomCredential(nodeId);
+  if (cred == null || !Object.prototype.hasOwnProperty.call(cred, 'guestPassword')) {
+    return false;
+  }
+  const password = meshcoreRoomEffectiveGuestPassword(cred.guestPassword ?? '');
+  if (sessionAuthRejected && sessionGuestTried !== undefined && password === sessionGuestTried) {
+    return false;
+  }
+
+  try {
+    await meshcoreRoomLogin(conn, nodeId, pubKey, password, {
+      guestPassword: password,
+      adminPassword: cred.adminPassword ?? '',
+      hopsAway: opts?.hopsAway,
+      companionTransport: opts?.companionTransport,
+      forceRelogin: true,
+    });
+  } catch (e: unknown) {
+    if (meshcoreIsRoomLoginAbortError(e)) throw e;
+    return false;
+  }
+  return meshcoreRoomCanPost(nodeId);
+}
+
 /** Best-effort admin login before room server status/telemetry/CLI. */
 export async function meshcoreRoomTryAdminLogin(
   conn: MeshcoreRoomLoginConn,
@@ -558,14 +656,10 @@ export async function meshcoreTryRemoteServerLogin(
     });
     return;
   }
-  const zeroHop = opts?.hopsAway === 0;
-  const login = await meshcoreRepeaterTryLogin(
-    conn,
-    pubKey,
-    nodeId,
-    runSerialized,
-    zeroHop ? MESHCORE_REPEATER_ZERO_HOP_LOGIN_EXTRA_TIMEOUT_MS : undefined,
-    { restoreRadioContact: opts?.restoreRadioContact, retryOnTimeout: !zeroHop },
-  );
+  const login = await meshcoreRepeaterTryLogin(conn, pubKey, nodeId, runSerialized, undefined, {
+    restoreRadioContact: opts?.restoreRadioContact,
+    hopsAway: opts?.hopsAway ?? 0,
+    retryOnTimeout: false,
+  });
   assertMeshcoreRepeaterLoginOk(login);
 }

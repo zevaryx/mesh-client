@@ -49,6 +49,10 @@ export const DEFAULT_APP_SETTINGS_SHARED = {
   weatherFilterHideInChannels: false,
   /** Extra case-insensitive regex for weather posts (empty = defaults only). */
   weatherFilterPattern: '',
+  /** Hide messages matching the word-filter list (MECP/MAYDAY/URGENT never filtered). */
+  wordFilterEnabled: false,
+  /** Lowercased word list for the chat word filter. */
+  wordFilterWords: [] as string[],
   /** Look up forecast places missing from the offline gazetteer via Open-Meteo (sends the place name). */
   weatherOnlinePlaceLookup: false,
   /** When true, chat/room message action bars (copy/reply/react/etc.) stay visible instead of hover-only. */
@@ -71,7 +75,7 @@ export const DEFAULT_APP_SETTINGS_SHARED = {
    * When false, mesh-client skips host GPS lookups and blocks all app-initiated location
    * transmission (Meshtastic, MeshCore, Reticulum). Static coords remain for local map only.
    */
-  shareMyLocation: true,
+  shareMyLocation: false,
   /** MeshCore Open wire: keyed replies, r: reactions, g: GIF send (experimental). */
   meshcoreOpenWireCompatEnabled: false,
   /** MeshCore companion path hash mode: 0 = 1-byte, 1 = 2-byte, 2 = 3-byte (firmware v1.14+). */
@@ -89,6 +93,13 @@ export const DEFAULT_APP_SETTINGS_SHARED = {
    * system tray instead of minimizing (or quitting) — the app keeps running.
    */
   closeToTray: true,
+  /**
+   * Keep the computer awake while connected (`off` | `rf` | `always`).
+   * `rf` (default): only a BLE or USB-serial radio link (or Reticulum local radio)
+   * holds the blocker; TCP/HTTP, MQTT and network-only Reticulum do not
+   * (they reconnect after wake).
+   */
+  preventSleepWhileConnected: 'rf' as 'off' | 'rf' | 'always',
   /** Retry failed LXMF messages to a peer when that peer announces. */
   reticulumAutoResendOnAnnounce: false,
   /**
@@ -104,6 +115,8 @@ export const DEFAULT_APP_SETTINGS_SHARED = {
   nodeBatteryLowThreshold: 10,
   /** Alert when an RF link drops unexpectedly (not manual, not mid-reconnect). */
   notifyOnLinkDown: true,
+  /** Desktop + sound when a new error-severity diagnostic row appears (default off). */
+  notifyOnDiagnosticErrors: false,
   /**
    * Incident Command station mode: standing banner + window attention for unseen MAYDAY/URGENT
    * (default off; the one-shot siren/toast fires regardless).
@@ -114,6 +127,27 @@ export const DEFAULT_APP_SETTINGS_SHARED = {
   /**
    * Protocols the user does not use: hidden from the switcher and skipped by autostart.
    * Stored as a hidden list so newly registered protocols default to enabled.
+   * MeshCom is opt-in (licensed amateur-radio notice on first enable).
    */
-  hiddenProtocols: [] as MeshProtocol[],
+  hiddenProtocols: ['meshcom'] as MeshProtocol[],
+  /** One-time MeshCom amateur-radio license acknowledgment (App → Protocols). */
+  meshcomLicenseAcknowledged: false,
+  /** Preferred MeshCom `--setctry` country code (Radio panel). */
+  meshcomCountryCode: 'EU' as string,
+  /**
+   * When true, send `--settime` (host UTC) automatically after Serial/BLE MeshCom connect.
+   */
+  meshcomAutoSettime: false,
+  /** Master switch for Scheduled Broadcasts timers (default off — safe). */
+  scheduledBroadcastsEnabled: false,
+  /** Opt-in internet weather overlays on the shared map (default off). */
+  internetWeatherEnabled: false,
+  mapShowRadar: false,
+  mapShowWeatherTemperature: false,
+  mapShowWeatherWind: false,
+  mapWeatherRadarProvider: 'auto' as 'auto' | 'rainviewer' | 'iem-nexrad',
+  mapWeatherRadarOpacity: 0.65,
+  mapWeatherRadarCoverage: false,
+  mapWeatherWindUnit: 'kmh' as 'kmh' | 'mph' | 'ms' | 'kn',
+  mapWeatherPrecipUnit: 'mm' as 'mm' | 'in',
 };

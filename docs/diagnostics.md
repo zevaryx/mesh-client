@@ -5,11 +5,12 @@ This document is the authoritative reference for every diagnostic output in Mesh
 **Where diagnostics appear:**
 
 - **DiagnosticsPanel** (Monitor > Diagnostics): network health status, anomaly table, halos toggles, environment profile, max-age settings, 24h CU timeline chart
+- **Optional severity alerts:** App → ops alerts → **Notify on new diagnostics errors** (`notifyOnDiagnosticErrors`, default off) fires a desktop notification + `diagnosticError` sound for new error-severity rows on the active protocol (`useDiagnosticSeverityAlerts`)
 - **NodeDetailModal**: per-node routing health section, redundancy path history, RF findings, MQTT ignore toggle, node notes, watch toggle
 - **NodeListPanel**: inline anomaly badges, redundancy `+N` echo count, MQTT-only node dimming, Node Health Score badge, JSON export
 - **MapPanel**: channel utilization halos, routing anomaly aura circles
 - **RF Histograms panel**: SNR, RSSI, and hop-count bar charts across all nodes
-- **Peer Graph panel**: SVG force-directed graph of mesh peers with hop filters — **Meshtastic and MeshCore only**; Reticulum uses the **Topology** tab instead (same 48/400 visible-node cap)
+- **Peer Graph panel**: SVG force-directed graph of mesh peers with hop filters — **Meshtastic and MeshCore only**; Reticulum uses the **Topology** tab instead (same 1000 visible-node cap)
 
 All three protocols share one **Diagnostics** tab in the Monitor section; sections differ by `ProtocolCapabilities` (see **Multi-protocol tab scoping** below).
 
@@ -165,13 +166,14 @@ These findings use telemetry observed from other nodes' radio stats.
 
 ### MeshCore-Only RF Findings (Connected Node)
 
-These findings use packet-stats data from a MeshCore device's Repeater Status response (`meshcore_local_stats`).
+These findings use packet-stats data from the connected MeshCore companion (`getStatsPackets`, `meshcore_local_stats`).
 
-| Finding                 | Trigger                                                                        | Severity        | Meaning                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------ | --------------- | --------------------------------------------------------------------------------------------- |
-| Elevated Noise Floor    | Radio noise floor > −95 dBm                                                    | Warning         | Elevated interference from nearby RF sources reducing effective range                         |
-| Excessive Flooding      | ≥ 20 total transmissions and > 90% are flood-routed (`nSentFlood / totalSent`) | Warning         | Direct routing has not been established with nearby nodes; all traffic falls back to flooding |
-| High Companion TX Queue | `meshcore_local_stats.queueLen > 200` (error if `> 250`)                       | Warning / Error | Companion outbound queue near the 256 cap; traffic may be delayed or dropped                  |
+| Finding                 | Trigger                                                  | Severity        | Meaning                                                                      |
+| ----------------------- | -------------------------------------------------------- | --------------- | ---------------------------------------------------------------------------- |
+| Elevated Noise Floor    | Radio noise floor > −95 dBm                              | Warning         | Elevated interference from nearby RF sources reducing effective range        |
+| High Companion TX Queue | `meshcore_local_stats.queueLen > 200` (error if `> 250`) | Warning / Error | Companion outbound queue near the 256 cap; traffic may be delayed or dropped |
+
+Node detail can also show a **live noise-floor trend** (min/max/last + sparkline) for the selected MeshCore contact while that panel is open and visible — not a global always-on poll. See [meshcore-repeaters.md](development/meshcore-repeaters.md#noise-floor-trend-node-detail).
 
 ---
 
@@ -412,13 +414,15 @@ A 24-hour CU timeline chart in DiagnosticsPanel showing the connected node's cha
 
 Open it from Monitor > RF.
 
-Three bar charts built from live node data across both protocols:
+A **Local noise floor** card plus bar charts built from live node data (Meshtastic and MeshCore; Reticulum has no RF tab):
 
+- **Local noise floor**: measured receiver floor from Meshtastic `LocalStats.noise_floor` (protobuf field 15) or MeshCore companion radio stats (`meshcore_local_stats.noiseFloor`). Session-only; values outside −140…−20 dBm (including firmware default `0`) are treated as not reported. When the radio does not report a floor, the card falls back to a labelled median estimate from per-node `RSSI − SNR` (≥3 peers) or an explicit empty state.
 - **SNR histogram**: distribution of last-heard SNR values in 5 dB buckets
 - **RSSI histogram**: distribution of last-heard RSSI values in 10 dBm buckets
+- **Estimated noise floor histogram**: distribution of per-node `RSSI − SNR` estimates in 10 dBm buckets
 - **Hop count histogram**: distribution of `hops_away` values (0–5+)
 
-Data is read directly from the node store; no additional telemetry required.
+Data is read directly from the node store; no additional telemetry poll is started for this panel. The MeshCore **Elevated Noise Floor** diagnostics finding (connected node, > −95 dBm) remains MeshCore-only; see §3.
 
 ---
 
@@ -428,15 +432,43 @@ Open it from Network > Graph.
 
 SVG force-directed graph of Meshtastic and MeshCore peers (Reticulum uses the **Topology** tab with the same hop controls and visible-node cap).
 
-- **Show distant peers** (Peer Graph default **off**; Topology default **on**) and **Max hops** (Peer Graph default **2**; Topology default **All hops**) filter the node set first. Numeric **Max hops** is applied even when Show distant is off. Unknown hops are omitted unless Max hops is **All hops** and Show distant is on. The nearby hop ceiling (Mesh hops > 1, Reticulum hops > 2) applies only when Max hops is **All hops**. 1-hop Mesh nodes are not distant.
-- Layout budget (known limitation): at most **400** nodes after hop filters (`FORCE_REPULSION_FULL_PAIR_CAP`). The toolbar states this limit; when the cap hides nodes the status reads “limit 400”
+- **Max hops** (Peer Graph default **2**; Topology default **Show all**) filters the node set first. Numeric **Max hops** hides peers above that count (and unknown hops). **Show all** includes every peer, including unknown hops. MeshCore presets go past 8 (16 / 32 / 64); Meshtastic presets match the 1–7 wire range.
+- Layout budget (known limitation): at most **1000** nodes after hop filters (`TOPOLOGY_GRAPH_DISTANT_NODE_CAP`). Force layout still switches from full-pair to grid repulsion above **400** (`FORCE_REPULSION_FULL_PAIR_CAP`). The toolbar states the visible limit; when the cap hides nodes the status reads “limit 1000”
 - Both Meshtastic and MeshCore use the `hops_away` field for edge inference
 - Nodes are clickable; clicking opens NodeDetailModal for that node
 - Layout uses D3-style force simulation; positions stabilize after initial render
 
 ---
 
-## 16. Reticulum interface config diagnostics
+## 16. Stats panel (packet distribution)
+
+Open **Monitor → Stats** (all three protocols). The panel charts packet distribution for the active protocol.
+
+- **Overall distribution** — share of traffic by category for the selected time window.
+- **By device** — which nodes contribute the most observed packets.
+- **By type** — packet / port type breakdown when the protocol exposes it.
+- **Source filter** — **All**, **RF only**, or **MQTT only** (**Meshtastic only**; MeshCore does not expose this filter; Reticulum uses its sidecar packet feed).
+- **Time range** — last hour, last 24 hours, or all stored data for the panel.
+- **Empty state** — shown when no packets match the filter; rows without a sender id are grouped so the chart still totals correctly.
+
+Reticulum Stats/Sniffer packet data is polled while those tabs are open (not a continuous live WebSocket feed for every packet type). Use Stats for high-level mix; use Diagnostics for routing anomalies and remediation.
+
+---
+
+## 17. Sniffer (raw packet log)
+
+Open **Monitor → Sniffer** (UI label for the raw packet log panel; all three protocols).
+
+- Live (or polled) raw frames for the active protocol with pause/clear controls.
+- Typical fields: time, type/port, peer or path summary, transport badges where applicable, expandable hex.
+- **MeshCore sender:** adverts and anonymous requests carry the sender's key. DMs (TXT_MSG), requests, responses and path returns carry only 1-byte destination and source hashes, so their sender is named only when the packet is addressed to your radio and exactly one contact's key starts with the source byte. DMs between other nodes, bytes shared by several contacts, and echoes of your own packets stay blank.
+- Buffer caps: Meshtastic and MeshCore keep up to **2,500** entries per protocol (`MAX_RAW_PACKET_LOG_ENTRIES`); the Reticulum renderer store keeps **500** (`RETICULUM_PACKET_RING_CAPACITY`) and trims older entries.
+- **Privacy:** payloads may include message text or other user content — treat exports and screenshots carefully.
+- Prefer **Diagnostics** for actionable routing findings; prefer **Sniffer** when you need wire-level confirmation of what the radio or sidecar saw.
+
+---
+
+## 18. Reticulum interface config diagnostics
 
 On the **Reticulum** protocol tab, the **Diagnostics** panel includes a **Reticulum interface config** section (below continuous ping). It audits the sidecar rnsd config against the live RNS interface list and surfaces actionable repairs.
 
@@ -477,7 +509,7 @@ Sidecar APIs: `GET /api/v1/config/audit`, `POST /api/v1/config/repair` (see [`re
 
 ---
 
-## 17. Key Source Files
+## 19. Key Source Files
 
 For contributors who want to modify or extend the diagnostics system:
 
@@ -505,13 +537,13 @@ For contributors who want to modify or extend the diagnostics system:
 
 ---
 
-## 18. Technical Reference
+## 20. Technical Reference
 
 This section documents the exact protocol and hardware mechanisms behind each diagnostic finding. Thresholds are quoted directly from the source code.
 
 ---
 
-### 18.1 RF Findings: Connected Node
+### 20.1 RF Findings: Connected Node
 
 #### Utilization vs. TX
 
@@ -559,7 +591,9 @@ This section documents the exact protocol and hardware mechanisms behind each di
 
 **Trigger:** Current `channel_utilization > 2×` 30-minute rolling average, with gates: ≥ 12 samples, ≥ 30-minute span, rolling average ≥ 1%. 15-minute cooldown per node before re-firing.
 
-**Mechanism:** The detector maintains a rolling 24-hour history of `channel_utilization` samples in `diagnosticsStore.cuHistory` (entries from LocalStats / device-metrics telemetry and NodeInfo updates via `processNodeUpdate`). `computeCuStats24h` computes the rolling average over the pruned sample window. A spike fires when current CU exceeds 2× that baseline. The 15-minute cooldown (`cuSpikeLastFired` map in `RFDiagnosticEngine`) prevents the same node from re-firing while CU remains elevated. Cooldown state is cleared by `clearDiagnostics()`.
+**Mechanism:** The detector maintains a rolling 24-hour history of `channel_utilization` samples in `diagnosticsStore.cuHistory` (entries from LocalStats / device-metrics telemetry and NodeInfo updates via `processNodeUpdate`). Samples are **persisted** to `localStorage` (`mesh-client:cuHistorySnapshot`, debounced) so the 24h chart and spike baseline survive app restarts; `clearDiagnostics()` wipes the snapshot. Disable with `localStorage` key `mesh-client:cuHistoryPersistEnabled=0`. `computeCuStats24h` computes the rolling average over the pruned sample window. A spike fires when current CU exceeds 2× that baseline. The 15-minute cooldown (`cuSpikeLastFired` map in `RFDiagnosticEngine`) prevents the same node from re-firing while CU remains elevated. Cooldown state is cleared by `clearDiagnostics()`.
+
+**Reliability proxies (not ACK PDR):** Node detail shows Meshtastic **echo reliability** (`1 − duplicates/total` from session `packetStats`, ≥10 samples) and MeshCore **path reliability** (Laplace-smoothed success/failure from `pathHistoryStore`). Labels avoid claiming end-to-end delivery ratio.
 
 **Fields:** Current `channel_utilization` vs. stored per-node `CuSample[]` history in diagnosticsStore.
 
@@ -611,7 +645,7 @@ This section documents the exact protocol and hardware mechanisms behind each di
 
 ---
 
-### 18.2 RF Findings: Remote Nodes
+### 20.2 RF Findings: Remote Nodes
 
 SNR-based findings (`Wideband Noise Floor`, `Fringe`) are only emitted when `snrMeaningfulForNodeDiagnostics` returns `true`; which requires that the remote node is a 0-hop direct RF neighbor, ensuring the SNR value reflects the actual link to your node rather than a multi-hop path.
 
@@ -649,7 +683,7 @@ SNR-based findings (`Wideband Noise Floor`, `Fringe`) are only emitted when `snr
 
 ---
 
-### 18.3 Routing Anomalies
+### 20.3 Routing Anomalies
 
 #### hop_goblin (`RoutingDiagnosticEngine.detectHopGoblin()`)
 
@@ -693,7 +727,7 @@ SNR-based findings (`Wideband Noise Floor`, `Fringe`) are only emitted when `snr
 
 ---
 
-### 18.4 Foreign LoRa Detection
+### 20.4 Foreign LoRa Detection
 
 #### Packet classification
 
@@ -743,7 +777,7 @@ A module-level `RollingRateCounter(60_000)` counts MeshCore-class packets in the
 
 ---
 
-### 18.5 Packet Redundancy
+### 20.5 Packet Redundancy
 
 #### Data model
 

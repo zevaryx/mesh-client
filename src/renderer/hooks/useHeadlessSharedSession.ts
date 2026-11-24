@@ -58,7 +58,7 @@ export function useHeadlessSharedSession(
         );
       })
       .catch((err: unknown) => {
-        console.warn('[sharedSession] reading the open links failed', err);
+        console.warn('mcL1556 [sharedSession] reading the open links failed', err);
       });
     return () => {
       offData();

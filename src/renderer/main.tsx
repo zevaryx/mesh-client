@@ -9,11 +9,14 @@ import ErrorBoundary from './components/ErrorBoundary';
 import { SecureSecretsStartup } from './components/SecureSecretsStartup';
 import { getAppSettingsRaw } from './lib/appSettingsStorage';
 import { installBundledEmojiData } from './lib/bundledEmojiData';
+import { convertSavedReadMarksOnce, observeSavedReadMarks } from './lib/chatPanelProtocolStorage';
 import { installDevElectronApiStubIfNeeded } from './lib/devElectronApiStub';
 import { hydrateDurableRendererSettings } from './lib/hydrateDurableRendererSettings';
 import i18n from './lib/i18n';
 import { IconMotionProvider } from './lib/icons/iconMotionContext';
+import { installKeyboardOwnerGuard } from './lib/keyboardOwnerLayer';
 import { ensureLocaleLoaded } from './lib/localeResources';
+import { startLongTaskProbe } from './lib/longTaskProbe';
 import { parseStoredJson } from './lib/parseStoredJson';
 import {
   initReduceMotionDefaultIfAbsent,
@@ -24,8 +27,10 @@ import {
   installRendererPreferencePersistence,
 } from './lib/rendererPreferences';
 import { installRendererUnhandledRejectionLogger } from './lib/rendererUnhandledRejection';
+import { resolveAppLocale } from './locales/languages';
 import { hydrateIncidentStore } from './stores/incidentStore';
 import { hydrateReticulumDismissedContacts } from './stores/reticulumPeerStore';
+import { hydrateScheduledBroadcastsStore } from './stores/scheduledBroadcastsStore';
 import { hydrateWeatherFilterPreferences } from './stores/weatherFilterStore';
 
 /** Shell-first: paint splash while App + protocol runtimes chunk loads in parallel. */
@@ -46,24 +51,43 @@ let stopPreferencePersistence: (() => void) | undefined;
 import.meta.hot?.dispose(() => stopPreferencePersistence?.());
 
 async function prepareRendererStorage(): Promise<void> {
-  await Promise.all([hydrateDurableRendererSettings(), hydrateIncidentStore()]);
+  await Promise.all([
+    hydrateDurableRendererSettings(),
+    hydrateIncidentStore(),
+    hydrateScheduledBroadcastsStore(),
+    // Own chunk: keep team roster store out of the entry graph until hydrate runs.
+    import('./stores/teamRosterStore').then((m) => m.hydrateTeamRosterStore()),
+  ]);
 }
 
 async function finishRendererStorage(): Promise<void> {
   await finalizeRendererPreferences();
   hydrateWeatherFilterPreferences();
   hydrateReticulumDismissedContacts();
-  const locale = parseStoredJson<{ locale?: unknown }>(
-    getAppSettingsRaw(),
-    'restored locale',
-  )?.locale;
-  if (typeof locale === 'string' && locale !== i18n.language) {
-    await ensureLocaleLoaded(i18n, locale);
-    await i18n.changeLanguage(locale);
+  const language = resolveAppLocale(
+    parseStoredJson<{ locale?: unknown }>(getAppSettingsRaw(), 'restored locale')?.locale,
+  );
+  if (language !== i18n.language) {
+    if (await ensureLocaleLoaded(i18n, language)) {
+      await i18n.changeLanguage(language);
+    }
   }
   stopPreferencePersistence ??= installRendererPreferencePersistence();
+  // After the write-through (its flag must reach SQLite) and before App reads any read mark.
+  convertSavedReadMarksOnce();
+  // Every start: new receipts land above the saved marks, even while this clock is set back.
+  observeSavedReadMarks();
   initReduceMotionDefaultIfAbsent();
   syncReduceMotionDatasetFromStorage();
+  // Own chunk (not App): avoids deliver/store edges reshuffling the App entry past 1000 kB.
+  void import('./lib/scheduledBroadcasts/bootScheduler')
+    .then((m) => m.bootScheduledBroadcastScheduler())
+    .catch((e: unknown) => {
+      console.warn(
+        'mcL1175 [main] scheduled broadcast scheduler boot failed:',
+        e instanceof Error ? e.message : String(e),
+      );
+    });
 }
 
 if (import.meta.env.DEV) {
@@ -74,13 +98,20 @@ if (import.meta.env.DEV) {
       ),
     )
     .catch((e: unknown) => {
-      console.warn('[main] axe-core load failed:', e instanceof Error ? e.message : String(e));
+      console.warn(
+        'mcL1176 [main] axe-core load failed:',
+        e instanceof Error ? e.message : String(e),
+      );
     });
 }
 
 installRendererUnhandledRejectionLogger();
+// Always-on: long tasks land in Support rendererTimings without mesh-client:perf.
+startLongTaskProbe();
 // Linux emoji picker reads vendored data instead of cdn.jsdelivr.net (works offline).
 installBundledEmojiData();
+// Before the first render, so it runs ahead of every modal's own key listener.
+installKeyboardOwnerGuard();
 
 void (async () => {
   await ensureLocaleLoaded(i18n, i18n.language);
@@ -101,7 +132,7 @@ void (async () => {
   );
 })().catch((e: unknown) => {
   console.error(
-    '[main] renderer boot failed:',
+    'mcL1177 [main] renderer boot failed:',
     e instanceof Error ? (e.stack ?? e.message) : String(e),
   );
 });

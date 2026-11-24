@@ -2,6 +2,7 @@ import { create } from 'zustand';
 
 import { isMeshtasticBroadcastNodeNum } from '@/shared/nodeNameUtils';
 
+import { getConnection } from '../../stores/connectionStore';
 import {
   deleteMessage,
   isGroupChannelRecord,
@@ -10,9 +11,11 @@ import {
   useMessageStore,
 } from '../../stores/messageStore';
 import { omitRecordKey } from '../../stores/storeUtils';
+import { isEncryptionBlockedSendError } from '../chatSendErrorI18n';
 import { errLikeToLogString } from '../errLikeToLogString';
 import { tryParseMecp } from '../mecp/mecpMessages';
 import { getRadioCapabilities } from '../radio/providerFactory';
+import { noteSerialDeliveryFailure } from '../serialDeliveryHealth';
 import type { IdentityId, MeshProtocol } from '../types';
 import { autoResendDelayMs, REGULAR_MESSAGE_MAX_AUTO_RESENDS } from './autoResendPolicy';
 
@@ -102,11 +105,15 @@ function emitOutcome(info: TrackedOutbound, outcome: AutoResendOutcome['outcome'
     originId: info.originId,
     outcome,
   };
+  if (outcome === 'gave-up') {
+    const connectionType = getConnection(info.identityId)?.connectionType ?? null;
+    noteSerialDeliveryFailure({ reason: 'auto-resend-gave-up', connectionType });
+  }
   for (const listener of outcomeListeners) {
     try {
       listener(event);
     } catch (err: unknown) {
-      console.warn('[autoResend] outcome listener failed ' + errLikeToLogString(err));
+      console.warn('mcL0782 [autoResend] outcome listener failed ' + errLikeToLogString(err));
     }
   }
 }
@@ -118,6 +125,13 @@ const tracked = new Map<string, TrackedOutbound>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 let sendFn: AutoResendSendFn | null = null;
 let resolveProtocol: (identityId: IdentityId) => MeshProtocol | null = () => null;
+/**
+ * Lineage for the in-flight `sendFn` call from {@link fireResend}. The message-store
+ * `sending` event runs inside `sendFn` (before it returns), and without this would seed
+ * `resendsUsed: 0` — then an immediate fail (e.g. missing MeshCore DM key) schedules
+ * attempt 1 / 15s again forever.
+ */
+let pendingResendLineage: TrackedOutbound | null = null;
 
 function trackOutbound(key: string, value: TrackedOutbound): void {
   if (tracked.size >= MAX_TRACKED_OUTBOUND && !tracked.has(key)) {
@@ -144,8 +158,15 @@ function clearEntry(key: string): void {
 export function isAutoResendEligible(protocol: MeshProtocol, record: MessageRecord): boolean {
   if (record.tapback) return false;
   if (record.roomServerId != null) return false;
+  if (record.status === 'blocked') return false;
+  if (record.error != null && isEncryptionBlockedSendError(record.error)) return false;
   if (tryParseMecp(record.payload) != null) return false;
   if (isGroupChannelRecord(record) && !getRadioCapabilities(protocol).hasChannelDeliveryAck) {
+    return false;
+  }
+  // Protocol-specific: MeshCom hasChannelDeliveryAck is for DM/gateway ACKs only —
+  // GRC / ALL floods still accept on wire without a failing delivery signal.
+  if (protocol === 'meshcom' && isGroupChannelRecord(record)) {
     return false;
   }
   return true;
@@ -176,10 +197,11 @@ function removeSupersededBubble(protocol: MeshProtocol, identityId: IdentityId, 
   deleteMessage(identityId, id);
   const packetId = Number(id);
   if (!Number.isInteger(packetId) || packetId < 0) return;
+  if (protocol !== 'meshtastic' && protocol !== 'meshcore') return;
   void window.electronAPI.db
     .deleteFailedOutboundMessage(protocol, packetId >>> 0)
     .catch((err: unknown) => {
-      console.warn('[autoResend] delete superseded failed row ' + errLikeToLogString(err));
+      console.warn('mcL0783 [autoResend] delete superseded failed row ' + errLikeToLogString(err));
     });
 }
 
@@ -188,33 +210,56 @@ function fireResend(key: string): void {
   clearEntry(key);
   if (!entry || !sendFn) return;
   const record = recordFor(entry.identityId, entry.messageId);
-  // Superseded meanwhile (manual Resend, Reticulum announce resend, late ACK).
-  if (record?.status !== 'failed') return;
   const info: TrackedOutbound = tracked.get(key) ?? {
     identityId: entry.identityId,
     protocol: entry.protocol,
     resendsUsed: entry.attempt - 1,
     originId: entry.messageId,
   };
+  // Superseded meanwhile (manual Resend, Reticulum announce resend, late ACK).
+  if (record?.status !== 'failed') {
+    // Keep tracking while status is somehow `sending` again; drop missing/acked rows.
+    if (record?.status !== 'sending') {
+      tracked.delete(key);
+      if (record?.status === 'acked') emitOutcome(info, 'acked');
+    }
+    return;
+  }
   tracked.delete(key);
+  const nextLineage: TrackedOutbound = {
+    identityId: entry.identityId,
+    protocol: entry.protocol,
+    resendsUsed: entry.attempt,
+    originId: info.originId,
+  };
   let newId: string | undefined;
+  pendingResendLineage = nextLineage;
   try {
     newId = sendFn(entry.protocol, resendArgsFor(record));
   } catch (err: unknown) {
-    console.warn('[autoResend] resend failed to start ' + errLikeToLogString(err));
+    console.warn('mcL0784 [autoResend] resend failed to start ' + errLikeToLogString(err));
     emitOutcome(info, 'gave-up');
     return;
+  } finally {
+    pendingResendLineage = null;
   }
   if (newId == null || newId === '') {
     emitOutcome(info, 'gave-up');
     return;
   }
-  trackOutbound(autoResendKey(entry.protocol, newId), {
-    identityId: entry.identityId,
-    protocol: entry.protocol,
-    resendsUsed: entry.attempt,
-    originId: info.originId,
-  });
+  const newKey = autoResendKey(entry.protocol, newId);
+  // Synchronous terminal outcome during sendFn may already have emitted gave-up via
+  // evaluateTrackedOutbound and dropped the lineage — do not restore it.
+  if (!tracked.has(newKey)) {
+    const recordAfter = recordFor(entry.identityId, newId);
+    const alreadyGaveUp =
+      recordAfter?.status === 'failed' &&
+      nextLineage.resendsUsed >= REGULAR_MESSAGE_MAX_AUTO_RESENDS;
+    if (!alreadyGaveUp) {
+      // `sending` may already have tracked via pendingResendLineage; refresh to be sure.
+      trackOutbound(newKey, nextLineage);
+    }
+  }
   if (newId !== entry.messageId) {
     removeSupersededBubble(entry.protocol, entry.identityId, entry.messageId);
   }
@@ -223,6 +268,8 @@ function fireResend(key: string): void {
 function schedule(key: string, info: TrackedOutbound, messageId: string, now: number): void {
   const attempt = info.resendsUsed + 1;
   const nextAt = now + autoResendDelayMs(attempt);
+  const prevTimer = timers.get(key);
+  if (prevTimer != null) clearTimeout(prevTimer);
   useAutoResendStore.setState((s) => ({
     entries: {
       ...s.entries,
@@ -248,6 +295,15 @@ export function evaluateTrackedOutbound(now: number = Date.now()): void {
       tracked.delete(key);
       clearEntry(key);
       emitOutcome(info, 'acked');
+      continue;
+    }
+    // Missing-key / orphan DM: terminal Blocked — never schedule hop-ACK-style retries.
+    if (
+      record.status === 'blocked' ||
+      (record.error != null && isEncryptionBlockedSendError(record.error))
+    ) {
+      tracked.delete(key);
+      clearEntry(key);
       continue;
     }
     if (record.status !== 'failed' || Object.hasOwn(entries, key)) continue;
@@ -301,12 +357,23 @@ export function startAutoResend(
     if (protocol == null || !isAutoResendEligible(protocol, record)) return;
     const key = autoResendKey(protocol, record.id);
     if (!tracked.has(key)) {
-      trackOutbound(key, {
-        identityId: event.identityId,
-        protocol,
-        resendsUsed: 0,
-        originId: record.id,
-      });
+      const lineage = pendingResendLineage;
+      trackOutbound(
+        key,
+        lineage?.protocol === protocol
+          ? {
+              identityId: event.identityId,
+              protocol,
+              resendsUsed: lineage.resendsUsed,
+              originId: lineage.originId,
+            }
+          : {
+              identityId: event.identityId,
+              protocol,
+              resendsUsed: 0,
+              originId: record.id,
+            },
+      );
     }
   });
   const unsubStore = useMessageStore.subscribe(() => {
@@ -316,6 +383,7 @@ export function startAutoResend(
     unsubEvents();
     unsubStore();
     sendFn = null;
+    pendingResendLineage = null;
   };
 }
 
@@ -326,6 +394,7 @@ export function resetAutoResendForTests(): void {
   tracked.clear();
   outcomeListeners.clear();
   sendFn = null;
+  pendingResendLineage = null;
   resolveProtocol = () => null;
   useAutoResendStore.setState({ entries: {} });
 }

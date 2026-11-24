@@ -6,7 +6,12 @@ import {
   formatLocalActDockerNote,
   evaluateContainerEngineCheck,
   evaluatePlaywrightCheck,
+  evaluateRustCheck,
+  evaluateRustClippyCheck,
+  evaluateSemgrepCheck,
+  checkSemgrep,
   evaluateWindowsBuildDepsCheck,
+  evaluateYamllintCheck,
   parseCheckEnvironmentArgs,
   parseVersion,
   resolveExitCode,
@@ -17,12 +22,12 @@ import {
 describe('check-environment resolvePnpmBinCandidates', () => {
   it('returns Windows PNPM_HOME shim paths including bin/', () => {
     expect(resolvePnpmBinCandidates('C:\\pnpm-home', 'win32')).toEqual([
+      'C:\\pnpm-home\\pnpm.exe',
+      'C:\\pnpm-home\\bin\\pnpm.exe',
       'C:\\pnpm-home\\pnpm.CMD',
       'C:\\pnpm-home\\pnpm.cmd',
-      'C:\\pnpm-home\\pnpm.exe',
       'C:\\pnpm-home\\bin\\pnpm.CMD',
       'C:\\pnpm-home\\bin\\pnpm.cmd',
-      'C:\\pnpm-home\\bin\\pnpm.exe',
     ]);
   });
 
@@ -389,5 +394,117 @@ describe('check-environment evaluatePlaywrightCheck', () => {
     });
     expect(results).toHaveLength(1);
     expect(results[0].status).toBe('pass');
+  });
+});
+
+describe('check-environment semgrep on CI', () => {
+  it('treats semgrep as optional on GitHub Actions', () => {
+    const prev = process.env.GITHUB_ACTIONS;
+    process.env.GITHUB_ACTIONS = 'true';
+    try {
+      expect(checkSemgrep()).toMatchObject({
+        status: 'pass',
+        severity: 'optional',
+        label: 'semgrep (local pre-commit only)',
+      });
+    } finally {
+      if (prev === undefined) delete process.env.GITHUB_ACTIONS;
+      else process.env.GITHUB_ACTIONS = prev;
+    }
+  });
+});
+
+describe('check-environment evaluateSemgrepCheck', () => {
+  it('passes when semgrep reports a version', () => {
+    expect(evaluateSemgrepCheck({ versionOutput: '1.186.0' })).toMatchObject({
+      status: 'pass',
+      severity: 'required',
+      label: 'semgrep',
+      detail: '1.186.0',
+    });
+  });
+
+  it('fails with install hint when semgrep is missing', () => {
+    expect(evaluateSemgrepCheck({ versionOutput: null })).toMatchObject({
+      status: 'fail',
+      severity: 'required',
+      label: 'semgrep not found',
+      hint: expect.stringContaining('setup:semgrep'),
+    });
+  });
+});
+
+describe('check-environment evaluateYamllintCheck', () => {
+  it('passes when yamllint reports a version', () => {
+    expect(evaluateYamllintCheck({ versionOutput: 'yamllint 1.37.1' })).toMatchObject({
+      status: 'pass',
+      severity: 'required',
+      label: 'yamllint',
+      detail: 'yamllint 1.37.1',
+    });
+  });
+
+  it('fails with install hint when yamllint is missing', () => {
+    expect(evaluateYamllintCheck({ versionOutput: null })).toMatchObject({
+      status: 'fail',
+      severity: 'required',
+      label: 'yamllint not found',
+      hint: expect.stringContaining('setup:yamllint'),
+    });
+  });
+});
+
+describe('check-environment evaluateRustCheck', () => {
+  it('passes when cargo reports a version', () => {
+    expect(
+      evaluateRustCheck({ versionOutput: 'cargo 1.88.0 (873a06493 2025-05-10)' }),
+    ).toMatchObject({
+      status: 'pass',
+      severity: 'required',
+      label: 'Rust/cargo',
+    });
+  });
+
+  it('fails with rustup hint when cargo is missing', () => {
+    expect(evaluateRustCheck({ versionOutput: null })).toMatchObject({
+      status: 'fail',
+      severity: 'required',
+      label: 'Rust/cargo not found',
+      hint: expect.stringContaining('rustup.rs'),
+    });
+  });
+});
+
+describe('check-environment evaluateRustClippyCheck', () => {
+  it('returns null when cargo is missing', () => {
+    expect(
+      evaluateRustClippyCheck({ cargoPresent: false, clippyOk: false, versionOutput: null }),
+    ).toBeNull();
+  });
+
+  it('passes when clippy is ready', () => {
+    expect(
+      evaluateRustClippyCheck({
+        cargoPresent: true,
+        clippyOk: true,
+        versionOutput: 'clippy 0.1.88',
+      }),
+    ).toMatchObject({
+      status: 'pass',
+      severity: 'required',
+      label: 'cargo clippy',
+      detail: 'clippy 0.1.88',
+    });
+  });
+
+  it('fails when cargo is present but clippy is missing', () => {
+    expect(
+      evaluateRustClippyCheck({ cargoPresent: true, clippyOk: false, versionOutput: null }),
+    ).toMatchObject({
+      status: 'fail',
+      severity: 'required',
+      label: 'cargo clippy not ready',
+      hint: expect.stringContaining('clippy'),
+    });
   });
 });

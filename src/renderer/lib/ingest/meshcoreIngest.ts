@@ -11,7 +11,7 @@ import {
 } from '../../hooks/meshcore/meshcoreHookPreamble';
 import { getConnection } from '../../stores/connectionStore';
 import { useDiagnosticsStore } from '../../stores/diagnosticsStore';
-import { useMessageStore } from '../../stores/messageStore';
+import { deleteMessage, useMessageStore } from '../../stores/messageStore';
 import {
   type NodeRecord,
   patchMeshcoreNodeLastHeardAt,
@@ -39,9 +39,10 @@ import {
 } from '../meshcoreChannelText';
 import {
   type ChatCorrelateRxLike,
-  resolveMeshcoreIngestRxHops,
+  resolveMeshcoreIngestPathMeta,
 } from '../meshcoreRawPacketCorrelate';
 import {
+  isMeshcoreRoomOwnLine,
   isMeshcoreRoomServerHwModel,
   meshcoreRoomPostBodyFromWire,
   meshcoreRoomWireLooksLikeRoom,
@@ -270,14 +271,27 @@ function handleTextMessage(
   const messages = listChatMessages(identityId);
   const wireTimestampMs = effectiveMessageTimestampMs(event.payload.timestamp);
   const isChannel = event.payload.id.startsWith('ch:');
-  const hopCount =
-    event.payload.hopCount ??
-    resolveMeshcoreIngestRxHops(
-      options.rawPacketsForHopCorrelation?.() ?? [],
-      isChannel,
-      Date.now(),
-      isChannel ? undefined : { fromNodeId: event.payload.from },
-    );
+  const eventPathHashSizeBytes =
+    event.payload.pathHashSizeBytes === 1 ||
+    event.payload.pathHashSizeBytes === 2 ||
+    event.payload.pathHashSizeBytes === 3
+      ? event.payload.pathHashSizeBytes
+      : undefined;
+  // Direct companion pathLen 0xFF yields hopCount 0 and no hash width — do not consume a TXT_MSG
+  // raw-log row to invent a width. Correlate only when hops are missing.
+  const needsPathCorrelation = event.payload.hopCount == null;
+  const correlatedPath = needsPathCorrelation
+    ? resolveMeshcoreIngestPathMeta(
+        options.rawPacketsForHopCorrelation?.() ?? [],
+        isChannel,
+        Date.now(),
+        isChannel ? undefined : { fromNodeId: event.payload.from },
+      )
+    : {};
+  const hopCount = event.payload.hopCount ?? correlatedPath.hopCount;
+  const pathHashSizeBytes =
+    eventPathHashSizeBytes ??
+    (event.payload.hopCount == null ? correlatedPath.pathHashSizeBytes : undefined);
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
   const fromNode = useNodeStore.getState().nodes[identityId]?.[event.payload.from];
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Node may be absent when its identity bucket is missing.
@@ -297,12 +311,21 @@ function handleTextMessage(
   // See `meshcoreRoomMessageRouting.ts` for wire vs chat and protocol-alignment notes.
   if (isRoomEvent) {
     const prefixMap = buildPrefixToNodeIdMap(identityId);
-    const { authorId, payload } = meshcoreRoomPostBodyFromWire(
+    const { authorId: prefixAuthorId, payload } = meshcoreRoomPostBodyFromWire(
       event.payload.payload,
       event.payload.txtType,
       prefixMap,
       { isKnownRoomNode },
     );
+    // A line with no author prefix (a PLAIN line such as "Bot Stats (24h):") is written by the
+    // room server itself, so the room is its author.
+    const authorId = isMeshcoreRoomOwnLine(
+      event.payload.payload,
+      event.payload.txtType,
+      isKnownRoomNode,
+    )
+      ? roomServerId
+      : prefixAuthorId;
     const authorNode =
       authorId !== 0
         ? // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
@@ -320,10 +343,22 @@ function handleTextMessage(
       timestamp: wireTimestampMs,
       receivedVia: record.receivedVia ?? 'rf',
       rxHops: hopCount,
+      rxPathHashSizeBytes: pathHashSizeBytes,
     });
+    // PacketRouter has just stored this event's raw copy under its id. A record there with no
+    // status was written only by the router (ingested, reloaded and own sending rows all carry
+    // one), so it is this post, not an earlier one: drop it, or the dedup below takes a line whose
+    // raw text is already its body (a PLAIN line) for a repeat of itself and never saves it.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
+    const routerCopy = useMessageStore.getState().messages[identityId]?.[event.payload.id];
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Message may be absent when its identity bucket is missing.
+    if (routerCopy != null && routerCopy.status == null) {
+      deleteMessage(identityId, event.payload.id);
+    }
     const { inserted, message: stored } = upsertMeshcoreMessageWithDedup(
       identityId,
-      merged,
+      // The router copy was this post's first sighting; the rebuilt row keeps its receipt.
+      { ...merged, receivedAt: record.receivedAt },
       event.payload.id,
     );
     const isEcho = myNodeNum > 0 && authorId === myNodeNum;
@@ -339,7 +374,9 @@ function handleTextMessage(
       void window.electronAPI.db
         .saveMeshcoreMessage(messageToDbRow(stored, myNodeNum))
         .catch((e: unknown) => {
-          console.warn('[meshcoreIngest] saveMeshcoreMessage failed ' + errLikeToLogString(e));
+          console.warn(
+            'mcL0850 [meshcoreIngest] saveMeshcoreMessage failed ' + errLikeToLogString(e),
+          );
         });
     }
     return;
@@ -374,6 +411,7 @@ function handleTextMessage(
         timestamp: wireTimestampMs,
         receivedVia: 'rf',
         rxHops: hopCount,
+        rxPathHashSizeBytes: pathHashSizeBytes,
       })
     : parseMeshcoreDmIncomingFromThread(sortedPrior, {
         rawText: event.payload.payload,
@@ -385,6 +423,7 @@ function handleTextMessage(
         myNodeId: myNodeNum,
         to: myNodeNum > 0 ? myNodeNum : undefined,
         rxHops: hopCount,
+        rxPathHashSizeBytes: pathHashSizeBytes,
       });
 
   const merged: ChatMessage = {
@@ -392,6 +431,7 @@ function handleTextMessage(
     rxSnr: record.rxSnr,
     rxRssi: record.rxRssi,
     localOrder: record.localOrder,
+    receivedAt: record.receivedAt,
     status: record.status ?? parsedRaw.status,
     receivedVia: record.receivedVia ?? parsedRaw.receivedVia,
   };
@@ -465,7 +505,9 @@ function handleTextMessage(
     void window.electronAPI.db
       .saveMeshcoreMessage(messageToDbRow(stored, myNodeNum))
       .catch((e: unknown) => {
-        console.warn('[meshcoreIngest] saveMeshcoreMessage failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL0851 [meshcoreIngest] saveMeshcoreMessage failed ' + errLikeToLogString(e),
+        );
       });
   }
 }

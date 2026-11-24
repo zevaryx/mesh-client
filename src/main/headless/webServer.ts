@@ -42,6 +42,7 @@ import {
   webAiModelsPathToMeshAiUrl,
   type WebBridgeServerFrame,
   webTilesPathToMeshTilesUrl,
+  webTilesPathToMeshWeatherUrl,
 } from '../../shared/webBridgeProtocol';
 import { sanitizeLogMessage } from '../sanitize-log-message';
 import { HeadlessAuthThrottle, headlessClientKey } from './authThrottle';
@@ -90,6 +91,11 @@ export interface HeadlessWebServerOptions {
    * at `/ai-models/…` to token holders; unset, `/ai-models/…` is 404.
    */
   aiModelHandler?: (request: Request) => Promise<Response>;
+  /**
+   * The desktop `mesh-weather:` protocol handler (radar tiles). When set, weather tiles are served
+   * at `/tiles/@weather/…` under the same tile cookie; unset, that path is 404.
+   */
+  weatherHandler?: (request: Request) => Promise<Response>;
 }
 
 export const HEADLESS_DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
@@ -280,7 +286,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     }
     const stream = fs.createReadStream(file);
     stream.on('error', (err) => {
-      console.warn('[headless] static read failed:', sanitizeLogMessage(err.message));
+      console.warn('mcL1529 [headless] static read failed:', sanitizeLogMessage(err.message));
       if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
       else res.destroy();
     });
@@ -307,7 +313,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     }
     if (throttle.recordFailure(client)) {
       console.warn(
-        `[headless] too many bad tokens from ${sanitizeLogMessage(client)}; refusing it for a while`,
+        `mcL1530 [headless] too many bad tokens from ${sanitizeLogMessage(client)}; refusing it for a while`,
       );
     }
     return 401;
@@ -341,8 +347,9 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
   };
 
   const serveTile = (req: http.IncomingMessage, res: http.ServerResponse, url: URL): void => {
-    const tileHandler = options.tileHandler;
-    const meshTilesUrl = webTilesPathToMeshTilesUrl(url.pathname, url.search);
+    const weatherUrl = webTilesPathToMeshWeatherUrl(url.pathname, url.search);
+    const tileHandler = weatherUrl === null ? options.tileHandler : options.weatherHandler;
+    const meshTilesUrl = weatherUrl ?? webTilesPathToMeshTilesUrl(url.pathname, url.search);
     if (!tileHandler || meshTilesUrl === null) {
       sendPlain(res, 404, 'Not Found');
       return;
@@ -370,7 +377,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
       },
       (err: unknown) => {
         console.warn(
-          '[headless] tile request failed:',
+          'mcL1531 [headless] tile request failed:',
           sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
@@ -410,7 +417,10 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
         }
         const body = Readable.fromWeb(model.body as unknown as NodeReadableStream<Uint8Array>);
         body.on('error', (err) => {
-          console.warn('[headless] AI model stream failed:', sanitizeLogMessage(String(err)));
+          console.warn(
+            'mcL1532 [headless] AI model stream failed:',
+            sanitizeLogMessage(String(err)),
+          );
           res.destroy();
         });
         res.on('close', () => {
@@ -420,7 +430,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
       },
       (err: unknown) => {
         console.warn(
-          '[headless] AI model request failed:',
+          'mcL1533 [headless] AI model request failed:',
           sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
@@ -495,7 +505,10 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
       ws.send(serializeWebBridgeFrame(frame));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error('[headless] failed to encode bridge frame:', sanitizeLogMessage(message));
+      console.error(
+        'mcL1534 [headless] failed to encode bridge frame:',
+        sanitizeLogMessage(message),
+      );
       // An unencodable result must still settle the renderer's invoke, or it hangs forever.
       if (frame.t === 'result') {
         ws.send(serializeWebBridgeFrame({ t: 'error', id: frame.id, message }));
@@ -519,7 +532,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://headless.invalid');
     const reject = (status: number, reason: string): void => {
-      console.warn(`[headless] rejected bridge upgrade (${status} ${reason})`);
+      console.warn(`mcL1535 [headless] rejected bridge upgrade (${status} ${reason})`);
       socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
     };
     if (url.pathname !== WEB_BRIDGE_WS_PATH) {
@@ -566,7 +579,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
-        console.warn(`[headless] session ${sessionId}: dropped binary frame`);
+        console.warn(`mcL1536 [headless] session ${sessionId}: dropped binary frame`);
         return;
       }
       const raw = Array.isArray(data)
@@ -574,7 +587,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
         : Buffer.from(data as ArrayBuffer).toString('utf8');
       const frame = parseWebBridgeClientFrame(raw);
       if (!frame) {
-        console.warn(`[headless] session ${sessionId}: dropped malformed frame`);
+        console.warn(`mcL1537 [headless] session ${sessionId}: dropped malformed frame`);
         return;
       }
       if (frame.t === 'send') {
@@ -628,7 +641,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     });
     ws.on('error', (err) => {
       console.warn(
-        `[headless] bridge session ${sessionId} error:`,
+        `mcL1538 [headless] bridge session ${sessionId} error:`,
         sanitizeLogMessage(err.message),
       );
     });

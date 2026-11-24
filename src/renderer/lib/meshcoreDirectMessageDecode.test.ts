@@ -9,6 +9,7 @@ import { registerMeshcorePubKey } from './meshcore/meshcorePubKeyRegistry';
 import {
   MESHCORE_TXT_TYPE_CLI_COMMAND,
   MESHCORE_TXT_TYPE_CLI_DATA,
+  MESHCORE_TXT_TYPE_PLAIN,
   MESHCORE_TXT_TYPE_SIGNED_PLAIN,
 } from './meshcoreChannelText';
 import {
@@ -16,7 +17,8 @@ import {
   dispatchMeshcoreWaitingContactMessage,
 } from './meshcoreDirectMessageDecode';
 import { meshcoreRoomMessageId } from './meshcoreRoomMessageRouting';
-import { pubkeyToNodeId } from './meshcoreUtils';
+import { listChatMessagesFromStore } from './meshcoreStoreDedup';
+import { meshcoreCompanionRxPathLenToHopCount, pubkeyToNodeId } from './meshcoreUtils';
 import { meshcoreProtocol } from './protocols/MeshCoreProtocol';
 
 const ID = 'meshcore-waiting-decode-test';
@@ -116,8 +118,47 @@ describe('decodeMeshcoreDirectMessageEvents', () => {
 
     const text = events.find((e) => e.type === 'text_message');
     expect(text?.type === 'text_message' && text.payload.id).toBe(
-      meshcoreRoomMessageId(roomId, 1_700_000_100, authorId),
+      meshcoreRoomMessageId(roomId, 1_700_000_100, authorId, 'Hello room'),
     );
+  });
+
+  describe('room post id matches the id a reload builds', () => {
+    const roomPubKey = Uint8Array.from({ length: 32 }, (_, i) => i + 60);
+    const roomId = pubkeyToNodeId(roomPubKey);
+    const roomPrefixHex = Array.from(roomPubKey.slice(0, 4))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    function decodeRoomLine(text: string, txtType: number, senderTimestamp: number) {
+      registerMeshcorePubKey(roomId, roomPubKey);
+      const events = decodeMeshcoreDirectMessageEvents(
+        { pubKeyPrefix: roomPubKey.slice(0, 6), text, senderTimestamp, txtType },
+        new Map<string, number>([[roomPrefixHex, roomId]]),
+        new Set<number>([roomId]),
+      );
+      const message = events.find((e) => e.type === 'text_message');
+      return message?.type === 'text_message' ? message.payload.id : undefined;
+    }
+
+    // Ingest stores a room line with no author prefix under the room server as its author, so a
+    // reload keys it `room:<room>:<room>:<second>:<body>`; the live id must be the same.
+    it.each(['Bot Stats (24h): 3 posts', 'Hi'])('keys the room own line %j by the room', (line) => {
+      expect(decodeRoomLine(line, MESHCORE_TXT_TYPE_PLAIN, 1_700_000_200)).toBe(
+        meshcoreRoomMessageId(roomId, 1_700_000_200, roomId, line),
+      );
+    });
+
+    it('leaves an unresolved signed author out of the id', () => {
+      // A four-byte author prefix that no known node has.
+      const stranger = String.fromCharCode(1, 2, 3, 4);
+      expect(
+        decodeRoomLine(
+          `${stranger}post from a stranger`,
+          MESHCORE_TXT_TYPE_SIGNED_PLAIN,
+          1_700_000_300,
+        ),
+      ).toBe(meshcoreRoomMessageId(roomId, 1_700_000_300, undefined, 'post from a stranger'));
+    });
   });
 
   it('sets hopCount from companion pathLen on DM decode', () => {
@@ -223,7 +264,7 @@ describe('dispatchMeshcoreWaitingContactMessage', () => {
     );
     detach();
 
-    const storeId = meshcoreRoomMessageId(roomId, 1_700_000_200, authorId);
+    const storeId = meshcoreRoomMessageId(roomId, 1_700_000_200, authorId, 'Sync replay post');
     expect(useMessageStore.getState().messages[ID][storeId].payload).toBe('Sync replay post');
     expect(saveMeshcoreMessage).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -287,7 +328,77 @@ describe('dispatchMeshcoreWaitingContactMessage', () => {
     );
     detach();
 
-    const storeId = meshcoreRoomMessageId(roomId, 1_700_000_300, authorId);
+    const storeId = meshcoreRoomMessageId(roomId, 1_700_000_300, authorId, 'From og app backlog');
     expect(useMessageStore.getState().messages[ID][storeId].payload).toBe('From og app backlog');
+  });
+
+  function dmSender(firstByte: number) {
+    const pubKey = Uint8Array.from({ length: 32 }, (_, i) => i + firstByte);
+    const nodeId = pubkeyToNodeId(pubKey);
+    registerMeshcorePubKey(nodeId, pubKey);
+    const prefixMap = new Map<string, number>([
+      [
+        Array.from(pubKey.slice(0, 4))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(''),
+        nodeId,
+      ],
+    ]);
+    return { pubKey, nodeId, prefixMap };
+  }
+
+  function deliverDms(
+    sender: ReturnType<typeof dmSender>,
+    dms: readonly { text: string; senderTimestamp: number; pathLen: number }[],
+  ): void {
+    const detach = attachMeshcoreIngest(ID);
+    for (const dm of dms) {
+      dispatchMeshcoreWaitingContactMessage(
+        ID,
+        { pubKeyPrefix: sender.pubKey.slice(0, 6), ...dm },
+        sender.prefixMap,
+        new Set(),
+        (event, identityId) => {
+          packetRouter.dispatch(event, identityId);
+        },
+      );
+    }
+    detach();
+  }
+
+  function dmRowsFrom(nodeId: number) {
+    return listChatMessagesFromStore(ID)
+      .filter((m) => m.channel === -1 && m.sender_id === nodeId)
+      .sort((a, b) => (a.localOrder ?? 0) - (b.localOrder ?? 0))
+      .map((m) => ({ payload: m.payload, rxHops: m.rxHops }));
+  }
+
+  it('keeps two different DMs from one contact in the same second as two rows', () => {
+    const sender = dmSender(60);
+    deliverDms(sender, [
+      { text: 'first of two', senderTimestamp: 1_700_000_400, pathLen: 1 },
+      { text: 'second of two', senderTimestamp: 1_700_000_400, pathLen: 3 },
+    ]);
+
+    expect(dmRowsFrom(sender.nodeId)).toEqual([
+      { payload: 'first of two', rxHops: meshcoreCompanionRxPathLenToHopCount(1) },
+      { payload: 'second of two', rxHops: meshcoreCompanionRxPathLenToHopCount(3) },
+    ]);
+    expect(saveMeshcoreMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: 'first of two' }),
+    );
+    expect(saveMeshcoreMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: 'second of two' }),
+    );
+  });
+
+  it('merges a repeat delivery of the same DM into one row', () => {
+    const sender = dmSender(70);
+    const dm = { text: 'said once', senderTimestamp: 1_700_000_500, pathLen: 2 };
+    deliverDms(sender, [dm, dm]);
+
+    expect(dmRowsFrom(sender.nodeId)).toEqual([
+      { payload: 'said once', rxHops: meshcoreCompanionRxPathLenToHopCount(2) },
+    ]);
   });
 });

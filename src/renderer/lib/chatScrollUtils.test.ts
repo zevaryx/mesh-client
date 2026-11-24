@@ -13,6 +13,7 @@ import {
   findMessageIndexByReticulumHash,
   getChatDayKey,
   getChatMessageVirtualizerKey,
+  revealElementWithinContainer,
   roomPostRowKey,
   roomPostVirtualizerKey,
   scrollElementWithinContainer,
@@ -203,6 +204,19 @@ describe('findFirstMessageIndexByDayKey', () => {
     ];
     expect(findFirstMessageIndexByDayKey(messages, day)).toBe(1);
   });
+
+  it('finds a message by the day it arrived, not the day its sender clock gave it', () => {
+    const arrivalDay = getChatDayKey(new Date(2026, 0, 10, 12).getTime());
+    const messages = [
+      makeMsg({ timestamp: new Date(2026, 0, 9, 8).getTime() }),
+      makeMsg({
+        timestamp: new Date(2026, 0, 7, 9).getTime(),
+        receivedAt: new Date(2026, 0, 10, 9).getTime(),
+      }),
+    ];
+    expect(findFirstMessageIndexByDayKey(messages, arrivalDay)).toBe(1);
+    expect(findFirstMessageIndexByDayKey(messages, getChatDayKey(messages[1].timestamp))).toBe(-1);
+  });
 });
 
 describe('findIndexByRowKey', () => {
@@ -225,19 +239,20 @@ describe('getChatMessageVirtualizerKey', () => {
 });
 
 describe('roomPostVirtualizerKey', () => {
-  it('content row key collides for same-second posts from same sender', () => {
+  it('content row key tells two same-second posts from one sender apart by their text', () => {
     const ts = 1_710_000_000_500;
     const a = makeMsg({ timestamp: ts, sender_id: 99, payload: 'hi', roomServerId: 1 });
     const b = makeMsg({ timestamp: ts + 100, sender_id: 99, payload: 'again', roomServerId: 1 });
-    expect(roomPostRowKey(a)).toBe(roomPostRowKey(b));
+    expect(roomPostRowKey(a)).not.toBe(roomPostRowKey(b));
   });
 
-  it('virtualizer keys stay unique for colliding content keys', () => {
+  it('virtualizer keys stay unique for colliding content keys (same text, same second)', () => {
     const ts = 1_710_000_000_500;
     const posts = [
       makeMsg({ timestamp: ts, sender_id: 99, payload: 'hi', roomServerId: 1 }),
-      makeMsg({ timestamp: ts + 100, sender_id: 99, payload: 'again', roomServerId: 1 }),
+      makeMsg({ timestamp: ts + 100, sender_id: 99, payload: 'hi', roomServerId: 1 }),
     ];
+    expect(roomPostRowKey(posts[0])).toBe(roomPostRowKey(posts[1]));
     expect(roomPostVirtualizerKey(posts[0], 0)).not.toBe(roomPostVirtualizerKey(posts[1], 1));
   });
 });
@@ -402,6 +417,50 @@ describe('estimateChatRowHeight', () => {
         unreadDividerExtra: CHAT_UNREAD_DIVIDER_ESTIMATE_EXTRA_PX,
       }),
     ).toBe(96 + CHAT_UNREAD_DIVIDER_ESTIMATE_EXTRA_PX);
+  });
+});
+
+describe('revealElementWithinContainer', () => {
+  function setup(target: { top: number; bottom: number }) {
+    const container = document.createElement('div');
+    const element = document.createElement('div');
+    container.appendChild(element);
+    Object.defineProperty(container, 'scrollTop', {
+      value: 500,
+      writable: true,
+      configurable: true,
+    });
+    vi.spyOn(container, 'getBoundingClientRect').mockReturnValue(
+      DOMRect.fromRect({ x: 0, y: 100, width: 300, height: 300 }),
+    );
+    vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(
+      DOMRect.fromRect({ x: 0, y: target.top, width: 300, height: target.bottom - target.top }),
+    );
+    return container;
+  }
+
+  it('scrolls up to an element whose top is above the view', () => {
+    const container = setup({ top: 40, bottom: 240 });
+    revealElementWithinContainer(container, container.firstElementChild as HTMLElement);
+    expect(container.scrollTop).toBe(440);
+  });
+
+  it('scrolls down just far enough to show an element below the view', () => {
+    const container = setup({ top: 300, bottom: 450 });
+    revealElementWithinContainer(container, container.firstElementChild as HTMLElement);
+    expect(container.scrollTop).toBe(550);
+  });
+
+  it('keeps the top in view when the element is taller than the view', () => {
+    const container = setup({ top: 250, bottom: 700 });
+    revealElementWithinContainer(container, container.firstElementChild as HTMLElement);
+    expect(container.scrollTop).toBe(650);
+  });
+
+  it('leaves an element that is already in view alone', () => {
+    const container = setup({ top: 150, bottom: 350 });
+    revealElementWithinContainer(container, container.firstElementChild as HTMLElement);
+    expect(container.scrollTop).toBe(500);
   });
 });
 

@@ -89,6 +89,24 @@ describe('Windows packaging (contract)', () => {
     }
   });
 
+  it('strips usocket in beforeBuild so Windows pack-time native rebuild skips it', () => {
+    const yml = readFileSync(join(REPO_ROOT, 'electron-builder.yml'), 'utf-8');
+    expect(yml).toMatch(/beforeBuild:\s*scripts\/electron-builder-before-build\.mjs/);
+    expect(yml).toMatch(/beforePack:\s*scripts\/electron-builder-before-pack\.mjs/);
+
+    const workspaceYaml = readFileSync(join(REPO_ROOT, 'pnpm-workspace.yaml'), 'utf-8');
+    expect(workspaceYaml).toMatch(/usocket:\s*false/);
+
+    const beforeBuild = readFileSync(
+      join(REPO_ROOT, 'scripts', 'electron-builder-before-build.mjs'),
+      'utf-8',
+    );
+    expect(beforeBuild).toContain('stripUsocketPackages');
+    expect(beforeBuild).toContain('usocket');
+    // void/undefined is treated as false and skips pack-time native rebuild.
+    expect(beforeBuild).toMatch(/return true\s*;/);
+  });
+
   it('disables universal NSIS, includes post-install guard, and verifies split Windows installers', () => {
     const yml = readFileSync(join(REPO_ROOT, 'electron-builder.yml'), 'utf-8');
     expect(yml).toMatch(/beforePack:\s*scripts\/electron-builder-before-pack\.mjs/);
@@ -180,13 +198,18 @@ describe('Windows packaging (contract)', () => {
     const buildVerifyIdx = buildWorkflow.indexOf('ci-verify-pnpm.mjs');
     const buildInstallIdx = buildWorkflow.indexOf('pnpm install --frozen-lockfile');
     const buildAssertIdx = buildWorkflow.indexOf('assert-win-setup-installers.mjs');
-    const buildUploadWinIdx = buildWorkflow.indexOf('Upload Windows Artifact');
+    // Build Binaries splits Windows into archive:false Setup uploads + a meta zip (PR #1540).
+    const buildUploadWinIdx = buildWorkflow.indexOf('Upload Windows x64 Setup (direct download)');
     expect(buildPreferIdx).toBeGreaterThan(-1);
     expect(buildSetupNodeIdx).toBeGreaterThan(-1);
     expect(buildVerifyIdx).toBeGreaterThan(-1);
     expect(buildInstallIdx).toBeGreaterThan(-1);
     expect(buildAssertIdx).toBeGreaterThan(-1);
     expect(buildUploadWinIdx).toBeGreaterThan(-1);
+    expect(buildWorkflow.indexOf('Upload Windows arm64 Setup (direct download)')).toBeGreaterThan(
+      -1,
+    );
+    expect(buildWorkflow.indexOf('Upload Windows meta (latest.yml + README)')).toBeGreaterThan(-1);
     expect(buildPreferIdx).toBeLessThan(buildSetupNodeIdx);
     expect(buildSetupNodeIdx).toBeLessThan(buildInstallIdx);
     expect(buildVerifyIdx).toBeLessThan(buildInstallIdx);
@@ -202,7 +225,11 @@ describe('Windows packaging (contract)', () => {
     expect(stageReadmeIdx).toBeGreaterThan(-1);
     const firstUploadIdx = Math.min(
       ...(
-        ['Upload macOS Artifact', 'Upload Linux Artifact', 'Upload Windows Artifact'] as const
+        [
+          'Upload macOS Artifact',
+          'Upload Linux Artifact',
+          'Upload Windows x64 Setup (direct download)',
+        ] as const
       ).map((name) => {
         const idx = buildWorkflow.indexOf(name);
         expect(idx, name).toBeGreaterThan(-1);
@@ -210,10 +237,12 @@ describe('Windows packaging (contract)', () => {
       }),
     );
     expect(stageReadmeIdx).toBeLessThan(firstUploadIdx);
+    // macOS/Linux zip README with the platform artifact; Windows Setup uploads are
+    // archive:false .exe only — README rides in the Windows meta zip.
     for (const uploadName of [
       'Upload macOS Artifact',
       'Upload Linux Artifact',
-      'Upload Windows Artifact',
+      'Upload Windows meta (latest.yml + README)',
     ] as const) {
       const start = buildWorkflow.indexOf(`- name: ${uploadName}`);
       expect(start, uploadName).toBeGreaterThan(-1);
@@ -258,7 +287,9 @@ describe('Windows packaging (contract)', () => {
     const releaseVerifyIdx = releaseWorkflow.indexOf('ci-verify-pnpm.mjs');
     const releaseInstallIdx = releaseWorkflow.indexOf('pnpm install --frozen-lockfile');
     const releaseAssertIdx = releaseWorkflow.indexOf('assert-win-setup-installers.mjs');
-    const releaseUploadWinIdx = releaseWorkflow.indexOf('Upload Windows Artifact');
+    const releaseUploadWinIdx = releaseWorkflow.indexOf(
+      'Upload Windows x64 Setup (direct download)',
+    );
     expect(releasePreferIdx).toBeGreaterThan(-1);
     expect(releaseSetupNodeIdx).toBeGreaterThan(-1);
     expect(releaseVerifyIdx).toBeGreaterThan(-1);
@@ -269,6 +300,12 @@ describe('Windows packaging (contract)', () => {
     expect(releaseSetupNodeIdx).toBeLessThan(releaseInstallIdx);
     expect(releaseVerifyIdx).toBeLessThan(releaseInstallIdx);
     expect(releaseAssertIdx).toBeLessThan(releaseUploadWinIdx);
+    expect(releaseWorkflow.indexOf('Upload Windows arm64 Setup (direct download)')).toBeGreaterThan(
+      -1,
+    );
+    expect(releaseWorkflow.indexOf('Upload Windows meta (latest.yml)')).toBeGreaterThan(-1);
+    expect(releaseWorkflow).toContain('artifact_mode: windows-split');
+    expect(releaseWorkflow).toContain('mesh-client-windows-meta-${{ github.sha }}');
     expect(releaseWorkflow).toMatch(
       /Prefer native pnpm\.exe on Windows PATH[\s\S]*?if: runner\.os == 'Windows'[\s\S]*?ci-prefer-windows-pnpm-exe\.mjs/,
     );

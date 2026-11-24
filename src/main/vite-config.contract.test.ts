@@ -1,9 +1,11 @@
 // @vitest-environment node
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { describe, expect, it } from 'vitest';
+import { build } from 'vite';
+import { describe, expect, it, vi } from 'vitest';
 
-const VITE_CONFIG = readFileSync(join(__dirname, '../../vite.config.mts'), 'utf-8');
+const ROOT = join(__dirname, '../..');
+const VITE_CONFIG = readFileSync(join(ROOT, 'vite.config.mts'), 'utf-8');
 
 describe('vite build config', () => {
   it('ships a separate inert migration page with relative asset URLs', () => {
@@ -15,17 +17,58 @@ describe('vite build config', () => {
     expect(page).toMatch(/<body>\s*<\/body>/);
   });
 
+  it('declares multipage HTML entries on rolldownOptions.input', () => {
+    expect(VITE_CONFIG).toMatch(
+      /rolldownOptions:\s*\{[\s\S]*?input:\s*\{[\s\S]*?index\.html[\s\S]*?migration\.html[\s\S]*?live-map\.html/,
+    );
+    expect(VITE_CONFIG).not.toMatch(/rollupOptions:\s*\{[\s\S]*?input:/);
+  });
+
+  it('emits index.html, migration.html, and live-map.html into dist/renderer', async () => {
+    // Build what ships, so the App chunk budget (appChunkBudgetPlugin) measures the real bundle.
+    // Vite keeps an existing NODE_ENV and bakes it into process.env.NODE_ENV; under Vitest that
+    // is "test", which keeps development-only code in the bundle.
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      await build({ configFile: join(ROOT, 'vite.config.mts'), logLevel: 'error' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const out = join(ROOT, 'dist/renderer');
+    expect(existsSync(join(out, 'index.html'))).toBe(true);
+    expect(existsSync(join(out, 'migration.html'))).toBe(true);
+    expect(existsSync(join(out, 'live-map.html'))).toBe(true);
+  }, 120_000);
+
   it('disables source maps for production bundles', () => {
     expect(VITE_CONFIG).toMatch(/build:\s*\{/);
     expect(VITE_CONFIG).toMatch(/sourcemap:\s*false/);
   });
 
   it('sets chunk size warning limit for Electron renderer advisory threshold', () => {
-    expect(VITE_CONFIG).toMatch(/chunkSizeWarningLimit:\s*1000/);
+    expect(VITE_CONFIG).toMatch(/chunkSizeWarningLimit:\s*1200/);
   });
 
   it('fails the renderer build when the App entry chunk exceeds 1000 kB', () => {
     expect(VITE_CONFIG).toMatch(/appChunkBudgetPlugin\(\)/);
+  });
+
+  it('splits vendor libs with Rolldown codeSplitting groups', () => {
+    expect(VITE_CONFIG).toMatch(/rolldownOptions:\s*\{/);
+    expect(VITE_CONFIG).toMatch(/codeSplitting:\s*\{/);
+    expect(VITE_CONFIG).not.toMatch(/manualChunks/);
+    for (const name of [
+      'react',
+      'recharts',
+      'leaflet',
+      'meshtastic',
+      'meshcore',
+      'meshcore-decoder',
+      'esptool-js',
+      'meshcom-runtime',
+    ]) {
+      expect(VITE_CONFIG).toContain(`name: '${name}'`);
+    }
   });
 
   it('uses import.meta.dirname for native ESM configLoader compatibility', () => {

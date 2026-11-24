@@ -1,9 +1,9 @@
 /**
- * Shared MeshCore / Meshtastic TCP socket bridge.
+ * Shared MeshCore / Meshtastic / MeshCom TCP socket bridge.
  *
- * Two `createTcpBridge` instances keep independent sockets so both stacks can
+ * Separate `createTcpBridge` instances keep independent sockets so stacks can
  * stay connected. The only intentional protocol fork is `writeMissing`:
- * MeshCore rejects a missing socket; Meshtastic resolves `'no-socket'`.
+ * MeshCore/MeshCom reject a missing socket; Meshtastic resolves `'no-socket'`.
  */
 
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
@@ -20,10 +20,9 @@ import { logDeviceConnection, sanitizeLogMessage } from '../log-service';
 import type { MeshtasticLinkInfo, MeshtasticLinkTarget } from '../meshtastic-backend/linkTarget';
 import { meshtasticTcpWriteErrorIsNoSocket } from '../meshtasticTcpWriteResult';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { errorMessageText } from '../sanitize-log-message';
 import { assertIpcSender } from '../validate-ipc-sender';
 
-export type TcpBridgeProtocol = 'meshcore' | 'meshtastic';
+export type TcpBridgeProtocol = 'meshcore' | 'meshtastic' | 'meshcom';
 export type TcpBridgeWriteMissing = 'reject' | 'no-socket';
 
 /** Max TCP toRadio write payload (DoS guard). */
@@ -138,7 +137,11 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
       try {
         validateHost(host);
       } catch (err) {
-        // catch-no-log-ok validation error forwarded to promise reject
+        console.debug(
+          '[main/ipc/tcp-bridge] catch:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+        );
+
         reject(err instanceof Error ? err : new Error(String(err)));
         return;
       }
@@ -175,9 +178,10 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
       }, TCP_BRIDGE_CONNECT_TIMEOUT_MS);
       socket.connect(p, socketHost, () => {
         clearTimeout(connectTimeout);
-        console.debug(`[IPC] ${connectChannel} connected to`, sanitizeLogMessage(socketHost), p);
+        console.debug('[IPC]', connectChannel, 'connected to', sanitizeLogMessage(socketHost), p);
         logDeviceConnection(
           `transport=tcp stack=${protocol} host=${sanitizeLogMessage(socketHost)} port=${p}`,
+          protocol,
         );
         resetLiveSessionMeter(protocol);
         if (tap && activeSocket === socket) {
@@ -203,14 +207,22 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
         const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
         if (chunk.length > TCP_BRIDGE_DATA_MAX_BYTES) {
           console.warn(
-            `[IPC] ${dataChannel} oversized chunk (${chunk.length} > ${TCP_BRIDGE_DATA_MAX_BYTES}); dropping socket`,
+            'mcL0215 [IPC]',
+            dataChannel,
+            'oversized chunk (',
+            chunk.length,
+            '>',
+            TCP_BRIDGE_DATA_MAX_BYTES,
+            '); dropping socket',
           );
           try {
             socket.destroy();
           } catch (e) {
             console.debug(
-              `[IPC] ${dataChannel} destroy after oversize ` +
-                sanitizeLogMessage(errorMessageText(e)),
+              '[IPC]',
+              dataChannel,
+              'destroy after oversize',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
             );
           }
           return;
@@ -231,11 +243,12 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
           ? `${socket.remoteAddress}:${socket.remotePort ?? '?'}`
           : 'unknown';
         console.debug(
-          `[IPC] ${protocol}:tcp socket closed`,
+          '[IPC]',
+          protocol + ':tcp socket closed',
           hadError ? '(hadError)' : '(clean)',
-          `remote=${sanitizeLogMessage(remote)}`,
-          `readableEnded=${socket.readableEnded}`,
-          `writableEnded=${socket.writableEnded}`,
+          'remote=' + sanitizeLogMessage(remote),
+          'readableEnded=' + String(socket.readableEnded),
+          'writableEnded=' + String(socket.writableEnded),
         );
         // Only notify when this socket is still the active bridge. connect/disconnect clear the
         // ref before destroy(), so superseded closes must not look like a live link drop
@@ -255,7 +268,7 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
       });
       socket.on('error', (err) => {
         clearTimeout(connectTimeout);
-        console.error(`[IPC] ${connectChannel} error:`, sanitizeLogMessage(err.message));
+        console.error('mcL0216 [IPC]', connectChannel, 'error:', sanitizeLogMessage(err.message));
         if (!settled) {
           settled = true;
           reject(err);
@@ -286,16 +299,16 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
     if (!activeSocket) {
       if (writeMissing === 'no-socket') {
         // Expected reconnect race — resolve so Electron does not log handler [error].
-        console.debug(`[IPC] ${writeChannel}: no active socket`);
+        console.debug('[IPC]', writeChannel + ': no active socket');
         return 'no-socket';
       }
       const msg = `${writeChannel}: no active socket`;
-      console.warn(`[IPC] ${msg}`);
+      console.warn('mcL0217 [IPC]', msg);
       return Promise.reject(new Error(msg));
     }
     const sock = activeSocket;
     if (writeMissing === 'no-socket' && (sock.destroyed || sock.writableEnded)) {
-      console.debug(`[IPC] ${writeChannel}: no active socket`);
+      console.debug('[IPC]', writeChannel + ': no active socket');
       return 'no-socket';
     }
     if (tap?.takeWrite?.(event, new Uint8Array(bytes))) return Promise.resolve(undefined);
@@ -303,11 +316,11 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
       sock.write(new Uint8Array(bytes), (err) => {
         if (err) {
           if (writeMissing === 'no-socket' && meshtasticTcpWriteErrorIsNoSocket(sock, err)) {
-            console.debug(`[IPC] ${writeChannel}: no active socket`);
+            console.debug('[IPC]', writeChannel + ': no active socket');
             resolve('no-socket');
             return;
           }
-          console.error(`[IPC] ${writeChannel} error:`, sanitizeLogMessage(err.message));
+          console.error('mcL0218 [IPC]', writeChannel, 'error:', sanitizeLogMessage(err.message));
           reject(err);
         } else {
           // Ignore write completions from a superseded socket.
@@ -325,7 +338,7 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
     if (activeSocket && tap?.keepOnDisconnect?.(event)) return;
     const hadLink = activeSocket !== null;
     if (activeSocket) {
-      console.debug(`[IPC] ${disconnectChannel}`);
+      console.debug('[IPC]', disconnectChannel);
       // Null before destroy so this teardown close is not reported as a live link drop.
       const prev = activeSocket;
       activeSocket = null;
@@ -346,7 +359,7 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
     try {
       prev.destroy();
     } catch (err) {
-      console.debug(`[main] ${logLabel}:`, err instanceof Error ? err.message : err); // log-injection-ok internal Node.js socket error during cleanup
+      console.debug('[main]', logLabel + ':', err instanceof Error ? err.message : err); // log-injection-ok internal Node.js socket error during cleanup
     }
   };
 
@@ -396,9 +409,20 @@ export function registerTcpBridgeIpcHandlers(deps: TcpBridgeRegisterDeps): void 
   ipcMain.handle('meshtastic:tcp-write', meshtastic.write);
   ipcMain.handle('meshtastic:tcp-disconnect', meshtastic.disconnect);
 
-  registeredBridges.push(meshcore, meshtastic);
+  const meshcom = createTcpBridge({
+    protocol: 'meshcom',
+    writeMissing: 'reject',
+    getMainWindow: deps.getMainWindow,
+    validateHost: deps.validateHost,
+  });
+  ipcMain.handle('meshcom:tcp-connect', meshcom.connect);
+  ipcMain.handle('meshcom:tcp-write', meshcom.write);
+  ipcMain.handle('meshcom:tcp-disconnect', meshcom.disconnect);
+
+  registeredBridges.push(meshcore, meshtastic, meshcom);
   registeredByProtocol.meshcore = meshcore;
   registeredByProtocol.meshtastic = meshtastic;
+  registeredByProtocol.meshcom = meshcom;
 }
 
 /** Destroy both protocol sockets on quit / will-quit. */

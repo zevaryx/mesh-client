@@ -64,8 +64,30 @@ export function meshTilesUrlToWebPath(url: string): string {
 /** `/tiles/osm/1/2/3.png` + `?x` → `mesh-tiles://osm/1/2/3.png?x`; `null` outside the tile path. */
 export function webTilesPathToMeshTilesUrl(pathname: string, search: string): string | null {
   const prefix = `${WEB_BRIDGE_TILES_PATH}/`;
-  if (!pathname.startsWith(prefix)) return null;
+  if (!pathname.startsWith(prefix) || pathname.startsWith(WEB_BRIDGE_WEATHER_TILES_PREFIX)) {
+    return null;
+  }
   return `${MESH_TILES_SCHEME_PREFIX}${pathname.slice(prefix.length)}${search}`;
+}
+
+/**
+ * Internet weather tiles (`mesh-weather://radar/…`, another desktop custom protocol) ride the
+ * tile path and its cookie: `/tiles/@weather/radar/…`. `@` never starts a basemap source name.
+ */
+export const WEB_BRIDGE_WEATHER_TILES_PREFIX = `${WEB_BRIDGE_TILES_PATH}/@weather/`;
+const MESH_WEATHER_SCHEME_PREFIX = 'mesh-weather://';
+
+/** `mesh-weather://radar/x/{z}/{x}/{y}.png` → `/tiles/@weather/radar/x/{z}/{x}/{y}.png`. */
+export function meshWeatherUrlToWebPath(url: string): string {
+  return url.startsWith(MESH_WEATHER_SCHEME_PREFIX)
+    ? `${WEB_BRIDGE_WEATHER_TILES_PREFIX}${url.slice(MESH_WEATHER_SCHEME_PREFIX.length)}`
+    : url;
+}
+
+/** `/tiles/@weather/radar/…` + `?x` → `mesh-weather://radar/…?x`; `null` for any other path. */
+export function webTilesPathToMeshWeatherUrl(pathname: string, search: string): string | null {
+  if (!pathname.startsWith(WEB_BRIDGE_WEATHER_TILES_PREFIX)) return null;
+  return `${MESH_WEATHER_SCHEME_PREFIX}${pathname.slice(WEB_BRIDGE_WEATHER_TILES_PREFIX.length)}${search}`;
 }
 
 /**

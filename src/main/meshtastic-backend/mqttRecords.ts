@@ -27,6 +27,7 @@ import {
   meshtasticShortNameAfterClearingDefault,
   preferNonEmptyTrimmedString,
 } from '../../shared/nodeNameUtils';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 import type { MeshtasticBackendMessageRow } from './meshtasticBackendIngest';
 import type {
   MeshtasticBackendNodePatch,
@@ -161,7 +162,11 @@ export function createMeshtasticMqttBackground(deps: MeshtasticMqttBackgroundDep
       try {
         deps.persist(record);
       } catch (err) {
-        console.warn(`[meshtastic-backend] persist MQTT ${record.kind} failed`, err);
+        console.warn(
+          'mcL1550 [meshtastic-backend] persist MQTT %s failed',
+          record.kind,
+          sanitizeLogMessage(errorMessageText(err)),
+        );
       }
     }
   };

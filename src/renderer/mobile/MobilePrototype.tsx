@@ -37,6 +37,7 @@ import { Button, IconButton } from '../components/ui/Button';
 import { INPUT_CLASS, TEXTAREA_BOX_CLASS } from '../components/ui/formClasses';
 import { PROTOCOL_THEME } from '../lib/protocolTheme';
 import {
+  MESHCOM_CAPABILITIES,
   MESHCORE_CAPABILITIES,
   MESHTASTIC_CAPABILITIES,
   RETICULUM_CAPABILITIES,
@@ -71,12 +72,14 @@ interface MobilePrototypeProps {
 const SAMPLE_CAPABILITIES = {
   meshtastic: MESHTASTIC_CAPABILITIES,
   meshcore: MESHCORE_CAPABILITIES,
+  meshcom: MESHCOM_CAPABILITIES,
   reticulum: RETICULUM_CAPABILITIES,
 };
 
 const SAMPLE_RADIO_NAMES: Record<MeshProtocol, string> = {
   meshtastic: 'Trail radio',
   meshcore: 'Basecamp radio',
+  meshcom: 'Club node',
   reticulum: 'Field RNode',
 };
 
@@ -91,13 +94,19 @@ const SAMPLE_CONVERSATIONS = {
     incomingKey: 'mobilePrototype.meshcoreIncoming',
     outgoingKey: 'mobilePrototype.meshcoreOutgoing',
   },
+  // MeshCom has no sample strings of its own; the generic conversation reads fine for it.
+  meshcom: {
+    nameKey: 'mobilePrototype.conversationName',
+    incomingKey: 'mobilePrototype.incomingBody',
+    outgoingKey: 'mobilePrototype.outgoingBody',
+  },
   reticulum: {
     nameKey: 'mobilePrototype.reticulumContactName',
     incomingKey: 'mobilePrototype.reticulumIncoming',
     outgoingKey: 'mobilePrototype.reticulumOutgoing',
   },
 };
-const SAMPLE_UNREAD_COUNTS = { meshtastic: 2, meshcore: 1, reticulum: 0 };
+const SAMPLE_UNREAD_COUNTS = { meshtastic: 2, meshcore: 1, meshcom: 0, reticulum: 0 };
 
 function updateProtocolPreview<T>(
   previous: Record<MeshProtocol, T>,
@@ -109,6 +118,8 @@ function updateProtocolPreview<T>(
       return { ...previous, meshtastic: next };
     case 'meshcore':
       return { ...previous, meshcore: next };
+    case 'meshcom':
+      return { ...previous, meshcom: next };
     case 'reticulum':
       return { ...previous, reticulum: next };
   }
@@ -145,11 +156,13 @@ export function MobilePrototype({
   const [scenes, setScenes] = useState<Record<MeshProtocol, MobileScene>>({
     meshtastic: startingScene,
     meshcore: startingScene,
+    meshcom: startingScene,
     reticulum: startingScene,
   });
   const [drafts, setDrafts] = useState<Record<MeshProtocol, string>>({
     meshtastic: '',
     meshcore: '',
+    meshcom: '',
     reticulum: '',
   });
   const queryDisplay = query.get('display');
@@ -194,6 +207,11 @@ export function MobilePrototype({
       radioName: SAMPLE_RADIO_NAMES.meshcore,
       connected: sampleIsConnected(scenes.meshcore),
       unreadCount: SAMPLE_UNREAD_COUNTS.meshcore,
+    },
+    meshcom: {
+      radioName: SAMPLE_RADIO_NAMES.meshcom,
+      connected: sampleIsConnected(scenes.meshcom),
+      unreadCount: SAMPLE_UNREAD_COUNTS.meshcom,
     },
     reticulum: {
       radioName: SAMPLE_RADIO_NAMES.reticulum,

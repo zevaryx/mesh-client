@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useDiagnosticsStore } from '../../stores/diagnosticsStore';
-import { useNodeStore } from '../../stores/nodeStore';
+import { upsertNodeRecord, useNodeStore } from '../../stores/nodeStore';
 import {
   resetConnectedMeshcoreBleMacForTests,
   setConnectedMeshcoreBleMac,
@@ -10,7 +10,10 @@ import {
 import { packetRouter } from '../drivers/PacketRouter';
 import { syncNodesMapToIdentityStore } from '../hydrateIdentityStoresFromDb';
 import { getIdentityNode } from '../identityStoreReads';
+import { flushNodeWrites, resetCoalescedNodeWritesForTests } from '../ingest/coalescedNodeWrites';
+import type { MeshtasticRawPacketEntry } from '../rawPacketLogConstants';
 import { MESH_PROTOCOL_STORAGE_KEY } from '../storedMeshProtocol';
+import { meshNodeToNodeRecord } from '../storeRecordAdapters';
 import type { MeshNode } from '../types';
 import {
   attachMeshtasticRawPacketSideEffects,
@@ -55,20 +58,39 @@ function makeDeps(overrides: Partial<MeshtasticRawPacketSideEffectsDeps> = {}) {
 }
 
 describe('attachMeshtasticRawPacketSideEffects', () => {
+  let rafCallbacks: FrameRequestCallback[];
+
   beforeEach(() => {
     useNodeStore.setState({ nodes: {} });
     resetConnectedMeshcoreBleMacForTests();
+    resetCoalescedNodeWritesForTests();
     localStorage.setItem(MESH_PROTOCOL_STORAGE_KEY, 'meshtastic');
+    rafCallbacks = [];
+    globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
     window.electronAPI = {
-      db: { saveNode: vi.fn().mockResolvedValue(undefined) },
+      db: {
+        saveNode: vi.fn().mockResolvedValue(undefined),
+        saveNodes: vi.fn().mockResolvedValue({ saved: 0, dropped: 0 }),
+      },
     } as unknown as typeof window.electronAPI;
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     resetConnectedMeshcoreBleMacForTests();
+    resetCoalescedNodeWritesForTests();
     localStorage.clear();
   });
+
+  function flushRaf(): void {
+    const callbacks = [...rafCallbacks];
+    rafCallbacks = [];
+    for (const cb of callbacks) cb(0);
+  }
 
   it('appends a sniffer log entry and records noise/path diagnostics', () => {
     const { deps } = makeDeps();
@@ -94,6 +116,7 @@ describe('attachMeshtasticRawPacketSideEffects', () => {
       IDENTITY,
     );
     expect(deps.touchLastData).toHaveBeenCalled();
+    flushRaf();
     expect(deps.setRawPackets).toHaveBeenCalled();
     expect(deps.setSignalTelemetry).toHaveBeenCalled();
     expect(recordNoisePort).toHaveBeenCalledWith(PEER, 1);
@@ -105,7 +128,74 @@ describe('attachMeshtasticRawPacketSideEffects', () => {
     detach();
   });
 
-  it('patches SNR/hops and invokes processNodeUpdate for RF mesh packets', () => {
+  it('does not overwrite node snr/rssi from viaMqtt packets', async () => {
+    const { deps } = makeDeps();
+    upsertNodeRecord(
+      IDENTITY,
+      meshNodeToNodeRecord({
+        ...emptyNode(PEER),
+        snr: 4.2,
+        rssi: -95,
+      }),
+    );
+    const detach = attachMeshtasticRawPacketSideEffects(IDENTITY, deps);
+    packetRouter.dispatch(
+      {
+        type: 'raw_packet',
+        payload: {
+          ts: Date.now(),
+          snr: 12,
+          rssi: -40,
+          raw: new Uint8Array([0x01]),
+          fromNodeId: PEER,
+          portLabel: 'TEXT_MESSAGE_APP',
+          viaMqtt: true,
+          hopsAway: 1,
+          packetId: 99,
+          portnum: 1,
+        },
+      },
+      IDENTITY,
+    );
+    await flushNodeWrites();
+    expect(getIdentityNode(IDENTITY, PEER)).toEqual(
+      expect.objectContaining({ snr: 4.2, rssi: -95, via_mqtt: true }),
+    );
+    detach();
+  });
+
+  it('keeps packet id and relay byte on sniffer entries for the chat route lookup', () => {
+    const { deps } = makeDeps();
+    const detach = attachMeshtasticRawPacketSideEffects(IDENTITY, deps);
+    const base = {
+      ts: Date.now(),
+      snr: 7.5,
+      rssi: -90,
+      raw: new Uint8Array([0xde, 0xad]),
+      fromNodeId: PEER,
+      portLabel: 'TEXT_MESSAGE_APP',
+      viaMqtt: false,
+      hopsAway: 2,
+    };
+    packetRouter.dispatch(
+      { type: 'raw_packet', payload: { ...base, packetId: 12345, relayNode: 0x3a } },
+      IDENTITY,
+    );
+    packetRouter.dispatch({ type: 'raw_packet', payload: base }, IDENTITY);
+    flushRaf();
+    const updaters = vi.mocked(deps.setRawPackets).mock.calls.map(([update]) => update);
+    const entries = updaters.reduce<MeshtasticRawPacketEntry[]>(
+      (prev, update) => (typeof update === 'function' ? update(prev) : update),
+      [],
+    );
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ fromNodeId: PEER, packetId: 12345, relayNode: 0x3a });
+    expect(entries[1]).not.toHaveProperty('packetId');
+    expect(entries[1]).not.toHaveProperty('relayNode');
+    detach();
+  });
+
+  it('patches SNR/hops and invokes processNodeUpdate for RF mesh packets', async () => {
     const { deps } = makeDeps();
     const processNodeUpdate = vi
       .spyOn(useDiagnosticsStore.getState(), 'processNodeUpdate')
@@ -132,7 +222,8 @@ describe('attachMeshtasticRawPacketSideEffects', () => {
     expect(node?.snr).toBe(9.25);
     expect(node?.rssi).toBe(-80);
     expect(node?.hops_away).toBe(1);
-    expect(window.electronAPI.db.saveNode).toHaveBeenCalled();
+    await flushNodeWrites();
+    expect(window.electronAPI.db.saveNodes).toHaveBeenCalled();
     expect(processNodeUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ node_id: PEER, snr: 9.25, hops_away: 1 }),
       null,
@@ -298,6 +389,7 @@ describe('attachMeshtasticRawPacketSideEffects', () => {
     expect(node?.last_heard).toBe(staleHeard);
     expect(node?.snr).toBe(1);
     expect(window.electronAPI.db.saveNode).not.toHaveBeenCalled();
+    expect(window.electronAPI.db.saveNodes).not.toHaveBeenCalled();
     expect(deps.setRawPackets).not.toHaveBeenCalled();
     expect(deps.setSignalTelemetry).not.toHaveBeenCalled();
     expect(recordNoisePort).not.toHaveBeenCalledWith(BLUE_NODE, expect.anything());

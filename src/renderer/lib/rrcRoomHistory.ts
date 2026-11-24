@@ -1,3 +1,4 @@
+import { observeSavedChatReceivedAt } from '@/renderer/lib/chatReceiveOrder';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import {
   isRrcKind,
@@ -49,6 +50,7 @@ export async function hydrateRrcRoomMessages(
     for (const row of rows) {
       if (typeof row.message_id !== 'string' || typeof row.body !== 'string') continue;
       if (!isRrcKind(row.kind)) continue;
+      observeSavedChatReceivedAt(row.received_at);
       mapped.push({
         id: row.message_id,
         room: roomKey,
@@ -57,13 +59,17 @@ export async function hydrateRrcRoomMessages(
         sender_hash: row.sender_hash ?? null,
         nickname: row.nickname ?? null,
         timestamp: Number.isFinite(row.timestamp) ? row.timestamp : 0,
+        ...(typeof row.received_at === 'number' ? { receivedAt: row.received_at } : {}),
+        ...(typeof row.react_to === 'string'
+          ? { react_to: row.react_to, react_op: row.react_op ?? null }
+          : {}),
       });
     }
     if (mapped.length > 0) {
       useRrcSessionStore.getState().mergeHistoryMessages(hub, roomKey, mapped);
     }
   } catch (e) {
-    console.warn('[rrcRoomHistory] hydrate failed ' + errLikeToLogString(e));
+    console.warn('mcL1107 [rrcRoomHistory] hydrate failed ' + errLikeToLogString(e));
   }
 }
 
@@ -79,7 +85,7 @@ export async function clearRrcRoomHistory(hubHash: string, room: string): Promis
   try {
     await window.electronAPI.db.deleteRrcMessagesByRoom(hub, roomKey);
   } catch (e) {
-    console.warn('[rrcRoomHistory] deleteByRoom failed ' + errLikeToLogString(e));
+    console.warn('mcL1108 [rrcRoomHistory] deleteByRoom failed ' + errLikeToLogString(e));
   }
   unmarkHydratedRrcRoomKey(key);
   useRrcSessionStore.getState().clearRoomMessages(hub, roomKey);

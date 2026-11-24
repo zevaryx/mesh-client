@@ -1,127 +1,102 @@
-diff --git a/crates/rns-runtime/src/remote_management.rs b/crates/rns-runtime/src/remote_management.rs
-index ea0b8ba..e3b0479 100644
---- a/crates/rns-runtime/src/remote_management.rs
-+++ b/crates/rns-runtime/src/remote_management.rs
-@@ -551,6 +551,8 @@ mod tests {
-                                 announce_cap: 0.02,
-                                 ifac_size: 0,
-                                 tx_drops: 0,
-+                                tx_queue_used: 0,
-+                                tx_queue_max: 0,
-                             }];
-                             TransportQueryResponse::InterfaceStats(stats)
-                         }
-diff --git a/crates/rns-runtime/src/reticulum.rs b/crates/rns-runtime/src/reticulum.rs
-index e83762b..03bc46d 100644
---- a/crates/rns-runtime/src/reticulum.rs
-+++ b/crates/rns-runtime/src/reticulum.rs
-@@ -2090,6 +2090,8 @@ fn rpc_response_to_transport_response(
-                     announce_cap: entry.announce_cap,
-                     ifac_size: entry.ifac_size,
-                     tx_drops: entry.tx_drops,
-+                    tx_queue_used: entry.tx_queue_used,
-+                    tx_queue_max: entry.tx_queue_max,
-                 })
-                 .collect();
-             TransportQueryResponse::InterfaceStats(entries)
-@@ -10318,6 +10320,8 @@ loglevel = 7
-             announce_cap: 0.02,
-             ifac_size: 0,
-             tx_drops: 0,
-+            tx_queue_used: 0,
-+            tx_queue_max: 0,
-         };
-         let mut second = first.clone();
-         second.id = 2;
-@@ -10463,6 +10467,8 @@ loglevel = 7
-             announce_cap: 0.02,
-             ifac_size: 0,
-             tx_drops: 0,
-+            tx_queue_used: 0,
-+            tx_queue_max: 0,
-         };
-         let mut missing_mtu_interface = master_interface.clone();
-         missing_mtu_interface.id = 82;
 diff --git a/crates/rns-runtime/src/rpc.rs b/crates/rns-runtime/src/rpc.rs
-index c8bf0e4..e333fca 100644
+index f30c130..c9eaa2b 100644
 --- a/crates/rns-runtime/src/rpc.rs
 +++ b/crates/rns-runtime/src/rpc.rs
-@@ -179,6 +179,10 @@ pub struct InterfaceStatEntry {
-     pub announce_cap: f64,
-     pub ifac_size: usize,
-     pub tx_drops: u64,
+@@ -342,6 +342,10 @@ struct InterfaceStatWire {
+     tx_stalled: bool,
+     #[serde(default)]
+     tx_buffered: u64,
 +    #[serde(default)]
-+    pub tx_queue_used: u64,
++    tx_queue_used: u64,
 +    #[serde(default)]
-+    pub tx_queue_max: u64,
- }
- 
- #[derive(Debug, Clone, Serialize, Deserialize)]
-@@ -566,6 +570,8 @@ fn response_to_py_value(resp: &RpcResponse) -> PyValue {
-                                 .unwrap_or(PyValue::None),
-                         ),
-                         ("tx_drops", PyValue::Int(i128::from(e.tx_drops))),
-+                        ("tx_queue_used", PyValue::Int(i128::from(e.tx_queue_used))),
-+                        ("tx_queue_max", PyValue::Int(i128::from(e.tx_queue_max))),
-                     ];
-                     if let Some(blocked_ips) = e.blocked_ips {
-                         fields.push(("blocked_ips", PyValue::Int(i128::from(blocked_ips))));
-@@ -859,6 +865,8 @@ fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatEntry>, Rpc
-                     .map(|v| v as usize)
-                     .unwrap_or(0),
-                 tx_drops: dict_get(m, "tx_drops").and_then(py_u64).unwrap_or(0),
++    tx_queue_max: u64,
+     /// Python 1.6.1 `frxb`, `ftxb` and `afrxc`.
+     #[serde(default)]
+     filtered_rx_bytes: u64,
+@@ -446,6 +450,8 @@ impl From<&InterfaceStatRpcEntry> for InterfaceStatWire {
+                 .map(|state| i2p_tunnel_state_text(state).to_string()),
+             tx_stalled: e.tx_stalled,
+             tx_buffered: e.tx_buffered,
++            tx_queue_used: e.tx_queue_used,
++            tx_queue_max: e.tx_queue_max,
+             filtered_rx_bytes: e.filtered_rx_bytes,
+             filtered_tx_bytes: e.filtered_tx_bytes,
+             announces_filtered: e.announces_filtered,
+@@ -537,6 +543,8 @@ impl From<InterfaceStatWire> for InterfaceStatRpcEntry {
+         e.i2p_tunnel_state = w.tunnel_state.as_deref().map(i2p_tunnel_state_code);
+         e.tx_stalled = w.tx_stalled;
+         e.tx_buffered = w.tx_buffered;
++        e.tx_queue_used = w.tx_queue_used;
++        e.tx_queue_max = w.tx_queue_max;
+         e.filtered_rx_bytes = w.filtered_rx_bytes;
+         e.filtered_tx_bytes = w.filtered_tx_bytes;
+         e.announces_filtered = w.announces_filtered;
+@@ -1618,6 +1626,8 @@ fn interface_stat_value(e: &InterfaceStatWire) -> PyValue {
+         ("txdrb", int(e.tx_dropped_bytes)),
+         ("txstalled", PyValue::Bool(e.tx_stalled)),
+         ("txbuffered", int(e.tx_buffered)),
++        ("tx_queue_used", int(e.tx_queue_used)),
++        ("tx_queue_max", int(e.tx_queue_max)),
+         ("tx_drops", int(e.tx_drops)),
+         ("gravity", PyValue::Int(i128::from(e.gravity))),
+         (
+@@ -2002,6 +2012,8 @@ fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatRpcEntry>,
+                 tunnel_state: dict_get(m, "tunnelstate").and_then(py_string),
+                 tx_stalled: dict_get(m, "txstalled").and_then(py_bool).unwrap_or(false),
+                 tx_buffered: dict_get(m, "txbuffered").and_then(py_u64).unwrap_or(0),
 +                tx_queue_used: dict_get(m, "tx_queue_used").and_then(py_u64).unwrap_or(0),
 +                tx_queue_max: dict_get(m, "tx_queue_max").and_then(py_u64).unwrap_or(0),
-             })
-         })
-         .collect()
-@@ -1786,6 +1794,8 @@ mod tests {
-             announce_cap: 0.02,
-             ifac_size: 0,
-             tx_drops: 1,
-+            tx_queue_used: 0,
-+            tx_queue_max: 0,
-         }
+                 filtered_rx_bytes: dict_get(m, "frxb").and_then(py_u64).unwrap_or(0),
+                 filtered_tx_bytes: dict_get(m, "ftxb").and_then(py_u64).unwrap_or(0),
+                 announces_filtered: dict_get(m, "afrxc").and_then(py_u64).unwrap_or(0),
+@@ -3299,6 +3311,22 @@ mod tests {
+             .collect()
      }
  
-diff --git a/crates/rns-runtime/src/rpc_server.rs b/crates/rns-runtime/src/rpc_server.rs
-index f7d945e..efa9a8f 100644
---- a/crates/rns-runtime/src/rpc_server.rs
-+++ b/crates/rns-runtime/src/rpc_server.rs
-@@ -404,6 +404,8 @@ async fn process_rpc_request(
-                             announce_cap: e.announce_cap,
-                             ifac_size: e.ifac_size,
-                             tx_drops: e.tx_drops,
-+                            tx_queue_used: e.tx_queue_used,
-+                            tx_queue_max: e.tx_queue_max,
-                         })
-                         .collect();
-                     RpcResponse::InterfaceStats(rpc_entries)
++    #[test]
++    fn interface_stats_round_trip_tx_queue_fill() {
++        let mut entry = interface_stat_entry();
++        entry.tx_queue_used = 3;
++        entry.tx_queue_max = 64;
++        let encoded = encode_response(&RpcResponse::InterfaceStats(vec![entry])).unwrap();
++        let interface = &interface_dicts(&stats_dict(&encoded))[0];
++        assert_eq!(dict_get(interface, "tx_queue_used"), Some(&PyValue::Int(3)));
++        assert_eq!(dict_get(interface, "tx_queue_max"), Some(&PyValue::Int(64)));
++        let RpcResponse::InterfaceStats(decoded) = decode_response(&encoded).unwrap() else {
++            panic!("interface stats decode as interface stats");
++        };
++        assert_eq!(decoded[0].tx_queue_used, 3);
++        assert_eq!(decoded[0].tx_queue_max, 64);
++    }
++
+     #[test]
+     fn interface_stats_carry_every_python_161_key() {
+         let encoded =
 diff --git a/crates/rns-transport/src/actor/rpc.rs b/crates/rns-transport/src/actor/rpc.rs
-index 2ec775d..1d900a0 100644
+index c3e1b92..5210a42 100644
 --- a/crates/rns-transport/src/actor/rpc.rs
 +++ b/crates/rns-transport/src/actor/rpc.rs
-@@ -120,6 +120,8 @@ impl TransportActor {
-                             announce_cap: entry.announce_cap,
-                             ifac_size: entry.ifac_size,
-                             tx_drops: entry.tx_drops.load(std::sync::atomic::Ordering::Relaxed),
+@@ -178,6 +178,8 @@ impl TransportActor {
+                             i2p_tunnel_state: inspection.i2p_tunnel_state,
+                             tx_stalled: inspection.tx_stalled,
+                             tx_buffered: inspection.tx_buffered,
 +                            tx_queue_used: (entry.tx.max_capacity() - entry.tx.capacity()) as u64,
 +                            tx_queue_max: entry.tx.max_capacity() as u64,
-                         }
-                     })
-                     .collect();
+                             radio: inspection.radio,
+                             last_connect_error: inspection.last_connect_error.map(str::to_string),
+                             connect_failures: inspection.connect_failures,
 diff --git a/crates/rns-transport/src/messages.rs b/crates/rns-transport/src/messages.rs
-index 8d810ae..fff523f 100644
+index 7a5e637..76d222f 100644
 --- a/crates/rns-transport/src/messages.rs
 +++ b/crates/rns-transport/src/messages.rs
-@@ -1025,6 +1025,10 @@ pub struct InterfaceStatRpcEntry {
-     pub announce_cap: f64,
-     pub ifac_size: usize,
-     pub tx_drops: u64,
+@@ -1628,6 +1628,10 @@ pub struct InterfaceStatRpcEntry {
+     pub i2p_tunnel_state: Option<u8>,
+     pub tx_stalled: bool,
+     pub tx_buffered: u64,
 +    /// Host outbound TX mpsc fill (`max_capacity - capacity`).
 +    pub tx_queue_used: u64,
 +    /// Host outbound TX mpsc `max_capacity`.
 +    pub tx_queue_max: u64,
- }
- 
- #[derive(Debug, Clone)]
+     /// Driver radio keys; these replace the generic `rssi`/`snr`/`signal_quality`.
+     pub radio: Vec<(&'static str, InterfaceStatValue)>,
+     /// Why a reconnecting TCP or Backbone client's latest attempt failed:

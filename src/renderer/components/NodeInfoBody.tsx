@@ -27,6 +27,7 @@ import {
   summarizeMeshCongestionAttribution,
   summarizeRfDuplicateOriginators,
 } from '../lib/diagnostics/meshCongestionAttribution';
+import { meshcorePathReliabilityProxy, meshtasticEchoLossProxy } from '../lib/diagnostics/pdrProxy';
 import { getRecommendedAction } from '../lib/diagnostics/RemediationEngine';
 import {
   diagnoseConnectedNode,
@@ -37,6 +38,7 @@ import {
 import { snrMeaningfulForNodeDiagnostics } from '../lib/diagnostics/snrMeaningfulForNodeDiagnostics';
 import { formatRelativeOrIsoDateTime } from '../lib/formatRelativeOrIsoDate';
 import { meshtasticHwModelDisplay } from '../lib/hardwareModels';
+import { meshcomHwDisplay } from '../lib/meshcom/meshcomHwIds';
 import { meshcoreTracePathLenToHops } from '../lib/meshcoreUtils';
 import {
   isMeshtasticSelfHybridPath,
@@ -48,14 +50,17 @@ import {
 import { normalizeLastHeardMs } from '../lib/nodeStatus';
 import { useRadioProvider } from '../lib/radio/providerFactory';
 import { RoleDisplay } from '../lib/roleInfo';
+import { formatTraceRouteHops } from '../lib/traceRouteCopyText';
 import type { HopHistoryPoint, MeshNode, MeshProtocol, NodeAnomaly } from '../lib/types';
 import { routingRowToNodeAnomaly } from '../lib/types';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
+import { usePathHistoryStore } from '../stores/pathHistoryStore';
 import { useTimeFormatStore } from '../stores/timeFormatStore';
 import { EnvironmentSparklines } from './map/EnvironmentSparklines';
 import MeshCongestionAttributionBlock from './MeshCongestionAttributionBlock';
 import SnrIndicator from './SnrIndicator';
+import { CopyButton } from './ui/CopyButton';
 
 export const CATEGORY_STYLES: Record<string, string> = {
   Configuration: 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30',
@@ -165,6 +170,7 @@ export interface NodeInfoBodyProps {
   node: MeshNode;
   homeNode?: MeshNode | null;
   traceRouteHops?: string[];
+  onShowTraceRouteOnMap?: () => void;
   /** When set, Mesh Congestion can list originators by name/role (RF duplicate-prone traffic). */
   nodes?: Map<number, MeshNode>;
   useFahrenheit?: boolean;
@@ -199,6 +205,7 @@ export default function NodeInfoBody({
   node,
   homeNode,
   traceRouteHops,
+  onShowTraceRouteOnMap,
   nodes,
   useFahrenheit = false,
   protocol = 'meshtastic',
@@ -226,6 +233,37 @@ export default function NodeInfoBody({
     (s) => s.hopHistory.get(node.node_id) ?? EMPTY_HOP_HISTORY,
   );
   const nodeRedundancy = useDiagnosticsStore((s) => s.nodeRedundancy.get(node.node_id));
+  const meshcorePathRecords = usePathHistoryStore((s) => s.records.get(node.node_id));
+  const reliabilityProxy = useMemo(() => {
+    if (protocol === 'meshcore') {
+      if (!meshcorePathRecords?.length) return null;
+      let success = 0;
+      let failure = 0;
+      for (const r of meshcorePathRecords) {
+        success += r.successCount;
+        failure += r.failureCount;
+      }
+      const proxy = meshcorePathReliabilityProxy({
+        successCount: success,
+        failureCount: failure,
+      });
+      return proxy
+        ? {
+            kind: 'meshcore' as const,
+            pct: Math.round(proxy.reliability * 100),
+            attempts: proxy.attempts,
+          }
+        : null;
+    }
+    const echo = meshtasticEchoLossProxy(nodePacketStats ?? null);
+    if (echo?.reliability == null) return null;
+    return {
+      kind: 'meshtastic' as const,
+      pct: Math.round(echo.reliability * 100),
+      total: echo.total,
+      duplicates: echo.duplicates,
+    };
+  }, [protocol, meshcorePathRecords, nodePacketStats]);
   const meshcoreHopHistory = useDiagnosticsStore((s) => s.meshcoreHopHistory.get(node.node_id));
   const meshcoreTraceHistory = useDiagnosticsStore((s) => s.meshcoreTraceHistory.get(node.node_id));
   const loadMeshcorePathHistory = useDiagnosticsStore((s) => s.loadMeshcorePathHistory);
@@ -324,43 +362,61 @@ export default function NodeInfoBody({
           : t('nodeInfoBody.offenseZeroHops')
     : null;
 
+  const meshcomHardware = protocol === 'meshcom' ? meshcomHwDisplay(node.hw_model) : null;
+  const meshcomFirmware =
+    protocol === 'meshcom' && node.firmware_version?.trim() ? node.firmware_version.trim() : null;
+
   return (
     <>
-      {/* Names */}
-      {node.long_name && <InfoRow label={t('nodeInfoBody.longName')} value={node.long_name} />}
-      {protocol !== 'meshcore' && node.short_name && (
-        <InfoRow label={t('nodeInfoBody.shortName')} value={node.short_name} />
-      )}
-
-      {protocol === 'meshcore' ? (
+      {/* Names / identity */}
+      {protocol === 'meshcom' ? (
         <>
-          <InfoRow label={t('nodeInfoBody.type')} value={node.hw_model || '---'} />
-          <InfoRow
-            label={t('nodeInfoBody.hardware')}
-            value={
-              isOurNode
-                ? (meshcoreManufacturerModel ?? '—')
-                : t('nodeInfoBody.notAvailableRemotely')
-            }
-          />
+          {node.long_name && <InfoRow label={t('nodeInfoBody.callsign')} value={node.long_name} />}
+          {meshcomHardware != null && (
+            <InfoRow label={t('nodeInfoBody.hardware')} value={meshcomHardware} />
+          )}
+          {meshcomFirmware != null && (
+            <InfoRow label={t('nodeInfoBody.firmware')} value={meshcomFirmware} />
+          )}
         </>
       ) : (
         <>
-          <div className="border-ink-700/50 flex items-center justify-between border-b py-2">
-            <span className="text-muted text-sm">{t('nodeInfoBody.role')}</span>
-            <div className="flex items-center gap-2">
-              <RoleDisplay role={node.role} />
-              {awaitingNodeInfo && (
-                <span className="text-2xs text-muted" title={t('nodeInfoBody.pendingTitle')}>
-                  {t('nodeInfoBody.pending')}
-                </span>
-              )}
-            </div>
-          </div>
-          <InfoRow
-            label={t('nodeInfoBody.hardware')}
-            value={meshtasticHwModelDisplay(node.hw_model) ?? '—'}
-          />
+          {node.long_name && <InfoRow label={t('nodeInfoBody.longName')} value={node.long_name} />}
+          {protocol !== 'meshcore' && node.short_name && (
+            <InfoRow label={t('nodeInfoBody.shortName')} value={node.short_name} />
+          )}
+
+          {protocol === 'meshcore' ? (
+            <>
+              <InfoRow label={t('nodeInfoBody.type')} value={node.hw_model || '---'} />
+              <InfoRow
+                label={t('nodeInfoBody.hardware')}
+                value={
+                  isOurNode
+                    ? (meshcoreManufacturerModel ?? '—')
+                    : t('nodeInfoBody.notAvailableRemotely')
+                }
+              />
+            </>
+          ) : (
+            <>
+              <div className="border-ink-700/50 flex items-center justify-between border-b py-2">
+                <span className="text-muted text-sm">{t('nodeInfoBody.role')}</span>
+                <div className="flex items-center gap-2">
+                  <RoleDisplay role={node.role} />
+                  {awaitingNodeInfo && (
+                    <span className="text-2xs text-muted" title={t('nodeInfoBody.pendingTitle')}>
+                      {t('nodeInfoBody.pending')}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <InfoRow
+                label={t('nodeInfoBody.hardware')}
+                value={meshtasticHwModelDisplay(node.hw_model) ?? '—'}
+              />
+            </>
+          )}
         </>
       )}
 
@@ -379,9 +435,12 @@ export default function NodeInfoBody({
           className={snrColor}
         />
       )}
+      {protocol === 'meshcom' && node.rssi != null && node.rssi !== 0 && (
+        <InfoRow label={t('nodeInfoBody.rssi')} value={`${node.rssi} dBm`} />
+      )}
 
-      {/* Battery — Meshtastic % ; MeshCore: voltage from local radio (self) + approximate % bar */}
-      {protocol === 'meshcore' ? (
+      {/* Battery — Meshtastic % ; MeshCore/MeshCom: voltage when known + % bar */}
+      {protocol === 'meshcore' || protocol === 'meshcom' ? (
         node.voltage != null && node.voltage > 0 ? (
           <div className="border-ink-700/50 flex items-center justify-between border-b py-2">
             <span className="text-muted text-sm">{t('nodeInfoBody.battery')}</span>
@@ -493,8 +552,8 @@ export default function NodeInfoBody({
           </div>
         )}
 
-      {/* Source (RF / MQTT) — Meshtastic only; MeshCore is always RF */}
-      {protocol !== 'meshcore' && (
+      {/* Source (RF / MQTT) — Meshtastic only; MeshCore/MeshCom are RF (or EXTUDP) */}
+      {protocol === 'meshtastic' && (
         <div className="border-ink-700/50 flex items-center justify-between border-b py-2">
           <span className="text-muted text-sm">{t('nodeInfoBody.source')}</span>
           <NodeSourceBadge
@@ -541,6 +600,12 @@ export default function NodeInfoBody({
           </div>
         );
       })()}
+      {protocol === 'meshcom' &&
+        node.altitude != null &&
+        Number.isFinite(node.altitude) &&
+        node.altitude !== 0 && (
+          <InfoRow label={t('nodeInfoBody.altitude')} value={`${node.altitude} m`} />
+        )}
 
       {/* GPS warning */}
       {node.lastPositionWarning && node.latitude === 0 && node.longitude === 0 && (
@@ -652,6 +717,46 @@ export default function NodeInfoBody({
               </div>
             );
           })()}
+
+        {reliabilityProxy ? (
+          <div
+            className="border-ink-700/50 mt-2 border-t pt-2"
+            title={
+              reliabilityProxy.kind === 'meshcore'
+                ? t('nodeInfoBody.pathReliabilityTooltip')
+                : t('nodeInfoBody.echoReliabilityTooltip')
+            }
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-2xs text-muted">
+                {reliabilityProxy.kind === 'meshcore'
+                  ? t('nodeInfoBody.pathReliability')
+                  : t('nodeInfoBody.echoReliability')}
+              </span>
+              <span
+                className={`text-xs font-medium ${
+                  reliabilityProxy.pct >= 67
+                    ? 'text-lime-400'
+                    : reliabilityProxy.pct >= 33
+                      ? 'text-orange-400'
+                      : 'text-muted'
+                }`}
+              >
+                {reliabilityProxy.pct}%
+              </span>
+            </div>
+            <p className="text-2xs text-muted mt-0.5">
+              {reliabilityProxy.kind === 'meshcore'
+                ? t('nodeInfoBody.pathReliabilityDetail', {
+                    attempts: reliabilityProxy.attempts,
+                  })
+                : t('nodeInfoBody.echoReliabilityDetail', {
+                    duplicates: reliabilityProxy.duplicates,
+                    total: reliabilityProxy.total,
+                  })}
+            </p>
+          </div>
+        ) : null}
 
         {/* Connection Health (packet redundancy) — only shown once echoes have been observed */}
         {nodeRedundancy && nodeRedundancy.maxPaths > 1 && (
@@ -809,9 +914,30 @@ export default function NodeInfoBody({
       </div>
 
       {/* Trace route result */}
+      {onShowTraceRouteOnMap && traceRouteHops && traceRouteHops.length > 0 && (
+        <button
+          type="button"
+          className="bg-secondary-dark border-ink-600 text-ink-200 hover:bg-ink-600 mb-2 rounded-lg border px-2.5 py-1 text-xs font-medium"
+          aria-label={t('mapPanel.showTraceRouteOnMap')}
+          onClick={() => {
+            onShowTraceRouteOnMap();
+          }}
+        >
+          {t('mapPanel.showTraceRouteOnMap')}
+        </button>
+      )}
       {traceRouteHops && (
         <div className="bg-primary-dark mt-3 rounded-lg p-2">
-          <div className="text-ink-400 mb-1 text-xs">{t('nodeInfoBody.routePath')}</div>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="text-ink-400 text-xs">{t('nodeInfoBody.routePath')}</span>
+            {traceRouteHops.length > 0 && (
+              <CopyButton
+                size="sm"
+                label={t('common.copyRoute')}
+                text={() => formatTraceRouteHops(traceRouteHops)}
+              />
+            )}
+          </div>
           <div className="text-ink-200 flex flex-wrap items-center gap-1 text-sm">
             {traceRouteHops.map((hop, i) => (
               <span key={i} className="flex items-center gap-1">
@@ -833,11 +959,18 @@ export default function NodeInfoBody({
 
       {/* Environment */}
       {(node.env_temperature !== undefined ||
+        node.env_mcu_temperature !== undefined ||
         node.env_humidity !== undefined ||
         node.env_pressure !== undefined ||
         node.env_iaq !== undefined ||
+        node.env_gas_resistance !== undefined ||
         node.env_lux !== undefined ||
-        node.env_wind_speed !== undefined) && (
+        node.env_wind_speed !== undefined ||
+        node.env_pm10 !== undefined ||
+        node.env_pm25 !== undefined ||
+        node.env_co2 !== undefined ||
+        node.env_voc_idx !== undefined ||
+        node.env_nox_idx !== undefined) && (
         <div className="border-ink-700 mt-3 border-t pt-3">
           <div className="text-ink-400 mb-1 text-xs font-semibold uppercase">
             {t('nodeInfoBody.environment')}
@@ -849,6 +982,16 @@ export default function NodeInfoBody({
                 useFahrenheit
                   ? `${((node.env_temperature * 9) / 5 + 32).toFixed(1)}°F`
                   : `${node.env_temperature.toFixed(1)}°C`
+              }
+            />
+          )}
+          {node.env_mcu_temperature !== undefined && (
+            <InfoRow
+              label={t('nodeInfoBody.mcuTemperature')}
+              value={
+                useFahrenheit
+                  ? `${((node.env_mcu_temperature * 9) / 5 + 32).toFixed(1)}°F`
+                  : `${node.env_mcu_temperature.toFixed(1)}°C`
               }
             />
           )}
@@ -870,6 +1013,9 @@ export default function NodeInfoBody({
               value={`${node.env_iaq} – ${iaqLabel(node.env_iaq, t)}`}
             />
           )}
+          {node.env_gas_resistance !== undefined && (
+            <InfoRow label={t('nodeInfoBody.gasResistance')} value={`${node.env_gas_resistance}`} />
+          )}
           {node.env_lux !== undefined && (
             <InfoRow label={t('nodeInfoBody.light')} value={`${node.env_lux.toFixed(0)} lux`} />
           )}
@@ -882,6 +1028,21 @@ export default function NodeInfoBody({
                   : `${node.env_wind_speed.toFixed(1)} m/s`
               }
             />
+          )}
+          {node.env_pm25 !== undefined && (
+            <InfoRow label={t('nodeInfoBody.pm25')} value={`${node.env_pm25} µg/m³`} />
+          )}
+          {node.env_pm10 !== undefined && (
+            <InfoRow label={t('nodeInfoBody.pm10')} value={`${node.env_pm10} µg/m³`} />
+          )}
+          {node.env_co2 !== undefined && (
+            <InfoRow label={t('nodeInfoBody.co2')} value={`${node.env_co2} ppm`} />
+          )}
+          {node.env_voc_idx !== undefined && (
+            <InfoRow label={t('nodeInfoBody.voc')} value={`${node.env_voc_idx}`} />
+          )}
+          {node.env_nox_idx !== undefined && (
+            <InfoRow label={t('nodeInfoBody.nox')} value={`${node.env_nox_idx}`} />
           )}
           <EnvironmentSparklines protocol={protocol} nodeId={node.node_id} />
         </div>
@@ -910,7 +1071,8 @@ function RFDiagnosticsSection({
   protocol?: MeshProtocol;
 }) {
   const { t } = useTranslation();
-  const { showsNodeNumHexId } = useRadioProvider(protocol);
+  const capabilities = useRadioProvider(protocol);
+  const { showsNodeNumHexId } = capabilities;
   const getCuStats24h = useDiagnosticsStore((s) => s.getCuStats24h);
   const packetCache = useDiagnosticsStore((s) => s.packetCache);
   const diagnosticRows = useDiagnosticsStore((s) => s.diagnosticRows);
@@ -921,6 +1083,11 @@ function RFDiagnosticsSection({
   const getForeignLoraDetectionsList = useDiagnosticsStore((s) => s.getForeignLoraDetectionsList);
   const anomaliesMap = diagnosticRowsToRoutingMap(protocolDiagnosticRows);
 
+  // MeshCom (and any protocol without RF stats) must not show Meshtastic "no telemetry / all OK".
+  if (!capabilities.hasRfStats) {
+    return null;
+  }
+
   let findings: RFDiagnosis[] | null;
   let totalChecks: number | null = null;
   let noTelemetry = false;
@@ -929,8 +1096,9 @@ function RFDiagnosticsSection({
     const cuStats24h = getCuStats24h(node.node_id);
     findings = diagnoseConnectedNode(node, {
       cuStats24h: cuStats24h ?? undefined,
+      capabilities,
     });
-    totalChecks = 10;
+    totalChecks = 9;
     // If no LocalStats and no channel_utilization, we have no data at all
     if (!hasLocalStatsData(node) && node.channel_utilization == null) {
       noTelemetry = true;
@@ -939,6 +1107,7 @@ function RFDiagnosticsSection({
     const cuStatsOther = getCuStats24h(node.node_id);
     findings = diagnoseOtherNode(node, {
       cuStats24h: cuStatsOther ?? undefined,
+      capabilities,
     });
     if (findings === null) noTelemetry = true;
   }

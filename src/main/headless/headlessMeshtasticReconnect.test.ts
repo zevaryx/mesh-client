@@ -20,6 +20,7 @@ const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry
 const { createHeadlessWebServer } = await import('./webServer');
 const { closeDatabase, getDatabase, initDatabase } = await import('../database');
 const { registerMeshtasticDbIpcHandlers } = await import('../ipc/db-meshtastic-handlers');
+const { registerMeshcoreDbIpcHandlers } = await import('../ipc/db-meshcore-handlers');
 const { destroyRegisteredTcpBridgeSockets, registerTcpBridgeIpcHandlers } =
   await import('../ipc/tcp-bridge');
 const { validateHttpHost } = await import('../httpHostValidation');
@@ -102,6 +103,8 @@ describe('headless Meshtastic link keeper', () => {
     configureHeadlessApp({ dataDir, version: '0.0.0-test' });
     initDatabase();
     registerMeshtasticDbIpcHandlers();
+    // `db:getMessages` comes from the identity-hydration handlers registered here.
+    await registerMeshcoreDbIpcHandlers();
     fs.writeFileSync(path.join(dataDir, 'index.html'), '<html><head></head></html>');
     fs.writeFileSync(path.join(dataDir, 'bridge.js'), '');
 

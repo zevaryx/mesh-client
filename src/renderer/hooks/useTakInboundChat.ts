@@ -1,11 +1,23 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
-import type { TakChatChannel, TakDirectPeer, TakDmProtocol } from '@/shared/tak-types';
+import type {
+  TakChatChannel,
+  TakDirectPeer,
+  TakDmProtocol,
+  TakIncidentMarker,
+} from '@/shared/tak-types';
 
 import { errLikeToLogString } from '../lib/errLikeToLogString';
 import { listTakConversationPeers, listTakDmProtocols } from '../lib/tak/takDirectMessages';
 import { startTakDmStatus } from '../lib/tak/takDmStatus';
 import { enqueueTakChatRelay } from '../lib/tak/takInboundChat';
+import {
+  resetTakIncidentAlarms,
+  type TakIncidentAlarm,
+  takIncidentMarkers,
+} from '../lib/tak/takIncidentMarkers';
+import { setTakMecpLocale } from '../lib/tak/takMecpText';
 import { sendTakTextOnMesh } from '../lib/tak/takMeshSend';
 import {
   listTakServedChannels,
@@ -15,6 +27,8 @@ import {
 } from '../lib/tak/takServedChannels';
 import type { IdentityId } from '../lib/types';
 import { useConnectionStore } from '../stores/connectionStore';
+import { useIncidentStore } from '../stores/incidentStore';
+import { mecpBlockKey, useMecpBlockStore } from '../stores/mecpBlockStore';
 import { useMessageStore } from '../stores/messageStore';
 import { useNodeStore } from '../stores/nodeStore';
 import { setTakChannels, setTakRadio, type TakChannelInfo } from '../stores/takChannelStore';
@@ -30,9 +44,10 @@ export const TAK_SEND_ROOMS_RETRY_MS = 5_000;
 export const TAK_SEND_ROOMS_RETRY_MAX_MS = 60_000;
 
 /**
- * Keep main told a setting while a sink is up: `value` (JSON) is sent whenever a sink starts or
- * it changes. A refused update (main's rate limit, say) would leave main with an old value, so it
- * is retried, waiting longer each time, until it lands or a newer value or unmount replaces it.
+ * Keep main told a setting while `sinkActive` (a sink is up, or whatever else says it must be
+ * sent): `value` (JSON) is sent whenever that turns true or the value changes. A refused update
+ * (main's rate limit, say) would leave main with an old value, so it is retried, waiting longer
+ * each time, until it lands or a newer value, `sinkActive` turning false, or unmount replaces it.
  */
 function useSendWhileSinkActive(
   sinkActive: boolean,
@@ -50,7 +65,7 @@ function useSendWhileSinkActive(
     const attempt = (): void => {
       send(value).catch((e: unknown) => {
         if (cancelled) return;
-        console.warn(`[TakInboundChat] ${label} failed; retrying ` + errLikeToLogString(e));
+        console.warn(`mcL0772 [TakInboundChat] ${label} failed; retrying ` + errLikeToLogString(e));
         retryTimer = setTimeout(attempt, delayMs);
         delayMs = Math.min(delayMs * 2, TAK_SEND_ROOMS_RETRY_MAX_MS);
       });
@@ -69,6 +84,8 @@ const sendDirectMessaging = (value: unknown): Promise<void> =>
   window.electronAPI.tak.setDirectMessaging(value as TakDmProtocol[]);
 const sendDirectPeers = (value: unknown): Promise<void> =>
   window.electronAPI.tak.setDirectPeers(value as TakDirectPeer[]);
+const sendIncidentMarkers = (value: unknown): Promise<void> =>
+  window.electronAPI.tak.setIncidentMarkers(value as TakIncidentMarker[]);
 
 /** Each radio's identity and its runtime channel list, as App has them. */
 export interface TakChannelSources {
@@ -135,6 +152,68 @@ export function useTakInboundChat(sources: TakChannelSources): void {
   }, []);
 
   const sinkActive = useTakSinkStore((s) => s.active);
+  const { t, i18n } = useTranslation();
+  // MECP reports reach TAK clients in the app's language; its pack loads on demand, and the
+  // incident markers are written again once it has.
+  const [mecpLocaleLoads, setMecpLocaleLoads] = useState(0);
+  useEffect(() => {
+    if (!sinkActive) return;
+    let cancelled = false;
+    void setTakMecpLocale(i18n.language, (key, opts) => t(key, opts)).then(() => {
+      if (!cancelled) setMecpLocaleLoads((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sinkActive, i18n.language, t]);
+
+  // Open MECP emergencies with a position, as markers on TAK clients' maps; a MAYDAY's marker
+  // also sounds ATAK's emergency alarm when the user has turned it on.
+  const incidents = useIncidentStore((s) => s.incidents);
+  const mecpAlarm = useTakRelayPrefsStore((s) => s.mecpAlarm);
+  const blockedSenders = useMecpBlockStore((s) => s.blocked);
+  const incidentMarkers = useMemo(() => {
+    // Only built while a sink is up: nothing is sent otherwise.
+    if (!sinkActive) {
+      // Main forgets the alarms with the sink; a MAYDAY still unseen sounds again with the next.
+      resetTakIncidentAlarms();
+      return [];
+    }
+    const alarm: TakIncidentAlarm | undefined = mecpAlarm
+      ? {
+          // The sender's id belongs to the protocol the report was first heard on; a relay on
+          // another protocol keeps it, and the same id there would be someone else.
+          isBlocked: (incident) =>
+            Object.hasOwn(
+              blockedSenders,
+              mecpBlockKey(incident.protocolsSeen[0] ?? incident.protocol, incident.senderId),
+            ),
+        }
+      : undefined;
+    return takIncidentMarkers(incidents, alarm);
+    // The markers' words follow the app's language once its pack has loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mecpLocaleLoads only triggers a rebuild.
+  }, [sinkActive, incidents, mecpLocaleLoads, mecpAlarm, blockedSenders]);
+  const incidentMarkersJson = useMemo(() => JSON.stringify(incidentMarkers), [incidentMarkers]);
+  useSendWhileSinkActive(
+    sinkActive,
+    incidentMarkersJson,
+    sendIncidentMarkers,
+    'setIncidentMarkers',
+  );
+  // Main forgets the markers when its sinks stop, but a server error can leave it reporting
+  // stopped with devices still connected. So once a sink has been up, main is told the list is
+  // empty whenever none is, retried until it lands: their markers go and a MAYDAY alarm is
+  // cancelled rather than left sounding. A sink starting again sends the current list instead,
+  // without the alarms for incidents seen meanwhile, so main cancels those.
+  const [sinkWasActive, setSinkWasActive] = useState(sinkActive);
+  if (sinkActive && !sinkWasActive) setSinkWasActive(true);
+  useSendWhileSinkActive(
+    sinkWasActive && !sinkActive,
+    '[]',
+    sendIncidentMarkers,
+    'setIncidentMarkers',
+  );
   const relayPrefs = useTakRelayPrefsStore((s) => s.byIdentity);
 
   // For a day after an upgrade, ATAK devices are told to drop the old GeoChat room contacts.
@@ -143,7 +222,7 @@ export function useTakInboundChat(sources: TakChannelSources): void {
     const rooms = getTakRetiredRooms();
     if (!sinkActive || rooms.length === 0) return;
     window.electronAPI.tak.retireChatRooms(rooms).catch((e: unknown) => {
-      console.warn('[TakInboundChat] retireChatRooms failed ' + errLikeToLogString(e));
+      console.warn('mcL0773 [TakInboundChat] retireChatRooms failed ' + errLikeToLogString(e));
     });
   }, [sinkActive, retiredRooms]);
   // The stores change for many reasons that leave the served list alone. Keying the effect on

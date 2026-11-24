@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { collectRustPackages, isCargoAvailable, runCargoMetadata } from './check-rust-licenses.mjs';
+import { pnpmExecutable } from './ci-verify-pnpm.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const THIRD_PARTY_LICENSES_PATH = path.join(ROOT, 'docs', 'third-party-licenses.md');
@@ -24,9 +25,10 @@ export const LICENSE_REPORT_VERSION = '6.8.5';
  * @param {{ stdio?: 'inherit' | 'pipe', encoding?: string }} [opts]
  */
 function run(cmd, args, opts = {}) {
-  const result = spawnSync(cmd, args, {
+  const executable = cmd === 'pnpm' ? pnpmExecutable() : cmd;
+  const result = spawnSync(executable, args, {
     cwd: ROOT,
-    shell: process.platform === 'win32',
+    shell: false,
     encoding: 'utf8',
     ...opts,
   });
@@ -62,6 +64,34 @@ export function runLicenseReportMarkdown(only) {
 
 export const RUST_SECTION_UNAVAILABLE_NOTE =
   'Rust crate licenses are gated by `pnpm run check:rust-licenses` (requires Cargo); run it locally to view this table.';
+
+/** Present in a full Ratspeak stack license table generated from `.rsstack/`. */
+export const LRGP_STACK_ROW_MARKER = '| lrgp |';
+
+/** Stack table rows may pad the crate name column with spaces or tabs. */
+const LRGP_STACK_ROW_RE = /\|\s*lrgp\s*\|/i;
+
+export function markdownHasLrgpStackRow(markdown) {
+  return typeof markdown === 'string' && LRGP_STACK_ROW_RE.test(markdown);
+}
+
+/**
+ * Refuse to overwrite a committed Rust stack table with a shrunk or placeholder section.
+ *
+ * @param {string | null} rustSection
+ * @param {string} existingMarkdown
+ * @returns {string | null} refusal reason, or null when safe to proceed
+ */
+export function refuseShrinkingRustSection(rustSection, existingMarkdown) {
+  if (!markdownHasLrgpStackRow(existingMarkdown)) return null;
+  if (rustSection == null) {
+    return 'docs:licenses: Rust sidecar metadata unavailable; refusing to shrink committed stack table';
+  }
+  if (!markdownHasLrgpStackRow(rustSection)) {
+    return 'docs:licenses: incomplete Ratspeak stack metadata (missing lrgp); refusing to overwrite';
+  }
+  return null;
+}
 
 /**
  * GitHub repo for a Ratspeak stack crate checked out under `.rsstack/<repo>/`, or null.
@@ -259,6 +289,14 @@ export function generateThirdPartyLicenses(options = {}) {
 
   process.stderr.write('docs:licenses: cargo metadata (Rust sidecar)\n');
   const rustSection = loadRustSection();
+  const existingMarkdown = fsModule.existsSync(targetPath)
+    ? fsModule.readFileSync(targetPath, 'utf8')
+    : '';
+  const rustRefusal = refuseShrinkingRustSection(rustSection, existingMarkdown);
+  if (rustRefusal) {
+    process.stderr.write(`${rustRefusal}\n`);
+    return 1;
+  }
   const markdown = buildThirdPartyLicensesMarkdown({ prodTable, devTable, rustSection });
   try {
     writeFormattedMarkdownAtomically(targetPath, markdown, formatMarkdownFile, fsModule);

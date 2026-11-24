@@ -5,8 +5,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 vi.mock('electron', async () => import('./electronShim'));
 
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
-const { HEADLESS_QUIT_UNAVAILABLE, HEADLESS_WINDOW_INVOKE_CHANNELS, registerHeadlessAppHandlers } =
-  await import('./headlessAppHandlers');
+const {
+  HEADLESS_LIVE_MAP_UNAVAILABLE,
+  HEADLESS_QUIT_UNAVAILABLE,
+  HEADLESS_WINDOW_INVOKE_CHANNELS,
+  registerHeadlessAppHandlers,
+} = await import('./headlessAppHandlers');
 
 const event = { senderFrame: { url: HEADLESS_SENDER_URL }, sender: { id: 1 }, reply: () => {} };
 const untrusted = { ...event, senderFrame: { url: 'https://evil.example/' } };
@@ -63,7 +67,9 @@ describe('headless app handlers', () => {
     }
     expect(console.warn).not.toHaveBeenCalled();
     headlessIpcRegistry.emit('set-tray-unread', untrusted, [1]);
-    expect(console.warn).toHaveBeenCalledWith('[headless] set-tray-unread: unauthorized sender');
+    expect(console.warn).toHaveBeenCalledWith(
+      'mcL1514 [headless] set-tray-unread: unauthorized sender',
+    );
     await expect(headlessIpcRegistry.invoke('app:getLoginItem', untrusted, [])).rejects.toThrow();
   });
 
@@ -72,5 +78,20 @@ describe('headless app handlers', () => {
       expect(headlessIpcRegistry.hasHandler(channel)).toBe(true);
     }
     await expect(invoke('chat:showItemInFolder', '/srv/file.bin')).resolves.toEqual({ ok: false });
+  });
+
+  it('has no live map pop-out: nothing open, open rejects, updates dropped', async () => {
+    await expect(invoke('liveMap:getOpen')).resolves.toEqual([]);
+    await expect(invoke('liveMap:init')).resolves.toBeNull();
+    await expect(invoke('liveMap:open', 'meshtastic', null)).rejects.toThrow(
+      HEADLESS_LIVE_MAP_UNAVAILABLE,
+    );
+    await expect(invoke('liveMap:close', 'meshtastic')).resolves.toBeUndefined();
+    await expect(invoke('liveMap:dock')).resolves.toBeUndefined();
+    await expect(invoke('liveMap:setAlwaysOnTop', true)).resolves.toBeUndefined();
+    for (const channel of ['liveMap:publish', 'liveMap:reportView', 'liveMap:selectNode']) {
+      expect(headlessIpcRegistry.emit(channel, event, [])).toBe(true);
+    }
+    await expect(headlessIpcRegistry.invoke('liveMap:getOpen', untrusted, [])).rejects.toThrow();
   });
 });

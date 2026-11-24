@@ -8,6 +8,7 @@ import {
   DEFAULT_RF_DIAGNOSTIC_MAX_AGE_MS,
   DEFAULT_ROUTING_DIAGNOSTIC_MAX_AGE_MS,
   diagnosticRowsToRoutingMap,
+  filterRetiredRfDiagnosticRows,
   FOREIGN_LORA_RF_CONDITIONS,
   pruneDiagnosticRowsByAge,
   replaceRfRowsForNode,
@@ -88,12 +89,15 @@ function meshcoreTracePathSnrsFromDbJson(raw: string | null | undefined): number
   try {
     const p = JSON.parse(raw) as unknown;
     if (!Array.isArray(p)) {
-      console.warn('[diagnosticsStore] meshcoreTracePathSnrs: unexpected non-array JSON in DB');
+      console.warn(
+        'mcL1390 [diagnosticsStore] meshcoreTracePathSnrs: unexpected non-array JSON in DB',
+      );
       return [];
     }
     return p.filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
-  } catch {
-    // catch-no-log-ok corrupt JSON in DB column; treat as empty SNR list
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
+
     return [];
   }
 }
@@ -255,6 +259,7 @@ export function computeCuStats24h(samples: CuSample[]): {
 
 const DIAGNOSTIC_ROWS_STORAGE_KEY = 'mesh-client:diagnosticRowsSnapshot';
 const FOREIGN_LORA_STORAGE_KEY = 'mesh-client:foreignLoraDetectionsSnapshot';
+const CU_HISTORY_STORAGE_KEY = 'mesh-client:cuHistorySnapshot';
 
 interface ForeignLoraSnapshot {
   v: 1;
@@ -327,7 +332,9 @@ function schedulePersistForeignLora(
       const payload: ForeignLoraSnapshot = { v: 1, savedAt: now, entries };
       localStorage.setItem(FOREIGN_LORA_STORAGE_KEY, JSON.stringify(payload));
     } catch (e) {
-      console.warn('[diagnosticsStore] persist foreignLora failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1391 [diagnosticsStore] persist foreignLora failed ' + errLikeToLogString(e),
+      );
     }
   }, 500);
 }
@@ -339,10 +346,102 @@ function clearPersistedForeignLoraSnapshot(): void {
   }
   try {
     localStorage.removeItem(FOREIGN_LORA_STORAGE_KEY);
-  } catch {
-    // catch-no-log-ok localStorage unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
   }
 }
+
+interface CuHistorySnapshot {
+  v: 1;
+  savedAt: number;
+  entries: [number, CuSample[]][];
+}
+
+function isValidCuSample(o: unknown): o is CuSample {
+  if (!o || typeof o !== 'object') return false;
+  const s = o as CuSample;
+  return (
+    typeof s.t === 'number' &&
+    Number.isFinite(s.t) &&
+    typeof s.cu === 'number' &&
+    Number.isFinite(s.cu)
+  );
+}
+
+function loadCuHistoryPersistEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem('mesh-client:cuHistoryPersistEnabled');
+    if (raw === '0') return false;
+    if (raw === '1') return true;
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
+  }
+  return true;
+}
+
+function loadCuHistorySnapshot(): Map<number, CuSample[]> {
+  if (!loadCuHistoryPersistEnabled()) return new Map();
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(CU_HISTORY_STORAGE_KEY);
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
+
+    return new Map();
+  }
+  const parsed = parseStoredJson<CuHistorySnapshot>(raw, 'diagnosticsStore loadCuHistorySnapshot');
+  if (parsed?.v !== 1 || !Array.isArray(parsed.entries)) return new Map();
+  const now = Date.now();
+  const cutoff = now - TWENTY_FOUR_HOURS;
+  const out = new Map<number, CuSample[]>();
+  for (const [nodeId, samples] of parsed.entries) {
+    if (typeof nodeId !== 'number' || !Array.isArray(samples)) continue;
+    const pruned = samples.filter(isValidCuSample).filter((s) => s.t > cutoff);
+    if (pruned.length > 0) out.set(nodeId, pruned);
+  }
+  return out;
+}
+
+let cuHistoryPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistCuHistory(getMap: () => Map<number, CuSample[]>): void {
+  if (!loadCuHistoryPersistEnabled()) return;
+  if (cuHistoryPersistTimer) clearTimeout(cuHistoryPersistTimer);
+  cuHistoryPersistTimer = setTimeout(() => {
+    cuHistoryPersistTimer = null;
+    const map = getMap();
+    const now = Date.now();
+    const cutoff = now - TWENTY_FOUR_HOURS;
+    const entries: CuHistorySnapshot['entries'] = [];
+    for (const [nodeId, samples] of map) {
+      const pruned = samples.filter((s) => s.t > cutoff);
+      if (pruned.length > 0) entries.push([nodeId, pruned]);
+    }
+    try {
+      if (entries.length === 0) {
+        localStorage.removeItem(CU_HISTORY_STORAGE_KEY);
+        return;
+      }
+      const payload: CuHistorySnapshot = { v: 1, savedAt: now, entries };
+      localStorage.setItem(CU_HISTORY_STORAGE_KEY, JSON.stringify(payload));
+    } catch (e) {
+      console.warn('mcL1392 [diagnosticsStore] persist cuHistory failed ' + errLikeToLogString(e));
+    }
+  }, 500);
+}
+
+function clearPersistedCuHistorySnapshot(): void {
+  if (cuHistoryPersistTimer) {
+    clearTimeout(cuHistoryPersistTimer);
+    cuHistoryPersistTimer = null;
+  }
+  try {
+    localStorage.removeItem(CU_HISTORY_STORAGE_KEY);
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
+  }
+}
+
 const PERSIST_DEBOUNCE_MS = 2500;
 const LOCAL_STATS_BASELINE_RESET_MS = 60 * 60 * 1000;
 
@@ -427,8 +526,11 @@ function loadDiagnosticRowsSnapshot(): { rows: DiagnosticRow[]; savedAt: number 
   let rows = parsed.rows.filter(isValidDiagnosticRow);
   const droppedCount = parsed.rows.length - rows.length;
   if (droppedCount > 0) {
-    console.warn(`[diagnosticsStore] dropped ${droppedCount} invalid diagnostic rows on load`);
+    console.warn(
+      `mcL1393 [diagnosticsStore] dropped ${droppedCount} invalid diagnostic rows on load`,
+    );
   }
+  rows = filterRetiredRfDiagnosticRows(rows);
   if (rows.length === 0 && parsed.rows.length > 0) return null;
   const now = Date.now();
   rows = pruneDiagnosticRowsByAge(
@@ -449,8 +551,8 @@ function clearPersistedDiagnosticRowsSnapshot(): void {
   }
   try {
     localStorage.removeItem(DIAGNOSTIC_ROWS_STORAGE_KEY);
-  } catch {
-    // catch-no-log-ok localStorage unavailable — non-critical diagnostic row cleanup
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/diagnosticsStore] catch:', e);
   }
 }
 
@@ -478,7 +580,9 @@ function schedulePersistDiagnosticRows(getRows: () => DiagnosticRow[]): void {
       };
       localStorage.setItem(DIAGNOSTIC_ROWS_STORAGE_KEY, JSON.stringify(payload));
     } catch (e) {
-      console.warn('[diagnosticsStore] persist diagnosticRows failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1394 [diagnosticsStore] persist diagnosticRows failed ' + errLikeToLogString(e),
+      );
     }
   }, PERSIST_DEBOUNCE_MS);
 }
@@ -713,7 +817,8 @@ function migrateLegacyAutoTracerouteKeysOnce(): void {
     setAppSettingsRaw(JSON.stringify(next));
   } catch (e) {
     console.warn(
-      '[diagnosticsStore] migrateLegacyAutoTracerouteKeysOnce failed ' + errLikeToLogString(e),
+      'mcL1395 [diagnosticsStore] migrateLegacyAutoTracerouteKeysOnce failed ' +
+        errLikeToLogString(e),
     );
   }
 }
@@ -732,19 +837,20 @@ function saveMqttIgnoredNodes(nodes: Set<number>): void {
     console.debug('[diagnosticsStore] saveMqttIgnoredNodes');
     localStorage.setItem('mesh-client:mqttIgnoredNodes', JSON.stringify([...nodes]));
   } catch (e) {
-    console.warn('[diagnosticsStore] saveMqttIgnoredNodes failed ' + errLikeToLogString(e));
+    console.warn('mcL1396 [diagnosticsStore] saveMqttIgnoredNodes failed ' + errLikeToLogString(e));
   }
 }
 
 migrateLegacyAutoTracerouteKeysOnce();
 const initialSnapshot = loadDiagnosticRowsSnapshot();
 const initialForeignLora = loadForeignLoraSnapshot();
+const initialCuHistory = loadCuHistorySnapshot();
 
 export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
   diagnosticRows: initialSnapshot?.rows ?? [],
   diagnosticRowsRestoredAt: initialSnapshot ? initialSnapshot.savedAt : null,
   hopHistory: new Map(),
-  cuHistory: new Map(),
+  cuHistory: initialCuHistory,
   packetStats: new Map(),
   noiseRateStats: new Map(),
   packetCache: new Map(),
@@ -805,7 +911,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         }
       })
       .catch((e: unknown) => {
-        console.warn('[diagnosticsStore] loadMeshcoreHopHistory failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1397 [diagnosticsStore] loadMeshcoreHopHistory failed ' + errLikeToLogString(e),
+        );
       });
     dbApi
       .getMeshcoreTraceHistory(nodeId)
@@ -827,7 +935,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         }
       })
       .catch((e: unknown) => {
-        console.warn('[diagnosticsStore] loadMeshcoreTraceHistory failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1398 [diagnosticsStore] loadMeshcoreTraceHistory failed ' + errLikeToLogString(e),
+        );
       });
   },
 
@@ -856,7 +966,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         return { meshcoreHopHistory: newMap };
       });
     } catch (e) {
-      console.warn('[diagnosticsStore] saveMeshcoreHopHistory failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1399 [diagnosticsStore] saveMeshcoreHopHistory failed ' + errLikeToLogString(e),
+      );
     }
   },
 
@@ -892,7 +1004,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         return { meshcoreTraceHistory: newMap };
       });
     } catch (e) {
-      console.warn('[diagnosticsStore] saveMeshcoreTraceHistory failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1400 [diagnosticsStore] saveMeshcoreTraceHistory failed ' + errLikeToLogString(e),
+      );
     }
   },
 
@@ -911,7 +1025,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         return { meshcoreHopHistory: newHopMap, meshcoreTraceHistory: newTraceMap };
       });
     } catch (e) {
-      console.warn('[diagnosticsStore] pruneMeshcorePathHistory failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1401 [diagnosticsStore] pruneMeshcorePathHistory failed ' + errLikeToLogString(e),
+      );
     }
   },
 
@@ -956,6 +1072,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         [node.node_id],
       );
     });
+    if (node.channel_utilization != null) {
+      schedulePersistCuHistory(() => get().cuHistory);
+    }
 
     // Buffer this node for debounced analysis
     diagnosticsDebounce.pendingAnalyses.set(node.node_id, { node, homeNode });
@@ -1531,7 +1650,8 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
           })
           .catch((err: unknown) => {
             console.warn(
-              '[diagnosticsStore] worker analyze batch failed; inline ' + errLikeToLogString(err),
+              'mcL1402 [diagnosticsStore] worker analyze batch failed; inline ' +
+                errLikeToLogString(err),
             );
             if (generation !== diagnosticsReanalysisGeneration) return;
             runChunkedRouting();
@@ -1657,6 +1777,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
     meshcoreRateCounter.reset();
     resetCuSpikeCooldown();
     clearPersistedDiagnosticRowsSnapshot();
+    clearPersistedCuHistorySnapshot();
     if (!preserveForeignLora) {
       clearPersistedForeignLoraSnapshot();
     }

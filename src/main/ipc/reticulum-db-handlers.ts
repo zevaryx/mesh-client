@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { IpcMain } from 'electron';
 
 import { isValidBlockedContactHash, normalizeBlockedHash } from '../../shared/blockedContactHash';
+import { chatReceivedAtForDb } from '../../shared/chatReceivedAt';
 import { clampQueryLimit } from '../../shared/clampQueryLimit';
 import { isMeshProtocol } from '../../shared/meshProtocol';
 import type {
@@ -18,6 +19,7 @@ import { isAllowedReticulumReceivedVia } from '../../shared/reticulumMessageTran
 import { finishDbIpcHandler, getDbForIpc } from '../db-ipc-lifecycle';
 import { buildFtsMatchQuery, isMessageFtsReady } from '../messageFts';
 import { sanitizeReticulumAttachmentPathForDb } from '../reticulum-attachment-path';
+import { sanitizeLogMessage } from '../sanitize-log-message';
 import { assertIpcSender } from '../validate-ipc-sender';
 
 export { isAllowedReticulumReceivedVia };
@@ -38,6 +40,31 @@ export function sanitizeReplacesMessageHash(raw: unknown): string | null {
   const hex = raw.toLowerCase();
   if (/^[0-9a-f]{32}$/.test(hex) || /^[0-9a-f]{64}$/.test(hex)) return hex;
   return null;
+}
+
+/** Max persisted `attachments_json` length (whole JSON document; never mid-string slice). */
+export const RETICULUM_ATTACHMENTS_JSON_MAX_CHARS = 16_384;
+
+/**
+ * Persist multi-file attachment metadata only when it is non-empty, valid JSON, and
+ * within {@link RETICULUM_ATTACHMENTS_JSON_MAX_CHARS}. Truncating mid-string would
+ * leave invalid JSON in SQLite.
+ */
+export function sanitizeAttachmentsJsonForDb(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > RETICULUM_ATTACHMENTS_JSON_MAX_CHARS) return null;
+  try {
+    JSON.parse(trimmed);
+  } catch (e: unknown) {
+    console.debug(
+      '[main/ipc/reticulum-db-handlers] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
+    return null;
+  }
+  return trimmed;
 }
 
 interface ParsedRemoteAddressUpsert {
@@ -120,9 +147,11 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
       const safeLimit = clampQueryLimit(limit, { default: 500, max: 10000 });
       const db = getDbForIpc('db:getReticulumMessages');
       if (!db) return [];
+      // Newest by receipt (`received_at`), not by the LXMF sender's clock: a message from a peer
+      // whose clock runs behind must not fall out of the window it arrived in.
       const rows = db
         .prepareOnce(
-          'SELECT * FROM reticulum_messages WHERE identity_id = ? ORDER BY timestamp DESC LIMIT ?',
+          'SELECT * FROM reticulum_messages WHERE identity_id = ? ORDER BY COALESCE(received_at, timestamp) DESC, id DESC LIMIT ?',
         )
         .all(identityId, safeLimit) as Record<string, unknown>[];
       rows.reverse();
@@ -178,6 +207,16 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
       const attachmentPath = sanitizeReticulumAttachmentPathForDb(
         typeof m.attachment_path === 'string' ? m.attachment_path : null,
       );
+      const attachmentsJson = sanitizeAttachmentsJsonForDb(m.attachments_json);
+      if (
+        typeof m.attachments_json === 'string' &&
+        m.attachments_json.trim() &&
+        attachmentsJson === null
+      ) {
+        console.warn(
+          `mcL0170 [reticulum-db] dropped attachments_json on message upsert (len=${m.attachments_json.length}, max=${RETICULUM_ATTACHMENTS_JSON_MAX_CHARS})`,
+        );
+      }
       const audioMode =
         m.audio_mode != null && Number.isFinite(Number(m.audio_mode))
           ? Math.trunc(Number(m.audio_mode))
@@ -224,6 +263,7 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
                    sender_name = COALESCE(?, sender_name),
                    delivery_method = COALESCE(?, delivery_method),
                    attachment_path = COALESCE(?, attachment_path),
+                   attachments_json = COALESCE(?, attachments_json),
                    audio_mode = COALESCE(?, audio_mode),
                    audio_duration_sec = COALESCE(?, audio_duration_sec)
                WHERE id = ?`,
@@ -234,6 +274,7 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
               senderName,
               deliveryMethod,
               attachmentPath,
+              attachmentsJson,
               audioMode,
               audioDurationSec,
               existing.id,
@@ -242,9 +283,10 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
           }
         }
 
+        // `received_at` is written here only; the update above never moves a stored row.
         db.prepareOnce(
-          `INSERT INTO reticulum_messages (identity_id, sender_id, sender_name, payload, timestamp, to_hash, reply_to_hash, message_hash, received_via, delivery_status, delivery_attempts, next_delivery_attempt_at, attachment_path, delivery_method, audio_mode, audio_duration_sec)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO reticulum_messages (identity_id, sender_id, sender_name, payload, timestamp, to_hash, reply_to_hash, message_hash, received_via, delivery_status, delivery_attempts, next_delivery_attempt_at, attachment_path, attachments_json, delivery_method, audio_mode, audio_duration_sec, received_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           identityId,
           senderId,
@@ -259,9 +301,11 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
           deliveryAttempts,
           nextDeliveryAttemptAt,
           attachmentPath,
+          attachmentsJson,
           deliveryMethod,
           audioMode,
           audioDurationSec,
+          chatReceivedAtForDb(m.received_at),
         );
         return { changes: 1 };
       });
@@ -318,7 +362,7 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
               `SELECT r.* FROM reticulum_messages r
              INNER JOIN reticulum_messages_fts ON reticulum_messages_fts.rowid = r.id
              WHERE r.identity_id = ? AND reticulum_messages_fts MATCH ?
-             ORDER BY r.timestamp DESC LIMIT ?`,
+             ORDER BY COALESCE(r.received_at, r.timestamp) DESC LIMIT ?`,
             )
             .all(identityId, ftsQuery, safeLimit) as Record<string, unknown>[];
         }
@@ -327,7 +371,7 @@ export function registerReticulumDbIpcHandlers({ ipcMain }: ReticulumDbIpcDeps):
           .prepareOnce(
             `SELECT * FROM reticulum_messages
            WHERE identity_id = ? AND payload LIKE ? COLLATE NOCASE
-           ORDER BY timestamp DESC LIMIT ?`,
+           ORDER BY COALESCE(received_at, timestamp) DESC LIMIT ?`,
           )
           .all(identityId, pattern, safeLimit) as Record<string, unknown>[];
       } catch (err) {

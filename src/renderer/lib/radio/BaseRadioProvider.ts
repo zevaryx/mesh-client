@@ -1,6 +1,16 @@
 import type { MeshProtocol } from '@/shared/meshProtocol';
 import { MS_PER_DAY, MS_PER_HOUR } from '@/shared/timeConstants';
 
+import type { BuiltinContactGroupFilterId } from '../contactGroupFilterIds';
+import { MESHCORE_BUILTIN_CONTACT_TYPE_CHAT } from '../meshcoreContactGroupUtils';
+
+/**
+ * What a received message's packet records about the nodes that relayed it (Chat hop pill
+ * tooltip): every repeater hash (MeshCore flood path), only the last relay's low byte
+ * (Meshtastic `relay_node`), or nothing beyond the hop count (Reticulum).
+ */
+export type MessageRouteDetail = 'floodPath' | 'lastRelay' | 'none';
+
 /**
  * Protocol-agnostic capability descriptor. Each radio protocol adapter exposes
  * one of these so UI and diagnostic engines can branch on features rather than
@@ -60,6 +70,11 @@ export interface ProtocolCapabilities {
   hasWifiConfig: boolean;
   /** User-defined contact groups + built-in filters on the Nodes/Contacts list */
   hasUserManagedContactGroups: boolean;
+  /**
+   * Default Contacts list built-in filter (MeshCore Chat). Null = All contacts /
+   * no built-in type filter (Meshtastic, Reticulum). Custom group IDs are not allowed.
+   */
+  defaultContactsGroupFilterId: BuiltinContactGroupFilterId | null;
   /** MeshCore companion: contact auto-add / manual mode and related Radio UI */
   hasCompanionContactManagementConfig: boolean;
   /** MeshCore companion: telemetry request / location / environment privacy (NodePrefs telemetry modes) */
@@ -69,6 +84,16 @@ export interface ProtocolCapabilities {
    * sensor telemetry push. Also requires companion protocol v14+ at runtime.
    */
   hasCompanionCli: boolean;
+  /**
+   * MeshCom Radio panel: ICSSW node `--` / APP command catalog, console, and auto `--settime`.
+   * Protocol exception: MeshCom firmware console (Serial/BLE), not MeshCore companion CLI.
+   */
+  hasMeshcomDeviceCommands: boolean;
+  /**
+   * MeshCom Connection panel: gateway/network UTC (`{CET}`) mesh-liveness indicator.
+   * Protocol exception: MeshCom EXTUDP/net-time beacons only.
+   */
+  hasMeshcomNetworkTime: boolean;
   /** Whether shutdown button is available */
   hasShutdown: boolean;
   /** Whether Reset NodeDB button is available */
@@ -93,6 +118,22 @@ export interface ProtocolCapabilities {
   hasPaxCounter: boolean;
   /** Whether nodes broadcast a free-text status (Meshtastic NODE_STATUS_APP) */
   hasNodeStatusMessage: boolean;
+  /**
+   * Whether manual PKC key verification (Meshtastic KEY_VERIFICATION_APP) is available.
+   * Protocol exception: Meshtastic firmware feature only; MeshCore/Reticulum have no
+   * equivalent handshake.
+   */
+  hasKeyVerification: boolean;
+  /**
+   * Whether Cayenne LPP sensor payloads (Meshtastic CAYENNE_APP) are decoded and charted.
+   * Protocol exception: Meshtastic firmware port only.
+   */
+  hasCayenneTelemetry: boolean;
+  /**
+   * Whether the remote shell UI (Meshtastic REMOTE_SHELL_APP PTY session) is available.
+   * Protocol exception: Meshtastic firmware port only; Reticulum has its own rnsh panel.
+   */
+  hasRemoteShell: boolean;
   /** Whether Audio packets are available */
   hasAudio: boolean;
   /** Whether Detection Sensor packets are available */
@@ -143,6 +184,8 @@ export interface ProtocolCapabilities {
    * channel floods only report companion accept, so failed-send auto-resend skips them.
    */
   hasChannelDeliveryAck: boolean;
+  /** Relay detail a received message carries, shown when hovering its hop count in Chat. */
+  messageRouteDetail: MessageRouteDetail;
   /** Meshtastic-centric routing/RF diagnostics (Hop Goblins, CU, foreign LoRa). */
   hasDiagnosticsPanel: boolean;
   /**
@@ -156,6 +199,11 @@ export interface ProtocolCapabilities {
   hasReticulumNetworkPanel: boolean;
   /** Reticulum: RNode firmware flasher on Admin tab (ReticulumAdminPanel) */
   hasRNodeFlasher: boolean;
+  /**
+   * Admin tab: flash Meshtastic / MeshCore device firmware over USB (narrow board matrix in
+   * `lib/flasher/deviceFirmwareBoards.ts`). Reticulum uses the RNode flasher instead.
+   */
+  hasDeviceFirmwareFlash: boolean;
   /** Reticulum: dedicated Peers list panel on tab 2 */
   hasReticulumPeersList: boolean;
   /** Reticulum: ping panel on Diagnostics tab */
@@ -181,6 +229,8 @@ export interface ProtocolCapabilities {
   hasLxstVoice: boolean;
   /** Reticulum: LXMF voice memo recording + playback in DM composer / chat */
   hasReticulumVoiceMemo: boolean;
+  /** Reticulum: LXMF file / photo attachments (FIELD_FILE_ATTACHMENTS / FIELD_IMAGE) in DM composer (not rncp) */
+  hasReticulumFileAttachments: boolean;
   /** Reticulum: LRGP games (Games tab, Peers / Chat DM Challenge) */
   hasLrgpGames: boolean;
   /** Whether Cancel/disconnect should stop GATT BLE scanning (Meshtastic/MeshCore). */
@@ -215,9 +265,12 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasPowerConfig: true,
   hasWifiConfig: true,
   hasUserManagedContactGroups: true,
+  defaultContactsGroupFilterId: null,
   hasCompanionContactManagementConfig: false,
   hasCompanionTelemetryPrivacyConfig: false,
   hasCompanionCli: false,
+  hasMeshcomDeviceCommands: false,
+  hasMeshcomNetworkTime: false,
   hasShutdown: true,
   hasNodeDbReset: true,
   hasFactoryReset: true,
@@ -230,6 +283,9 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasRangeTest: true,
   hasPaxCounter: true,
   hasNodeStatusMessage: true,
+  hasKeyVerification: true,
+  hasCayenneTelemetry: true,
+  hasRemoteShell: true,
   hasAudio: true,
   hasDetectionSensor: true,
   hasStoreForward: true,
@@ -252,11 +308,13 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   prefersDeviceOwnerLongNameInHeader: false,
   prefersDeviceDeliveryStatusOverMqtt: false,
   hasChannelDeliveryAck: true,
+  messageRouteDetail: 'lastRelay',
   hasDiagnosticsPanel: true,
   showsNodeNumHexId: true,
   hasReticulumInterfaceConfig: false,
   hasReticulumNetworkPanel: false,
   hasRNodeFlasher: false,
+  hasDeviceFirmwareFlash: true,
   hasReticulumPeersList: false,
   hasReticulumNativeDiagnostics: false,
   hasReticulumTopologyPanel: false,
@@ -270,6 +328,7 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasRncpTransfer: false,
   hasLxstVoice: false,
   hasReticulumVoiceMemo: false,
+  hasReticulumFileAttachments: false,
   hasLrgpGames: false,
   hasGattBleScanning: true,
   hasLxmfPaper: false,
@@ -300,9 +359,13 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasPowerConfig: false,
   hasWifiConfig: false,
   hasUserManagedContactGroups: true,
+  /** MeshCore Contacts defaults to Chat users (Repeaters/Rooms have their own tabs). */
+  defaultContactsGroupFilterId: MESHCORE_BUILTIN_CONTACT_TYPE_CHAT,
   hasCompanionContactManagementConfig: true,
   hasCompanionTelemetryPrivacyConfig: true,
   hasCompanionCli: true,
+  hasMeshcomDeviceCommands: false,
+  hasMeshcomNetworkTime: false,
   hasShutdown: false,
   hasNodeDbReset: false,
   hasFactoryReset: false,
@@ -315,6 +378,9 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasRangeTest: false,
   hasPaxCounter: false,
   hasNodeStatusMessage: false,
+  hasKeyVerification: false,
+  hasCayenneTelemetry: false,
+  hasRemoteShell: false,
   hasAudio: false,
   hasDetectionSensor: false,
   hasStoreForward: false,
@@ -337,11 +403,13 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   prefersDeviceOwnerLongNameInHeader: true,
   prefersDeviceDeliveryStatusOverMqtt: true,
   hasChannelDeliveryAck: false,
+  messageRouteDetail: 'floodPath',
   hasDiagnosticsPanel: true,
   showsNodeNumHexId: false,
   hasReticulumInterfaceConfig: false,
   hasReticulumNetworkPanel: false,
   hasRNodeFlasher: false,
+  hasDeviceFirmwareFlash: true,
   hasReticulumPeersList: false,
   hasReticulumNativeDiagnostics: false,
   hasReticulumTopologyPanel: false,
@@ -355,6 +423,111 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasRncpTransfer: false,
   hasLxstVoice: false,
   hasReticulumVoiceMemo: false,
+  hasReticulumFileAttachments: false,
+  hasLrgpGames: false,
+  hasGattBleScanning: true,
+  hasLxmfPaper: false,
+};
+
+/**
+ * MeshCom 4.0 companion capabilities (EXTUDP / KISS / serial / BLE).
+ * Mirrors MeshCore's shared shell where firmware supports it; omits Rooms,
+ * MeshCore repeater RPC, and Meshtastic channel-crypto surfaces.
+ */
+export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
+  protocol: 'meshcom',
+  composerMaxChunks: 1,
+  hasHopCount: true,
+  hopLimitRange: [1, 7],
+  hasMqttHybrid: false,
+  // Custom broker form + own saved-profile list (no Meshtastic/MeshCore network presets).
+  hasMqttConnectionPanel: true,
+  hasEnvironmentTelemetry: true,
+  hasRfStats: false,
+  hasNeighborInfo: false,
+  hasChannelConfig: false,
+  hasModemPresets: false,
+  hasTraceRoute: false,
+  hasPerHopSnr: false,
+  hasDistanceBasedHopAnomalies: false,
+  hasBatteryTelemetry: true,
+  hasRepeaterStatus: false,
+  hasOnDemandNodeStatus: false,
+  // BLE PIN is `--btcode` in MeshCom device commands — not Meshtastic BluetoothConfig.
+  hasBluetoothConfig: false,
+  hasDeviceRoleConfig: false,
+  hasDisplayConfig: false,
+  hasPowerConfig: false,
+  hasWifiConfig: false,
+  hasUserManagedContactGroups: true,
+  defaultContactsGroupFilterId: null,
+  hasCompanionContactManagementConfig: false,
+  hasCompanionTelemetryPrivacyConfig: false,
+  hasCompanionCli: false,
+  hasMeshcomDeviceCommands: true,
+  hasMeshcomNetworkTime: true,
+  hasShutdown: false,
+  hasNodeDbReset: false,
+  hasFactoryReset: false,
+  hasFullPositionConfig: false,
+  hasSecurityPanel: false,
+  hasRemoteAdmin: false,
+  hasTakPanel: true,
+  hasTakTrackerChannels: false,
+  hasSerial: true,
+  hasRangeTest: false,
+  hasPaxCounter: false,
+  hasNodeStatusMessage: false,
+  hasKeyVerification: false,
+  hasCayenneTelemetry: false,
+  hasRemoteShell: false,
+  hasAudio: false,
+  hasDetectionSensor: false,
+  hasStoreForward: false,
+  hasAtakPlugin: false,
+  hasLockdown: false,
+  hasMapReport: false,
+  hasXmodem: false,
+  hasContactImportExport: false,
+  hasCryptoOperations: false,
+  // No MeshCore-style corescope / live packet sniffer on MeshCom firmware — keep off so
+  // Stats/Sniffer do not fall through to Meshtastic/MeshCore packet buffers.
+  hasRawPacketLog: false,
+  nodeListTabUsesContactsLabel: true,
+  nodeListTabUsesPeersLabel: false,
+  modulesTabUsesRepeatersLabel: false,
+  hasRoomServersPanel: false,
+  hasJsonRadioConfigImport: false,
+  nodeStaleThresholdMs: 48 * MS_PER_HOUR,
+  nodeOfflineThresholdMs: 96 * MS_PER_HOUR,
+  hasFirmwareUpdateCheck: true,
+  dedupeQueueBadgeForLocalSending: false,
+  prefersDeviceOwnerLongNameInHeader: true,
+  prefersDeviceDeliveryStatusOverMqtt: true,
+  // DM / gateway ACK frames settle outbound chat (see meshcomRoutingAckSideEffects).
+  // Group (ALL/GRC) floods stay ineligible for auto-resend via isAutoResendEligible.
+  hasChannelDeliveryAck: true,
+  messageRouteDetail: 'floodPath',
+  hasDiagnosticsPanel: true,
+  showsNodeNumHexId: false,
+  hasReticulumInterfaceConfig: false,
+  hasReticulumNetworkPanel: false,
+  hasRNodeFlasher: false,
+  hasDeviceFirmwareFlash: false,
+  hasReticulumPeersList: false,
+  hasReticulumNativeDiagnostics: false,
+  hasReticulumTopologyPanel: false,
+  hasReticulumDiscoveryMap: false,
+  hasLxmfDeliveryStatus: false,
+  hasReticulumPeerDetailModal: false,
+  hasNomadNetworkPanel: false,
+  hasRrcPanel: false,
+  hasReticulumAdminPanel: false,
+  hasReticulumRemotePanel: false,
+  hasRncpTransfer: false,
+  hasLxstVoice: false,
+  hasReticulumVoiceMemo: false,
+  hasReticulumFileAttachments: false,
   hasLrgpGames: false,
   hasGattBleScanning: true,
   hasLxmfPaper: false,
@@ -384,9 +557,12 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasPowerConfig: false,
   hasWifiConfig: false,
   hasUserManagedContactGroups: true,
+  defaultContactsGroupFilterId: null,
   hasCompanionContactManagementConfig: false,
   hasCompanionTelemetryPrivacyConfig: false,
   hasCompanionCli: false,
+  hasMeshcomDeviceCommands: false,
+  hasMeshcomNetworkTime: false,
   hasShutdown: false,
   hasNodeDbReset: false,
   hasFactoryReset: false,
@@ -399,6 +575,9 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasRangeTest: false,
   hasPaxCounter: false,
   hasNodeStatusMessage: false,
+  hasKeyVerification: false,
+  hasCayenneTelemetry: false,
+  hasRemoteShell: false,
   hasAudio: false,
   hasDetectionSensor: false,
   hasStoreForward: false,
@@ -421,11 +600,13 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   prefersDeviceOwnerLongNameInHeader: false,
   prefersDeviceDeliveryStatusOverMqtt: false,
   hasChannelDeliveryAck: true,
+  messageRouteDetail: 'none',
   hasDiagnosticsPanel: true,
   showsNodeNumHexId: false,
   hasReticulumInterfaceConfig: true,
   hasReticulumNetworkPanel: true,
   hasRNodeFlasher: true,
+  hasDeviceFirmwareFlash: false,
   hasReticulumPeersList: true,
   hasReticulumNativeDiagnostics: true,
   hasReticulumTopologyPanel: true,
@@ -439,6 +620,7 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasRncpTransfer: true,
   hasLxstVoice: true,
   hasReticulumVoiceMemo: true,
+  hasReticulumFileAttachments: true,
   hasLrgpGames: true,
   hasGattBleScanning: false,
   hasLxmfPaper: true,

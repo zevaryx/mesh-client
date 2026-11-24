@@ -12,7 +12,14 @@ import { useTranslation } from 'react-i18next';
 
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 
+import type { LogEntry } from '../../shared/electron-api.types';
 import { formatLogTimeOfDay } from '../../shared/formatLogTimestamp';
+import {
+  isAppLogLine,
+  isDeviceLogLine,
+  isOwnedByOther,
+  isProtocolExclusiveAppLogLine,
+} from '../../shared/logProtocolScope';
 import { parseStoredJson } from '../lib/parseStoredJson';
 import type { MeshProtocol } from '../lib/types';
 import LogAnalyzeModal from './LogAnalyzeModal';
@@ -24,12 +31,7 @@ const PANEL_WIDTH_MIN = 260;
 const PANEL_WIDTH_MAX = 720;
 const PANEL_WIDTH_DEFAULT = 320;
 
-interface LogEntry {
-  ts: number;
-  level: string;
-  source: string;
-  message: string;
-}
+export type { LogEntry };
 
 /** Which console levels to show (all are still captured to file). */
 interface LevelFilters {
@@ -65,8 +67,8 @@ function readLevelFilters(): LevelFilters {
 function persistLevelFilters(f: LevelFilters): void {
   try {
     localStorage.setItem(LOG_LEVEL_FILTERS_KEY, JSON.stringify(f));
-  } catch {
-    // catch-no-log-ok localStorage quota or private mode — non-critical preference
+  } catch (e: unknown) {
+    console.debug('[renderer/components/LogPanel] catch:', e);
   }
 }
 
@@ -77,125 +79,40 @@ function levelVisible(level: string, f: LevelFilters): boolean {
   return true;
 }
 
-/** Historical Noble BLE tags that are not MeshCore-scoped. */
-function isMeshtasticLegacyBleTag(message: string): boolean {
-  return message.includes('[BLE:') && !message.includes('[BLE:meshcore]');
-}
-
 /** Returns true for log entries that originated from the given protocol's device library or hook. */
 export function isDeviceEntry(entry: LogEntry, protocol?: MeshProtocol): boolean {
-  if (protocol === 'meshtastic') {
-    return (
-      entry.source === 'sdk' ||
-      entry.source.includes('meshtastic') ||
-      entry.message.includes('[useMeshtasticRuntime]') ||
-      entry.message.includes('[iMeshDevice]') ||
-      entry.message.includes('[TransportSidecarGatt]') ||
-      entry.message.includes('[GATT]') ||
-      entry.message.includes('[GATT:meshtastic]') ||
-      entry.message.includes('[GATT:all]') ||
-      entry.message.includes('[IpcSidecarGattConnection:meshtastic]') ||
-      isMeshtasticLegacyBleTag(entry.message) ||
-      entry.message.includes('[meshtasticSdkRoutingErrorLog]')
-    );
-  }
-  if (protocol === 'meshcore') {
-    return (
-      entry.source.includes('meshcore') ||
-      entry.message.includes('[useMeshcoreRuntime]') ||
-      entry.message.includes('[meshcoreConnSideEffects]') ||
-      entry.message.includes('[MeshCore MQTT]') ||
-      entry.message.includes('[BLE:meshcore]') ||
-      entry.message.includes('[GATT:meshcore]') ||
-      entry.message.includes('[IpcSidecarGattConnection:meshcore]')
-    );
-  }
-  if (protocol === 'reticulum') {
-    return (
-      entry.source.includes('reticulum') ||
-      entry.message.includes('[ReticulumSidecar]') ||
-      entry.message.includes('[ReticulumNetworkPanel]') ||
-      entry.message.includes('[IdentitySlotsSection]') ||
-      entry.message.includes('[useReticulumRuntime]') ||
-      entry.message.includes('[useReticulumSidecarApi]') ||
-      entry.message.includes('[ReticulumIPC]') ||
-      entry.message.includes('[Reticulum]') ||
-      entry.message.includes('[reticulumSidecarReads]') ||
-      entry.message.includes('[IPC] reticulum')
-    );
-  }
-  // No protocol: show all device entries (fallback)
-  return (
-    entry.source === 'sdk' ||
-    entry.source.includes('meshtastic') ||
-    entry.source.includes('meshcore') ||
-    entry.source.includes('reticulum') ||
-    entry.message.includes('[useMeshtasticRuntime]') ||
-    entry.message.includes('[iMeshDevice]') ||
-    entry.message.includes('[useMeshcoreRuntime]') ||
-    entry.message.includes('[meshcoreConnSideEffects]') ||
-    entry.message.includes('[useReticulumRuntime]') ||
-    entry.message.includes('[TransportSidecarGatt]') ||
-    entry.message.includes('[GATT]') ||
-    entry.message.includes('[GATT:') ||
-    entry.message.includes('[MeshCore MQTT]') ||
-    entry.message.includes('[ReticulumSidecar]') ||
-    entry.message.includes('[ReticulumNetworkPanel]') ||
-    entry.message.includes('[IdentitySlotsSection]') ||
-    entry.message.includes('[ReticulumIPC]') ||
-    entry.message.includes('[Reticulum]') ||
-    entry.message.includes('[reticulumSidecarReads]') ||
-    entry.message.includes('[useReticulumSidecarApi]') ||
-    entry.message.includes('[IPC] reticulum') ||
-    entry.message.includes('[BLE:') ||
-    entry.message.includes('[BLE:meshcore]') ||
-    entry.message.includes('[IpcSidecarGattConnection:')
-  );
+  return isDeviceLogLine(entry, protocol);
 }
 
 /** App-panel tags scoped to one protocol tab (not device/SDK traffic). */
 export function isProtocolExclusiveAppEntry(entry: LogEntry, protocol: MeshProtocol): boolean {
-  const { message } = entry;
-  if (protocol === 'meshtastic') {
-    return (
-      message.includes('[Meshtastic MQTT]') ||
-      message.includes('[MeshtasticRemoteAdmin]') ||
-      message.includes('[Meshtastic]') ||
-      (message.includes('[main] gatt:') && message.includes('session=meshtastic'))
-    );
-  }
-  if (protocol === 'meshcore') {
-    return (
-      message.includes('[MeshCoreTransport]') ||
-      message.includes('[MeshCoreProtocol]') ||
-      message.includes('[meshcoreRoom') ||
-      message.includes('[meshcoreRepeater') ||
-      (message.includes('[main] gatt:') && message.includes('session=meshcore'))
-    );
-  }
-  return false;
+  return isProtocolExclusiveAppLogLine(entry, protocol);
 }
 
 /** True when the line belongs to a protocol other than the active tab. */
 export function isOwnedByOtherProtocol(entry: LogEntry, activeProtocol: MeshProtocol): boolean {
-  for (const p of ['meshtastic', 'meshcore', 'reticulum'] as MeshProtocol[]) {
-    if (p === activeProtocol) continue;
-    if (isDeviceEntry(entry, p)) return true;
-    if (isProtocolExclusiveAppEntry(entry, p)) return true;
-  }
-  return false;
+  return isOwnedByOther(entry, activeProtocol);
 }
 
 /** App log lines for the active protocol tab (or dual/triple fallback when unset). */
 export function isAppLogEntry(entry: LogEntry, protocol?: MeshProtocol): boolean {
-  if (protocol) {
-    return !isDeviceEntry(entry, protocol) && !isOwnedByOtherProtocol(entry, protocol);
+  return isAppLogLine(entry, protocol);
+}
+
+/**
+ * Surface-scoped entries for Analyze (App or Device), without protocol filtering so
+ * `ignoredOtherProtocol` can count foreign lines. The list view stays protocol-scoped.
+ */
+export function entriesForLogAnalysis(
+  entries: LogEntry[],
+  deviceLogs: LogEntry[] | undefined,
+  logSource: 'app' | 'device',
+): LogEntry[] {
+  if (logSource === 'device') {
+    const deviceLibrary = entries.filter((e) => isDeviceEntry(e));
+    return [...(deviceLogs ?? []), ...deviceLibrary].sort((a, b) => a.ts - b.ts);
   }
-  return (
-    !isDeviceEntry(entry, 'meshtastic') &&
-    !isDeviceEntry(entry, 'meshcore') &&
-    !isDeviceEntry(entry, 'reticulum')
-  );
+  return entries.filter((e) => isAppLogEntry(e));
 }
 
 function formatEntry(entry: LogEntry): string {
@@ -208,8 +125,9 @@ function readPanelWidth(): number {
     const n = Math.floor(Number(localStorage.getItem(LOG_PANEL_WIDTH_KEY)));
     if (!Number.isFinite(n)) return PANEL_WIDTH_DEFAULT;
     return Math.min(PANEL_WIDTH_MAX, Math.max(PANEL_WIDTH_MIN, n));
-  } catch {
-    // catch-no-log-ok localStorage read error — return default width
+  } catch (e: unknown) {
+    console.debug('[renderer/components/LogPanel] catch:', e);
+
     return PANEL_WIDTH_DEFAULT;
   }
 }
@@ -217,8 +135,8 @@ function readPanelWidth(): number {
 function persistPanelWidth(w: number): void {
   try {
     localStorage.setItem(LOG_PANEL_WIDTH_KEY, String(w));
-  } catch {
-    // catch-no-log-ok localStorage quota or private mode — non-critical preference
+  } catch (e: unknown) {
+    console.debug('[renderer/components/LogPanel] catch:', e);
   }
 }
 
@@ -242,6 +160,7 @@ export default function LogPanel({
   const [logSource, setLogSource] = useState<'app' | 'device'>('app');
   const [panelWidth, setPanelWidth] = useState(readPanelWidth);
   const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
+  const [verboseLogging, setVerboseLogging] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const dragStartX = useRef(0);
@@ -254,7 +173,8 @@ export default function LogPanel({
   }, [protocol]);
 
   useEffect(() => {
-    let off: (() => void) | null = null;
+    let offLine: (() => void) | null = null;
+    let offVerbose: (() => void) | null = null;
     let cancelled = false;
     void (async () => {
       try {
@@ -266,18 +186,28 @@ export default function LogPanel({
       } catch (e) {
         console.debug('[LogPanel] getRecentLines IPC failed: ' + errLikeToLogString(e));
       }
+      try {
+        const enabled = await window.electronAPI.log.isVerboseEnabled();
+        if (!cancelled) setVerboseLogging(enabled);
+      } catch (e) {
+        console.debug('[LogPanel] isVerboseEnabled failed: ' + errLikeToLogString(e));
+      }
       if (cancelled) return;
-      off = window.electronAPI.log.onLine((entry) => {
+      offLine = window.electronAPI.log.onLine((entry) => {
         const e = entry;
         setEntries((prev) => {
           const next = prev.length >= MAX_LINES ? prev.slice(-MAX_LINES + 1) : prev;
           return [...next, e];
         });
       });
+      offVerbose = window.electronAPI.log.onVerboseChanged((enabled) => {
+        setVerboseLogging(enabled);
+      });
     })();
     return () => {
       cancelled = true;
-      off?.();
+      offLine?.();
+      offVerbose?.();
     };
   }, []);
 
@@ -309,7 +239,7 @@ export default function LogPanel({
         console.debug('[LogPanel] Log exported to', path);
       }
     } catch (e) {
-      console.error('[LogPanel] Log export failed ' + errLikeToLogString(e));
+      console.error('mcL0433 [LogPanel] Log export failed ' + errLikeToLogString(e));
     }
   }, []);
 
@@ -319,7 +249,7 @@ export default function LogPanel({
       await window.electronAPI.log.clear();
       setEntries([]);
     } catch (e) {
-      console.warn('[LogPanel] clear log failed ' + errLikeToLogString(e));
+      console.warn('mcL0434 [LogPanel] clear log failed ' + errLikeToLogString(e));
       setLogClearError(e instanceof Error ? e.message : t('logPanel.clearFailed'));
     }
   }, [t]);
@@ -340,6 +270,10 @@ export default function LogPanel({
     () => [...scopedDeviceLogs, ...libraryEntries].sort((a, b) => a.ts - b.ts),
     [scopedDeviceLogs, libraryEntries],
   );
+  const analyzeEntries = useMemo(() => {
+    if (!analyzeModalOpen) return [];
+    return entriesForLogAnalysis(entries, deviceLogs, logSource);
+  }, [analyzeModalOpen, logSource, entries, deviceLogs]);
 
   const visibleLines: LogEntry[] = useMemo(
     () =>
@@ -462,6 +396,11 @@ export default function LogPanel({
             </div>
           </div>
           <p className="text-muted text-2xs leading-snug">{t('logPanel.writtenToFile')}</p>
+          {verboseLogging ? (
+            <p className="text-2xs leading-snug text-orange-300" role="status">
+              {t('logPanel.verboseLoggingOn')}
+            </p>
+          ) : null}
         </div>
         <div className="border-ink-700 flex items-center gap-2 border-t pt-2">
           <span className="text-muted text-2xs">{t('logPanel.source')}</span>
@@ -617,7 +556,7 @@ export default function LogPanel({
             onClose={() => {
               setAnalyzeModalOpen(false);
             }}
-            entries={logSource === 'device' ? allDeviceLogs : appEntries}
+            entries={analyzeEntries}
             protocol={protocol ?? 'meshtastic'}
           />
         )}
@@ -645,7 +584,7 @@ export default function LogPanel({
           onClose={() => {
             setAnalyzeModalOpen(false);
           }}
-          entries={logSource === 'device' ? allDeviceLogs : appEntries}
+          entries={analyzeEntries}
           protocol={protocol ?? 'meshtastic'}
         />
       )}

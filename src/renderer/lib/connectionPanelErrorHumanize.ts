@@ -20,6 +20,7 @@ import {
   isBlePeripheralConflictErrorMessage,
   isBleScanBusyErrorMessage,
 } from './reticulum/reticulumBleAdapterLease';
+import type { MeshProtocol } from './types';
 
 export function hostFromAddressInput(address: string): string {
   const raw = address.trim();
@@ -28,8 +29,9 @@ export function hostFromAddressInput(address: string): string {
     return stripConnectHostBrackets(
       new URL(raw.includes('://') ? raw : `http://${raw}`).hostname,
     ).toLowerCase();
-  } catch {
-    // catch-no-log-ok user-typed host/IP without scheme
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/connectionPanelErrorHumanize] catch:', e);
+
     return stripConnectHostBrackets(parseConnectHostPort(raw, 80).host).toLowerCase();
   }
 }
@@ -57,10 +59,31 @@ function runtimePlatform(): RuntimePlatform {
   return 'unknown';
 }
 
-export function humanizeSerialError(err: unknown, t: TFunction): string {
+export interface HumanizeSerialErrorOptions {
+  /**
+   * Other Mesh Client LoRa protocols that still report `isSerialConnected` for this
+   * port (or any serial hold when the port is unknown). Prefer over "other app" copy.
+   */
+  inAppHolders?: readonly MeshProtocol[];
+}
+
+function inAppSerialHoldHint(holders: readonly MeshProtocol[], t: TFunction): string {
+  const names = holders
+    .map((p) => t(`connectionPanel.bleOwner.${p}`))
+    .filter((name) => typeof name === 'string' && name.length > 0);
+  const protocols = names.length > 0 ? names.join(', ') : holders.join(', ');
+  return t('connectionPanel.humanize.serial.inAppHoldHint', { protocols });
+}
+
+export function humanizeSerialError(
+  err: unknown,
+  t: TFunction,
+  options?: HumanizeSerialErrorOptions,
+): string {
   if (isDeviceChooserCancel(err)) return '';
   const msg = err instanceof Error ? err.message : String(err);
   const platform = runtimePlatform();
+  const inAppHolders = options?.inAppHolders ?? [];
   if (/access denied|permission|not allowed/i.test(msg)) {
     const hint =
       platform === 'win32'
@@ -72,6 +95,12 @@ export function humanizeSerialError(err: unknown, t: TFunction): string {
   }
   // Chromium often reports EACCES/EBUSY as this generic string (no "access denied").
   if (/failed to open serial port/i.test(msg)) {
+    if (inAppHolders.length > 0) {
+      return t('connectionPanel.humanize.prefixedHint', {
+        message: msg,
+        hint: inAppSerialHoldHint(inAppHolders, t),
+      });
+    }
     const hint =
       platform === 'linux'
         ? t('connectionPanel.humanize.serial.openFailedLinuxHint')
@@ -80,10 +109,23 @@ export function humanizeSerialError(err: unknown, t: TFunction): string {
           : t('connectionPanel.humanize.serial.openFailedGenericHint');
     return t('connectionPanel.humanize.prefixedHint', { message: msg, hint });
   }
-  if (/no port|not found|disconnected|device not found/i.test(msg)) {
+  if (/multiple matching serial devices/i.test(msg)) {
     return t('connectionPanel.humanize.prefixedHint', {
       message: msg,
-      hint: t('connectionPanel.humanize.serial.disconnectedHint'),
+      hint: t('connectionPanel.humanize.serial.ambiguousMatchHint'),
+    });
+  }
+  if (
+    /no matching previously used serial|no previously granted serial|no port|not found|disconnected|device not found/i.test(
+      msg,
+    )
+  ) {
+    const hint = /no matching previously used serial|no previously granted serial/i.test(msg)
+      ? t('connectionPanel.humanize.serial.noMatchHint')
+      : t('connectionPanel.humanize.serial.disconnectedHint');
+    return t('connectionPanel.humanize.prefixedHint', {
+      message: msg,
+      hint,
     });
   }
   if (/timed out/i.test(msg)) {
@@ -93,6 +135,12 @@ export function humanizeSerialError(err: unknown, t: TFunction): string {
     });
   }
   if (/already open|locked stream|cannot cancel a locked/i.test(msg)) {
+    if (inAppHolders.length > 0) {
+      return t('connectionPanel.humanize.prefixedHint', {
+        message: msg,
+        hint: inAppSerialHoldHint(inAppHolders, t),
+      });
+    }
     return t('connectionPanel.humanize.prefixedHint', {
       message: msg,
       hint: t('connectionPanel.humanize.serial.portStillOpenHint'),
@@ -154,8 +202,9 @@ export function humanizeBleError(err: unknown, t: TFunction): string {
         : (() => {
             try {
               return JSON.stringify(err);
-            } catch {
-              // catch-no-log-ok stringify fallback for arbitrary renderer error shapes
+            } catch (e: unknown) {
+              console.debug('[renderer/lib/connectionPanelErrorHumanize] catch:', e);
+
               return String(err);
             }
           })();
@@ -202,7 +251,7 @@ export function humanizeBleError(err: unknown, t: TFunction): string {
       : t('connectionPanel.humanize.ble.adapterGenericHint');
     return t('connectionPanel.humanize.prefixedHint', { message: msg, hint });
   }
-  if (/bluetoothctl not found/i.test(msg)) {
+  if (/bluetoothctl not found|BlueZ D-Bus unavailable/i.test(msg)) {
     return t('connectionPanel.humanize.prefixedHint', {
       message: msg,
       hint: t('connectionPanel.humanize.ble.bluetoothctlMissingHint'),

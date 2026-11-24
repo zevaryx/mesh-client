@@ -13,6 +13,8 @@ export interface TextMessageEvent {
   rxSnr?: number;
   rxRssi?: number;
   hopCount?: number;
+  /** MeshCore on-air path hash width (1/2/3 bytes) from the packed path_length byte. */
+  pathHashSizeBytes?: 1 | 2 | 3;
   tapback?: boolean;
   replyTo?: string;
   /** meshcore.js TxtTypes (e.g. SignedPlain room posts). */
@@ -51,6 +53,8 @@ export interface NodeInfoEvent {
   voltage?: number;
   channelUtilization?: number;
   airUtilTx?: number;
+  /** MeshCom EXTUDP / HELLO firmware string when present on-air. */
+  firmwareVersion?: string;
 }
 
 /** MeshCore path-updated push (event 129). */
@@ -261,6 +265,11 @@ export interface TelemetryEvent {
   numRxDupe?: number;
   numPacketsRx?: number;
   numPacketsTx?: number;
+  /**
+   * Meshtastic `LocalStats.noise_floor` (dBm, protobuf field 15). Absent/0 on firmware builds
+   * that do not report it — treat 0 as "not reported".
+   */
+  noiseFloor?: number;
 }
 
 export interface TraceRouteEvent {
@@ -277,6 +286,13 @@ export interface TraceRouteEvent {
   requestId?: number;
 }
 
+export interface WaypointBoundingBoxEvent {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
 export interface WaypointEvent {
   id: number;
   name: string;
@@ -289,6 +305,12 @@ export interface WaypointEvent {
   icon?: number;
   lockedTo?: number;
   expire?: number;
+  /** Circular geofence radius in meters (firmware 2.8+). */
+  geofenceRadius?: number;
+  boundingBox?: WaypointBoundingBoxEvent;
+  notifyOnEnter?: boolean;
+  notifyOnExit?: boolean;
+  notifyFavoritesOnly?: boolean;
   from: number;
   to?: number;
   channelIndex?: number;
@@ -381,6 +403,23 @@ export interface MeshtasticStoreForwardEvent {
   timestamp: number;
 }
 
+export interface MeshtasticRoutingAckEvent {
+  /** Data.requestId — the outbound MeshPacket id being acknowledged. */
+  requestId: number;
+  /** Raw MeshPacket.ackProofStatus enum (normalized by consumers). */
+  ackProofStatus: number;
+  /** True when Routing.errorReason is NONE (ACK). */
+  isAck: boolean;
+  /**
+   * Optional ACK sender node id (MeshCom peer APRS/KISS). When set, MeshCom DM
+   * settlement requires it to match the outbound `to` — spoofed ackNN must not
+   * mark delivery proven for a different peer.
+   */
+  from?: number;
+  /** BLE phone 0x41 attribution appendix (`ack_attribution.h`), when present. */
+  attributionCall?: string;
+}
+
 export type DomainEvent =
   | { type: 'text_message'; payload: TextMessageEvent }
   | { type: 'node_info'; payload: NodeInfoEvent }
@@ -396,6 +435,7 @@ export type DomainEvent =
   | { type: 'meshtastic_config_slice'; payload: MeshtasticConfigSliceEvent }
   | { type: 'meshtastic_module_port'; payload: MeshtasticModulePortEvent }
   | { type: 'meshtastic_store_forward'; payload: MeshtasticStoreForwardEvent }
+  | { type: 'meshtastic_routing_ack'; payload: MeshtasticRoutingAckEvent }
   | { type: 'queue_status'; payload: QueueStatusEvent }
   | { type: 'device_log'; payload: DeviceLogEvent }
   | { type: 'raw_packet'; payload: RawPacketEntry }
@@ -441,6 +481,8 @@ export interface RawPacketEntry {
   hopLimit?: number;
   hopStart?: number;
   portnum?: number;
+  /** Meshtastic `relay_node`: low byte of the last relaying node's number; absent when 0. */
+  relayNode?: number;
 }
 
 // --- Outbound send options ---
@@ -469,6 +511,12 @@ export interface SendWaypointOptions {
   longitude: number;
   lockedTo?: number;
   expire?: number;
+  icon?: number;
+  geofenceRadius?: number;
+  boundingBox?: WaypointBoundingBoxEvent;
+  notifyOnEnter?: boolean;
+  notifyOnExit?: boolean;
+  notifyFavoritesOnly?: boolean;
 }
 
 // --- Management options ---

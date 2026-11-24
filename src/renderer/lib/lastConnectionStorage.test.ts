@@ -1,8 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { peekLastSerialClaimPort } from './serialPortClaim';
+
+vi.mock('./serialPortClaim', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...(actual as object), peekLastSerialClaimPort: vi.fn(() => null) };
+});
+
 import {
   buildMeshcoreConnectionParamsFromLastConnection,
   buildMeshtasticConnectionParamsFromLastConnection,
+  isMeshcomMeshtasticOnlyTcpLastConnection,
   type LastConnection,
   loadLastBleDeviceId,
   loadLastConnection,
@@ -11,10 +19,12 @@ import {
   resolveLastBlePeripheralId,
   resolveLastHttpAddress,
   resolveLastSerialPortId,
+  resolveMeshcomKissReconnectAddress,
 } from './lastConnectionStorage';
 
 describe('lastConnectionStorage reconnect rehydrate', () => {
   beforeEach(() => {
+    vi.mocked(peekLastSerialClaimPort).mockReturnValue(null);
     const store = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => store.get(key) ?? null,
@@ -175,6 +185,36 @@ describe('lastConnectionStorage reconnect rehydrate', () => {
     expect(resolveLastSerialPortId('meshtastic')).toBe('ttyUSB0');
   });
 
+  it('resolveLastSerialPortId returns null when storage reads fail', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+      clear: vi.fn(),
+    });
+    expect(resolveLastSerialPortId('meshtastic')).toBeNull();
+  });
+
+  it('resolveLastSerialPortId uses the meshcom serial claim port when MRU lacks serialPortId', () => {
+    vi.mocked(peekLastSerialClaimPort).mockReturnValue({
+      portId: 'meshcom-claimed-port',
+    } as unknown as SerialPort);
+    expect(resolveLastSerialPortId('meshcom')).toBe('meshcom-claimed-port');
+  });
+
+  it('does not let MeshCom inherit the shared last-serial key from MeshCore/Meshtastic', () => {
+    localStorage.setItem('mesh-client:lastSerialPort', 'meshcore-usb-port');
+    localStorage.setItem('mesh-client:lastConnection:meshcom', JSON.stringify({ type: 'serial' }));
+    expect(resolveLastSerialPortId('meshcom')).toBeNull();
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcom',
+      JSON.stringify({ type: 'serial', serialPortId: 'meshcom-usb-port' }),
+    );
+    expect(resolveLastSerialPortId('meshcom')).toBe('meshcom-usb-port');
+  });
+
   it('resolveLastHttpAddress accepts tcp type and ignores ble leftovers', () => {
     localStorage.setItem(
       'mesh-client:lastConnection:meshcore',
@@ -187,5 +227,45 @@ describe('lastConnectionStorage reconnect rehydrate', () => {
       JSON.stringify({ type: 'ble', bleDeviceId: 'aa:bb', httpAddress: '10.0.0.9:5000' }),
     );
     expect(resolveLastHttpAddress('meshcore')).toBeUndefined();
+  });
+
+  it('classifies MeshCom Meshtastic-only tcp bleed vs usable KISS mistyped as tcp', () => {
+    expect(
+      isMeshcomMeshtasticOnlyTcpLastConnection({
+        type: 'tcp',
+        httpAddress: 'meshtastic.local:4403',
+      }),
+    ).toBe(true);
+    expect(
+      isMeshcomMeshtasticOnlyTcpLastConnection({
+        type: 'tcp',
+        httpAddress: '10.0.0.5:4403',
+      }),
+    ).toBe(true);
+    expect(isMeshcomMeshtasticOnlyTcpLastConnection({ type: 'tcp' })).toBe(true);
+    expect(
+      isMeshcomMeshtasticOnlyTcpLastConnection({
+        type: 'tcp',
+        httpAddress: '192.168.1.50:8001',
+      }),
+    ).toBe(false);
+    expect(
+      resolveMeshcomKissReconnectAddress({
+        type: 'tcp',
+        httpAddress: '192.168.1.50:8001',
+      }),
+    ).toBe('192.168.1.50:8001');
+    expect(
+      resolveMeshcomKissReconnectAddress({
+        type: 'tcp',
+        httpAddress: 'meshtastic.local:4403',
+      }),
+    ).toBeNull();
+    expect(
+      resolveMeshcomKissReconnectAddress({
+        type: 'http',
+        httpAddress: '127.0.0.1:8001',
+      }),
+    ).toBe('127.0.0.1:8001');
   });
 });

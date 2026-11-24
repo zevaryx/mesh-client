@@ -11,6 +11,7 @@ import {
   app,
   type BrowserWindow as ElectronBrowserWindow,
   ipcMain,
+  net,
   type WebContents as ElectronWebContents,
 } from 'electron';
 
@@ -34,11 +35,11 @@ import { validateHttpHost } from '../httpHostValidation';
 import { registerAiHandlers } from '../ipc/ai-handlers';
 import { registerAppSettingsIpcHandlers } from '../ipc/app-settings-handlers';
 import { registerBeaconIpcHandlers } from '../ipc/beacon-handlers';
-import { registerBluetoothctlIpcHandlers } from '../ipc/bluetoothctl-handlers';
 import { registerChatContentIpcHandlers } from '../ipc/chat-content-handlers';
 import { registerChatOutboxIpcHandlers } from '../ipc/chat-outbox-handlers';
 import { registerMeshcoreDbIpcHandlers } from '../ipc/db-meshcore-handlers';
 import { registerMeshtasticDbIpcHandlers } from '../ipc/db-meshtastic-handlers';
+import { registerElevationIpcHandlers } from '../ipc/elevation-handlers';
 import { registerEnvironmentTelemetryIpcHandlers } from '../ipc/environment-telemetry-handlers';
 import { registerFileDialogIpcHandlers } from '../ipc/file-dialog-handlers';
 import { registerFlasherHandlers } from '../ipc/flasher-handlers';
@@ -48,7 +49,10 @@ import { registerGpsIpcHandlers } from '../ipc/gps-handlers';
 import { registerHttpBridgeIpcHandlers, stopHttpBridgePolling } from '../ipc/http-bridge';
 import { registerIncidentIpcHandlers } from '../ipc/incident-handlers';
 import { combineTaps, createSharedLinkTap, type SharedLinkTap } from '../ipc/linkSharing';
+import { registerLinuxBluetoothIpcHandlers } from '../ipc/linux-bluetooth-handlers';
 import { registerLogIpcHandlers } from '../ipc/log-handlers';
+import { registerMapOverlayIpcHandlers } from '../ipc/map-overlay-handlers';
+import { registerMeshcomDbIpcHandlers } from '../ipc/meshcom-db-handlers';
 import { sendMeshtasticBackendCaughtUp } from '../ipc/meshtastic-backend-push';
 import { registerMqttIpcHandlers } from '../ipc/mqtt-handlers';
 import { registerNotificationSoundHandlers } from '../ipc/notification-sound-handlers';
@@ -61,11 +65,15 @@ import {
 } from '../ipc/reticulum-handlers';
 import { registerReticulumIdentityIpcHandlers } from '../ipc/reticulum-identity-handlers';
 import { registerRrcDbIpcHandlers } from '../ipc/rrc-db-handlers';
+import { registerScheduledBroadcastIpcHandlers } from '../ipc/scheduled-broadcast-handlers';
 import { registerSecureSecretsIpcHandlers } from '../ipc/secure-secrets-handlers';
 import { registerServiceAnnouncementIpcHandlers } from '../ipc/service-announcement-handlers';
 import { registerTakIpcHandlers } from '../ipc/tak-handlers';
 import { destroyRegisteredTcpBridgeSockets, registerTcpBridgeIpcHandlers } from '../ipc/tcp-bridge';
+import { registerTeamRosterIpcHandlers } from '../ipc/team-roster-handlers';
 import { registerTranslationHandlers } from '../ipc/translation-handlers';
+import { destroyRegisteredUdpBridgeSockets, registerUdpBridgeIpcHandlers } from '../ipc/udp-bridge';
+import { registerWeatherIpcHandlers } from '../ipc/weather-handlers';
 import { initLogFile, patchMainConsole, setMainWindow } from '../log-service';
 import { MeshcoreMqttAdapter } from '../meshcore-mqtt-adapter';
 import { attachMeshtasticGattTap } from '../meshtastic-backend/gattTap';
@@ -84,6 +92,7 @@ import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 import { createTakServerHost, IDLE_TAK_STATUS, validateTakSettings } from '../tak/tak-server-host';
 import { initUpdater } from '../updater';
 import { assertIpcSender } from '../validate-ipc-sender';
+import { createWeatherProtocolHandler } from '../weather/weather-protocol';
 import { formatHeadlessAccessUrl, HeadlessConfigError, resolveHeadlessConfig } from './config';
 import {
   BrowserWindow,
@@ -112,6 +121,8 @@ const pushTarget = (): BrowserWindow | null =>
 
 const mqttManager = new MQTTManager();
 const meshcoreMqttAdapter = new MeshcoreMqttAdapter();
+// MeshCom MQTT shares the MeshCore adapter class (desktop parity, `index.ts`).
+const meshcomMqttAdapter = new MeshcoreMqttAdapter();
 const takServerHost = createTakServerHost({ getMainWindow: pushTarget });
 
 let reticulumSidecarManager: ReticulumSidecarManager | null = null;
@@ -216,18 +227,36 @@ const sharedLinkTap = (protocol: 'meshtastic' | 'meshcore', transport: 'tcp' | '
 };
 
 /** Register every handler module that runs headless. Grow this list as modules are ported. */
-function registerHeadlessHandlers(window: BrowserWindow): void {
+async function registerHeadlessHandlers(window: BrowserWindow): Promise<void> {
   headlessWindow = window;
   registerHeadlessAppHandlers();
   registerSecureSecretsIpcHandlers({ getDatabase });
   registerAppSettingsIpcHandlers({ getDatabase });
   registerMeshtasticDbIpcHandlers();
-  registerMeshcoreDbIpcHandlers();
+  const meshcoreDbReady = registerMeshcoreDbIpcHandlers();
   registerIncidentIpcHandlers();
   registerChatOutboxIpcHandlers();
   registerReticulumDbIpcHandlers({ ipcMain });
   registerRrcDbIpcHandlers({ ipcMain });
-  registerEnvironmentTelemetryIpcHandlers({ ipcMain });
+  registerEnvironmentTelemetryIpcHandlers({ ipcMain, assertIpcSender });
+  registerScheduledBroadcastIpcHandlers();
+  registerTeamRosterIpcHandlers({ ipcMain, assertIpcSender, getDatabase });
+  registerMeshcomDbIpcHandlers({ ipcMain });
+  // These modules type the window as Electron's but only push events through `webContents.send`,
+  // which the headless window provides; one cast for them.
+  const electronWindow = () => pushTarget() as unknown as ElectronBrowserWindow | null;
+  // MeshCom EXTUDP: the server is the UDP peer the radio talks to (as the desktop app is).
+  registerUdpBridgeIpcHandlers({ getMainWindow: electronWindow, validateHost: validateHttpHost });
+  // Internet weather (forecast / radar frames) and terrain elevation, fetched by the server.
+  registerWeatherIpcHandlers({ getAppVersion: () => app.getVersion() });
+  registerElevationIpcHandlers({
+    getAppVersion: () => app.getVersion(),
+    userDataPath: app.getPath('userData'),
+    getMainWindow: electronWindow,
+    isOnline: () => net.isOnline(),
+  });
+  // GPX / KML overlay import: the shim's file dialog asks the calling browser for the file.
+  registerMapOverlayIpcHandlers(electronWindow);
   registerTcpBridgeIpcHandlers({
     getMainWindow: pushTarget,
     validateHost: validateHttpHost,
@@ -241,6 +270,7 @@ function registerHeadlessHandlers(window: BrowserWindow): void {
   registerMqttIpcHandlers({
     mqttManager,
     meshcoreMqttAdapter,
+    meshcomMqttAdapter,
     getMainWindow: pushTarget,
     getTakServerManager: () => takServerHost.get(),
     // Every tab auto-connects MQTT on open; keep a matching live connection instead of bouncing it.
@@ -339,7 +369,8 @@ function registerHeadlessHandlers(window: BrowserWindow): void {
       ...(serialBridge?.openLinks() ?? []),
     ];
   });
-  registerBluetoothctlIpcHandlers();
+  // `bluetooth-*` pairing through the host's BlueZ over the system D-Bus (no bluetoothctl).
+  registerLinuxBluetoothIpcHandlers();
   registerGattIpcHandlers({
     getMainWindow: pushTarget,
     isQuitting: () => shuttingDown,
@@ -356,6 +387,7 @@ function registerHeadlessHandlers(window: BrowserWindow): void {
   registerReticulumIdentityIpcHandlers({ ipcMain });
   // Reports new releases; container images update by pulling a new image.
   initUpdater(window, { releaseCheckOnly: true });
+  await meshcoreDbReady;
 }
 
 async function main(): Promise<void> {
@@ -364,7 +396,7 @@ async function main(): Promise<void> {
     config = resolveHeadlessConfig(process.env, __dirname);
   } catch (err) {
     if (err instanceof HeadlessConfigError) {
-      console.error(`[headless] ${err.message}`);
+      console.error(`mcL1515 [headless] ${err.message}`);
       process.exit(2);
     }
     throw err;
@@ -386,7 +418,7 @@ async function main(): Promise<void> {
   configureHeadlessSafeStorage(config.secretKey);
   if (config.secretKey === null) {
     console.warn(
-      '[headless] no MESH_CLIENT_SECRET_KEY_FILE / MESH_CLIENT_SECRET_KEY — saved credentials ' +
+      'mcL1516 [headless] no MESH_CLIENT_SECRET_KEY_FILE / MESH_CLIENT_SECRET_KEY — saved credentials ' +
         'stay in memory and are lost on restart',
     );
   } else {
@@ -400,14 +432,14 @@ async function main(): Promise<void> {
     // confirm and closes the handle. Exit non-zero so the container restarts visibly.
     if (isDatabaseSchemaUpgradeDeclinedError(err)) {
       console.error(
-        `[headless] database needs an irreversible schema upgrade; back up ${sanitizeLogMessage(config.dataDir)} ` +
+        `mcL1517 [headless] database needs an irreversible schema upgrade; back up ${sanitizeLogMessage(config.dataDir)} ` +
           `and restart with ${MESH_CLIENT_ACCEPT_SCHEMA_UPGRADE_ENV}=1`,
       );
       process.exit(2);
     }
     if (isDatabaseSchemaTooNewError(err)) {
       console.error(
-        '[headless] database was written by a newer Mesh Client; run that version or restore a backup',
+        'mcL1518 [headless] database was written by a newer Mesh Client; run that version or restore a backup',
       );
       process.exit(2);
     }
@@ -416,7 +448,7 @@ async function main(): Promise<void> {
 
   if (!fs.existsSync(`${config.rendererDir}/index.html`)) {
     console.error(
-      `[headless] renderer build not found at ${sanitizeLogMessage(config.rendererDir)} ` +
+      `mcL1519 [headless] renderer build not found at ${sanitizeLogMessage(config.rendererDir)} ` +
         '(run pnpm run build:renderer or set MESH_CLIENT_RENDERER_DIR)',
     );
     process.exit(2);
@@ -441,6 +473,8 @@ async function main(): Promise<void> {
     aiModelHandler: (request) =>
       headlessProtocolHandler('mesh-ai')?.(request) ??
       Promise.resolve(new Response(null, { status: 404 })),
+    // Weather radar tiles (`mesh-weather:` on the desktop), under the same tile cookie.
+    weatherHandler: createWeatherProtocolHandler({ getAppVersion: () => app.getVersion() }),
     tileHandler: createMeshTilesProtocolHandler({
       cache: tileCache,
       getAppVersion: () => app.getVersion(),
@@ -453,14 +487,15 @@ async function main(): Promise<void> {
   });
   const window = new BrowserWindow(server.broadcast);
   setMainWindow(window as unknown as ElectronBrowserWindow);
-  registerHeadlessHandlers(window);
+  // Resolves once the sibling-loaded handlers (identity hydration) are in place, before any tab.
+  await registerHeadlessHandlers(window);
   // Same restore as the Electron app: TAK server / remote relay when saved with auto-start.
   takServerHost.autoStartFromSavedSettings();
 
   const address = await server.listen();
   if (config.token === null) {
     console.warn(
-      '[headless] MESH_CLIENT_WEB_AUTH=off — anyone who can reach this port has control',
+      'mcL1520 [headless] MESH_CLIENT_WEB_AUTH=off — anyone who can reach this port has control',
     );
   }
   console.debug(
@@ -476,6 +511,7 @@ async function main(): Promise<void> {
     console.debug(`[headless] ${signal} — shutting down`);
     window.destroy();
     destroyRegisteredTcpBridgeSockets('headless shutdown');
+    destroyRegisteredUdpBridgeSockets('headless shutdown');
     meshtasticBackend?.dispose();
     meshcoreBackground?.dispose();
     disposeTranslation?.();
@@ -484,6 +520,7 @@ async function main(): Promise<void> {
     serialBridge?.closeAll();
     mqttManager.disconnect();
     meshcoreMqttAdapter.disconnect();
+    meshcomMqttAdapter.disconnect();
     takServerHost.get()?.stop();
     takServerHost.get()?.stopRemote();
     gattSidecarProxy.setQuitting();
@@ -494,7 +531,7 @@ async function main(): Promise<void> {
         await gattSidecarProxy.disconnectAll();
       } catch (err) {
         console.warn(
-          '[headless] GATT disconnect failed:',
+          'mcL1521 [headless] GATT disconnect failed:',
           sanitizeLogMessage(errorMessageText(err)),
         );
       }
@@ -504,7 +541,7 @@ async function main(): Promise<void> {
         await reticulumSidecarManager?.stop({ forQuit: true });
       } catch (err) {
         console.warn(
-          '[headless] reticulum sidecar stop failed:',
+          'mcL1522 [headless] reticulum sidecar stop failed:',
           sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
       }
@@ -523,7 +560,7 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   console.error(
-    '[headless] fatal:',
+    'mcL1523 [headless] fatal:',
     sanitizeLogMessage(err instanceof Error ? (err.stack ?? err.message) : String(err)),
   );
   process.exit(1);

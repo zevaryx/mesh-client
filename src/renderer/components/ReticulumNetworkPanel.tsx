@@ -197,6 +197,10 @@ export function ReticulumNetworkPanel({
     interface_discovery_sources: '',
     network_identity: '',
     slow_rf_announce_filter: true,
+    autoconnect_unverified_implementations: false,
+    enable_stamping: false,
+    enforce_stamps: false,
+    link_mtu_discovery: true,
   });
   /** Last GET snapshot — save only sends keys that differ so concurrent patches are preserved. */
   const stackSettingsBaselineRef = useRef<typeof stackSettings | null>(null);
@@ -224,6 +228,10 @@ export function ReticulumNetworkPanel({
         interface_discovery_sources: body.interface_discovery_sources,
         network_identity: body.network_identity,
         slow_rf_announce_filter: body.slow_rf_announce_filter,
+        autoconnect_unverified_implementations: body.autoconnect_unverified_implementations,
+        enable_stamping: body.enable_stamping,
+        enforce_stamps: body.enforce_stamps,
+        link_mtu_discovery: body.link_mtu_discovery,
       };
       setStackSettings(next);
       stackSettingsBaselineRef.current = next;
@@ -253,7 +261,7 @@ export function ReticulumNetworkPanel({
       setPathMediumPreferenceState(preference);
       addToast(t('networkPanel.reticulumStackSettings.pathMediumPreferenceSaved'), 'success');
     } catch (e) {
-      console.warn('[ReticulumNetworkPanel] path medium ' + errLikeToLogString(e));
+      console.warn('mcL0552 [ReticulumNetworkPanel] path medium ' + errLikeToLogString(e));
       addToast(t('networkPanel.reticulumStackSettings.pathMediumPreferenceSaveFailed'), 'error');
     } finally {
       setPathMediumBusy(false);
@@ -341,7 +349,8 @@ export function ReticulumNetworkPanel({
         setIdentityNotice(t('connectionPanel.reticulumIdentity.exportSaved'));
       }
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     } finally {
       setIdentityActionBusy(false);
@@ -385,7 +394,8 @@ export function ReticulumNetworkPanel({
         setIdentityNotice(t('connectionPanel.reticulumIdentity.exportSaved'));
       }
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     } finally {
       setIdentityActionBusy(false);
@@ -406,7 +416,8 @@ export function ReticulumNetworkPanel({
       await refreshIdentity();
       return true;
     } catch (e) {
-      // catch-no-log-ok: save failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
       return false;
     }
@@ -439,7 +450,8 @@ export function ReticulumNetworkPanel({
       setImportBackupJson('');
       await refreshIdentity();
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -468,7 +480,8 @@ export function ReticulumNetworkPanel({
       setMnemonic(null);
       await refreshIdentity();
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -480,8 +493,9 @@ export function ReticulumNetworkPanel({
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(raw) as unknown;
-    } catch {
-      // catch-no-log-ok: invalid JSON shown via setIdentityError
+    } catch (e: unknown) {
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(t('connectionPanel.reticulumIdentity.failed'));
       return;
     }
@@ -518,7 +532,8 @@ export function ReticulumNetworkPanel({
       setImportBackupPin('');
       await refreshIdentity();
     } catch (e) {
-      // catch-no-log-ok: import failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     } finally {
       setIdentityActionBusy(false);
@@ -539,7 +554,8 @@ export function ReticulumNetworkPanel({
       }
       setImportBackupJson(result.contentText);
     } catch (e) {
-      // catch-no-log-ok: dialog failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -570,7 +586,8 @@ export function ReticulumNetworkPanel({
       setMnemonic(null);
       await refreshIdentity();
     } catch (e) {
-      // catch-no-log-ok: import failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -586,7 +603,8 @@ export function ReticulumNetworkPanel({
       }
       await handleImportPrivateKey(false, result.contentBase64);
     } catch (e) {
-      // catch-no-log-ok: file import failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -634,7 +652,8 @@ export function ReticulumNetworkPanel({
       setPendingImportMode('merge');
       setShowImportConfirm(true);
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -647,7 +666,8 @@ export function ReticulumNetworkPanel({
       setPendingImportMode('merge');
       setShowImportConfirm(true);
     } catch (e) {
-      // catch-no-log-ok: export failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -659,7 +679,8 @@ export function ReticulumNetworkPanel({
       const result = await window.electronAPI.reticulum.validateConfig();
       setConfigValidateResult(result);
     } catch (e) {
-      // catch-no-log-ok: validate failure shown in panel
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setConfigValidateResult({
         ok: false,
         issues: [],
@@ -710,6 +731,26 @@ export function ReticulumNetworkPanel({
       if (baseline.slow_rf_announce_filter !== stackSettings.slow_rf_announce_filter) {
         patch.slow_rf_announce_filter = stackSettings.slow_rf_announce_filter;
       }
+      const unverifiedChanged =
+        baseline.autoconnect_unverified_implementations !==
+        stackSettings.autoconnect_unverified_implementations;
+      if (unverifiedChanged) {
+        patch.autoconnect_unverified_implementations =
+          stackSettings.autoconnect_unverified_implementations;
+      }
+      let stampMtuChanged = false;
+      if (baseline.enable_stamping !== stackSettings.enable_stamping) {
+        patch.enable_stamping = stackSettings.enable_stamping;
+        stampMtuChanged = true;
+      }
+      if (baseline.enforce_stamps !== stackSettings.enforce_stamps) {
+        patch.enforce_stamps = stackSettings.enforce_stamps;
+        stampMtuChanged = true;
+      }
+      if (baseline.link_mtu_discovery !== stackSettings.link_mtu_discovery) {
+        patch.link_mtu_discovery = stackSettings.link_mtu_discovery;
+        stampMtuChanged = true;
+      }
       if (Object.keys(patch).length === 0) {
         return;
       }
@@ -719,8 +760,19 @@ export function ReticulumNetworkPanel({
         return;
       }
       await refreshStackSettings();
+      // INI-only today — no live TransportQuery — so call out a restart when this toggles.
+      if (unverifiedChanged) {
+        addToast(
+          t('networkPanel.reticulumStackSettings.autoconnectUnverifiedRestartRequired'),
+          'info',
+        );
+      }
+      if (stampMtuChanged) {
+        addToast(t('networkPanel.reticulumStackSettings.stampMtuRestartRequired'), 'info');
+      }
     } catch (e) {
-      // catch-no-log-ok: stack settings save failure shown via setIdentityError
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       setIdentityError(errLikeToLogString(e));
     }
   };
@@ -729,7 +781,7 @@ export function ReticulumNetworkPanel({
   const identityActionsDisabled = !sidecarApiReady || connecting || identityActionBusy;
 
   return (
-    <div className="space-y-4">
+    <div data-panel-anchor="Radio" className="space-y-4">
       {onOpenSetupGuide && (
         <button
           type="button"
@@ -795,6 +847,75 @@ export function ReticulumNetworkPanel({
           <p className="text-label text-muted pl-6">
             {t('networkPanel.reticulumStackSettings.slowRfAnnounceFilterHint')}
           </p>
+          <label
+            data-setting-anchor="radio.reticulumStack.enableStamping"
+            className="text-ink-300 flex items-start gap-2"
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={stackSettings.enable_stamping}
+              disabled={!sidecarApiReady}
+              onChange={(e) => {
+                setStackSettings((s) => ({ ...s, enable_stamping: e.target.checked }));
+              }}
+              aria-label={t('networkPanel.reticulumStackSettings.enableStampingAria')}
+            />
+            <span>
+              <span className="block">
+                {t('networkPanel.reticulumStackSettings.enableStamping')}
+              </span>
+              <span className="text-label text-muted mt-1 block">
+                {t('networkPanel.reticulumStackSettings.enableStampingHint')}
+              </span>
+            </span>
+          </label>
+          <label
+            data-setting-anchor="radio.reticulumStack.enforceStamps"
+            className="text-ink-300 flex items-start gap-2"
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={stackSettings.enforce_stamps}
+              disabled={!sidecarApiReady}
+              onChange={(e) => {
+                setStackSettings((s) => ({ ...s, enforce_stamps: e.target.checked }));
+              }}
+              aria-label={t('networkPanel.reticulumStackSettings.enforceStampsAria')}
+            />
+            <span>
+              <span className="block">
+                {t('networkPanel.reticulumStackSettings.enforceStamps')}
+              </span>
+              <span className="text-label text-muted mt-1 block">
+                {t('networkPanel.reticulumStackSettings.enforceStampsHint')}
+              </span>
+            </span>
+          </label>
+          <label
+            data-setting-anchor="radio.reticulumStack.linkMtuDiscovery"
+            className="text-ink-300 flex items-start gap-2"
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={stackSettings.link_mtu_discovery}
+              disabled={!sidecarApiReady}
+              onChange={(e) => {
+                setStackSettings((s) => ({ ...s, link_mtu_discovery: e.target.checked }));
+              }}
+              aria-label={t('networkPanel.reticulumStackSettings.linkMtuDiscoveryAria')}
+            />
+            <span>
+              <span className="block">
+                {t('networkPanel.reticulumStackSettings.linkMtuDiscovery')}
+              </span>
+              <span className="text-label text-muted mt-1 block">
+                {t('networkPanel.reticulumStackSettings.linkMtuDiscoveryHint')}
+              </span>
+            </span>
+          </label>
           <ReticulumShareForOtherApps sidecarApiReady={sidecarApiReady} />
           <label
             data-setting-anchor="radio.reticulumStack.logLevel"
@@ -876,14 +997,41 @@ export function ReticulumNetworkPanel({
               </span>
             </label>
             <label
+              data-setting-anchor="radio.reticulumStack.autoconnectUnverified"
+              className="text-ink-400 mt-2 flex items-start gap-2 text-xs"
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={stackSettings.autoconnect_unverified_implementations}
+                disabled={!sidecarApiReady}
+                onChange={(e) => {
+                  setStackSettings((s) => ({
+                    ...s,
+                    autoconnect_unverified_implementations: e.target.checked,
+                  }));
+                }}
+                aria-label={t('networkPanel.reticulumStackSettings.autoconnectUnverifiedAria')}
+              />
+              <span>
+                <span className="block font-medium">
+                  {t('networkPanel.reticulumStackSettings.autoconnectUnverified')}
+                </span>
+                <span className="text-label text-muted mt-1 block">
+                  {t('networkPanel.reticulumStackSettings.autoconnectUnverifiedHint')}
+                </span>
+              </span>
+            </label>
+            <label
               data-setting-anchor="radio.reticulumStack.requiredDiscoveryValue"
               className="text-ink-400 mt-2 block text-xs"
             >
               {t('networkPanel.reticulumStackSettings.requiredDiscoveryValue')}
               <input
                 type="number"
-                min={1}
-                max={32}
+                min={0}
+                max={100}
+                step="any"
                 value={stackSettings.required_discovery_value}
                 disabled={!sidecarApiReady}
                 onChange={(e) => {
@@ -976,7 +1124,7 @@ export function ReticulumNetworkPanel({
                 showReticulumQrIngestToast(outcome, { t, addToast });
               })().catch((err: unknown) => {
                 console.error(
-                  '[ReticulumNetworkPanel] QR ingest failed: ' + errLikeToLogString(err),
+                  'mcL0553 [ReticulumNetworkPanel] QR ingest failed: ' + errLikeToLogString(err),
                 );
                 addToast(t('qrIngest.unknownLink'), 'error');
               });
@@ -1007,7 +1155,7 @@ export function ReticulumNetworkPanel({
                 void refreshReticulumPeersFromSidecar({ forceRefresh: true }).catch(
                   (err: unknown) => {
                     console.warn(
-                      '[ReticulumNetworkPanel] peer refresh after identity change failed: ' +
+                      'mcL0554 [ReticulumNetworkPanel] peer refresh after identity change failed: ' +
                         errLikeToLogString(err),
                     );
                   },
@@ -1444,7 +1592,7 @@ function IdentitySlotsSection({
     try {
       setSlots(await listReticulumIdentities());
     } catch (err) {
-      console.warn('[IdentitySlotsSection] list failed: ' + errLikeToLogString(err));
+      console.warn('mcL0555 [IdentitySlotsSection] list failed: ' + errLikeToLogString(err));
       onError(
         t('connectionPanel.reticulumIdentity.slotActionFailed', {
           error: errLikeToLogString(err),
@@ -1466,7 +1614,7 @@ function IdentitySlotsSection({
       await onChanged();
       await reload();
     } catch (err) {
-      console.warn('[IdentitySlotsSection] create failed: ' + errLikeToLogString(err));
+      console.warn('mcL0556 [IdentitySlotsSection] create failed: ' + errLikeToLogString(err));
       onError(
         t('connectionPanel.reticulumIdentity.slotActionFailed', {
           error: errLikeToLogString(err),
@@ -1488,7 +1636,7 @@ function IdentitySlotsSection({
       await onChanged();
       await reload();
     } catch (err) {
-      console.warn('[IdentitySlotsSection] switch failed: ' + errLikeToLogString(err));
+      console.warn('mcL0557 [IdentitySlotsSection] switch failed: ' + errLikeToLogString(err));
       onError(
         t('connectionPanel.reticulumIdentity.slotActionFailed', {
           error: errLikeToLogString(err),
@@ -1509,7 +1657,7 @@ function IdentitySlotsSection({
       setDeleteTarget(null);
       await reload();
     } catch (err) {
-      console.warn('[IdentitySlotsSection] delete failed: ' + errLikeToLogString(err));
+      console.warn('mcL0558 [IdentitySlotsSection] delete failed: ' + errLikeToLogString(err));
       onError(
         t('connectionPanel.reticulumIdentity.slotActionFailed', {
           error: errLikeToLogString(err),
@@ -1681,8 +1829,8 @@ function IdentityConfiguredView({
     if (lxmfHash && pub && /^[0-9a-f]{128}$/i.test(pub)) {
       try {
         return buildLxmaContactUri(lxmfHash, pub);
-      } catch {
-        // catch-no-log-ok fall through to mesh-client identity URI
+      } catch (e: unknown) {
+        console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
       }
     }
     const idHash = identity?.identity_hash?.trim();
@@ -1693,8 +1841,9 @@ function IdentityConfiguredView({
         lxmfHash: lxmfHash || null,
         name: identity?.display_name ?? null,
       });
-    } catch {
-      // catch-no-log-ok Invalid or incomplete identity hashes simply hide the optional QR.
+    } catch (e: unknown) {
+      console.debug('[renderer/components/ReticulumNetworkPanel] catch:', e);
+
       return null;
     }
   }, [identity, lxmfHash]);
@@ -1704,7 +1853,7 @@ function IdentityConfiguredView({
     try {
       await writeClipboardText(identityHash);
     } catch (e) {
-      console.warn('[ReticulumNetworkPanel] copy identity hash ' + errLikeToLogString(e));
+      console.warn('mcL0559 [ReticulumNetworkPanel] copy identity hash ' + errLikeToLogString(e));
     }
   }, [identityHash]);
 
@@ -1715,7 +1864,9 @@ function IdentityConfiguredView({
     try {
       await writeClipboardText(identityFingerprint);
     } catch (e) {
-      console.warn('[ReticulumNetworkPanel] copy identity fingerprint ' + errLikeToLogString(e));
+      console.warn(
+        'mcL0560 [ReticulumNetworkPanel] copy identity fingerprint ' + errLikeToLogString(e),
+      );
     }
   }, [identityFingerprint]);
 
@@ -1724,7 +1875,7 @@ function IdentityConfiguredView({
     try {
       await writeClipboardText(lxmfHash);
     } catch (e) {
-      console.warn('[ReticulumNetworkPanel] copy LXMF hash ' + errLikeToLogString(e));
+      console.warn('mcL0561 [ReticulumNetworkPanel] copy LXMF hash ' + errLikeToLogString(e));
     }
   }, [lxmfHash]);
 

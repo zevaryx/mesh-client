@@ -1,13 +1,13 @@
 diff --git a/crates/lxmf-core/src/propagation_node.rs b/crates/lxmf-core/src/propagation_node.rs
-index d3d58da..6f9dd33 100644
+index 4c4ad99..b92827b 100644
 --- a/crates/lxmf-core/src/propagation_node.rs
 +++ b/crates/lxmf-core/src/propagation_node.rs
-@@ -307,6 +307,18 @@ impl PropagationNode {
+@@ -719,6 +719,18 @@ impl PropagationNode {
          self.config.min_stamp_cost = cost;
      }
  
 +    pub fn set_peering_cost(&mut self, cost: u8) {
-+        self.config.peering_cost = cost;
++        self.config.peering_cost = f64::from(cost);
 +    }
 +
 +    pub fn set_max_storage(&mut self, max_storage: usize) {
@@ -19,5 +19,5 @@ index d3d58da..6f9dd33 100644
 +    }
 +
      pub fn offer_generation(&self) -> u64 {
-         self.offer_generation
-     }
+         self.offer_generation.saturating_add(
+             self.retired

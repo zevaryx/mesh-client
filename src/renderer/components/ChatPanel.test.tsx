@@ -5,6 +5,7 @@ import { axe } from 'vitest-axe';
 
 import { resetTranslation } from '@/renderer/lib/translation/translationTestFixtures';
 import { disposeAiSummaries, useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
+import { formatIsoDate, formatIsoDateTime } from '@/shared/formatIsoDate';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
 import * as chatNotifications from '../lib/chatNotifications';
@@ -12,6 +13,7 @@ import {
   draftsStorageKey,
   lastReadStorageKey,
   loadActiveChannelInitial,
+  loadMutedViews,
   saveActiveChannel,
   saveDraft,
   saveFloodScopeOverride,
@@ -35,6 +37,7 @@ import {
 } from '../stores/liveChannelKeyStore';
 import type { MessageRecord } from '../stores/messageStore';
 import { useReticulumIdentityActivityStore } from '../stores/reticulumIdentityActivityStore';
+import { useReticulumIdentityStore } from '../stores/reticulumIdentityStore';
 import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
 import { useWeatherFilterStore } from '../stores/weatherFilterStore';
 import { channelButtonLabel } from './chat/ChatChannelSwitcher';
@@ -66,11 +69,21 @@ vi.mock('@/renderer/stores/reticulumPeerStore', async (importOriginal) => {
   };
 });
 
-async function waitForComposer(): Promise<HTMLTextAreaElement> {
-  const boxes = await screen.findAllByRole('textbox');
+function getComposer(): HTMLTextAreaElement {
+  // Prefer the composer textarea; WordFilterSettings also exposes a textbox.
+  const byLabel = screen.queryByRole('textbox', {
+    name: /enter message|message here|write a message/i,
+  });
+  if (byLabel instanceof HTMLTextAreaElement) return byLabel;
+  const boxes = screen.getAllByRole('textbox');
   const textarea = boxes.find((el): el is HTMLTextAreaElement => el.tagName === 'TEXTAREA');
   if (!textarea) throw new Error('Chat composer textarea not found');
   return textarea;
+}
+
+async function waitForComposer(): Promise<HTMLTextAreaElement> {
+  await screen.findAllByRole('textbox');
+  return getComposer();
 }
 
 vi.mock('../lib/chatNotifications', () => ({
@@ -99,6 +112,7 @@ vi.mock('@tanstack/react-virtual', () => ({
         })),
       getTotalSize: () => count * 96,
       measureElement: () => {},
+      resizeItem: () => {},
       containerRef: { current: null },
       isAtEnd: () => mockIsAtEnd,
       scrollToEnd: mockScrollToEnd,
@@ -644,7 +658,40 @@ describe('ChatPanel accessibility', () => {
         />
       </ToastProvider>,
     );
-    expect(screen.getByText(/TCP/)).toBeInTheDocument();
+    // Prefer the accessible name over getByText(/TCP/) — HelpTooltip keeps an sr-only
+    // description that also contains "TCP".
+    expect(screen.getByLabelText(/Sent via TCP/i)).toBeInTheDocument();
+  });
+
+  it('forwards blocked status to the Reticulum delivery badge', () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...defaultProps}
+          protocol="reticulum"
+          dmOnlyChat
+          isConnected
+          showLxmfDeliveryStatus
+          myNodeNum={42}
+          messages={[
+            {
+              sender_id: 42,
+              sender_name: 'Self',
+              payload: 'Orphan DM',
+              channel: 0,
+              timestamp: Date.now(),
+              status: 'blocked',
+              error: 'chatPanel.sendErrors.destKey',
+              receivedVia: 'tcp',
+              to: 2,
+            },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    // Badge forwards `blocked` (lock + blocked tooltip), not a substituted Failed status.
+    expect(screen.getByLabelText(/chatPanel\.sendErrors\.destKey/i)).toBeInTheDocument();
+    expect(screen.getByText(/\uD83D\uDD12/)).toBeInTheDocument();
   });
 
   it('shows explicit multi-egress Reticulum outbound badge (RF+TCP)', () => {
@@ -672,7 +719,8 @@ describe('ChatPanel accessibility', () => {
         />
       </ToastProvider>,
     );
-    expect(screen.getByText(/RF\+TCP/)).toBeInTheDocument();
+    // Prefer accessible name — HelpTooltip sr-only description also mentions RF+TCP.
+    expect(screen.getByLabelText(/RF\+TCP/i)).toBeInTheDocument();
   });
 
   it('surfaces incoming DM conversations and renders them in DM view', async () => {
@@ -791,7 +839,12 @@ describe('ChatPanel accessibility', () => {
     );
 
     expect(screen.queryByText('!ffffffff')).not.toBeInTheDocument();
-    expect(screen.getByText('No conversations yet')).toBeInTheDocument();
+    expect(screen.queryByText('DMs', { exact: true })).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole('group', { name: 'DMs' })).getByRole('button', {
+        name: 'Order chats',
+      }),
+    ).toBeDisabled();
   });
 
   it('allows closing inferred DM tab and resurfaces on subsequent message (even if timestamp is stale)', async () => {
@@ -1183,6 +1236,83 @@ describe('ChatPanel compact mode', () => {
     expect(secondBubble).not.toBeNull();
     expect(firstBubble).toHaveClass('border-b-0');
     expect(secondBubble).toHaveClass('border-t-0');
+  });
+
+  describe('continuation time', () => {
+    const base = new Date('2026-05-09T12:00:00').getTime();
+    const MINUTE = 60_000;
+
+    function renderPair(
+      second: { timestamp: number; receivedAt: number },
+      first: { timestamp: number; receivedAt: number } = { timestamp: base, receivedAt: base },
+    ) {
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            messages={[
+              {
+                sender_id: 2,
+                sender_name: 'JCR2',
+                payload: 'first line',
+                channel: 0,
+                timestamp: first.timestamp,
+                receivedAt: first.receivedAt,
+                status: 'acked',
+              },
+              {
+                sender_id: 2,
+                sender_name: 'JCR2',
+                payload: 'second line',
+                channel: 0,
+                timestamp: second.timestamp,
+                receivedAt: second.receivedAt,
+                status: 'acked',
+              },
+            ]}
+          />
+        </ToastProvider>,
+      );
+      // One sender header: the second line renders as a continuation.
+      expect(screen.getAllByRole('button', { name: 'JCR2' })).toHaveLength(1);
+      const row = screen.getByText('second line').closest('[data-chat-message-key]');
+      expect(row).not.toBeNull();
+      return row!.querySelector(`[title="${formatIsoDateTime(second.timestamp)}"]`);
+    }
+
+    it('shows the time when the line arrived five or more minutes after the one above', () => {
+      const label = renderPair({ timestamp: base + MINUTE, receivedAt: base + 6 * MINUTE });
+      expect(label).not.toBeNull();
+    });
+
+    it('shows the time when the stamp jumps five or more minutes, even if it arrived soon after', () => {
+      const label = renderPair({ timestamp: base + 10 * MINUTE, receivedAt: base + MINUTE });
+      expect(label).not.toBeNull();
+    });
+
+    it('shows the sender date on a continuation stamped two days before it arrived', () => {
+      const stamped = base - 2 * 86_400_000;
+      const label = renderPair({ timestamp: stamped, receivedAt: base + MINUTE });
+      expect(label).not.toBeNull();
+      expect(label?.textContent?.startsWith(`${formatIsoDate(stamped)} `)).toBe(true);
+    });
+
+    // Both lines arrived just after midnight, a minute apart, stamped just before it: the gaps are
+    // small, but the day separator above says today, so the line shows yesterday's date.
+    it('shows the sender date on a close continuation stamped the day before it arrived', () => {
+      const midnight = new Date('2026-05-10T00:00:00').getTime();
+      const label = renderPair(
+        { timestamp: midnight - MINUTE, receivedAt: midnight + MINUTE },
+        { timestamp: midnight - 2 * MINUTE, receivedAt: midnight + 30_000 },
+      );
+      expect(label).not.toBeNull();
+      expect(label?.textContent?.startsWith(`${formatIsoDate(midnight - MINUTE)} `)).toBe(true);
+    });
+
+    it('hides the time when both the stamps and the arrivals are close', () => {
+      const label = renderPair({ timestamp: base + MINUTE, receivedAt: base + MINUTE });
+      expect(label).toBeNull();
+    });
   });
 });
 
@@ -2003,6 +2133,58 @@ describe('ChatPanel StatusBadge', () => {
     expect(screen.getByLabelText(/Your reaction: Love/i)).toBeInTheDocument();
   });
 
+  // aria-label on a role-less span is not exposed; screen readers read only the emoji.
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'exposes each reaction chip by name as an image (%s)',
+    async (protocol) => {
+      const t0 = Date.now() - 10_000;
+      const { container } = render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            protocol={protocol}
+            myNodeNum={99}
+            messages={[
+              {
+                sender_id: 2,
+                sender_name: 'Alice',
+                payload: 'hi',
+                channel: 0,
+                timestamp: t0,
+                packetId: 100,
+                status: 'acked',
+              },
+              {
+                sender_id: 3,
+                sender_name: 'Bob',
+                payload: '👍',
+                channel: 0,
+                timestamp: t0 + 1000,
+                emoji: 0x1f44d,
+                replyId: 100,
+                status: 'acked',
+              },
+              {
+                sender_id: 99,
+                sender_name: 'Me',
+                payload: '❤️',
+                channel: 0,
+                timestamp: t0 + 2000,
+                emoji: 0x2764,
+                replyId: 100,
+                status: 'acked',
+              },
+            ]}
+          />
+        </ToastProvider>,
+      );
+      const other = screen.getByRole('img', { name: 'Bob reacted with Like' });
+      expect(screen.getByRole('img', { name: 'Your reaction: Love' })).toBeInTheDocument();
+      hydrateAxeThemeColors(container);
+      expect(await axe(other.parentElement!)).toHaveNoViolations();
+    },
+  );
+
   it('renders US flag tapback from full payload when stored scalar is first regional indicator only', () => {
     const US_FLAG = '\u{1F1FA}\u{1F1F8}';
     const t0 = Date.now() - 10_000;
@@ -2392,8 +2574,9 @@ describe('ChatPanel unread watermarks', () => {
       await waitFor(() => {
         expect(screen.getByRole('status')).toHaveTextContent('No messages in this range');
       });
+      // Chat read marks are arrival times, so their history is asked for by arrival.
       expect(window.electronAPI.ai.getHistory).toHaveBeenLastCalledWith(
-        expect.objectContaining({ sinceMs: ts }),
+        expect.objectContaining({ sinceMs: ts, byArrival: true }),
       );
       expect(window.electronAPI.ai.summarize).not.toHaveBeenCalled();
     },
@@ -2940,6 +3123,26 @@ describe('ChatPanel unread watermarks', () => {
     );
   });
 
+  it('focuses the composer when a channel pill is clicked', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...baseProps}
+          channels={[
+            { index: 0, name: 'Primary' },
+            { index: 1, name: 'Ops' },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    const channels = screen.getByRole('region', { name: 'Channels' });
+    await user.click(within(channels).getByRole('button', { name: 'Ops' }));
+    await waitFor(() => {
+      expect(getComposer()).toHaveFocus();
+    });
+  });
+
   it('clears the unread divider without scrolling when all unread messages are visible', async () => {
     const ts = 1_781_469_336_193;
     // Seed a stored watermark so the component treats the last message as unread.
@@ -2984,6 +3187,190 @@ describe('ChatPanel unread watermarks', () => {
       ) as Record<string, number>;
       expect(stored['ch:0']).toBe(ts);
     });
+  });
+
+  describe('read marks by arrival', () => {
+    const HOUR = 3_600_000;
+    const storedMarks = () =>
+      JSON.parse(localStorage.getItem(lastReadStorageKey('meshtastic')) ?? '{}') as Record<
+        string,
+        number
+      >;
+
+    it('puts the unread divider above a slow-clock line that arrived after the read mark', async () => {
+      mockIsAtEnd = false;
+      const ts = Date.now();
+      localStorage.setItem(lastReadStorageKey('meshtastic'), JSON.stringify({ 'ch:0': ts - 5000 }));
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            messages={[
+              {
+                sender_id: 2,
+                sender_name: 'Alice',
+                payload: 'Read line',
+                channel: 0,
+                timestamp: ts - 6000,
+                receivedAt: ts - 6000,
+                status: 'acked',
+              },
+              {
+                sender_id: 3,
+                sender_name: 'Bob',
+                payload: 'Slow clock line',
+                channel: 0,
+                timestamp: ts - 2 * HOUR,
+                receivedAt: ts - 1000,
+                status: 'acked',
+              },
+            ]}
+          />
+        </ToastProvider>,
+      );
+
+      const divider = await screen.findByText('New messages');
+      expect(
+        screen.getByText('Read line').compareDocumentPosition(divider) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        divider.compareDocumentPosition(screen.getByText('Slow clock line')) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    });
+
+    it('stores the newest arrival as the read mark when the view is read', async () => {
+      const ts = Date.now();
+      localStorage.setItem(lastReadStorageKey('meshtastic'), JSON.stringify({ 'ch:0': ts - 3000 }));
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            messages={[
+              {
+                sender_id: 2,
+                sender_name: 'Alice',
+                payload: 'Read line',
+                channel: 0,
+                timestamp: ts - 4000,
+                receivedAt: ts - 4000,
+                status: 'acked',
+              },
+              {
+                sender_id: 3,
+                sender_name: 'Bob',
+                payload: 'Slow clock line',
+                channel: 0,
+                timestamp: ts - 2 * HOUR,
+                receivedAt: ts,
+                status: 'acked',
+              },
+            ]}
+          />
+        </ToastProvider>,
+      );
+
+      await waitFor(() => {
+        expect(storedMarks()['ch:0']).toBe(ts);
+      });
+    });
+
+    it('Mark unread leaves the newest arrival unread', async () => {
+      mockIsAtEnd = false;
+      const ts = Date.now();
+      localStorage.setItem(lastReadStorageKey('meshtastic'), JSON.stringify({ 'ch:0': ts }));
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            messages={[
+              {
+                sender_id: 2,
+                sender_name: 'Alice',
+                payload: 'On time line',
+                channel: 0,
+                timestamp: ts - 6000,
+                receivedAt: ts - 6000,
+                status: 'acked',
+              },
+              {
+                sender_id: 3,
+                sender_name: 'Bob',
+                payload: 'Slow clock line',
+                channel: 0,
+                timestamp: ts - 2 * HOUR,
+                receivedAt: ts - 1000,
+                status: 'acked',
+              },
+            ]}
+          />
+        </ToastProvider>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Mark unread' }));
+      await waitFor(() => {
+        expect(storedMarks()['ch:0']).toBe(ts - 1001);
+      });
+    });
+
+    it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+      'catches up %s lines that arrived after the read mark, whatever their stamps',
+      async (protocol) => {
+        useAiSummaryStore.getState().setStatus({
+          ...(await window.electronAPI.ai.getStatus()),
+          enabled: true,
+          engine: 'local',
+          model: 'test',
+          baseUrl: 'http://127.0.0.1:1234',
+        });
+        vi.mocked(window.electronAPI.ai.getHistory).mockResolvedValue([]);
+        vi.mocked(window.electronAPI.ai.summarize).mockClear();
+        mockIsAtEnd = false;
+        const ts = Date.now();
+        localStorage.setItem(lastReadStorageKey(protocol), JSON.stringify({ 'ch:0': ts - 5000 }));
+        const { unmount } = render(
+          <ToastProvider>
+            <ChatPanel
+              {...baseProps}
+              protocol={protocol}
+              messages={[
+                {
+                  sender_id: 2,
+                  sender_name: 'Alice',
+                  payload: 'Read fast clock line',
+                  channel: 0,
+                  timestamp: ts + 2 * 60_000,
+                  receivedAt: ts - 6000,
+                  status: 'acked',
+                },
+                {
+                  sender_id: 3,
+                  sender_name: 'Bob',
+                  payload: 'Unread slow clock line',
+                  channel: 0,
+                  timestamp: ts - 2 * HOUR,
+                  receivedAt: ts - 1000,
+                  status: 'acked',
+                },
+              ]}
+            />
+          </ToastProvider>,
+        );
+        try {
+          fireEvent.click(screen.getByRole('button', { name: 'Catch up' }));
+          await waitFor(() => {
+            expect(window.electronAPI.ai.summarize).toHaveBeenCalledOnce();
+          });
+          const request = vi.mocked(window.electronAPI.ai.summarize).mock.calls[0][0];
+          expect(request.messages.map((message) => message.body)).toEqual([
+            'Unread slow clock line',
+          ]);
+        } finally {
+          unmount();
+        }
+      },
+    );
   });
 
   it('marks MeshCore DM read when opened with all messages visible', async () => {
@@ -3489,17 +3876,166 @@ describe('ChatPanel tapback reaction picker', () => {
     },
   );
 
+  // aria-hidden comes off while a reaction is pending, so find the capture input by tabindex.
   function reactionHiddenInput(): HTMLInputElement {
-    const input = document.querySelector<HTMLInputElement>(
-      'input[aria-hidden="true"][tabindex="-1"]',
-    );
-    expect(input).not.toBeNull();
-    return input!;
+    const inputs = document.querySelectorAll<HTMLInputElement>('input[tabindex="-1"]');
+    expect(inputs).toHaveLength(1);
+    return inputs[0];
   }
 
   function composeTextarea(): HTMLTextAreaElement {
     return screen.getByPlaceholderText('Enter message here');
   }
+
+  // Keyboard and assistive-tech activation fire click with no mousedown first.
+  describe.each(['darwin', 'win32'] as const)(
+    'React pressed from the keyboard on %s',
+    (platform) => {
+      it.each([
+        ['{Enter}', 'meshtastic'],
+        ['{Enter}', 'meshcore'],
+        ['{Enter}', 'reticulum'],
+        ['[Space]', 'meshtastic'],
+        ['[Space]', 'meshcore'],
+        ['[Space]', 'reticulum'],
+      ] as const)(
+        'focuses the capture input before the OS panel opens (%s, %s)',
+        async (key, protocol) => {
+          vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+          let focusedWhenPanelOpened: Element | null = null;
+          vi.mocked(window.electronAPI.showEmojiPanel).mockImplementation(() => {
+            focusedWhenPanelOpened = document.activeElement;
+            return Promise.resolve();
+          });
+          const onReact = vi.fn().mockResolvedValue(undefined);
+          const user = userEvent.setup();
+          render(
+            <ToastProvider>
+              <ChatPanel
+                {...defaultProps}
+                protocol={protocol}
+                onReact={onReact}
+                messages={[{ ...baseMessage, packetId: 42 }]}
+              />
+            </ToastProvider>,
+          );
+          screen.getByRole('button', { name: 'Add reaction' }).focus();
+          await user.keyboard(key);
+          expect(window.electronAPI.showEmojiPanel).toHaveBeenCalledOnce();
+          const hidden = reactionHiddenInput();
+          expect(focusedWhenPanelOpened).toBe(hidden);
+          hidden.value = '👍';
+          fireEvent.input(hidden);
+          await waitFor(() => {
+            expect(onReact).toHaveBeenCalledWith('👍', 42, 0);
+          });
+        },
+      );
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'opens the inline emoji-picker when React is pressed with Enter on Linux (%s)',
+    async (protocol) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
+      const user = userEvent.setup();
+      render(
+        <ToastProvider>
+          <ChatPanel {...defaultProps} protocol={protocol} />
+        </ToastProvider>,
+      );
+      screen.getByRole('button', { name: 'Add reaction' }).focus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => {
+        expect(document.querySelector('emoji-picker')).toBeInTheDocument();
+      });
+      expect(window.electronAPI.showEmojiPanel).not.toHaveBeenCalled();
+    },
+  );
+
+  // A focused aria-hidden element is still exposed by Chromium, unnamed; expose it by name instead.
+  it.each(
+    (['darwin', 'win32'] as const).flatMap((platform) =>
+      (['meshtastic', 'meshcore', 'reticulum'] as const).map((protocol) => ({
+        platform,
+        protocol,
+      })),
+    ),
+  )(
+    'names the capture input only while a reaction is pending ($platform, $protocol)',
+    async ({ platform, protocol }) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+      let exposedWhenPanelOpened: HTMLElement | null = null;
+      vi.mocked(window.electronAPI.showEmojiPanel).mockImplementation(() => {
+        exposedWhenPanelOpened = screen.queryByRole('textbox', { name: 'Add reaction' });
+        return Promise.resolve();
+      });
+      const onReact = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            protocol={protocol}
+            onReact={onReact}
+            messages={[{ ...baseMessage, packetId: 42 }]}
+          />
+        </ToastProvider>,
+      );
+      expect(screen.queryByRole('textbox', { name: 'Add reaction' })).not.toBeInTheDocument();
+      screen.getByRole('button', { name: 'Add reaction' }).focus();
+      await user.keyboard('{Enter}');
+      expect(exposedWhenPanelOpened).not.toBeNull();
+      expect(exposedWhenPanelOpened).toBe(document.activeElement);
+      const hidden = reactionHiddenInput();
+      hidden.value = '👍';
+      fireEvent.input(hidden);
+      await waitFor(() => {
+        expect(onReact).toHaveBeenCalledWith('👍', 42, 0);
+      });
+      expect(screen.queryByRole('textbox', { name: 'Add reaction' })).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(
+    (['linux', 'darwin', 'win32'] as const).flatMap((platform) =>
+      (['meshtastic', 'meshcore', 'reticulum'] as const).map((protocol) => ({
+        platform,
+        protocol,
+      })),
+    ),
+  )(
+    'keeps the DM open when Escape dismisses the reaction picker ($platform, $protocol)',
+    async ({ platform, protocol }) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+      const onReact = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            protocol={protocol}
+            onReact={onReact}
+            initialDmTarget={2}
+            messages={[{ ...baseMessage, to: 1, packetId: 42, payload: 'direct hello' }]}
+          />
+        </ToastProvider>,
+      );
+      expect(await screen.findByText('direct hello')).toBeInTheDocument();
+      screen.getByRole('button', { name: 'Add reaction' }).focus();
+      await user.keyboard('{Enter}');
+      await user.keyboard('{Escape}');
+      expect(document.querySelector('emoji-picker')).not.toBeInTheDocument();
+      // The DM composer has its own placeholder, so find it as the only textarea.
+      expect(document.activeElement).toBe(document.querySelector('textarea'));
+      expect(screen.getByText('direct hello')).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByText('direct hello')).not.toBeInTheDocument();
+      });
+      expect(onReact).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['linux', 'darwin', 'win32'] as const)(
     'clears replyTo when React is clicked (%s)',
@@ -3869,6 +4405,65 @@ describe('ChatPanel RF hop label', () => {
     expect(await screen.findByText('3 hops')).toBeInTheDocument();
   });
 
+  it('shows path-hash size between channel and hop for MeshCore RF incoming messages', async () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...defaultProps}
+          protocol="meshcore"
+          channels={[
+            { index: 0, name: 'General' },
+            { index: 1, name: 'Side' },
+          ]}
+          messages={[
+            {
+              sender_id: 1,
+              sender_name: 'Peer',
+              payload: 'hello mesh',
+              channel: 0,
+              timestamp: Date.now(),
+              receivedVia: 'rf',
+              rxHops: 3,
+              rxPathHashSizeBytes: 2,
+            },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    expect(await screen.findByText('ch0')).toBeInTheDocument();
+    expect(screen.getByText('2-byte')).toBeInTheDocument();
+    expect(screen.getByText('3 hops')).toBeInTheDocument();
+    const headerRow = screen.getByText('ch0').parentElement;
+    expect(headerRow?.textContent).toMatch(/ch0.*2-byte/);
+    expect(headerRow?.textContent).toMatch(/2-byte.*3 hops/);
+  });
+
+  it('omits path-hash size badge when rxPathHashSizeBytes is unset', async () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...defaultProps}
+          protocol="meshcore"
+          messages={[
+            {
+              sender_id: 1,
+              sender_name: 'Peer',
+              payload: 'hello mesh',
+              channel: 0,
+              timestamp: Date.now(),
+              receivedVia: 'rf',
+              rxHops: 2,
+            },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    expect(await screen.findByText('2 hops')).toBeInTheDocument();
+    expect(screen.queryByText('1-byte')).not.toBeInTheDocument();
+    expect(screen.queryByText('2-byte')).not.toBeInTheDocument();
+    expect(screen.queryByText('3-byte')).not.toBeInTheDocument();
+  });
+
   it('shows rx hops when messages come from MessageRecord store adapters', async () => {
     const records: MessageRecord[] = [
       {
@@ -3893,6 +4488,100 @@ describe('ChatPanel RF hop label', () => {
       </ToastProvider>,
     );
     expect(await screen.findByText('3 hops')).toBeInTheDocument();
+  });
+
+  describe('hop pill route tooltip', () => {
+    const incoming: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Peer',
+      payload: 'hello mesh',
+      channel: 0,
+      timestamp: Date.now(),
+      receivedVia: 'rf',
+      rxHops: 2,
+      packetId: 4242,
+    };
+    const repeater = (nodeId: number, name: string, extra: Partial<MeshNode> = {}): MeshNode => ({
+      node_id: nodeId,
+      long_name: name,
+      short_name: '',
+      hw_model: 'Repeater',
+      snr: 0,
+      battery: 0,
+      last_heard: 1_000,
+      latitude: null,
+      longitude: null,
+      ...extra,
+    });
+
+    it('looks up the MeshCore route on hover and names repeaters from the node list', async () => {
+      const getMessageRoute = vi.fn(() => ({
+        status: 'floodPath' as const,
+        hashes: ['F8F9', 'D4D4'],
+      }));
+      const nodes = new Map([
+        [0x10, repeater(0x10, 'Pikes Peak', { public_key_hex: 'f8f9' + '55'.repeat(30) })],
+      ]);
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            protocol="meshcore"
+            nodes={nodes}
+            messages={[incoming]}
+            getMessageRoute={getMessageRoute}
+          />
+        </ToastProvider>,
+      );
+      const pill = await screen.findByRole('button', { name: '2 hops, route details' });
+      expect(getMessageRoute).not.toHaveBeenCalled();
+      fireEvent.mouseEnter(pill);
+      expect(getMessageRoute).toHaveBeenCalledWith(expect.objectContaining({ packetId: 4242 }));
+      expect(screen.getByRole('tooltip').textContent).toBe(
+        [
+          'Reached you in 2 hops',
+          'From Peer',
+          '1. Pikes Peak (F8F9)',
+          '2. D4D4, unknown repeater',
+          'To you',
+        ].join('\n'),
+      );
+    });
+
+    it('shows the Meshtastic last relay', async () => {
+      const nodes = new Map([[0x1234563a, repeater(0x1234563a, 'Ridge Router', { hops_away: 0 })]]);
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            protocol="meshtastic"
+            nodes={nodes}
+            messages={[incoming]}
+            getMessageRoute={() => ({ status: 'lastRelay', relayByte: 0x3a })}
+          />
+        </ToastProvider>,
+      );
+      fireEvent.mouseEnter(await screen.findByRole('button', { name: '2 hops, route details' }));
+      expect(screen.getByRole('tooltip').textContent).toBe(
+        [
+          'Reached you in 2 hops',
+          'Last relay: Ridge Router',
+          'The radio reports only the last relay, not the full route.',
+        ].join('\n'),
+      );
+    });
+
+    it('says Reticulum records no relays', async () => {
+      render(
+        <ToastProvider>
+          <ChatPanel {...defaultProps} protocol="reticulum" messages={[incoming]} />
+        </ToastProvider>,
+      );
+      fireEvent.mouseEnter(await screen.findByRole('button', { name: '2 hops, route details' }));
+      expect(screen.getByRole('tooltip').textContent).toBe(
+        'Reached you in 2 hops\nPackets on this network record how many relays they passed, not which ones.',
+      );
+    });
   });
 });
 
@@ -3940,6 +4629,43 @@ describe('ChatPanel — copy button', () => {
     await user.click(btn);
     expect(writeText).toHaveBeenCalledWith('copy me');
   });
+});
+
+describe('ChatPanel — delete locally button', () => {
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'is icon-only with an accessible name and confirms before delete (%s)',
+    async (protocol) => {
+      const user = userEvent.setup();
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+      const isReticulum = protocol === 'reticulum';
+
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            protocol={protocol}
+            {...(isReticulum ? { dmOnlyChat: true, ownNodeIds: [1], initialDmTarget: 2 } : {})}
+            messages={[
+              makeMsg({
+                payload: 'delete me',
+                ...(isReticulum ? { channel: -1, to: 1 } : {}),
+              }),
+            ]}
+          />
+        </ToastProvider>,
+      );
+
+      const btn = await screen.findByRole('button', { name: 'Delete locally' });
+      expect(btn.textContent?.trim()).toBe('');
+      expect(btn.querySelector('svg')).toBeTruthy();
+      expect(btn.getAttribute('aria-label')).toBe('Delete locally');
+      expect(btn.getAttribute('title')).toBe('Delete locally');
+
+      await user.click(btn);
+      expect(confirmSpy).toHaveBeenCalled();
+      confirmSpy.mockRestore();
+    },
+  );
 });
 
 describe('ChatPanel — always show message actions', () => {
@@ -4096,7 +4822,7 @@ describe('ChatPanel — draft persistence', () => {
         <ChatPanel {...baseProps} isConnected onSend={onSend} />
       </ToastProvider>,
     );
-    const textarea = screen.getByRole('textbox');
+    const textarea = getComposer();
     await user.type(textarea, 'keep me');
     view.rerender(
       <ToastProvider>
@@ -4112,8 +4838,8 @@ describe('ChatPanel — draft persistence', () => {
         <ChatPanel {...baseProps} isConnected onSend={onSend} />
       </ToastProvider>,
     );
-    expect(screen.getByRole('textbox')).toHaveValue('keep me');
-    expect(screen.getByRole('textbox')).not.toBeDisabled();
+    expect(getComposer()).toHaveValue('keep me');
+    expect(getComposer()).not.toBeDisabled();
   });
 
   it('preserves unsent input when switching channels', async () => {
@@ -4131,7 +4857,7 @@ describe('ChatPanel — draft persistence', () => {
         />
       </ToastProvider>,
     );
-    const textarea = screen.getByRole('textbox');
+    const textarea = getComposer();
     await user.type(textarea, 'unsent draft');
     expect(textarea).toHaveValue('unsent draft');
 
@@ -4234,7 +4960,7 @@ describe('ChatPanel — @mention autocomplete', () => {
         <ChatPanel {...baseProps} protocol="meshtastic" nodes={new Map([[2, aliceNode]])} />
       </ToastProvider>,
     );
-    const textarea = screen.getByRole('textbox');
+    const textarea = getComposer();
     // fireEvent.change gives us reliable selectionStart control
     fireEvent.change(textarea, { target: { value: '@' } });
     // After @ alone, candidates = all nodes; dropdown should appear
@@ -4249,12 +4975,69 @@ describe('ChatPanel — @mention autocomplete', () => {
         <ChatPanel {...baseProps} protocol="meshtastic" nodes={new Map([[2, aliceNode]])} />
       </ToastProvider>,
     );
-    const textarea = screen.getByRole('textbox');
+    const textarea = getComposer();
     fireEvent.change(textarea, { target: { value: '@Al' } });
     const option = await screen.findByRole('option');
     await user.click(option);
     // Value should contain @[ ... ] mention token (name is short_name for meshtastic)
-    expect((textarea as HTMLTextAreaElement).value).toContain('@[');
+    expect(textarea.value).toContain('@[');
+  });
+});
+
+describe('ChatPanel — word filter toolbar', () => {
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'toggles word-filter settings from the toolbar icon (%s)',
+    async (protocol) => {
+      const user = userEvent.setup();
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            protocol={protocol}
+            {...(protocol === 'reticulum'
+              ? { dmOnlyChat: true, ownNodeIds: [1], initialDmTarget: 2 }
+              : {})}
+          />
+        </ToastProvider>,
+      );
+      const toolbarBtn = screen.getByRole('button', { name: 'Word filter' });
+      expect(toolbarBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(screen.getByTestId('word-filter-settings')).not.toBeVisible();
+      await user.click(toolbarBtn);
+      expect(toolbarBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('word-filter-settings')).toBeVisible();
+      await user.click(toolbarBtn);
+      expect(toolbarBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(screen.getByTestId('word-filter-settings')).not.toBeVisible();
+    },
+  );
+});
+
+describe('ChatPanel — channel security aria-label', () => {
+  it('includes open-channel warning on the channel chip accessible name', () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...baseProps}
+          protocol="meshtastic"
+          channelSecurityByIndex={
+            new Map([
+              [
+                0,
+                {
+                  psk: new Uint8Array([1]),
+                  uplinkEnabled: false,
+                  positionPrecision: 0,
+                },
+              ],
+            ])
+          }
+        />
+      </ToastProvider>,
+    );
+    expect(
+      screen.getByRole('button', { name: /Weak or open channel key on General/i }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -5004,6 +5787,185 @@ describe('ChatPanel reticulum dm-only chat', () => {
     dmOnlyChat: true,
   };
 
+  it.each(
+    (['linux', 'darwin', 'win32'] as const).flatMap((platform) =>
+      [false, true].flatMap((hasHistory) =>
+        [false, true].map((readyMuted) => ({ platform, hasHistory, readyMuted })),
+      ),
+    ),
+  )(
+    'retains a closed DM mute through delayed discovery and failed writes on $platform (history: $hasHistory, ready peer muted: $readyMuted)',
+    async ({ platform, hasHistory, readyMuted }) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+      const telephony = 'ab'.repeat(16);
+      const lxmf = 'cd'.repeat(16);
+      const telephonyId = reticulumHashToNodeId(telephony);
+      const lxmfId = reticulumHashToNodeId(lxmf);
+      const identity = 'ef'.repeat(16);
+      const readyOld = '34'.repeat(16);
+      const readyNew = '56'.repeat(16);
+      const readyOldId = reticulumHashToNodeId(readyOld);
+      const readyNewId = reticulumHashToNodeId(readyNew);
+      const dismissed = (id: number, readyId = readyNewId) =>
+        JSON.stringify({ ...(hasHistory ? { [id]: 1 } : {}), [readyId]: 2 });
+      const expectedMutes = (id: number) =>
+        new Set([`dm:${id}`, ...(readyMuted ? [`dm:${readyNewId}`] : [])]);
+      const activity = new Map([
+        [
+          telephony,
+          [
+            {
+              destination_hash: telephony,
+              aspect: LXST_TELEPHONY_ASPECT,
+              identity_hash: identity,
+              last_seen: 1,
+            },
+          ],
+        ],
+        [
+          lxmf,
+          [
+            {
+              destination_hash: lxmf,
+              aspect: LXMF_DELIVERY_ASPECT,
+              identity_hash: identity,
+              last_seen: 2,
+            },
+          ],
+        ],
+      ]);
+      activity.set(readyOld, [
+        {
+          destination_hash: readyOld,
+          aspect: LXST_TELEPHONY_ASPECT,
+          identity_hash: '78'.repeat(16),
+          last_seen: 1,
+        },
+      ]);
+      activity.set(readyNew, [
+        {
+          destination_hash: readyNew,
+          aspect: LXMF_DELIVERY_ASPECT,
+          identity_hash: '78'.repeat(16),
+          last_seen: 2,
+        },
+      ]);
+      const readActivity = vi
+        .spyOn(window.electronAPI.db, 'getReticulumIdentityActivity')
+        .mockImplementation((hash) => Promise.resolve(activity.get(hash) ?? []));
+      clearReticulumHashRegistry();
+      registerReticulumDestinationHash(telephonyId, telephony);
+      registerReticulumDestinationHash(readyOldId, readyOld);
+      registerReticulumDestinationHash(readyNewId, readyNew);
+      useReticulumIdentityStore.getState().setIdentity(null);
+      localStorage.setItem(
+        'mesh-client:dismissedDmTabs:reticulum',
+        dismissed(telephonyId, readyOldId),
+      );
+      localStorage.setItem(
+        'mesh-client:drafts:reticulum',
+        JSON.stringify({ [`dm:${readyOldId}`]: 'ready peer draft' }),
+      );
+      localStorage.setItem(
+        'mesh-client:starred:reticulum',
+        JSON.stringify([
+          {
+            starId: 'ready-star',
+            timestamp: 1,
+            payload: 'ready peer star',
+            sender_name: 'Ready',
+            sender_id: readyOldId,
+            viewKey: `dm:${readyOldId}`,
+            channel: 0,
+            to: null,
+            starredAt: 1,
+          },
+        ]),
+      );
+      localStorage.setItem(
+        'mesh-client:mutedViews:reticulum',
+        JSON.stringify([`dm:${telephonyId}`, ...(readyMuted ? [`dm:${readyOldId}`] : [])]),
+      );
+      useReticulumIdentityActivityStore.setState({ byDestination: new Map() });
+      const view = render(
+        <ToastProvider>
+          <ChatPanel {...reticulumProps} />
+        </ToastProvider>,
+      );
+      try {
+        await screen.findByRole('textbox', { name: 'Destination address' });
+        act(() => {
+          useReticulumIdentityActivityStore.setState({ byDestination: activity });
+        });
+        expect(localStorage.getItem('mesh-client:dismissedDmTabs:reticulum')).toBe(
+          dismissed(telephonyId, readyMuted ? readyOldId : readyNewId),
+        );
+        expect(screen.queryByText(i18n.t('notificationPolicy.saveFailed'))).not.toBeInTheDocument();
+        act(() => {
+          useReticulumIdentityStore.getState().setIdentity({
+            configured: true,
+            identity_hash: '1'.repeat(32),
+            lxmf_hash: '2'.repeat(32),
+          });
+        });
+        expect(localStorage.getItem('mesh-client:dismissedDmTabs:reticulum')).toBe(
+          dismissed(telephonyId),
+        );
+        expect(JSON.parse(localStorage.getItem('mesh-client:drafts:reticulum') ?? '{}')).toEqual({
+          [`dm:${readyNewId}`]: 'ready peer draft',
+        });
+        expect(
+          (
+            JSON.parse(localStorage.getItem('mesh-client:starred:reticulum') ?? '[]') as {
+              viewKey: string;
+            }[]
+          ).map((s) => s.viewKey),
+        ).toEqual([`dm:${readyNewId}`]);
+        const originalWrite = localStorage.setItem;
+        const write = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+          if (key === 'mesh-client:conversationMutes:v1') throw new Error('quota');
+          originalWrite.call(localStorage, key, value);
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        act(() => {
+          registerReticulumDestinationHash(lxmfId, lxmf);
+          useReticulumPeerStore.setState((state) => ({ peersRevision: state.peersRevision + 1 }));
+        });
+        expect(localStorage.getItem('mesh-client:dismissedDmTabs:reticulum')).toBe(
+          dismissed(telephonyId),
+        );
+        expect(loadMutedViews('reticulum')).toEqual(expectedMutes(telephonyId));
+        expect(screen.getByText(i18n.t('notificationPolicy.saveFailed'))).toBeInTheDocument();
+        write.mockRestore();
+        warn.mockRestore();
+        act(() => {
+          useReticulumPeerStore.setState((state) => ({ peersRevision: state.peersRevision + 1 }));
+        });
+        await waitFor(() => {
+          expect(localStorage.getItem('mesh-client:dismissedDmTabs:reticulum')).toBe(
+            dismissed(lxmfId),
+          );
+        });
+        expect(loadMutedViews('reticulum')).toEqual(expectedMutes(lxmfId));
+        fireEvent.change(screen.getByRole('textbox', { name: 'Destination address' }), {
+          target: { value: lxmf },
+        });
+        fireEvent.click(screen.getByRole('button', { name: /^Open$/ }));
+        await waitForComposer();
+        expect(
+          screen.getAllByRole('button', { name: 'Unmute this conversation' }).at(-1),
+        ).toHaveAttribute('aria-pressed', 'true');
+        expect(localStorage.getItem('mesh-client:conversationMutes:v1')).toContain(`dm:${lxmf}`);
+      } finally {
+        view.unmount();
+        readActivity.mockRestore();
+        clearReticulumHashRegistry();
+        useReticulumIdentityStore.getState().setIdentity(null);
+        useReticulumIdentityActivityStore.setState({ byDestination: new Map() });
+      }
+    },
+  );
+
   it('opens DM via initialDmTarget instead of listing all contacts', async () => {
     const user = userEvent.setup();
     const peerId = 0xabc123;
@@ -5147,6 +6109,14 @@ describe('ChatPanel reticulum dm-only chat', () => {
   it('wraps Reticulum DM pills in the channel row and preserves drafts, mute and close actions', async () => {
     const user = userEvent.setup();
     const peerIds = [0x101, 0x102, 0x103, 0x104, 0x105, 0x106];
+    useReticulumIdentityStore
+      .getState()
+      .setIdentity({ configured: true, identity_hash: 'a'.repeat(32), lxmf_hash: 'b'.repeat(32) });
+    for (const nodeId of peerIds)
+      registerReticulumDestinationHash(
+        nodeId,
+        nodeId.toString(16).padStart(12, '0') + 'ab'.repeat(10),
+      );
     localStorage.setItem('mesh-client:openDmTabs:reticulum', JSON.stringify(peerIds));
     const nodes = new Map<number, MeshNode>(
       peerIds.map((nodeId, index) => [
@@ -5989,12 +6959,14 @@ describe('ChatPanel reticulum dm-only chat', () => {
     expect(precedes(path, call)).toBe(true);
     expect(precedes(call, sendFile)).toBe(true);
 
-    expect(peerDetails.className).toContain('border-cyan-500/35');
-    expect(peerDetails.className).toMatch(/text-cyan-/);
-    expect(peerDetails.className).not.toContain('bg-secondary-dark');
+    expect(peerDetails.className).toContain('bg-sidebar-active-bg');
+    expect(peerDetails.className).toContain('border-secondary-dark');
+    expect(peerDetails.className).not.toContain('border-cyan-500/35');
     expect(peerDetails.className).not.toContain('rounded-full');
-    expect(call.className).toContain('border-cyan-500/35');
-    expect(call.className).toMatch(/text-cyan-/);
+    expect(call.className).toContain('bg-sidebar-active-bg');
+    expect(call.className).toContain('border-secondary-dark');
+    expect(call.className).not.toContain('border-cyan-500/35');
+    expect(call.querySelector('svg.text-cyan-400')).toBeTruthy();
     expect(call.className).not.toContain('ml-2');
     expect(
       screen.queryByText(/LXST voice needs a peer running LXST telephony/i),
@@ -6231,6 +7203,60 @@ describe('ChatPanel — Option B bubbles and toolbar', () => {
     }
   });
 
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'keeps DM ordering in the toolbar without a visible heading on %s',
+    async (protocol) => {
+      const { rerender } = render(
+        <ToastProvider>
+          <ChatPanel {...baseProps} protocol={protocol} />
+        </ToastProvider>,
+      );
+      const tools = await screen.findByRole('group', { name: 'Conversation tools' });
+      const dmTools = within(tools).getByRole('group', { name: 'DMs' });
+      expect(within(dmTools).getByRole('button', { name: 'Order chats' })).toBeDisabled();
+      expect(screen.queryByText('DMs', { exact: true })).not.toBeInTheDocument();
+      localStorage.setItem(`mesh-client:openDmTabs:${protocol}`, '[42,43]');
+      rerender(
+        <ToastProvider>
+          <ChatPanel key="populated" {...baseProps} protocol={protocol} />
+        </ToastProvider>,
+      );
+      const populatedTools = within(
+        screen.getByRole('group', { name: 'Conversation tools' }),
+      ).getByRole('group', { name: 'DMs' });
+      const order = within(populatedTools).getByRole('button', { name: 'Order chats' });
+      expect(order).toBeEnabled();
+      expect(order).toHaveAttribute('title', 'Order chats: DMs');
+      order.focus();
+      await userEvent.setup().keyboard('{Enter}');
+      expect(await screen.findByRole('dialog', { name: 'Order chats' })).toBeVisible();
+      expect(screen.getByRole('dialog').querySelectorAll('li')).toHaveLength(2);
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'enables DM Order chats before myNodeNum is known on %s',
+    async (protocol) => {
+      localStorage.setItem(`mesh-client:openDmTabs:${protocol}`, '[42,43,44]');
+      render(
+        <ToastProvider>
+          <ChatPanel {...baseProps} protocol={protocol} myNodeNum={0} />
+        </ToastProvider>,
+      );
+      const tools = await screen.findByRole('group', { name: 'Conversation tools' });
+      const order = within(within(tools).getByRole('group', { name: 'DMs' })).getByRole('button', {
+        name: 'Order chats',
+      });
+      expect(order).toBeEnabled();
+      await userEvent.setup().click(order);
+      expect(await screen.findByRole('dialog', { name: 'Order chats' })).toBeVisible();
+      expect(screen.getByRole('dialog').querySelectorAll('li')).toHaveLength(3);
+      expect(
+        Object.keys(localStorage).filter((key) => key.includes('chatOrder') && key.includes(':0:')),
+      ).toEqual([]);
+    },
+  );
+
   it('opens a channel requested from outside (the launcher) and reports it consumed', async () => {
     const consumed = vi.fn();
     render(
@@ -6284,7 +7310,9 @@ describe('ChatPanel — Option B bubbles and toolbar', () => {
       });
       last.focus();
       await user.keyboard('{Enter}');
-      expect(last).toHaveFocus();
+      await waitFor(() => {
+        expect(getComposer()).toHaveFocus();
+      });
       expect(last).toHaveAttribute('aria-pressed', 'true');
       expect(last).toHaveAccessibleName(channels[23].name);
       expect(within(group).getByRole('button', { name: 'Channel 22 1' })).toBeVisible();
@@ -6375,7 +7403,7 @@ describe('ChatPanel — screen reader announcements', () => {
 describe('ChatPanel removing a MeshCore channel (#1077)', () => {
   const secret = new Uint8Array([1, ...new Array<number>(15).fill(0)]);
   const baseProps = () => ({
-    messages: [],
+    messages: [] as ChatMessage[],
     channels: [
       { index: 0, name: 'Public' },
       { index: 3, name: '#test' },
@@ -6712,6 +7740,82 @@ describe('ChatPanel removing a MeshCore channel (#1077)', () => {
       expect(props.onDeleteMeshcoreChannel).toHaveBeenCalledWith(3);
     });
   });
+
+  describe('while a DM is open', () => {
+    const alice: MeshNode = {
+      node_id: 2,
+      long_name: 'Alice',
+      short_name: '',
+      hw_model: '',
+      snr: 0,
+      battery: 0,
+      last_heard: Date.now(),
+      latitude: null,
+      longitude: null,
+    };
+    const dmFromAlice: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Alice',
+      payload: 'Private hello',
+      channel: -1,
+      timestamp: Date.now(),
+      status: 'acked',
+      to: 1,
+    };
+    // The channel row is drawn at reduced opacity in DM view. Opacity makes it a stacking
+    // context, so a dialog inside it is faded and the message list paints over it.
+    const openDmAndGetFadedRow = async (user: ReturnType<typeof userEvent.setup>) => {
+      renderPanel({
+        messages: [dmFromAlice],
+        nodes: new Map([[2, alice]]),
+        onClearChannelMessages: vi.fn().mockResolvedValue(undefined),
+      } as Partial<ReturnType<typeof baseProps>>);
+      await user.click(screen.getByRole('button', { name: /^Alice/ }));
+      await screen.findByText('Private hello');
+      const row = screen.getByTestId('chat-conversation-row').parentElement;
+      expect(row).toHaveClass('opacity-60');
+      return row;
+    };
+
+    it('opens the + dialog and its remove confirm outside the faded channel row', async () => {
+      const user = userEvent.setup();
+      const row = await openDmAndGetFadedRow(user);
+      await user.click(screen.getByRole('button', { name: '+ Add Channel' }));
+      expect(row?.contains(screen.getByRole('dialog', { name: 'Add Channel' }))).toBe(false);
+      await user.click(screen.getByRole('button', { name: 'Remove #test' }));
+      expect(row?.contains(screen.getByRole('alertdialog', { name: 'Remove #test?' }))).toBe(false);
+    });
+
+    it('opens the clear messages confirm outside the faded channel row', async () => {
+      const user = userEvent.setup();
+      const row = await openDmAndGetFadedRow(user);
+      fireEvent.contextMenu(chip('#test'));
+      await user.click(screen.getByRole('menuitem', { name: 'Clear messages' }));
+      expect(
+        row?.contains(screen.getByRole('alertdialog', { name: 'Clear messages in #test?' })),
+      ).toBe(false);
+    });
+
+    it('closes the remove confirm on Escape and stays in the DM', async () => {
+      const user = userEvent.setup();
+      const row = await openDmAndGetFadedRow(user);
+      await user.click(screen.getByRole('button', { name: '+ Add Channel' }));
+      await user.click(screen.getByRole('button', { name: 'Remove #test' }));
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(row).toHaveClass('opacity-60');
+      expect(screen.getByText('Private hello')).toBeInTheDocument();
+    });
+
+    it('closes the + dialog on Escape and stays in the DM', async () => {
+      const user = userEvent.setup();
+      const row = await openDmAndGetFadedRow(user);
+      await user.click(screen.getByRole('button', { name: '+ Add Channel' }));
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog', { name: 'Add Channel' })).toBeNull();
+      expect(row).toHaveClass('opacity-60');
+    });
+  });
 });
 
 describe('ChatPanel — weather view', () => {
@@ -6878,7 +7982,9 @@ describe('ChatPanel — weather view', () => {
       });
       last.focus();
       await user.keyboard('{Enter}');
-      expect(last).toHaveFocus();
+      await waitFor(() => {
+        expect(getComposer()).toHaveFocus();
+      });
       expect(last).toHaveAttribute('aria-pressed', 'true');
       expect(last).toHaveAccessibleName(channelButtonLabel('Regional 39', 1));
       expect(screen.getByTestId('weather-filter-settings')).toBeInTheDocument();
@@ -7417,5 +8523,95 @@ describe('Signal report quick replies', () => {
       clearReticulumHashRegistry();
       useReticulumIdentityActivityStore.setState({ byDestination: new Map() });
     }
+  });
+});
+
+describe('ChatPanel receive order', () => {
+  const defaultProps = {
+    messages: [],
+    channels: [{ index: 0, name: 'General' }],
+    myNodeNum: 0,
+    onSend: vi.fn().mockResolvedValue(undefined),
+    onReact: vi.fn().mockResolvedValue(undefined),
+    onResend: vi.fn(),
+    onNodeClick: vi.fn(),
+    isConnected: true,
+    nodes: new Map(),
+    isActive: true,
+  };
+
+  it('dates rows by arrival and shows the sender date on a message that arrived on another day', async () => {
+    const arrived = new Date();
+    arrived.setHours(10, 0, 0, 0);
+    const arrivedMs = arrived.getTime();
+    const sentTwoDaysEarlier = arrivedMs - 2 * 86_400_000;
+    const senderDate = formatIsoDate(sentTwoDaysEarlier);
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...defaultProps}
+          messages={[
+            {
+              sender_id: 1,
+              sender_name: 'A',
+              payload: 'first in',
+              channel: 0,
+              timestamp: arrivedMs,
+              receivedAt: arrivedMs,
+              status: 'acked',
+            },
+            {
+              sender_id: 2,
+              sender_name: 'B',
+              payload: 'late clock',
+              channel: 0,
+              timestamp: sentTwoDaysEarlier,
+              receivedAt: arrivedMs + 60_000,
+              status: 'acked',
+            },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    await screen.findByText('late clock');
+    // One day separator for the day both arrived, none for the sender's day.
+    expect(screen.getAllByText('Today')).toHaveLength(1);
+    expect(screen.queryByText(senderDate)).not.toBeInTheDocument();
+    // The late bubble still shows the sender's time, with the sender's date in front of it.
+    expect(screen.getByText((content) => content.startsWith(`${senderDate} `))).toBeInTheDocument();
+  });
+
+  it('lets a bubble header wrap so a dated time cannot squeeze out the sender name', async () => {
+    const arrived = new Date();
+    arrived.setHours(10, 0, 0, 0);
+    const arrivedMs = arrived.getTime();
+    const sentTwoDaysEarlier = arrivedMs - 2 * 86_400_000;
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...defaultProps}
+          messages={[
+            {
+              sender_id: 2,
+              sender_name: 'Pat',
+              payload: 'late clock',
+              channel: 0,
+              timestamp: sentTwoDaysEarlier,
+              receivedAt: arrivedMs,
+              status: 'acked',
+            },
+          ]}
+        />
+      </ToastProvider>,
+    );
+    await screen.findByText('late clock');
+
+    const timeLabel = screen.getByText((content) =>
+      content.startsWith(`${formatIsoDate(sentTwoDaysEarlier)} `),
+    );
+    // Narrow bubbles (tablet, phone) have no room for the dated time beside the name on one line.
+    expect(timeLabel.parentElement).toHaveClass('flex-wrap');
+    // On a phone the dated time is wider than the bubble by itself, so it may break after the date.
+    expect(timeLabel).not.toHaveClass('whitespace-nowrap');
   });
 });

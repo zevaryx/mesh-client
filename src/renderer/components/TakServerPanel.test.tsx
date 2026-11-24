@@ -5,6 +5,7 @@ import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
 import { setTakChannels, useTakChannelStore } from '../stores/takChannelStore';
+import { useTakRelayPrefsStore } from '../stores/takRelayPrefsStore';
 import { setTakSinkActive } from '../stores/takSinkStore';
 import TakServerPanel from './TakServerPanel';
 
@@ -25,6 +26,13 @@ describe('TakServerPanel', () => {
     render(<TakServerPanel />);
     await act(async () => {});
     expect(screen.getByText('Stopped')).toBeInTheDocument();
+  });
+
+  it('links the Docs affordance to the TAK gateway guide', async () => {
+    render(<TakServerPanel />);
+    await act(async () => {});
+    const docsLink = screen.getByRole('link', { name: /docs/i });
+    expect(docsLink).toHaveAttribute('href', 'https://colorado-mesh.github.io/mesh-client/tak/');
   });
 
   it('shows Start Server button when stopped', async () => {
@@ -110,6 +118,25 @@ describe('TakServerPanel', () => {
     await act(async () => {});
     await user.click(screen.getByRole('button', { name: /regenerate certificates/i }));
     expect(window.electronAPI.tak.regenerateCertificates).toHaveBeenCalled();
+  });
+
+  it("turns ATAK's MAYDAY alarm on and off, off by default, while the server runs", async () => {
+    vi.mocked(window.electronAPI.tak.getStatus).mockResolvedValue({
+      running: true,
+      port: 8089,
+      clientCount: 0,
+    });
+    const user = userEvent.setup();
+    render(<TakServerPanel />);
+    await act(async () => {});
+    const box = screen.getByRole('checkbox', { name: /emergency alarm for an MECP MAYDAY/i });
+    expect(box).not.toBeChecked();
+    expect(box).toBeEnabled();
+    expect(box).toHaveAccessibleDescription(/anyone on a channel can send a MAYDAY/i);
+    await user.click(box);
+    expect(useTakRelayPrefsStore.getState().mecpAlarm).toBe(true);
+    await user.click(box);
+    expect(useTakRelayPrefsStore.getState().mecpAlarm).toBe(false);
   });
 
   it('shows client count in status bar when running', async () => {

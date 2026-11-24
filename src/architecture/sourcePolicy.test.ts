@@ -151,6 +151,9 @@ describe('SOURCE_POLICY_RULES (repo)', () => {
         'runtime-tests-use-loadRuntimeSource',
         'chat-export-incremental-cap',
         'axe-tests-hydrate-theme-colors',
+        'meshcore-cli-received-single-writer',
+        'e2e-no-bare-app-close',
+        'main-executeJavaScript-browser-safe',
       ]),
     );
   });
@@ -186,6 +189,74 @@ describe('SOURCE_POLICY_RULES (repo)', () => {
       `<div data-setting-anchor="app.gps.share'>`,
     ])('rejects %s', (source) => {
       expect(isFlagged(source)).toBe(true);
+    });
+  });
+
+  describe('e2e-no-bare-app-close', () => {
+    const rule = SOURCE_POLICY_RULES.find((r) => r.id === 'e2e-no-bare-app-close');
+    const isFlagged = (source: string) => {
+      if (!rule?.forbid) throw new Error('e2e-no-bare-app-close rule missing');
+      return rule.forbid.test(source);
+    };
+
+    it.each([
+      'await closeElectronApplication(app)',
+      'await closeApp(launched)',
+      'await teardownApp(launched)',
+      'await radio.close()',
+    ])('accepts %s', (source) => {
+      expect(isFlagged(source)).toBe(false);
+    });
+
+    it.each(['await app.close()', 'await app?.close()', 'await app!.close()'])(
+      'rejects %s',
+      (source) => {
+        expect(isFlagged(source)).toBe(true);
+      },
+    );
+  });
+
+  describe('main-executeJavaScript-browser-safe', () => {
+    const rule = SOURCE_POLICY_RULES.find((r) => r.id === 'main-executeJavaScript-browser-safe');
+    const isFlagged = (source: string) => {
+      if (!rule?.forbid || !rule.when) {
+        throw new Error('main-executeJavaScript-browser-safe rule missing');
+      }
+      return rule.when.test(source) && rule.forbid.test(source);
+    };
+
+    it('accepts browser-safe catch inside the template and main-side sanitize after', () => {
+      expect(
+        isFlagged(`
+await contents.executeJavaScript(\`(() => {
+  try { localStorage.clear(); } catch (e) {
+    // no sanitizeLogMessage / TS types
+    console.debug(e instanceof Error ? e.message : String(e));
+  }
+})()\`);
+try {
+  await work();
+} catch (e: unknown) {
+  console.debug(sanitizeLogMessage(String(e)));
+}
+`),
+      ).toBe(false);
+    });
+
+    it('rejects sanitizeLogMessage() inside the template', () => {
+      expect(
+        isFlagged(
+          'await contents.executeJavaScript(`try {} catch (e) { sanitizeLogMessage(String(e)); }`)',
+        ),
+      ).toBe(true);
+    });
+
+    it('rejects TypeScript catch (e: unknown) inside the template', () => {
+      expect(
+        isFlagged(
+          'await contents.executeJavaScript(`try {} catch (e: unknown) { console.debug(e); }`)',
+        ),
+      ).toBe(true);
     });
   });
 

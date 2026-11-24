@@ -5,6 +5,7 @@ Build, compile, and local packaging problems are in [development-environment.md 
 ## Contents
 
 - [Quick reference](#quick-reference)
+  - [Electron DevTools (packaged app)](#electron-devtools-packaged-app)
 - [System requirements](#system-requirements)
 - [Development and building](#development-and-building)
 - [Installation and packaged apps](#installation-and-packaged-apps)
@@ -31,13 +32,34 @@ Start here for log analysis, bug reports, and general connection debugging.
 
 Open the **Log** panel (right rail), enable **debug** if needed, reproduce the problem, then click **Analyze**. The app scans recent buffered log lines for patterns (BLE, serial, TCP, MQTT, handshake timeouts, etc.) and lists **suggested next steps**. This complements export/delete: use it before filing an issue so you have concrete log context. Analysis is **heuristic**; treat recommendations as hints, not guarantees. Expand **View evidence** on a finding to inspect its timestamped log lines. **Copy troubleshooting report** copies the findings, specific advice, and recent samples for a support request; review the samples before sharing. See [Log analysis](log-analysis.md) for scope and limitations.
 
+### Electron DevTools (packaged app)
+
+Chromium DevTools work in downloaded / packaged builds as well as local `pnpm run dev`. Focus the Mesh Client window, then:
+
+| Platform      | Shortcut                   |
+| ------------- | -------------------------- |
+| macOS         | **⌘⌥I** (Command-Option-I) |
+| Windows/Linux | **Ctrl+Shift+I**           |
+
+Prefer those over bare **F12**. F1–F12 are chat macros app-wide; when a composer macro slot applies, F12 may be consumed instead of opening DevTools.
+
+**Dev vs release:** `pnpm run dev` opens DevTools automatically. Packaged binaries and `pnpm start` do not. There is no in-app View menu entry for Developer Tools today. Release builds do **not** disable DevTools (`devTools: false` is unset), so the shortcuts above still work.
+
+**Good for:** renderer console (same lines the Log panel forwards), React/DOM inspection, `localStorage`, and renderer perf helpers.
+
+**Not for companion wire traffic:** MeshCore / Meshtastic TCP, BLE, and serial sockets live in the Electron **main** process and reach the renderer over IPC. The DevTools **Network** tab will not show companion frames. Use:
+
+1. **Log** panel — enable **debug**, reproduce, then **Analyze** (see above).
+2. On-disk `mesh-client.log` under the userData paths in [Reporting bugs](#reporting-bugs-export-for-github-app-tab).
+3. **Monitor → Sniffer** for raw hex frames — see [Diagnostics — Sniffer](diagnostics.md#17-sniffer-raw-packet-log).
+
 ### Reporting bugs: **Export for GitHub** (App tab)
 
-Before opening a GitHub issue, use **App → Support / Bug reports → Export for GitHub**. This writes one zip with the debug snapshot JSON and application log file(s) — the same artifacts maintainers previously asked for in three separate steps. The snapshot includes **Reticulum** sidecar status, interface diagnostics, and config audit when the stack was running at export time (`reticulum` section in `debug-snapshot.json`; `[ReticulumSidecar]` lines in the log).
+Before opening a GitHub issue, use **App → Support / Bug reports → Export for GitHub**. This writes one zip with the debug snapshot JSON and application log file(s) — the same artifacts maintainers previously asked for in three separate steps. The snapshot includes **Meshtastic**, **MeshCore**, **MeshCom**, and **Reticulum** identity/session buckets (`sessionSummary` plus matching protocol keys in `debug-snapshot.json`). Reticulum also includes sidecar status, interface diagnostics, and config audit when the stack was running at export time (`reticulum` section; `[ReticulumSidecar]` lines in the log). MeshCom connect/MQTT/GATT lines use `[useMeshcomRuntime]`, `[MeshCom*]`, and `[GATT:meshcom]` tags in `mesh-client.log`.
 
 Open `manifest.json` first when triaging: `appVersion` is package semver; **`buildChannel`** is `test` (Build Binaries / Flatpak no-release), `release` (official Release or Flatpak tag), or `local` (unmarked local dist). For CI builds, `buildInfo.runUrl` links to the exact GitHub Actions run — do not assume `appVersion` alone means an official release. Test-build downloadable installers include `-run{N}` in the filename; if the filename and `runUrl` disagree, trust `runUrl` / the `[Startup] runtime … run=` log line.
 
-**Do not attach Export for Developer or `mesh-client.db` to public GitHub issues.** The developer bundle includes your SQLite database, which may contain **saved passwords** (MeshCore room/repeater credentials, MQTT settings, etc.), plus MECP emergency audit logs that may contain message text, sender/channel identifiers, and location details. It may also include **Reticulum** rnsd config and sidecar stack state under `reticulum/` — share only via a **private channel** when a maintainer requests **Export for Developer**.
+**Do not attach Export for Developer or `mesh-client.db` to public GitHub issues.** The developer bundle includes your SQLite database, which may contain **saved passwords** (MeshCore room/repeater credentials, MQTT settings, etc.), plus MECP emergency audit logs that may contain message text, sender/channel identifiers, and location details. It may also include **Reticulum** rnsd config and sidecar stack state under `reticulum/` — share only via a **private channel** when a maintainer requests **Export for Developer**. The database is not encrypted at rest so maintainers can open private exports in ordinary SQLite tools; see [Database at-rest encryption decision](database-encryption-decision.md).
 
 Works on macOS, Windows, Linux (.deb / .rpm / AppImage), and Flatpak. Local data paths:
 
@@ -52,17 +74,18 @@ Works on macOS, Windows, Linux (.deb / .rpm / AppImage), and Flatpak. Local data
 
 **What to read first in `debug-snapshot.json` (ignore misleading `offline-*` ids):**
 
-| Field                                                                   | Healthy connected example | Meaning                                                                                                       |
-| ----------------------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `sessionSummary.<protocol>.liveSession`                                 | `true`                    | RF/MQTT session is live                                                                                       |
-| `sessionSummary.<protocol>.sessionState`                                | `"live"`                  | Not DB-hydrated-only                                                                                          |
-| `activeTab.liveSession`                                                 | `true`                    | Active protocol tab is connected                                                                              |
-| `warnings`                                                              | `[]`                      | No stuck-chat signatures detected                                                                             |
-| `mainLiveness` (top-level)                                              | object                    | `mainUptimeSec`, `lastRendererHeartbeatAgeMs`, `rendererUnresponsiveSeen`, `rss`, `heapUsed` — hang triage    |
-| `rendererMemory` (top-level)                                            | object                    | Isolation/API availability and up to 24 timestamped renderer memory totals; separate from main-process memory |
-| `meshcore.roomsUnreadEstimate`                                          | number                    | Computed Rooms tab badge (known room servers only)                                                            |
-| `meshcore.orphanRoomMessageCount`                                       | number                    | Room posts whose `room_server_id` is not in current contacts                                                  |
-| `meshcore.roomNodeCount` / `roomMessageCount` / `roomsLastReadKeyCount` | numbers                   | Rooms triage counts                                                                                           |
+| Field                                                                   | Healthy connected example | Meaning                                                                                                    |
+| ----------------------------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `sessionSummary.<protocol>.liveSession`                                 | `true`                    | RF/MQTT session is live                                                                                    |
+| `sessionSummary.<protocol>.sessionState`                                | `"live"`                  | Not DB-hydrated-only                                                                                       |
+| `activeTab.liveSession`                                                 | `true`                    | Active protocol tab is connected                                                                           |
+| `warnings`                                                              | `[]`                      | No stuck-chat signatures detected                                                                          |
+| `mainLiveness` (top-level)                                              | object                    | `mainUptimeSec`, `lastRendererHeartbeatAgeMs`, `rendererUnresponsiveSeen`, `rss`, `heapUsed` — hang triage |
+| `rendererMemory` (top-level)                                            | object                    | Isolation/API availability and up to 24 in-session timestamped renderer memory totals                      |
+| `rendererMemoryDurable` (top-level)                                     | object                    | SQLite summary plus retention-bounded timestamped samples (2h auto + manual); both export modes            |
+| `meshcore.roomsUnreadEstimate`                                          | number                    | Computed Rooms tab badge (known room servers only)                                                         |
+| `meshcore.orphanRoomMessageCount`                                       | number                    | Room posts whose `room_server_id` is not in current contacts                                               |
+| `meshcore.roomNodeCount` / `roomMessageCount` / `roomsLastReadKeyCount` | numbers                   | Rooms triage counts                                                                                        |
 
 Zip contents also include **`mesh-client.log.1`** when present (prior session preserved on restart, or size-rotated backup; export may tail-cap large backups). Only the private developer bundle includes **`mecp-received.log`** / **`mecp-received.log.1`** (durable MECP emergency audit trail — separate from the session app log); the public-safe GitHub report always omits them.
 
@@ -150,6 +173,21 @@ under the [local data directory](#reporting-bugs-export-for-github-app-tab), and
 
 USB serial may ask you to choose the port again because browser grants belong to an origin.
 LoRa Bluetooth uses the native sidecar and has no browser Bluetooth grant to migrate.
+
+### Linux AppImage: About still shows the previous version after downloading a newer AppImage
+
+**Symptom**: You download `Mesh-client-X.Y.Z.AppImage` from [GitHub Releases](https://github.com/Colorado-Mesh/mesh-client/releases), run it, and **Help → About** still shows the older version (for example `6.5.0` after downloading `6.6.0`).
+
+**Cause**: The published AppImage embeds the version from `package.json` (About uses Electron `app.getVersion()`). A filename that says `X.Y.Z` with About showing an older release usually means the process that actually started is still an older integrated copy — commonly **[AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher)** (or a leftover desktop entry under `~/Applications` / `~/.local/share/applications`) intercepting the new file and launching the previously integrated binary. In-app updates can hit the same trap when `$APPIMAGE` points at AppImageLauncher’s FUSE mount instead of the real file.
+
+**What to do**
+
+1. Fully quit Mesh-client (check the system tray / no leftover process).
+2. Confirm the file you downloaded matches the release checksum in `latest-linux.yml` / `latest-linux-arm64.yml` on the same release tag.
+3. If AppImageLauncher (or similar) is installed: remove the old Mesh-client integration, or move/delete the older AppImage under `~/Applications`, then run the new AppImage once and re-integrate if you want a launcher entry.
+4. Or run the new file directly from a terminal (`chmod +x` then `./Mesh-client-X.Y.Z.AppImage`) and check About again.
+
+Official release packaging smoke extracts each AppImage and asserts the embedded `app.asar` / `X-AppImage-Version` match `package.json`, so a mislabeled GitHub asset would fail CI.
 
 ### Linux packaged app: `Cannot find module 'readable-stream'`
 
@@ -460,12 +498,13 @@ The **outer Flatpak bubblewrap sandbox** still isolates the app when Chromium ru
 - The app pairs LoRa radios itself on Windows: when you pick a device or click Reconnect, it checks the pairing state and, if the radio is not paired, asks for the PIN (MeshCore: the PIN on the radio's screen; Meshtastic: prefilled `123456`) before connecting. Pairing only in **Settings → Bluetooth & devices** can leave some radios (for example the L1 Pro MeshCore companion) half-paired, which stalls the connection.
 - If the pair-state check times out or pairing fails, the app does not connect and offers **Remove & Re-pair Device**. Use it, or remove every entry for the radio in **Settings → Bluetooth & devices** and try again.
 - **Paired, Windows shows the radio as "Connected", but mesh-client will not connect:** a MeshCore companion stops advertising while any central holds its link (the Windows pairing link, or another app such as the MeshCore desktop app), so a scan cannot find it. When the scan misses a radio that Windows reports as connected, the app connects to it by Bluetooth address instead (log line `peripheral not advertising — connecting by address (windows)`). A radio that Windows does not report as connected is treated as absent (`… skipping address fallback`). If the connection still fails, close other apps that use the radio (MeshCore desktop or phone app), power-cycle the radio, and connect again.
-- **The radio shows up in the scan list, but connecting fails with `Bluetooth stack unresponsive` (or `connect timed out` / `GATT setup timed out`):** the radio was found, but Windows never finished the GATT connection. The `gatt connect stage` lines in the log (`lookup`, `found`, `connect`, `discover_services`, `subscribe`) show which step stalled. Close other apps connected to the radio, toggle Bluetooth off and on, power-cycle the radio, and retry. If it keeps failing, export a developer support bundle.
+- **The radio shows up in the scan list, but connecting fails with `Bluetooth stack unresponsive` (or `connect timed out` / `GATT setup timed out`):** the radio was found, but Windows never finished the GATT connection. The `gatt connect stage` lines in the log (`lookup`, `found`, `connect`, `discover_services`, optional `rediscover` / `uuid_probe`, `subscribe`) show which step stalled. Close other apps connected to the radio, toggle Bluetooth off and on, power-cycle the radio, and retry. If pairing succeeded and the stall is at `discover_services`, see [MeshCore Bluetooth](troubleshooting-meshcore.md#meshcore-cannot-connect-via-bluetooth-usb-or-http). If it keeps failing, export a developer support bundle.
 
 **Linux-specific:**
 
 - LoRa BLE uses the reticulum-sidecar **btleplug** stack (same as macOS/Windows), not Web Bluetooth. You still need a working Bluetooth stack (`systemctl status bluetooth` / `rfkill list`).
-- **Flatpak:** Ensure the package allows Bluetooth (`--allow=bluetooth` with BlueZ talk-name). If pairing tools are missing in the sandbox, use the official AppImage/`.deb`/`.rpm`, or pair the radio on the host with `bluetoothctl` and retry.
+- **AppImage `gatt:start-scan` / `Error: fetch failed`:** usually the shared reticulum sidecar exited before HTTP came up (not BlueZ). Check logs for `[ReticulumSidecar] exited code=1` and follow [Reticulum sidecar won't start](troubleshooting-reticulum.md#reticulum-sidecar-wont-start-or-health-poll-times-out) (AppImage `ldd` / extract self-check).
+- **Flatpak:** The package allows Bluetooth (`--allow=bluetooth` + `--system-talk-name=org.bluez`). In-app PIN pairing uses BlueZ D-Bus directly (no `bluetoothctl` in the sandbox). If pairing still fails, confirm `bluetoothd` is running on the host, or pair in system Bluetooth settings / host `bluetoothctl`, then Connect again from Flatpak. AppImage/`.deb`/`.rpm` remain alternatives.
 - If the Bluetooth adapter isn't detected, check: `systemctl status bluetooth` and `rfkill list`.
 - If device pairing fails with `pairing_required` / connection attempt failed, try **"Remove & Re-pair Device"** in the app, or manually remove via `bluetoothctl`:
   ```bash
@@ -488,6 +527,8 @@ The **outer Flatpak bubblewrap sandbox** still isolates the app when Chromium ru
 
 **Fix**: Click **Forget this device** if shown, then **Connect** and select the radio again.
 
+Startup auto-connect now runs on Linux as well (same remembered-peripheral path as macOS/Windows). If the radio is off or unpaired, the **Restore connection** card remains; for Linux re-pair guidance see **Linux-specific** under BLE known issues (`bluetoothctl` remove + re-pair from the app).
+
 ### Dual-radio BLE startup / wake stagger
 
 When both Meshtastic and MeshCore have **different** saved BLE peripherals, concurrent sidecar GATT sessions are allowed. Startup and wake still **stagger** auto-connect so both stacks do not contend on the adapter at once:
@@ -504,6 +545,19 @@ See also wake recovery under [Sleep, wake, and long-running sessions](#sleep-wak
 ### Serial port not detected
 
 See [development-environment.md](development-environment.md) for OS-specific serial setup and driver guidance.
+
+### Windows: Dual CP2105 Standard and Enhanced COM ports
+
+**Symptoms:** Device Manager shows **Silicon Labs Dual CP2105 USB to UART Bridge: Standard COM Port (COMx)** and **Enhanced COM Port (COMy)** with healthy drivers. Auto-reconnect opens a port but Configure never finishes, or the Log shows `Multiple matching serial devices found` / `No matching previously used serial device found`.
+
+**Cause:** Both interfaces share the same USB VID/PID (Silicon Labs' CP2105 default is often `10C4:EA70`; manufacturers may customize it, e.g. `10C4:EA60`). When Chromium `portId` is missing or unstable, gesture-free reconnect cannot tell Standard from Enhanced and must not guess.
+
+**What to do:**
+
+1. Ignore unrelated COMs (LTE modems, Intel SOL, etc.).
+2. Connection → **Select serial port** (do not rely only on Restore / auto-connect).
+3. Grant **Standard** first; if Configure hangs, Disconnect and grant **Enhanced**. Keep whichever reaches configured — board wiring decides which UART is the companion link.
+4. If both hang, quit mesh-client, unplug/replug USB, or reboot Windows once, then retry Standard → Enhanced.
 
 ### Linux: serial port access denied
 
@@ -549,6 +603,20 @@ If auto-recovery does not help:
 2. Open **Log → Analyze** after enabling **debug** — look for **USB Serial Reconnect** patterns.
 
 This applies on **Windows, macOS, and Linux** (same Web Serial stack). Linux **permission denied** before the first connect is a separate issue — see [Linux: serial port access denied](#linux-serial-port-access-denied).
+
+### USB serial after sleep (connected UI, no radio activity)
+
+**Symptoms (all OSes):** Laptop sleeps with a USB radio connected; after wake Mesh-Client still shows **USB connected**, but there is **no RF / chat activity** for a long time. Restarting only the radio or only the app may not help; a full **OS reboot** clears it.
+
+**Cause:** Chromium Web Serial / OS CDC can leave a **zombie open port** across sleep. `navigator.serial` disconnect often does **not** fire on sleep. mesh-client treats serial as **untrusted after resume**, runs a short companion delivery probe, and uses a faster silence watchdog (~30s) until the probe succeeds. Look in the Log for `[serialDeliveryProbe]`, `[serialDeliveryHealth]`, and `[usePowerRecovery]`.
+
+**What to do:**
+
+1. Quit mesh-client completely, unplug and replug USB, reopen, and reconnect (or use **Select serial port**).
+2. If that fails, reboot the computer — some Windows CDC drivers stay wedged until then.
+3. Capture a **Developer** support bundle **while stuck** (with Log debug on) if you need help diagnosing.
+
+See also [Sleep, wake, and long-running sessions](#sleep-wake-and-long-running-sessions).
 
 ### Serial port auto-rediscovery after reconnect exhaustion
 
@@ -627,10 +695,34 @@ After sleep or hibernate, mesh-client uses the same resume path as macOS: reconn
 - **BLE stuck after wake** (`connect_timeout`, peripheral not found, or GATT session errors in the app log): **Exit mesh-client fully**, toggle **Bluetooth off → on** in **Settings → Bluetooth & devices** (or disable/enable the adapter in **Device Manager**), wait a few seconds, reopen the app, then use **Connect**. If disconnects persist, update the Bluetooth driver in Device Manager.
 - **MQTT-only:** Transient errors such as `ENETDOWN` or `ENETUNREACH` after wake should recover automatically.
 - **Renderer hung after wake:** Same as macOS — if you see `[main] renderer unresponsive after system resume (no heartbeat within 30s)` without `[usePowerRecovery]` logs, quit fully and relaunch.
+- **USB serial connected but silent after wake:** Same zombie CDC path as [USB serial after sleep](#usb-serial-after-sleep-connected-ui-no-radio-activity) — quit + replug, or reboot Windows if the COM driver is wedged.
 
 **Linux:** Same sidecar GATT path as macOS/Windows; see **Linux-specific** under [BLE known issues](#ble-known-issues) for BlueZ / Flatpak steps.
 
 **Reticulum (all platforms):** On suspend, `onPowerSuspend` clears in-memory rnsh sessions and rncp transfers. On resume, `onPowerResume` restarts the sidecar via `connect()` unless the user disconnected.
+
+### Keeping the computer awake (power save)
+
+**App → Window → Keep computer awake while connected** controls when mesh-client holds Electron’s `prevent-app-suspension` blocker:
+
+| Mode                          | Behaviour                                                                                                                                                                                                                                                                                                             |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Radio link only** (default) | Hold only while a Meshtastic/MeshCore link is live over Bluetooth or USB serial, or while the Reticulum sidecar is running with an enabled BLE RNode or serial RNode/KISS interface in config. TCP/Wi-Fi companions, MQTT, and network-only Reticulum do **not** hold it (wake recovery reconnects them — see above). |
+| **Any connection**            | Hold for any radio, MQTT, or Reticulum sidecar (previous always-on behaviour).                                                                                                                                                                                                                                        |
+| **Never**                     | Never hold the blocker.                                                                                                                                                                                                                                                                                               |
+
+**Linux display caveat:** On Linux, Chromium’s freedesktop PowerManagement inhibit also disables DPMS / screen blanking for many power managers (XFCE, KDE). If monitors must sleep while a BLE/USB radio is connected, choose **Never**. There is no Electron API for “block suspend only.”
+
+**Verify (Linux):**
+
+```bash
+gdbus call --session --dest org.freedesktop.PowerManagement \
+  --object-path /org/freedesktop/PowerManagement/Inhibit \
+  --method org.freedesktop.PowerManagement.Inhibit.GetInhibitors
+xset q | grep -A2 DPMS
+```
+
+Support log line: `[main] power-save policy: <mode> hold|release`.
 
 ### Long-running sessions (multi-day uptime)
 
@@ -643,13 +735,24 @@ If mesh-client stays open for **days** on a busy mesh (especially **MeshCore BLE
 - If the app crashes, save **`~/Library/Logs/DiagnosticReports/Mesh-client-*.ips`** (macOS) before relaunching; include the `.ips` and exported log when reporting.
 - **Reporting a crash or lockup:** Prefer **Export for Developer / GitHub before restart** if the UI still responds. After a forced restart, export anyway — startup preserves the previous session log as `mesh-client.log.1` (also included in support bundles). Note app version, OS, uptime (`[main] long-session health` / snapshot `mainLiveness`), whether MeshCore BLE was connected, and any `[main] renderer heartbeat stalled` / `webContents unresponsive` lines.
 
-**Renderer memory:** App → Support shows the latest browser estimate and recent samples. Use
-**Sample now**, or keep the window visible for automatic samples about every five minutes.
-The history retains 24 totals for the current session and is included as `rendererMemory` in
-support bundles and Copy Debug Snapshot. Sampling pauses while hidden. If isolation or the
-browser memory API is unavailable, the section explains why; file-origin recovery normally
-has no samples. Compare trends within a session, since browser estimates vary between app
-versions and do not measure the same allocations as `mainLiveness`.
+**Renderer memory:** App → Support shows the latest working-set estimate, optional JS heap /
+DOM counts, and deltas vs the previous sample. Use **Sample now** for an immediate reading.
+The main process records one renderer process working-set sample shortly after start, then
+about every **two hours** whether or not the window is backgrounded; those rows are
+persisted in SQLite and included as `rendererMemoryDurable.samples` (plus a summary;
+heap/DOM when the renderer recorded them) in both GitHub and Developer support bundles and
+Copy Debug Snapshot. The live Support ring (`rendererMemory`) retains up to 24 session
+totals and draws a **time-scaled** sparkline that breaks across long gaps. Interpreting
+deltas:
+
+- Working set ↑ and JS heap ↑ together → likely retained JavaScript.
+- Working set ↑ while JS heap flat → non-JS (wasm, GPU/code cache, OS working-set high water).
+- Either ↓ after a long idle → often reclaim, not a leak.
+
+If isolation or the browser memory API is unavailable, the section explains why; on-demand
+browser estimates still need a visible window. Compare trends within a session or durable
+export span; browser estimates vary between app versions and do not measure the same
+allocations as `mainLiveness`.
 
 After **24 hours** of uptime, the main process logs periodic **long-session health** lines (`[main] long-session health …`) with memory and per-session BLE timer state. While the window and renderer document are visible, missing renderer heartbeats for ~90s also log `[main] renderer heartbeat stalled`. Heartbeats intentionally pause for hidden documents, including windows fully covered by another window on macOS; the renderer reports that pause to the watchdog. Refocusing the app rearms detection. A heartbeat warning alone does not establish a renderer hang or a system-wide freeze.
 
@@ -730,7 +833,7 @@ After **24 hours** of uptime, the main process logs periodic **long-session heal
 
 ## Meshtastic
 
-Battery, voltage, or uptime for your own node looks wrong or never updates? See [Meshtastic: mesh vs local client telemetry](meshtastic-telemetry-local-client.md).
+Full guide: [Meshtastic](meshtastic.md). Battery, voltage, or uptime for your own node looks wrong or never updates? See [Meshtastic: mesh vs local client telemetry](meshtastic-telemetry-local-client.md).
 
 ### Meshtastic Modules tab: “waiting for settings”
 
@@ -779,10 +882,11 @@ When the Meshtastic SDK logs a routing / queue failure, mesh-client intercepts m
 
 ## MeshCore
 
-MeshCore-specific problems moved to [MeshCore troubleshooting](troubleshooting-meshcore.md):
+Full guide: [MeshCore](meshcore.md). MeshCore-specific problems moved to [MeshCore troubleshooting](troubleshooting-meshcore.md):
 
 - [MeshCore TCP connect stuck or reconnect loop on OpenHop](troubleshooting-meshcore.md#meshcore-tcp-connect-stuck-or-reconnect-loop-on-openhop)
 - [MeshCore TCP / pyMC: initial connect MsgWaiting drain slow or paused](troubleshooting-meshcore.md#meshcore-tcp--pymc-initial-connect-msgwaiting-drain-slow-or-paused)
+- [MeshCore: DM fails with radio contact table full](troubleshooting-meshcore.md#meshcore-dm-fails-with-radio-contact-table-full)
 - [MeshCore contact delete and sticky Rooms badge](troubleshooting-meshcore.md#meshcore-contact-delete-and-sticky-rooms-badge)
 - [MeshCore contact age prune and favorites](troubleshooting-meshcore.md#meshcore-contact-age-prune-and-favorites)
 - [MeshCore: UI slow or frozen with large repeater lists (USB serial)](troubleshooting-meshcore.md#meshcore-ui-slow-or-frozen-with-large-repeater-lists-usb-serial)
@@ -850,7 +954,7 @@ Reticulum-specific problems moved to [Reticulum troubleshooting](troubleshooting
 
 ## TAK (CoT gateway)
 
-The **TAK** tab runs a local CoT server and a remote relay to an OpenTAKServer, FreeTAKServer, or TAK Server. The relay uses TLS or plain TCP; plain TCP is unencrypted and is not saved for launch auto-connect. TAK Servers that use logins issue a client certificate from a username and password on the enrollment port (usually 8446). Inbound CoT from local clients and the remote server shows as contacts on the map. The status bar uses one TAK label that combines the local server and the remote relay (for example, "TAK running, remote connected").
+Full guide: [TAK gateway](tak.md). The **TAK** tab runs a local CoT server and a remote relay to an OpenTAKServer, FreeTAKServer, or TAK Server. The relay uses TLS or plain TCP; plain TCP is unencrypted and is not saved for launch auto-connect. TAK Servers that use logins issue a client certificate from a username and password on the enrollment port (usually 8446). Inbound CoT from local clients and the remote server shows as contacts on the map. The status bar uses one TAK label that combines the local server and the remote relay (for example, "TAK running, remote connected").
 
 ### EUD reports “TLS certificate invalid” / cannot connect with a mesh-client data package
 
@@ -882,6 +986,8 @@ openssl pkcs12 -export -nokeys -in ca.pem -out truststore.p12 -caname mesh-clien
 ```
 
 ## Chat, nodes, and notifications
+
+Full guide: [Chat](chat.md).
 
 ### Unread messages but no app-icon badge
 
@@ -1050,6 +1156,23 @@ Legacy SQLite rows could cross-contaminate the shared `nodes` table before proto
 
 **Chat desktop notifications** appear for Meshtastic, MeshCore, Reticulum LXMF Chat and RRC, but only while the app window is inactive. They are visual-only (`silent: true`) and follow the same mutes as the sound. Typed sounds come from the app’s Web Audio path. The main process session permission handlers must allow `notifications`; otherwise the renderer's `Notification.permission` reads `denied` and nothing is shown (the log prints `[permissions] checkHandler: notifications → denied`). If the log shows `granted` and still nothing appears, check that the OS allows notifications for Mesh-Client.
 
+### Windows: Preview silent and Mesh-client missing from Volume mixer
+
+**Symptoms**
+
+- **App → Notifications → Preview** is silent for every tone (presets and imported WAV).
+- No Preview error in the UI; no `[notificationSounds] … failed` lines in the log.
+- Mesh-client never appears under Windows **Volume mixer** while other apps play fine on the same output (including USB speakers).
+
+**Cause**
+
+- Chromium’s out-of-process / sandboxed audio service sometimes never opens a WASAPI session on Windows 11 (especially with certain USB outputs). Web Audio can schedule oscillators successfully while no hardware stream exists ([#1487](https://github.com/Colorado-Mesh/mesh-client/issues/1487)).
+
+**Fix**
+
+- Use a build that disables `AudioServiceOutOfProcess` / `AudioServiceSandbox` on win32 and plays notification tones through Windows `System.Media.SoundPlayer` (rendered WAV), not only through live Web Audio.
+- Confirm system volume and the default output device; then retry Preview. The app should appear in the mixer (or SoundPlayer briefly occupies an audio session) when a tone plays.
+
 ## Diagnostics and map
 
 ### Diagnostics panel: "restored from last session" banner
@@ -1082,11 +1205,11 @@ Legacy SQLite rows could cross-contaminate the shared `nodes` table before proto
 
 ### Graph or Topology does not show all nodes
 
-**Symptoms**: MeshCore/Meshtastic **Graph** or Reticulum **Topology** says it is showing 400 of N nodes even with **Show distant peers** ticked and **Max hops** set to **All hops**.
+**Symptoms**: MeshCore/Meshtastic **Graph** or Reticulum **Topology** says it is showing 1000 of N nodes even with **Max hops** set to **Show all**.
 
-**Cause**: The force-directed layout has a hard visible-node budget of **400** after hop filters. Numeric **Max hops** is not gated by Show distant. Unknown hops are omitted unless Max hops is **All hops** and Show distant is on. The nearby hop ceiling applies only when Max hops is **All hops**. Leftover nodes beyond the layout budget are omitted on purpose. Reticulum Topology also ingests at most 800 path-table rows after hop filters (sidecar 2,000).
+**Cause**: The force-directed layout has a hard visible-node budget of **1000** after hop filters. Leftover nodes beyond the layout budget are omitted on purpose (closer hops are preferred when truncating). Reticulum Topology also ingests at most 1200 path-table rows after hop filters (sidecar 2,000). Force layout uses grid repulsion above 400 nodes.
 
-**Fix**: This is expected. The toolbar note states the 400-node limit. Turn on **Show distant peers** and set **Max hops** to **All hops** to include multi-hop peers up to 400. On Topology, use **RF only** to drop TCP/I2P hubs if you only want RNode/KISS/BLE. Narrow **Max hops** if the graph is too dense.
+**Fix**: This is expected. The toolbar note states the 1000-node limit. Set **Max hops** to **Show all** to include multi-hop and unknown-hop peers up to 1000. On Topology, use **RF only** to drop TCP/I2P hubs if you only want RNode/KISS/BLE. Narrow **Max hops** if the graph is too dense.
 
 ### No signal bars on some nodes
 
@@ -1096,13 +1219,15 @@ Legacy SQLite rows could cross-contaminate the shared `nodes` table before proto
 
 ### Map tab without internet (offline / no WAN)
 
+See [Maps and offline maps](maps.md).
+
 **Basemap tiles:** The map background uses **OpenStreetMap** by default, with a **Dark (OpenStreetMap)** option styled locally without an API key. Use **Layers** under the status counts to switch basemaps and toggle overlays. Tiles are served through the privileged **`mesh-tiles:`** protocol and viewed tiles are cached automatically under the app **userData** `tile-cache/` directory (~1 GiB LRU). OpenStreetMap permits normal viewport caching but prohibits prefetching, so region downloads and **Auto-cache** are available only with **USGS Topo** selected. For USGS, **Download current view** estimates and confirms a region; downloads pause on a dropped connection and resume after ~60s stable online. **Clear tile cache** frees disk. **Without internet, uncached areas look blank**; cached tiles and local mesh overlays still render. Older CARTO dark tiles are kept on disk but are not displayed by the new dark source; view an area online once to cache its replacement. Developer reference: [`docs/development/offline-maps.md`](development/offline-maps.md).
 
 **Overlays:** **Node markers, polylines, position trails, and other vector layers** are separate from the tile layer. If nodes have latitude/longitude (from RF, MQTT, SQLite, or your session), those overlays can still **render on top of a missing or partial basemap**.
 
 **Your position offline:** Use **device GPS** when available, **Fixed Position** on the **Radio** tab, or **static coordinates** in app/GPS settings. The IP-geolocation fallback returns immediately with code `OFFLINE` when there is no WAN. See **GPS "Location unavailable" or stuck on the map** above. Positions heard over the mesh do not require internet.
 
-**USGS Topo blank offline:** **USGS Topo** covers the **United States only** — outside the US the basemap is blank by design. Tiles come from the fixed, allowlisted USGS National Map host (`basemap.nationalmap.gov`); if it is blocked by a firewall/proxy or down, uncached areas stay blank. Offline, only viewed or region-downloaded tiles render (select USGS Topo before **Download current view**). Above zoom 16 tiles are overzoomed and look soft. Custom tile URLs are rejected by design. See [offline-maps.md](development/offline-maps.md).
+**USGS Topo blank offline:** **USGS Topo** covers the **United States only** — outside the US the basemap is blank by design. Tiles come from the fixed, allowlisted USGS National Map host (`basemap.nationalmap.gov`); if it is blocked by a firewall/proxy or down, uncached areas stay blank. Offline, only viewed or region-downloaded tiles render (select USGS Topo before **Download current view**). Above zoom 16 tiles are overzoomed and look soft. Built-in basemaps still use fixed allowlisted hosts only; to add your own tiles, use a user-confirmed custom XYZ source or import an MBTiles package (Map → Offline maps → Custom sources). See [Maps and offline maps](maps.md#custom-map-sources) and [offline-maps.md](development/offline-maps.md).
 
 ### Verifying offline behavior (manual QA)
 
@@ -1146,7 +1271,7 @@ The app functions fully offline; this is not a critical error. When there is no 
 
 **Manage updates with a package manager:** Turn off **App → Updates → Download updates automatically**. The app still checks for updates and shows the new version in the footer, but only downloads it when you press **Download**. Installation always waits for you to restart.
 
-**Footer shows vX.Y.Z then Update error after Cut release:** The GitHub release may have been published with an `untagged-*` tag instead of `vX.Y.Z` (draft detach / leftover placeholder ref). On GitHub → Releases, confirm the latest release tag is `vX.Y.Z`. Repair with `GH_TOKEN=YOUR_ADMIN_PAT node scripts/repair-published-release-tag.mjs --tag vX.Y.Z`, or edit the release in the GitHub UI. CI prepare/finalize repair `tag_name` and delete orphan `untagged-*` refs; verify fails if any matching release is still untagged; a **Repair published release tag** workflow also runs on Publish.
+**Footer shows vX.Y.Z then Update error after Cut release:** The GitHub release may have been published with an `untagged-*` tag instead of `vX.Y.Z` (Publish can detach even after green finalize verify). On GitHub → Releases, confirm the latest release tag is `vX.Y.Z`. The **Repair published release tag** workflow auto-runs on Publish and should reattach `vX.Y.Z` within a minute — check that Actions run first. If it failed or the release predates auto-repair: dispatch the workflow from `main`, or run `GH_TOKEN=YOUR_ADMIN_PAT node scripts/repair-published-release-tag.mjs --tag vX.Y.Z`. CI prepare/finalize still repair drafts and delete orphan `untagged-*` refs; verify fails if any matching draft is still untagged.
 
 ### Language and translations
 
@@ -1193,7 +1318,7 @@ App → MECP → **Show MECP button in Chat** is off by default. Enable it to sh
 
 **What is the Incident tab?**
 
-**Incident** (pinned at the bottom of the rail, next to **App**) is the EMCOMM common operating picture — not a chat history. It lists **open** MECP emergencies only (resolved rows disappear; open MAYDAY and URGENT rows badge the tab, drills included; SAFETY and ROUTINE never badge). Each row shows:
+**Incident** (pinned at the bottom of the rail, next to **App**) is the EMCOMM common operating picture — not a chat history. It lists **open** MECP reports only (resolved rows disappear; every open row badges the tab, including SAFETY, ROUTINE, and drills). Each row shows:
 
 - Severity (MAYDAY / URGENT / SAFETY / ROUTINE) and MECP codes
 - Sender name, optional free text, ACK count, and which protocols heard the report
@@ -1209,7 +1334,7 @@ Emergency MECP uses the durable outbox (`priority: emergency`). It keeps retryin
 
 **Incident tab empty after restart**
 
-Incidents persist across restarts in local storage (`mesh-client:incidents`), and on startup the MECP watcher also upserts any MECP still in the hydrated chat history — without re-alerting. The tab can still be empty on a cold start when: local storage was cleared (or this is a fresh install / new profile), the incident was **Resolved** (only open/acked rows are listed), or the original message aged out of chat history before the store saw it. The badge counts open MAYDAY and URGENT rows, including drills (SAFETY and ROUTINE are listed but not counted). The durable record is always `mecp-received.log` (above).
+Incidents persist across restarts in local storage (`mesh-client:incidents`), and on startup the MECP watcher also upserts any MECP still in the hydrated chat history — without re-alerting. The tab can still be empty on a cold start when: local storage was cleared (or this is a fresh install / new profile), the incident was **Resolved** (only open/acked rows are listed), or the original message aged out of chat history before the store saw it. The badge counts every open row on the tab, including drills. The durable record is always `mecp-received.log` (above).
 
 **Watched node silence / battery / link-down alerts**
 

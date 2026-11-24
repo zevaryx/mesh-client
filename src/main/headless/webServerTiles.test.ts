@@ -5,7 +5,12 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { meshTilesUrlToWebPath, webTilesPathToMeshTilesUrl } from '../../shared/webBridgeProtocol';
+import {
+  meshTilesUrlToWebPath,
+  meshWeatherUrlToWebPath,
+  webTilesPathToMeshTilesUrl,
+  webTilesPathToMeshWeatherUrl,
+} from '../../shared/webBridgeProtocol';
 import { HeadlessIpcRegistry } from './ipcRegistry';
 import {
   createHeadlessWebServer,
@@ -19,6 +24,7 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 let tmpDir: string;
 let server: HeadlessWebServer | null = null;
 let tileHandler: ReturnType<typeof vi.fn<(request: Request) => Promise<Response>>>;
+let weatherHandler: ReturnType<typeof vi.fn<(request: Request) => Promise<Response>>>;
 
 async function startServer(token: string | null = TOKEN, withTiles = true): Promise<string> {
   const rendererDir = path.join(tmpDir, 'renderer');
@@ -33,7 +39,7 @@ async function startServer(token: string | null = TOKEN, withTiles = true): Prom
     token,
     host: '127.0.0.1',
     port: 0,
-    ...(withTiles ? { tileHandler } : {}),
+    ...(withTiles ? { tileHandler, weatherHandler } : {}),
   });
   return `http://127.0.0.1:${(await server.listen()).port}`;
 }
@@ -54,6 +60,9 @@ describe('headless map tiles', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-headless-tiles-'));
     tileHandler = vi.fn(() =>
+      Promise.resolve(new Response(PNG, { headers: { 'content-type': 'image/png' } })),
+    );
+    weatherHandler = vi.fn(() =>
       Promise.resolve(new Response(PNG, { headers: { 'content-type': 'image/png' } })),
     );
   });
@@ -146,6 +155,20 @@ describe('headless map tiles', () => {
     expect(res.headers.get('set-cookie')).toBeNull();
   });
 
+  it('serves weather radar tiles through the mesh-weather handler, under the tile cookie', async () => {
+    const base = await startServer();
+    const path = '/tiles/@weather/radar/rainviewer/abc/3/4/5.png';
+    expect((await fetch(`${base}${path}`)).status).toBe(401);
+    const cookie = await tilesCookie(base);
+    const res = await fetch(`${base}${path}`, { headers: { cookie } });
+    expect(res.status).toBe(200);
+    expect(weatherHandler).toHaveBeenCalledTimes(1);
+    expect(weatherHandler.mock.calls[0]?.[0].url).toBe(
+      'mesh-weather://radar/rainviewer/abc/3/4/5.png',
+    );
+    expect(tileHandler).not.toHaveBeenCalled();
+  });
+
   it('is 404 when no tile handler is configured', async () => {
     const base = await startServer(TOKEN, false);
     const cookie = await tilesCookie(base);
@@ -162,8 +185,19 @@ describe('tile URL mapping', () => {
     );
   });
 
+  it('maps mesh-weather URLs under the tile path, apart from basemap tiles', () => {
+    const template = 'mesh-weather://radar/iem/0/{z}/{x}/{y}.png';
+    expect(meshWeatherUrlToWebPath(template)).toBe('/tiles/@weather/radar/iem/0/{z}/{x}/{y}.png');
+    expect(webTilesPathToMeshWeatherUrl('/tiles/@weather/coverage/rainviewer/1/2/3.png', '')).toBe(
+      'mesh-weather://coverage/rainviewer/1/2/3.png',
+    );
+    expect(webTilesPathToMeshTilesUrl('/tiles/@weather/radar/x.png', '')).toBeNull();
+    expect(webTilesPathToMeshWeatherUrl('/tiles/osm/1/2/3.png', '')).toBeNull();
+  });
+
   it('leaves other URLs alone', () => {
     expect(meshTilesUrlToWebPath('https://example.com/a.png')).toBe('https://example.com/a.png');
+    expect(meshWeatherUrlToWebPath('https://example.com/a.png')).toBe('https://example.com/a.png');
     expect(webTilesPathToMeshTilesUrl('/ipc', '')).toBeNull();
   });
 });

@@ -1,5 +1,9 @@
 import { closeSerialPortIfOpen } from '@/renderer/lib/connection';
-import { loadLastSerialPortId, selectGrantedSerialPort } from '@/renderer/lib/serialPortSignature';
+import {
+  isAmbiguousSerialPortMatchError,
+  loadLastSerialPortId,
+  selectGrantedSerialPort,
+} from '@/renderer/lib/serialPortSignature';
 
 import { sleepMillis } from './binaryUtils';
 import {
@@ -71,9 +75,17 @@ async function pickGrantedFlasherPort(sessionOnly = false): Promise<SerialPort> 
   }
 
   const fallbackPortId = loadLastSerialPortId();
-  const port = selectGrantedSerialPort(granted, fallbackPortId);
-  await closeSerialPortIfOpen(port);
-  return port;
+  try {
+    const port = selectGrantedSerialPort(granted, fallbackPortId);
+    await closeSerialPortIfOpen(port);
+    return port;
+  } catch (err) {
+    if (isAmbiguousSerialPortMatchError(err)) {
+      assertWebSerialAvailable();
+      return navigator.serial.requestPort({ filters: [] });
+    }
+    throw err;
+  }
 }
 
 export interface RequestFlasherSerialPortOptions {
@@ -97,8 +109,8 @@ export async function requestFlasherSerialPort(
   if (options?.preferSessionReuse) {
     try {
       return await pickGrantedFlasherPort(true);
-    } catch {
-      // catch-no-log-ok session reuse failed — fall through to picker
+    } catch (e: unknown) {
+      console.debug('[renderer/lib/flasher/flasherSerial] catch:', e);
     }
   }
 
@@ -208,7 +220,7 @@ export async function safeCloseSerialPort(port: SerialPort | null | undefined): 
   if (!port) return;
   try {
     await closeSerialPortIfOpen(port);
-  } catch {
-    // catch-no-log-ok: port may already be closed after flash
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/flasher/flasherSerial] catch:', e);
   }
 }

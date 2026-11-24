@@ -10,6 +10,7 @@ import {
   applyMeshcoreChannelAdd,
   applyMeshcoreContactAdd,
 } from '@/renderer/lib/meshClientDeepLinkApply';
+import { offerMeshcoreChannelQr } from '@/renderer/lib/qrChannelHandoff';
 import { handleReticulumQrIngest } from '@/renderer/lib/reticulum/handleReticulumQrIngest';
 import { showReticulumQrIngestToast } from '@/renderer/lib/reticulum/showReticulumQrIngestToast';
 import { classifyMeshClientDeepLink } from '@/shared/meshClientDeepLink';
@@ -51,7 +52,9 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
           const outcome = await handleReticulumQrIngest(parsed.uri);
           showReticulumQrIngestToast(outcome, { t, addToast });
         })().catch((err: unknown) => {
-          console.error('[MeshClientDeepLinkHost] paper ingest failed: ' + errLikeToLogString(err));
+          console.error(
+            'mcL0754 [MeshClientDeepLinkHost] paper ingest failed: ' + errLikeToLogString(err),
+          );
           addToast(t('qrIngest.unknownLink'), 'error');
         });
         return;
@@ -164,7 +167,8 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
               return true;
             } catch (err) {
               console.error(
-                '[MeshClientDeepLinkHost] meshcore contact save failed: ' + errLikeToLogString(err),
+                'mcL0755 [MeshClientDeepLinkHost] meshcore contact save failed: ' +
+                  errLikeToLogString(err),
               );
               return false;
             }
@@ -180,39 +184,19 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
       }
       if (pending.kind === 'meshcoreChannelAdd') {
         const result = await applyMeshcoreChannelAdd(pending, {
-          applyChannel: (opts) =>
-            new Promise((resolve) => {
-              let settled = false;
-              const settle = (outcome: 'accepted' | 'rejected' | 'deferred') => {
-                if (settled) return;
-                settled = true;
-                resolve(outcome);
-              };
-              window.dispatchEvent(
-                new CustomEvent('mesh-client:meshcoreChannelFromQr', {
-                  detail: {
-                    ...opts,
-                    settle: (outcome: 'accepted' | 'rejected') => {
-                      settle(outcome);
-                    },
-                  },
-                }),
-              );
-              // No MeshcoreChannelSection listener → keep pending for Radio review.
-              queueMicrotask(() => {
-                settle('deferred');
-              });
-            }),
+          applyChannel: (opts) => offerMeshcoreChannelQr(opts),
         });
         if (result.ok && result.deferred) {
-          addToast(t('qrIngest.meshcoreChannelImported'), 'success');
+          addToast(t('qrIngest.meshcoreChannelPending'), 'info');
           return;
         }
         if (result.ok) {
           // MeshcoreChannelSection owns the prefill success toast.
           setPending(null);
         } else {
-          addToast(t(result.errorKey), 'error');
+          const variant =
+            result.errorKey === 'qrIngest.meshcoreChannelAlreadyPending' ? 'info' : 'error';
+          addToast(t(result.errorKey), variant);
         }
       }
     } finally {

@@ -23,6 +23,13 @@ import { isDeviceChooserCancel } from '@/renderer/lib/deviceChooserCancel';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { canTransmitLocation } from '@/renderer/lib/locationTransmit';
 import { shouldSuppressMeshtasticNodeHear } from '@/renderer/lib/meshcoreBleMacMeshtasticNodeId';
+import {
+  attachConfigureFailureAction,
+  cleanupSupersededStaleOpenedDevice,
+  isMeshtasticAttachSupersededError,
+  MESHTASTIC_ATTACH_SUPERSEDED_MESSAGE,
+  resolveSupersededAttemptLiveOwner,
+} from '@/renderer/lib/meshtastic/meshtasticAttachSuperseded';
 import { subscribeMeshtasticBackendCatchUp } from '@/renderer/lib/meshtastic/meshtasticBackendCatchUp';
 import {
   clearMeshtasticLockdownStatus,
@@ -116,6 +123,7 @@ import {
 import { verifyGattRfLink } from '../lib/bleReconnectHelper';
 import { withMeshtasticChannelIdentity } from '../lib/channelIdentity';
 import { MAX_IN_MEMORY_CHAT_MESSAGES, trimChatMessagesToMax } from '../lib/chatInMemoryBuffer';
+import { nextChatReceivedAt } from '../lib/chatReceiveOrder';
 import {
   getBlePeripheralIdFromMeshTransport,
   getSerialPortFromMeshTransport,
@@ -196,6 +204,7 @@ import {
   attachMeshtasticRuntimeWireEffects,
   type MeshtasticRuntimeWireEffectsDeps,
 } from '../lib/meshtastic/meshtasticRuntimeWireEffects';
+import { normalizeWaypointGeofenceForWire } from '../lib/meshtastic/meshtasticWaypointGeofence';
 import {
   meshtasticXmodemDownload,
   meshtasticXmodemUpload,
@@ -245,6 +254,7 @@ import { mergeMeshtasticTraceRouteIntoResultsMap } from '../lib/meshtasticTraceR
 import { consumeMqttUserDisconnect } from '../lib/mqttDisconnectIntent';
 import { publishOurPositionReference } from '../lib/ourPositionReference';
 import { parseStoredJson } from '../lib/parseStoredJson';
+import { isProtocolRfAutoConnectCancelled } from '../lib/protocolRfAutoConnectGate';
 import { MESHTASTIC_CAPABILITIES } from '../lib/radio/BaseRadioProvider';
 import { clearRadioSelfPosition, readRadioSelfPosition } from '../lib/radioSelfPosition';
 import type { MeshtasticRawPacketEntry } from '../lib/rawPacketLogConstants';
@@ -253,6 +263,12 @@ import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import { enrichMeshtasticReplyPreviews, resolveMeshtasticWireReplyId } from '../lib/replyPreview';
 import { rfConnectionTransportOpts } from '../lib/rfConnectionTypes';
 import { createRfReconnectController } from '../lib/rfReconnectController';
+import { isSerialPostWakeUntrusted, noteSerialDeliveryFailure } from '../lib/serialDeliveryHealth';
+import {
+  beginSerialPostWakeUntrustedWindow,
+  runSerialDeliveryProbe,
+  serialDeadThresholdMs,
+} from '../lib/serialDeliveryProbe';
 import { registerMeshtasticSerialDisconnectTarget } from '../lib/serialDisconnectRouter';
 import {
   captureSerialIdentityForRediscovery,
@@ -344,6 +360,7 @@ const meshtasticChannelProtobuf = ProtobufChannel as unknown as {
 const meshtasticMeshProtobuf = Mesh as unknown as {
   readonly UserSchema: DescMessage;
   readonly WaypointSchema: DescMessage;
+  readonly BoundingBoxSchema: DescMessage;
   readonly PositionSchema: DescMessage;
 };
 const meshtasticCannedMessagesProtobuf = CannedMessages as unknown as {
@@ -381,7 +398,7 @@ function persistMeshtasticMessage(message: ChatMessage): void {
   void window.electronAPI.db
     .saveMessage(withMeshtasticChannelIdentity(message))
     .catch((e: unknown) => {
-      console.warn('[useMeshtasticRuntime] saveMessage failed ' + errLikeToLogString(e));
+      console.warn('mcL1331 [useMeshtasticRuntime] saveMessage failed ' + errLikeToLogString(e));
     });
 }
 
@@ -794,7 +811,7 @@ export function useMeshtasticRuntime() {
       })
       .catch((e: unknown) => {
         console.warn(
-          '[useMeshtasticRuntime] mqtt.updateChannelKeys failed ' + errLikeToLogString(e),
+          'mcL1332 [useMeshtasticRuntime] mqtt.updateChannelKeys failed ' + errLikeToLogString(e),
         );
       });
   }, []);
@@ -863,7 +880,9 @@ export function useMeshtasticRuntime() {
     if (overlay === appSettings.topicPrefix.trim()) return;
 
     void window.electronAPI.mqtt.updateTopicPrefix({ topicPrefix: overlay }).catch((e: unknown) => {
-      console.warn('[useMeshtasticRuntime] mqtt.updateTopicPrefix failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1333 [useMeshtasticRuntime] mqtt.updateTopicPrefix failed ' + errLikeToLogString(e),
+      );
     });
   }, [moduleConfigs, state.status]);
 
@@ -1039,6 +1058,10 @@ export function useMeshtasticRuntime() {
       case 'ble':
         return { stale: BLE_STALE_THRESHOLD_MS, dead: BLE_DEAD_THRESHOLD_MS };
       case 'serial':
+        return {
+          stale: SERIAL_STALE_THRESHOLD_MS,
+          dead: serialDeadThresholdMs(isSerialPostWakeUntrusted()),
+        };
       case 'tcp':
         return { stale: SERIAL_STALE_THRESHOLD_MS, dead: SERIAL_DEAD_THRESHOLD_MS };
       case 'http':
@@ -1073,7 +1096,7 @@ export function useMeshtasticRuntime() {
         if (getStoredMeshProtocol() !== 'meshtastic') return;
         refreshOurPositionRef.current().catch((err: unknown) => {
           console.error(
-            '[useMeshtasticRuntime] GPS interval refresh error: ' + errLikeToLogString(err),
+            'mcL1334 [useMeshtasticRuntime] GPS interval refresh error: ' + errLikeToLogString(err),
           );
         });
       }, intervalSecs * 1000);
@@ -1111,7 +1134,7 @@ export function useMeshtasticRuntime() {
       stopGpsInterval();
 
       console.warn(
-        `[useMeshtasticRuntime] post-commit reboot recovery scheduled (${source}) — ` +
+        `mcL1335 [useMeshtasticRuntime] post-commit reboot recovery scheduled (${source}) — ` +
           `transport reset in ${MESHTASTIC_POST_REBOOT_RECONNECT_DELAY_MS}ms`,
       );
 
@@ -1142,8 +1165,11 @@ export function useMeshtasticRuntime() {
       if (elapsed > dead) {
         const linkStats = formatMeshtasticLinkStats(deviceRef.current?.transport);
         console.warn(
-          `[useMeshtasticRuntime] watchdog: ${transport} dead for ${elapsed}ms, triggering reconnect${linkStats}`,
+          `mcL1336 [useMeshtasticRuntime] watchdog: ${transport} dead for ${elapsed}ms, triggering reconnect${linkStats}`,
         );
+        if (transport === 'serial') {
+          noteSerialDeliveryFailure({ reason: 'watchdog-dead', connectionType: 'serial' });
+        }
         if (postConfigureSilence.noteDead()) {
           pushAppToast(
             i18n.t('connectionPanel.meshtasticSilentAfterConfigure'),
@@ -1155,7 +1181,7 @@ export function useMeshtasticRuntime() {
       } else if (elapsed > stale) {
         const linkStats = formatMeshtasticLinkStats(deviceRef.current?.transport);
         console.warn(
-          `[useMeshtasticRuntime] watchdog: ${transport} stale for ${elapsed}ms${linkStats}`,
+          `mcL1337 [useMeshtasticRuntime] watchdog: ${transport} stale for ${elapsed}ms${linkStats}`,
         );
         setState((s) => {
           if (s.status === 'configured' || s.status === 'connected') {
@@ -1165,6 +1191,29 @@ export function useMeshtasticRuntime() {
         });
       }
     }, WATCHDOG_INTERVAL_MS);
+    if (
+      connectionParamsRef.current?.type === 'serial' &&
+      isSerialPostWakeUntrusted() &&
+      deviceRef.current
+    ) {
+      const probeGeneration = reconnectGenerationRef.current;
+      void runSerialDeliveryProbe(
+        'meshtastic',
+        async () => {
+          const device = deviceRef.current;
+          if (!device) throw new Error('no device for post-wake probe');
+          // Active ToRadio round-trip — configure-completion alone must not clear untrusted.
+          await device.heartbeat();
+        },
+        {
+          isCurrent: () => reconnectGenerationRef.current === probeGeneration,
+        },
+      ).then((result) => {
+        if (result === 'failed' && reconnectGenerationRef.current === probeGeneration) {
+          handleConnectionLostRef.current();
+        }
+      });
+    }
   }, [getThresholds, postConfigureSilence]);
 
   useEffect(() => {
@@ -1198,7 +1247,7 @@ export function useMeshtasticRuntime() {
     if (mqttStatusRef.current === 'connected' || mqttStatusRef.current === 'connecting') return;
     void window.electronAPI.mqtt.connect(settings).catch((e: unknown) => {
       console.warn(
-        '[useMeshtasticRuntime] MQTT proxy gateway connect failed ' + errLikeToLogString(e),
+        'mcL1338 [useMeshtasticRuntime] MQTT proxy gateway connect failed ' + errLikeToLogString(e),
       );
     });
   }, [moduleConfigs, state.status]);
@@ -1258,7 +1307,8 @@ export function useMeshtasticRuntime() {
       })
       .catch((e: unknown) => {
         console.warn(
-          '[useMeshtasticRuntime] hydrate remote admin keys failed ' + errLikeToLogString(e),
+          'mcL1339 [useMeshtasticRuntime] hydrate remote admin keys failed ' +
+            errLikeToLogString(e),
         );
       });
   }, [state.status]);
@@ -1288,7 +1338,7 @@ export function useMeshtasticRuntime() {
     const api = window.electronAPI;
     if (!api?.mqtt) {
       console.error(
-        '[useMeshtasticRuntime] electronAPI.mqtt unavailable — preload not loaded; MQTT subscriptions skipped',
+        'mcL1340 [useMeshtasticRuntime] electronAPI.mqtt unavailable — preload not loaded; MQTT subscriptions skipped',
       );
       return;
     }
@@ -1434,7 +1484,8 @@ export function useMeshtasticRuntime() {
             })
             .catch((e: unknown) => {
               console.warn(
-                '[useMeshtasticRuntime] MQTT presence publish failed ' + errLikeToLogString(e),
+                'mcL1341 [useMeshtasticRuntime] MQTT presence publish failed ' +
+                  errLikeToLogString(e),
               );
             });
         };
@@ -1585,7 +1636,10 @@ export function useMeshtasticRuntime() {
       }
       if (typeof envRecordedAt === 'number') {
         const reading = environmentReadingFromNodePatch(nodeUpdate);
-        if (reading) recordEnvironmentReading('meshtastic', nodeUpdate.node_id, reading, 'mqtt');
+        const identityId = meshtasticIdentityIdRef.current;
+        if (reading && identityId) {
+          recordEnvironmentReading('meshtastic', identityId, nodeUpdate.node_id, reading, 'mqtt');
+        }
       }
     });
 
@@ -1740,17 +1794,27 @@ export function useMeshtasticRuntime() {
         m.channel === mqttWithPreviews.channel &&
         (m.to ?? undefined) === (mqttWithPreviews.to ?? undefined);
       const alreadyStored = dedupSource.some(isSameMqttMessage);
+      // Ordered by when it reached this app, not by the gateway radio's clock. A copy already in
+      // the store keeps its earlier receipt, and the save carries that receipt too, in case the
+      // first save never reached SQLite (which keeps the first saved row).
+      const storedCopy = alreadyStored ? dedupSource.find(isSameMqttMessage) : undefined;
+      const mqttReceived: ChatMessage = storedCopy
+        ? {
+            ...mqttWithPreviews,
+            ...(storedCopy.receivedAt != null ? { receivedAt: storedCopy.receivedAt } : {}),
+          }
+        : { ...mqttWithPreviews, receivedAt: nextChatReceivedAt() };
       setMessages((prev) => {
         if (prev.some(isSameMqttMessage)) return prev;
-        return trimChatMessagesToMax([...prev, mqttWithPreviews], MAX_IN_MEMORY_CHAT_MESSAGES);
+        return trimChatMessagesToMax([...prev, mqttReceived], MAX_IN_MEMORY_CHAT_MESSAGES);
       });
       if (storeId) {
-        upsertMessage(storeId, chatMessageToMessageRecord(mqttWithPreviews));
+        upsertMessage(storeId, chatMessageToMessageRecord(mqttReceived));
         if (!mqttTreatAsBacklog && !alreadyStored) {
           relayMeshtasticChatToTak(storeId, mqttWithPreviews);
         }
       }
-      persistMeshtasticMessage(mqttWithPreviews);
+      persistMeshtasticMessage(mqttReceived);
     });
 
     const unsubBrokerRaw = window.electronAPI.mqtt.onBrokerRaw((payload) => {
@@ -2034,7 +2098,6 @@ export function useMeshtasticRuntime() {
             `[useMeshtasticRuntime] Store & Forward SharedContact pushed for 0x${serverNodeId.toString(16)}`,
           );
         } catch (e: unknown) {
-          // catch-no-log-ok continue with history; radio may already hold the key
           console.debug(
             '[useMeshtasticRuntime] Store & Forward SharedContact push failed ' +
               errLikeToLogString(e),
@@ -2075,7 +2138,8 @@ export function useMeshtasticRuntime() {
           releaseStoreForwardHistoryRequest(sfHistoryRequestedServersRef.current, serverNodeId);
         }
         console.error(
-          '[useMeshtasticRuntime] Store & Forward history request failed ' + errLikeToLogString(e),
+          'mcL1342 [useMeshtasticRuntime] Store & Forward history request failed ' +
+            errLikeToLogString(e),
         );
         return { ok: false, code: 'send_failed' };
       }
@@ -2291,7 +2355,7 @@ export function useMeshtasticRuntime() {
           '[useMeshtasticRuntime] Noble BLE yield released — initiating Meshtastic reconnect',
         );
       } else {
-        console.warn('[useMeshtasticRuntime] Connection lost — initiating reconnect');
+        console.warn('mcL1343 [useMeshtasticRuntime] Connection lost — initiating reconnect');
       }
       isReconnectingRef.current = true;
     } else if (afterNobleYieldRelease) {
@@ -2300,7 +2364,7 @@ export function useMeshtasticRuntime() {
       );
     } else {
       console.warn(
-        '[useMeshtasticRuntime] Connection lost during reconnect — restarting reconnect cycle',
+        'mcL1344 [useMeshtasticRuntime] Connection lost during reconnect — restarting reconnect cycle',
       );
     }
 
@@ -2354,7 +2418,9 @@ export function useMeshtasticRuntime() {
       }
       scheduleMeshtasticReconnectAttemptRef.current();
     })().catch((e: unknown) => {
-      console.warn('[useMeshtasticRuntime] handleConnectionLost async ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1345 [useMeshtasticRuntime] handleConnectionLost async ' + errLikeToLogString(e),
+      );
     });
   }, [
     clearConfigureTimeout,
@@ -2547,7 +2613,7 @@ export function useMeshtasticRuntime() {
           await lateTransport.cleanup(opened.driverIdentityId);
           throw new Error('Reconnect superseded during configure');
         }
-        if (!(await verifyGattRfLink(params.type, 'meshtastic'))) {
+        if (!(await verifyGattRfLink(params.type === 'udp' ? 'tcp' : params.type, 'meshtastic'))) {
           await lateTransport.cleanup(opened.driverIdentityId);
           throw new Error('RF link lost after reconnect configure');
         }
@@ -2598,7 +2664,7 @@ export function useMeshtasticRuntime() {
         // the now-abandoned device until something else happens to tear them down.
         cleanupSubscriptions();
         console.warn(
-          `[useMeshtasticRuntime] Reconnect attempt ${reconnectAttemptRef.current} failed:` +
+          `mcL1346 [useMeshtasticRuntime] Reconnect attempt ${reconnectAttemptRef.current} failed:` +
             ' ' +
             errLikeToLogString(err),
         );
@@ -2635,6 +2701,9 @@ export function useMeshtasticRuntime() {
       console.debug(
         '[useMeshtasticRuntime] power resume — rehydrated reconnect params from storage',
       );
+    }
+    if (connectionParamsRef.current?.type === 'serial') {
+      beginSerialPostWakeUntrustedWindow();
     }
     console.debug('[useMeshtasticRuntime] power resume — resetting reconnect budget');
     reconnectAttemptRef.current = 0;
@@ -2697,7 +2766,7 @@ export function useMeshtasticRuntime() {
         );
         return;
       }
-      console.warn('[useMeshtasticRuntime] Noble BLE disconnected');
+      console.warn('mcL1347 [useMeshtasticRuntime] Noble BLE disconnected');
       handleConnectionLostRef.current();
     });
   }, []);
@@ -2778,7 +2847,7 @@ export function useMeshtasticRuntime() {
       httpAddress?: string,
       blePeripheralId?: string,
       lastSerialPortId?: string | null,
-    ): Promise<void> => {
+    ): Promise<number> => {
       clearConfigureTimeout();
       clearPostCommitRebootRecovery();
       deviceConfiguredRef.current = false;
@@ -2817,6 +2886,7 @@ export function useMeshtasticRuntime() {
       // Supersede any in-flight reconnect open so configure-timeout gating does not stick.
       reconnectConnectInFlightRef.current = false;
       reconnectGenerationRef.current++;
+      const attemptGeneration = reconnectGenerationRef.current;
       meshtasticRfReconnectRef.current.cancel();
       meshtasticBleReconnectExhaustedRef.current.clear();
       if (type === 'ble') {
@@ -2832,6 +2902,7 @@ export function useMeshtasticRuntime() {
         batteryPercent: undefined,
         batteryCharging: undefined,
       }));
+      return attemptGeneration;
     },
     [
       clearConfigureTimeout,
@@ -2849,9 +2920,28 @@ export function useMeshtasticRuntime() {
     [],
   );
 
+  const cleanupSupersededAttachAttempt = useCallback(async (attemptDevice: MeshDevice) => {
+    const liveOwner = resolveSupersededAttemptLiveOwner(deviceRef.current, attemptDevice, true);
+    await cleanupSupersededStaleOpenedDevice(liveOwner, attemptDevice).catch((e: unknown) => {
+      console.debug(
+        '[useMeshtasticRuntime] superseded attach attempt cleanup ' + errLikeToLogString(e),
+      );
+    });
+    if (deviceRef.current === attemptDevice) {
+      deviceRef.current = null;
+    }
+  }, []);
+
   const attachRfSession = useCallback(
-    async (driverIdentityId: string, type: ConnectionType, device?: MeshDevice): Promise<void> => {
-      const generation = reconnectGenerationRef.current;
+    async (
+      driverIdentityId: string,
+      type: ConnectionType,
+      device?: MeshDevice,
+      attemptGeneration?: number,
+    ): Promise<void> => {
+      // Prefer the generation captured at prepareRfConnect — re-reading here would adopt a
+      // newer connect's generation if prepare raced between open and attach.
+      const generation = attemptGeneration ?? reconnectGenerationRef.current;
       meshtasticDriverConnectedRef.current = true;
       meshtasticPendingDriverIdentityRef.current = driverIdentityId;
       const activeDevice =
@@ -2860,6 +2950,11 @@ export function useMeshtasticRuntime() {
         throw new Error(
           '[useMeshtasticRuntime] attachRfSession: ConnectionDriver returned no handle',
         );
+      }
+      if (reconnectGenerationRef.current !== generation) {
+        // Retire only this attempt's local transport — never identity-wide driver disconnect.
+        await cleanupSupersededAttachAttempt(activeDevice);
+        throw new Error(MESHTASTIC_ATTACH_SUPERSEDED_MESSAGE);
       }
       deviceRef.current = activeDevice;
       if (type === 'ble') {
@@ -2910,7 +3005,7 @@ export function useMeshtasticRuntime() {
           applyMeshtasticNodesToUi(driverIdentityId, cachedNodes);
         } catch (e) {
           console.warn(
-            '[useMeshtasticRuntime] attachRfSession db cache hydrate failed ' +
+            'mcL1348 [useMeshtasticRuntime] attachRfSession db cache hydrate failed ' +
               errLikeToLogString(e),
           );
         }
@@ -2934,21 +3029,34 @@ export function useMeshtasticRuntime() {
           await hydrateMeshtasticMessagesFromDb(driverIdentityId);
         } catch (e) {
           console.warn(
-            '[useMeshtasticRuntime] attachRfSession message cache hydrate failed ' +
+            'mcL1349 [useMeshtasticRuntime] attachRfSession message cache hydrate failed ' +
               errLikeToLogString(e),
           );
         }
       })();
 
-      await configureMeshtasticDeviceWithRetry(activeDevice, {
-        logTag: 'useMeshtasticRuntime attachRfSession',
-      });
+      try {
+        await configureMeshtasticDeviceWithRetry(activeDevice, {
+          logTag: 'useMeshtasticRuntime attachRfSession',
+        });
+      } catch (err) {
+        // Configure failed after a newer connect bumped generation — surface as superseded so
+        // callers clean up only this opened device and skip handleRfConnectFailure.
+        if (
+          attachConfigureFailureAction(reconnectGenerationRef.current, generation) === 'superseded'
+        ) {
+          await cleanupSupersededAttachAttempt(activeDevice);
+          throw new Error(MESHTASTIC_ATTACH_SUPERSEDED_MESSAGE);
+        }
+        throw err;
+      }
 
       if (reconnectGenerationRef.current !== generation) {
-        throw new Error('Attach superseded during configure');
+        await cleanupSupersededAttachAttempt(activeDevice);
+        throw new Error(MESHTASTIC_ATTACH_SUPERSEDED_MESSAGE);
       }
     },
-    [applyMeshtasticNodesToUi, markPacketSeen, wireSubscriptions],
+    [applyMeshtasticNodesToUi, cleanupSupersededAttachAttempt, markPacketSeen, wireSubscriptions],
   );
 
   const handleRfConnectFailure = useCallback(
@@ -2960,7 +3068,7 @@ export function useMeshtasticRuntime() {
         console.debug('[useMeshtasticRuntime] Connect cancelled at the device chooser');
       } else {
         console.error(
-          '[useMeshtasticRuntime] Connection failed: ' +
+          'mcL1350 [useMeshtasticRuntime] Connection failed: ' +
             errLikeToLogString(reason ?? new Error('unknown connection failure')),
         );
       }
@@ -2992,6 +3100,9 @@ export function useMeshtasticRuntime() {
         batteryCharging: undefined,
       });
       myNodeNumRef.current = 0;
+      if (connectionParamsRef.current?.type === 'serial') {
+        connectionParamsRef.current.serialPort = null;
+      }
       pushMqttChannelKeys();
     },
     [clearConfigureTimeout, cleanupSubscriptions, stopWatchdog, pushMqttChannelKeys],
@@ -3065,12 +3176,30 @@ export function useMeshtasticRuntime() {
       pushMqttChannelKeys,
     ],
   );
+  const cleanupStaleOpenedOnAttachSuperseded = useCallback(
+    async (opened: Awaited<ReturnType<typeof openMeshtasticTransport>> | undefined) => {
+      if (!opened) return;
+      // Ownership-aware: soft-retire shared GATT when a newer device owns the session;
+      // never identity-wide disconnect (shared offline-* identity would tear down the live slot).
+      await cleanupSupersededAttachAttempt(opened.device);
+    },
+    [cleanupSupersededAttachAttempt],
+  );
+
   const connect = useCallback(
     async (type: ConnectionType, httpAddress?: string, blePeripheralId?: string) => {
       const serialPortId = type === 'serial' ? loadLastSerialPortId() : undefined;
-      await prepareRfConnect(type, httpAddress, blePeripheralId, serialPortId);
+      const attemptGeneration = await prepareRfConnect(
+        type,
+        httpAddress,
+        blePeripheralId,
+        serialPortId,
+      );
       let opened: Awaited<ReturnType<typeof openMeshtasticTransport>> | undefined;
       let connectSucceeded = false;
+      // handleRfConnectFailure bumps reconnectGenerationRef — do not use generation equality
+      // alone in finally, or a failed owner would skip deferred reconnect settlement.
+      let settleBleSideEffects = true;
       try {
         console.debug('[useMeshtasticRuntime] connect', type, httpAddress ?? blePeripheralId);
         opened = await openMeshtasticTransport(type, {
@@ -3078,13 +3207,22 @@ export function useMeshtasticRuntime() {
           blePeripheralId,
           lastSerialPortId: serialPortId,
         });
-        await attachRfSession(opened.driverIdentityId, type, opened.device);
+        await attachRfSession(opened.driverIdentityId, type, opened.device, attemptGeneration);
         connectSucceeded = true;
       } catch (err) {
+        if (isMeshtasticAttachSupersededError(err)) {
+          console.debug(
+            '[useMeshtasticRuntime] connect abandoned — attach superseded by a newer session',
+          );
+          await cleanupStaleOpenedOnAttachSuperseded(opened);
+          // Newer attempt owns deferred BLE reconnect / bleConnectInProgress.
+          settleBleSideEffects = false;
+          return;
+        }
         await handleRfConnectFailure(opened?.driverIdentityId, err);
         throw err;
       } finally {
-        if (type === 'ble') {
+        if (type === 'ble' && settleBleSideEffects) {
           bleConnectInProgressRef.current = false;
           if (meshtasticDeferredReconnectRef.current) {
             meshtasticDeferredReconnectRef.current = false;
@@ -3098,7 +3236,13 @@ export function useMeshtasticRuntime() {
         }
       }
     },
-    [prepareRfConnect, attachRfSession, handleRfConnectFailure, openMeshtasticTransport],
+    [
+      prepareRfConnect,
+      attachRfSession,
+      handleRfConnectFailure,
+      openMeshtasticTransport,
+      cleanupStaleOpenedOnAttachSuperseded,
+    ],
   );
 
   /**
@@ -3113,16 +3257,22 @@ export function useMeshtasticRuntime() {
       lastSerialPortId?: string | null,
       blePeripheralId?: string,
     ) => {
-      await prepareRfConnect(type, httpAddress, blePeripheralId, lastSerialPortId);
+      const attemptGeneration = await prepareRfConnect(
+        type,
+        httpAddress,
+        blePeripheralId,
+        lastSerialPortId,
+      );
       let opened: Awaited<ReturnType<typeof openMeshtasticTransport>> | undefined;
       let connectSucceeded = false;
+      let settleBleSideEffects = true;
       const openAndAttach = async () => {
         opened = await openMeshtasticTransport(type, {
           httpAddress,
           blePeripheralId,
           lastSerialPortId,
         });
-        await attachRfSession(opened.driverIdentityId, type, opened.device);
+        await attachRfSession(opened.driverIdentityId, type, opened.device, attemptGeneration);
       };
       try {
         console.debug(
@@ -3142,15 +3292,32 @@ export function useMeshtasticRuntime() {
           await new Promise<void>((resolve) => {
             setTimeout(resolve, RF_SERIAL_OPEN_RETRY_DELAY_MS);
           });
+          if (
+            reconnectGenerationRef.current !== attemptGeneration ||
+            isProtocolRfAutoConnectCancelled('meshtastic')
+          ) {
+            console.debug(
+              '[useMeshtasticRuntime] connectAutomatic serial retry skipped — superseded or cancelled',
+            );
+            throw firstErr;
+          }
           opened = undefined;
           await openAndAttach();
         }
         connectSucceeded = true;
       } catch (err) {
+        if (isMeshtasticAttachSupersededError(err)) {
+          console.debug(
+            '[useMeshtasticRuntime] connectAutomatic abandoned — attach superseded by a newer session',
+          );
+          await cleanupStaleOpenedOnAttachSuperseded(opened);
+          settleBleSideEffects = false;
+          return;
+        }
         await handleRfConnectFailure(opened?.driverIdentityId, err);
         throw err;
       } finally {
-        if (type === 'ble') {
+        if (type === 'ble' && settleBleSideEffects) {
           bleConnectInProgressRef.current = false;
           if (meshtasticDeferredReconnectRef.current) {
             meshtasticDeferredReconnectRef.current = false;
@@ -3164,7 +3331,13 @@ export function useMeshtasticRuntime() {
         }
       }
     },
-    [prepareRfConnect, attachRfSession, handleRfConnectFailure, openMeshtasticTransport],
+    [
+      prepareRfConnect,
+      attachRfSession,
+      handleRfConnectFailure,
+      openMeshtasticTransport,
+      cleanupStaleOpenedOnAttachSuperseded,
+    ],
   );
 
   const disconnect = useCallback(async () => {
@@ -3231,7 +3404,7 @@ export function useMeshtasticRuntime() {
             .then(() => window.electronAPI.db.updateMessageStatus(resolvedPid, 'acked'))
             .catch((err: unknown) => {
               console.error(
-                '[useMeshtasticRuntime] device ack DB update failed:',
+                'mcL1351 [useMeshtasticRuntime] device ack DB update failed:',
                 err instanceof Error ? err.message : String(err),
               );
             });
@@ -3261,7 +3434,8 @@ export function useMeshtasticRuntime() {
             .updateMessageStatus(tempId, 'failed', error)
             .catch((e: unknown) => {
               console.warn(
-                '[useMeshtasticRuntime] updateMessageStatus failed ' + errLikeToLogString(e),
+                'mcL1352 [useMeshtasticRuntime] updateMessageStatus failed ' +
+                  errLikeToLogString(e),
               );
             });
         }
@@ -3278,7 +3452,7 @@ export function useMeshtasticRuntime() {
               .updateMessageStatus(rowPacketId, deviceStatus, existing.error, status)
               .catch((e: unknown) => {
                 console.warn(
-                  '[useMeshtasticRuntime] updateMessageStatus (mqtt) failed ' +
+                  'mcL1353 [useMeshtasticRuntime] updateMessageStatus (mqtt) failed ' +
                     errLikeToLogString(e),
                 );
               });
@@ -3339,6 +3513,8 @@ export function useMeshtasticRuntime() {
           payload: text,
           channel,
           timestamp: Date.now(),
+          // Taken before the save so the saved row keeps the receipt the live row holds.
+          receivedAt: nextChatReceivedAt(),
           packetId: tempId,
           receivedVia: deviceRef.current ? ('rf' as const) : ('mqtt' as const),
           status: deviceRef.current ? ('sending' as const) : undefined,
@@ -3411,7 +3587,7 @@ export function useMeshtasticRuntime() {
       } catch (e) {
         const msg = normalizeRemoteAdminError(e);
         console.warn(
-          '[useMeshtasticRuntime] setRemoteAdminKeyForNode failed ' + errLikeToLogString(e),
+          'mcL1354 [useMeshtasticRuntime] setRemoteAdminKeyForNode failed ' + errLikeToLogString(e),
         );
         throw new Error(msg);
       }
@@ -3594,7 +3770,7 @@ export function useMeshtasticRuntime() {
                     setRemoteConfigChannelsTailStatus('partial');
                   }
                   console.warn(
-                    '[useMeshtasticRuntime] remote config background fetch failed ' +
+                    'mcL1355 [useMeshtasticRuntime] remote config background fetch failed ' +
                       errLikeToLogString(e),
                   );
                 } finally {
@@ -3615,7 +3791,7 @@ export function useMeshtasticRuntime() {
               setRemoteConfigChannelsTailStatus('partial');
             }
             console.warn(
-              '[useMeshtasticRuntime] remote config background fetch failed ' +
+              'mcL1356 [useMeshtasticRuntime] remote config background fetch failed ' +
                 errLikeToLogString(e),
             );
             return;
@@ -3624,7 +3800,7 @@ export function useMeshtasticRuntime() {
           setRemoteAdminStatus('error');
           setRemoteAdminError(msg);
           console.warn(
-            '[useMeshtasticRuntime] remote config fetch failed ' + errLikeToLogString(e),
+            'mcL1357 [useMeshtasticRuntime] remote config fetch failed ' + errLikeToLogString(e),
           );
         } finally {
           setRemoteAdminReadsActive(false);
@@ -3641,7 +3817,8 @@ export function useMeshtasticRuntime() {
     if (state.status !== 'configured') return;
     void refreshRemoteConfigSnapshot(configureTargetNodeNum, 'radio').catch((e: unknown) => {
       console.warn(
-        '[useMeshtasticRuntime] refreshRemoteConfigSnapshot effect failed ' + errLikeToLogString(e),
+        'mcL1358 [useMeshtasticRuntime] refreshRemoteConfigSnapshot effect failed ' +
+          errLikeToLogString(e),
       );
     });
   }, [configureTargetNodeNum, state.status, refreshRemoteConfigSnapshot]);
@@ -3656,7 +3833,7 @@ export function useMeshtasticRuntime() {
           setRemoteAdminStatus('error');
           setRemoteAdminError(msg);
           console.warn(
-            '[useMeshtasticRuntime] remote admin operation failed ' + errLikeToLogString(e),
+            'mcL1359 [useMeshtasticRuntime] remote admin operation failed ' + errLikeToLogString(e),
           );
           throw e;
         }
@@ -3667,7 +3844,8 @@ export function useMeshtasticRuntime() {
             try {
               resolve(await run());
             } catch (e) {
-              // catch-no-log-ok reject propagates to caller; run() already logged the failure
+              console.debug('[renderer/runtime/useMeshtasticRuntime] catch:', e);
+
               reject(e instanceof Error ? e : new Error(String(e)));
             }
           });
@@ -3703,7 +3881,7 @@ export function useMeshtasticRuntime() {
       .set('meshtasticConfigureTargetNodeNum', persistValue)
       .catch((e: unknown) => {
         console.warn(
-          '[useMeshtasticRuntime] meshtasticConfigureTargetNodeNum persist failed ' +
+          'mcL1360 [useMeshtasticRuntime] meshtasticConfigureTargetNodeNum persist failed ' +
             errLikeToLogString(e),
         );
       });
@@ -3765,8 +3943,8 @@ export function useMeshtasticRuntime() {
         );
         void window.electronAPI.appSettings
           .set('meshtasticConfigureTargetNodeNum', '')
-          .catch(() => {
-            // catch-no-log-ok best-effort clear persisted remote target on startup
+          .catch((e: unknown) => {
+            console.debug('[renderer/runtime/useMeshtasticRuntime] catch:', e);
           });
       }
       console.debug('[useMeshtasticRuntime] configure target defaulted to local radio on startup');
@@ -4052,7 +4230,10 @@ export function useMeshtasticRuntime() {
 
   const sendWaypoint = useCallback(
     async (wp: Omit<MeshWaypoint, 'from' | 'timestamp'>, dest = 0xffffffff, channel = 0) => {
-      if (!deviceRef.current) return;
+      if (!deviceRef.current) {
+        throw new Error('No Meshtastic device connected');
+      }
+      const geo = normalizeWaypointGeofenceForWire(wp);
       const waypoint: unknown = createMeshtasticMessage(meshtasticMeshProtobuf.WaypointSchema, {
         id: wp.id,
         latitudeI: Math.round(wp.latitude * 1e7),
@@ -4062,6 +4243,20 @@ export function useMeshtasticRuntime() {
         icon: wp.icon ?? 0,
         lockedTo: wp.lockedTo ?? 0,
         expire: wp.expire ?? 0,
+        geofenceRadius: geo.geofenceRadius,
+        ...(geo.boundingBox
+          ? {
+              boundingBox: createMeshtasticMessage(meshtasticMeshProtobuf.BoundingBoxSchema, {
+                longitudeWestI: geo.boundingBox.longitudeWestI,
+                latitudeSouthI: geo.boundingBox.latitudeSouthI,
+                longitudeEastI: geo.boundingBox.longitudeEastI,
+                latitudeNorthI: geo.boundingBox.latitudeNorthI,
+              }),
+            }
+          : {}),
+        notifyOnEnter: geo.notifyOnEnter,
+        notifyOnExit: geo.notifyOnExit,
+        notifyFavoritesOnly: geo.notifyFavoritesOnly,
       });
       beginMeshtasticNonChatOutbound();
       try {
@@ -4115,6 +4310,11 @@ export function useMeshtasticRuntime() {
                 icon: wp.icon ?? 0,
                 lockedTo: wp.lockedTo ?? 0,
                 expire: wp.expire ?? 0,
+                geofenceRadius: geo.geofenceRadius,
+                boundingBox: geo.boundingBox,
+                notifyOnEnter: geo.notifyOnEnter,
+                notifyOnExit: geo.notifyOnExit,
+                notifyFavoritesOnly: geo.notifyFavoritesOnly,
               },
             })
             .catch((e: unknown) => {
@@ -4318,7 +4518,9 @@ export function useMeshtasticRuntime() {
         }
       })
       .catch((err: unknown) => {
-        console.error('[useMeshtasticRuntime] Failed to refresh nodes: ' + errLikeToLogString(err));
+        console.error(
+          'mcL1361 [useMeshtasticRuntime] Failed to refresh nodes: ' + errLikeToLogString(err),
+        );
       });
   }, []);
 
@@ -4343,7 +4545,7 @@ export function useMeshtasticRuntime() {
               opts?.replaceFromDb ? 'replace' : 'upsert',
             ).catch((err: unknown) => {
               console.warn(
-                '[useMeshtasticRuntime] refreshMessagesFromDb identity hydrate failed ' +
+                'mcL1362 [useMeshtasticRuntime] refreshMessagesFromDb identity hydrate failed ' +
                   errLikeToLogString(err),
               );
             });
@@ -4351,7 +4553,7 @@ export function useMeshtasticRuntime() {
         })
         .catch((err: unknown) => {
           console.error(
-            '[useMeshtasticRuntime] Failed to refresh messages: ' + errLikeToLogString(err),
+            'mcL1363 [useMeshtasticRuntime] Failed to refresh messages: ' + errLikeToLogString(err),
           );
         });
     },
@@ -4523,7 +4725,8 @@ export function useMeshtasticRuntime() {
         gpsIntervalRef.current = setInterval(() => {
           refreshOurPositionRef.current().catch((err: unknown) => {
             console.error(
-              '[useMeshtasticRuntime] GPS interval refresh error: ' + errLikeToLogString(err),
+              'mcL1364 [useMeshtasticRuntime] GPS interval refresh error: ' +
+                errLikeToLogString(err),
             );
           });
         }, secs * 1000);
@@ -4643,7 +4846,8 @@ export function useMeshtasticRuntime() {
           .then(() => {})
           .catch((e: unknown) => {
             console.warn(
-              '[useMeshtasticRuntime] sendReaction device sendText failed ' + errLikeToLogString(e),
+              'mcL1365 [useMeshtasticRuntime] sendReaction device sendText failed ' +
+                errLikeToLogString(e),
             );
           });
       } else if (hasMqtt) {
@@ -4681,15 +4885,23 @@ export function useMeshtasticRuntime() {
   const sendStatusEvents = useCallback(() => {
     const activeStatuses = ['connected', 'configured', 'stale', 'reconnecting'];
     if (activeStatuses.includes(state.status)) {
-      window.electronAPI.notifyDeviceConnected();
+      window.electronAPI.notifyDeviceConnected(undefined, state.connectionType);
     } else if (state.status === 'disconnected') {
       window.electronAPI.notifyDeviceDisconnected();
     }
-  }, [state.status]);
+  }, [state.status, state.connectionType]);
 
   useEffect(() => {
     sendStatusEvents();
   }, [sendStatusEvents]);
+
+  // Clear main's connection flag if this runtime unmounts while still "live"
+  // (e.g. protocol disabled); status-driven notifyDeviceDisconnected alone would not run.
+  useEffect(() => {
+    return () => {
+      window.electronAPI.notifyDeviceDisconnected();
+    };
+  }, []);
 
   useEffect(() => {
     if (state.status === 'disconnected') {
@@ -4893,14 +5105,6 @@ export function useMeshtasticRuntime() {
     });
   }, [meshtasticIdentityId, state, mqttStatus]);
 
-  useEffect(() => {
-    registerMeshtasticSerialDisconnectTarget({
-      isSerialConnected: () => connectionParamsRef.current?.type === 'serial',
-      onDisconnected: () => handleConnectionLostRef.current(),
-    });
-    return () => registerMeshtasticSerialDisconnectTarget(null);
-  }, []);
-
   const latchExplicitDisconnect = useCallback(() => {
     const already = meshtasticExplicitDisconnectRef.current;
     meshtasticExplicitDisconnectRef.current = true;
@@ -4908,6 +5112,31 @@ export function useMeshtasticRuntime() {
   }, []);
   const clearExplicitDisconnectLatch = useCallback(() => {
     meshtasticExplicitDisconnectRef.current = false;
+  }, []);
+
+  const releaseSerialHoldRef = useRef<() => Promise<void>>(async () => {});
+  releaseSerialHoldRef.current = async () => {
+    serialRediscoveryStopRef.current?.();
+    serialRediscoveryStopRef.current = null;
+    latchExplicitDisconnect();
+    await finalizeDriverDisconnect({ disconnectDriver: true });
+  };
+
+  useEffect(() => {
+    registerMeshtasticSerialDisconnectTarget({
+      isSerialConnected: () =>
+        connectionParamsRef.current?.type === 'serial' &&
+        (deviceRef.current != null || meshtasticDriverConnectedRef.current),
+      getOpenSerialPort: () => {
+        const fromParams = connectionParamsRef.current?.serialPort ?? null;
+        if (fromParams) return fromParams;
+        const device = deviceRef.current;
+        return device ? getSerialPortFromMeshTransport(device.transport) : null;
+      },
+      onDisconnected: () => handleConnectionLostRef.current(),
+      releaseHold: () => releaseSerialHoldRef.current(),
+    });
+    return () => registerMeshtasticSerialDisconnectTarget(null);
   }, []);
 
   useEffect(() => {

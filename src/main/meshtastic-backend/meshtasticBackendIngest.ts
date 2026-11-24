@@ -14,6 +14,8 @@
  * Failure behavior: malformed frames are dropped and logged at debug; a failed sink call is
  * logged and the stream keeps going. Lost state on link drop is rebuilt from the next config dump.
  */
+import { randomInt } from 'node:crypto';
+
 import { create, fromBinary, type Message, toBinary } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv1';
 import { Utils } from '@meshtastic/core';
@@ -40,6 +42,7 @@ import {
 import { isMeshtasticBroadcastNodeNum } from '../../shared/nodeNameUtils';
 import { MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } from '../../shared/reactionEmoji';
 import { MS_PER_SECOND } from '../../shared/timeConstants';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 import type { MeshtasticLinkOrigin } from './linkTarget';
 import {
   type MeshtasticBackendRecord,
@@ -191,9 +194,7 @@ export class MeshtasticBackendIngest {
     }
     this.syncHeartbeat();
     if (origin === 'backend') {
-      this.send(
-        meshtasticWantConfigFrame(Math.floor(Math.random() * 0xffffffff), !isStreamLink(kind)),
-      );
+      this.send(meshtasticWantConfigFrame(randomInt(0, 0xffffffff), !isStreamLink(kind)));
     }
   }
 
@@ -213,7 +214,10 @@ export class MeshtasticBackendIngest {
     }
     if (!this.framerWriter) this.resetFramer();
     void this.framerWriter?.write(chunk).catch((err: unknown) => {
-      console.debug('[meshtastic-backend] framer write failed', err);
+      console.debug(
+        '[meshtastic-backend] framer write failed',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     });
   }
 
@@ -268,7 +272,10 @@ export class MeshtasticBackendIngest {
       }
     };
     pump().catch((err: unknown) => {
-      console.debug('[meshtastic-backend] framer read ended', err);
+      console.debug(
+        '[meshtastic-backend] framer read ended',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     });
   }
 
@@ -291,7 +298,10 @@ export class MeshtasticBackendIngest {
     try {
       this.sinks.onCaughtUp(count);
     } catch (err) {
-      console.warn('[meshtastic-backend] caught-up notify failed', err);
+      console.warn(
+        'mcL1547 [meshtastic-backend] caught-up notify failed',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     }
   }
 
@@ -299,7 +309,10 @@ export class MeshtasticBackendIngest {
     try {
       this.sinks.writeToRadio(frame);
     } catch (err) {
-      console.warn('[meshtastic-backend] write to radio failed', err);
+      console.warn(
+        'mcL1548 [meshtastic-backend] write to radio failed',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     }
   }
 
@@ -308,7 +321,10 @@ export class MeshtasticBackendIngest {
     try {
       fromRadio = fromBinary(Mesh.FromRadioSchema, bytes);
     } catch (err) {
-      console.debug('[meshtastic-backend] dropped undecodable FromRadio', err);
+      console.debug(
+        '[meshtastic-backend] dropped undecodable FromRadio',
+        sanitizeLogMessage(errorMessageText(err)),
+      );
       return;
     }
     const v = fromRadio.payloadVariant;
@@ -399,7 +415,11 @@ export class MeshtasticBackendIngest {
     try {
       return fromBinary(schema, payload);
     } catch (err) {
-      console.debug(`[meshtastic-backend] dropped undecodable ${label} payload`, err);
+      console.debug(
+        '[meshtastic-backend] dropped undecodable %s payload',
+        label,
+        sanitizeLogMessage(errorMessageText(err)),
+      );
       return null;
     }
   }
@@ -431,7 +451,11 @@ export class MeshtasticBackendIngest {
         this.sinks.persist(record);
         this.persistedWhileDetached += 1;
       } catch (err) {
-        console.warn(`[meshtastic-backend] persist ${record.kind} failed`, err);
+        console.warn(
+          'mcL1549 [meshtastic-backend] persist %s failed',
+          record.kind,
+          sanitizeLogMessage(errorMessageText(err)),
+        );
       }
     }
   }

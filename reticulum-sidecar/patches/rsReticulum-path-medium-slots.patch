@@ -1,28 +1,51 @@
 diff --git a/crates/rns-transport/src/actor/inbound.rs b/crates/rns-transport/src/actor/inbound.rs
-index 1ffb1dc..b3b2707 100644
+index 1a5b8ba..2b019fc 100644
 --- a/crates/rns-transport/src/actor/inbound.rs
 +++ b/crates/rns-transport/src/actor/inbound.rs
-@@ -397,24 +397,51 @@ impl TransportActor {
+@@ -971,40 +971,74 @@ impl TransportActor {
              .unwrap_or_default();
          let suppressed =
              self.is_path_interface_suppressed(header.destination_hash, interface_id, now_f64());
+-        // Transport.py: an unresponsive path takes the same emission with more
+-        // hops, but the announce is not rebroadcast.
+-        let mut table_insertion_only = false;
 -        let should_add = if suppressed {
 -            false
 -        } else if let Some(existing) = self.path_table.get(&header.destination_hash) {
 -            let random_seen = existing.has_random_blob(&announce_random_hash);
 -            let path_timebase = path_timebase_from_random_blobs(existing.random_blobs.iter());
 -            if header.hops <= existing.hops {
--                !random_seen && announce_emitted > path_timebase
+-                if !random_seen && announce_emitted > path_timebase {
+-                    true
+-                } else if announce_emitted != path_timebase {
+-                    false
+-                } else {
+-                    // Transport.py: the same emission heard on a
+-                    // higher-gravity interface replaces the path.
++        // Transport.py: the same emission heard on a higher-gravity interface
++        // replaces the path.
++        let higher_gravity =
++            self.path_table
++                .get(&header.destination_hash)
++                .is_some_and(|existing| {
+                     let gravity = |id| self.interfaces.get(&id).map(|entry| entry.gravity);
+                     matches!(
+                         (gravity(interface_id), gravity(existing.interface_id)),
+                         (Some(announce), Some(current)) if announce > current
+                     )
+-                }
 -            } else if existing.is_expired() || announce_emitted > path_timebase {
 -                !random_seen
 -            } else if announce_emitted == path_timebase {
--                self.path_table.get_state(&header.destination_hash)
--                    == crate::constants::PathState::Unresponsive
+-                table_insertion_only = self.path_table.get_state(&header.destination_hash)
+-                    == crate::constants::PathState::Unresponsive;
+-                table_insertion_only
 -            } else {
 -                false
 -            }
 -        } else {
 -            true
++                });
 +        let candidate = crate::path_table::AnnouncedPath {
 +            interface_id,
 +            next_hop: header.transport_id,
@@ -31,6 +54,7 @@ index 1ffb1dc..b3b2707 100644
 +            random_blob: announce_random_hash,
 +            emitted: announce_emitted,
 +            suppressed,
++            higher_gravity,
          };
 +        let preference = self.effective_path_medium_preference(&header.destination_hash);
 +        let rank = self
@@ -48,6 +72,16 @@ index 1ffb1dc..b3b2707 100644
 +            return;
 +        }
 +        let should_add = rank == crate::path_table::PathRank::Activate;
++        // Transport.py: an unresponsive path takes the same emission with more
++        // hops, but the announce is not rebroadcast.
++        let table_insertion_only = should_add
++            && self.path_table.get(&header.destination_hash).is_some_and(|existing| {
++                let path_timebase = path_timebase_from_random_blobs(existing.random_blobs.iter());
++                announce_emitted == path_timebase
++                    && header.hops > existing.hops
++                    && self.path_table.get_state(&header.destination_hash)
++                        == crate::constants::PathState::Unresponsive
++            });
 +
 +        // For Header2 announces via a transport node, next_hop is the relay's
 +        // hash from transport_id; for Header1 announces the destination is
@@ -70,8 +104,8 @@ index 1ffb1dc..b3b2707 100644
 +        entry.packet_hash = Some(rns_wire::hash::packet_hash(raw, header.flags.header_type));
  
          if should_add {
-             // Announce-table update MUST precede path-table update — the dedup
-@@ -456,26 +483,6 @@ impl TransportActor {
+             // Only path-updating announces on interfaces with a rate target
+@@ -1078,31 +1112,11 @@ impl TransportActor {
                      .insert(header.destination_hash, announce_entry);
              }
  
@@ -84,6 +118,11 @@ index 1ffb1dc..b3b2707 100644
 -                interface_id,
 -                iface_mode,
 -            );
+             // Transport.py: a replacement keeps the path's use.
+             entry.used = self
+                 .path_table
+                 .get(&header.destination_hash)
+                 .map_or(0.0, |existing| existing.used);
 -            if !random_blobs.contains(&announce_random_hash) {
 -                if random_blobs.len() >= MAX_RANDOM_BLOBS {
 -                    random_blobs.pop_front();
@@ -95,24 +134,42 @@ index 1ffb1dc..b3b2707 100644
 -            // destination can replay the exact announce bytes.
 -            let announce_packet_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
 -            entry.packet_hash = Some(announce_packet_hash);
-             let tunnel_path = crate::tunnel::TunnelPath {
-                 timestamp: entry.timestamp,
-                 next_hop: entry.next_hop,
-@@ -484,7 +491,12 @@ impl TransportActor {
-                 random_blobs: entry.random_blobs.iter().copied().collect(),
-                 packet_hash: entry.packet_hash,
-             };
--            self.path_table.insert(header.destination_hash, entry);
-+            self.path_table.upsert_ranked(
-+                header.destination_hash,
-+                entry,
-+                crate::path_table::PathRank::Activate,
-+                preference,
-+            );
-             if let Some(tunnel) = self.tunnel_table.get_mut_by_interface(interface_id) {
-                 tunnel
-                     .tunnel_paths
-@@ -520,13 +532,24 @@ impl TransportActor {
+             if rate_blocked {
+                 // Rate-blocked announces update routing fields only, never
+                 // liveness, and create no entry (Transport.py).
+@@ -1111,11 +1125,17 @@ impl TransportActor {
+                     existing.hops = entry.hops;
+                     existing.random_blobs = entry.random_blobs;
+                     existing.interface_id = entry.interface_id;
++                    existing.medium = entry.medium;
+                     existing.packet_hash = entry.packet_hash;
+                     self.path_table.set_state(
+                         header.destination_hash,
+                         crate::constants::PathState::Unknown,
+                     );
++                    self.path_table.forget_backup_route(
++                        &header.destination_hash,
++                        entry.interface_id,
++                        entry.next_hop,
++                    );
+                 }
+             } else {
+                 let tunnel_path = crate::tunnel::TunnelPath {
+@@ -1127,7 +1147,12 @@ impl TransportActor {
+                     packet_hash: entry.packet_hash,
+                     used: entry.used,
+                 };
+-                self.path_table.insert(header.destination_hash, entry);
++                self.path_table.upsert_ranked(
++                    header.destination_hash,
++                    entry,
++                    crate::path_table::PathRank::Activate,
++                    preference,
++                );
+                 if let Some(tunnel) = self.tunnel_table.get_mut_by_interface(interface_id) {
+                     tunnel
+                         .tunnel_paths
+@@ -1172,6 +1197,19 @@ impl TransportActor {
                  "path learned from announce"
              );
          } else {
@@ -129,6 +186,11 @@ index 1ffb1dc..b3b2707 100644
 +                preference,
 +            );
 +            self.state_dirty = true;
+             // Transport.py: a copy of the queued announce from an interface
+             // off a shared medium needs no rebroadcast back onto it.
+             if self
+@@ -1186,11 +1224,9 @@ impl TransportActor {
+             }
              debug!(
                  dest = hex::encode(header.destination_hash),
 -                hops = header.hops,
@@ -142,7 +204,7 @@ index 1ffb1dc..b3b2707 100644
              return;
          }
 diff --git a/crates/rns-transport/src/actor/mod.rs b/crates/rns-transport/src/actor/mod.rs
-index 360db4a..f4abbc1 100644
+index 05ca52c..be5ddd5 100644
 --- a/crates/rns-transport/src/actor/mod.rs
 +++ b/crates/rns-transport/src/actor/mod.rs
 @@ -20,6 +20,7 @@ use crate::messages::{
@@ -152,20 +214,20 @@ index 360db4a..f4abbc1 100644
 +pub(crate) use crate::path_table::{announce_timebase, path_timebase_from_random_blobs};
  use crate::rate_limit::RateTable;
  use crate::reverse_table::ReverseTable;
- use crate::traffic::TrafficCounter;
-@@ -148,6 +149,11 @@ pub struct TransportActor {
-     /// Used when a Direct LinkRequest timed out on one route, so the next
-     /// path request can discover alternates instead of instantly reusing it.
-     pub path_interface_suppressions: HashMap<([u8; 16], InterfaceId), f64>,
+ use crate::tunnel::TunnelTable;
+@@ -203,6 +204,11 @@ pub struct TransportActor {
+     /// Unix-seconds deadline. Suppression does not remove an existing path or
+     /// guarantee discovery of an alternative.
+     pub(crate) path_interface_suppressions: HashMap<([u8; 16], InterfaceId), f64>,
 +    /// Global medium preference for the active path slot.
-+    pub path_medium_preference: PathMediumPreference,
++    pub(crate) path_medium_preference: PathMediumPreference,
 +    /// Per-destination medium pins overriding `path_medium_preference`. Only
 +    /// pinned destinations appear here; clearing a pin removes the entry.
-+    pub peer_medium_pins: HashMap<[u8; 16], PathMedium>,
++    pub(crate) peer_medium_pins: HashMap<[u8; 16], PathMedium>,
      last_discovery_pr_tx: f64,
      /// External interface waiting for a path response from a local shared client.
-     /// Python calls this `pending_local_path_requests`.
-@@ -399,6 +405,8 @@ impl TransportActor {
+     pending_local_path_requests: HashMap<[u8; 16], InterfaceId>,
+@@ -570,6 +576,8 @@ impl TransportActor {
              pending_discovery_prs: VecDeque::new(),
              pending_path_request_admissions: VecDeque::new(),
              path_interface_suppressions: HashMap::new(),
@@ -174,7 +236,7 @@ index 360db4a..f4abbc1 100644
              last_discovery_pr_tx: 0.0,
              pending_local_path_requests: HashMap::new(),
              path_states: HashMap::new(),
-@@ -1496,15 +1504,92 @@ impl TransportActor {
+@@ -1895,15 +1903,92 @@ impl TransportActor {
          let until = now_f64() + duration;
          self.path_interface_suppressions
              .insert((dest, interface_id), until);
@@ -267,7 +329,7 @@ index 360db4a..f4abbc1 100644
      fn is_path_interface_suppressed(
          &mut self,
          dest: [u8; 16],
-@@ -2025,12 +2110,6 @@ fn interface_marked_offline(entry: &InterfaceEntry) -> bool {
+@@ -2607,12 +2692,6 @@ fn interface_marked_offline(entry: &InterfaceEntry) -> bool {
          .unwrap_or(false)
  }
  
@@ -280,7 +342,7 @@ index 360db4a..f4abbc1 100644
  fn announce_emitted_from_raw(raw: &[u8]) -> Option<u64> {
      let (header, data_offset) = rns_wire::header::PacketHeader::unpack(raw).ok()?;
      if header.flags.packet_type != rns_wire::flags::PacketType::Announce || data_offset >= raw.len()
-@@ -2045,10 +2124,6 @@ fn announce_emitted_from_raw(raw: &[u8]) -> Option<u64> {
+@@ -2627,10 +2706,6 @@ fn announce_emitted_from_raw(raw: &[u8]) -> Option<u64> {
      Some(announce_timebase(&announce.random_hash))
  }
  
@@ -291,7 +353,7 @@ index 360db4a..f4abbc1 100644
  /// Random jitter in `[0, PATHFINDER_RW)` for announce rebroadcast timing.
  /// The jitter avoids synchronized retransmits when many nodes learn the
  /// same announce in the same tick.
-@@ -2355,6 +2430,14 @@ mod tests {
+@@ -2983,6 +3058,14 @@ mod tests {
          (entry, rx)
      }
  
@@ -306,7 +368,7 @@ index 360db4a..f4abbc1 100644
      fn make_test_interface_with_capacity(
          name: &str,
          capacity: usize,
-@@ -5594,6 +5677,9 @@ mod tests {
+@@ -6460,6 +6543,9 @@ mod tests {
          assert!(actor.state_dirty);
      }
  
@@ -316,7 +378,7 @@ index 360db4a..f4abbc1 100644
      #[test]
      fn test_replayed_announce_random_blob_does_not_replace_path() {
          let (mut actor, _tx) = TransportActor::new();
-@@ -5606,9 +5692,9 @@ mod tests {
+@@ -6472,9 +6558,9 @@ mod tests {
          let identity = rns_identity::identity::Identity::new();
          let blob = random_blob(0xA1, 100);
          let (raw_first, dest_hash) =
@@ -328,7 +390,7 @@ index 360db4a..f4abbc1 100644
          let (htx, mut hrx) = mpsc::channel(8);
          actor.announce_handlers.push(AnnounceHandlerRegistration {
              id: crate::messages::AnnounceHandlerId(0),
-@@ -5627,7 +5713,7 @@ mod tests {
+@@ -6494,7 +6580,7 @@ mod tests {
              q: None,
          });
          let first_event = hrx.try_recv().expect("fresh announce should dispatch");
@@ -337,7 +399,7 @@ index 360db4a..f4abbc1 100644
  
          actor.on_inbound(InboundPacket {
              raw: raw_replay,
-@@ -5638,13 +5724,19 @@ mod tests {
+@@ -6505,13 +6591,19 @@ mod tests {
          });
  
          let path = actor.path_table.get(&dest_hash).unwrap();
@@ -359,7 +421,7 @@ index 360db4a..f4abbc1 100644
              "replayed announces must not refresh recent announce state"
          );
          assert!(
-@@ -5662,6 +5754,334 @@ mod tests {
+@@ -6529,6 +6621,334 @@ mod tests {
          );
      }
  
@@ -694,7 +756,7 @@ index 360db4a..f4abbc1 100644
      #[test]
      fn test_newer_equal_or_higher_hop_announce_replaces_path() {
          let (mut actor, _tx) = TransportActor::new();
-@@ -8684,6 +9104,7 @@ mod tests {
+@@ -9497,6 +9917,7 @@ mod tests {
                  expires: now - 1.0,
                  random_blobs: Default::default(),
                  interface_id: 7,
@@ -703,10 +765,10 @@ index 360db4a..f4abbc1 100644
              },
          );
 diff --git a/crates/rns-transport/src/actor/outbound.rs b/crates/rns-transport/src/actor/outbound.rs
-index 267f184..3cafdec 100644
+index 1917505..2b68a0f 100644
 --- a/crates/rns-transport/src/actor/outbound.rs
 +++ b/crates/rns-transport/src/actor/outbound.rs
-@@ -873,6 +873,12 @@ impl TransportActor {
+@@ -1350,6 +1350,12 @@ impl TransportActor {
                      expires: tunnel_path.expires,
                      random_blobs: tunnel_path.random_blobs.iter().copied().collect(),
                      interface_id,
@@ -717,16 +779,16 @@ index 267f184..3cafdec 100644
 +                            .unwrap_or(crate::constants::InterfaceMode::Full),
 +                    ),
                      packet_hash: tunnel_path.packet_hash,
+                     used: tunnel_path.used,
                  };
-                 self.path_table.insert(*dest_hash, entry);
 diff --git a/crates/rns-transport/src/actor/persistence.rs b/crates/rns-transport/src/actor/persistence.rs
-index 7327d22..dc92509 100644
+index 29b11ce..a8a530a 100644
 --- a/crates/rns-transport/src/actor/persistence.rs
 +++ b/crates/rns-transport/src/actor/persistence.rs
-@@ -1064,6 +1064,14 @@ impl TransportActor {
-     /// just-registered interface. Bound to `RegisterInterface` so each entry
-     /// rebinds to whatever `interface_id` the runtime allocated this boot.
-     pub(super) fn drain_pending_for_interface(&mut self, id: InterfaceId, name: &str) {
+@@ -1058,6 +1058,14 @@ impl TransportActor {
+         name: &str,
+         upstream_name: &str,
+     ) {
 +        // Restored entries have no persisted medium — recover it from the
 +        // interface that is registering now.
 +        let medium = crate::path_table::path_medium(
@@ -737,8 +799,8 @@ index 7327d22..dc92509 100644
 +        );
          if !self.pending_path_entries.is_empty() {
              let mut promoted = 0usize;
-             self.pending_path_entries.retain(|pe| {
-@@ -1107,6 +1115,7 @@ impl TransportActor {
+             let mut filtered = 0usize;
+@@ -1126,6 +1134,7 @@ impl TransportActor {
                          })
                          .collect(),
                      interface_id: id,
@@ -746,15 +808,15 @@ index 7327d22..dc92509 100644
                      packet_hash: pe.packet_hash.as_ref().and_then(|h| {
                          if h.len() == 32 {
                              let mut arr = [0u8; 32];
-@@ -1319,6 +1328,7 @@ mod announce_sweep_actor_tests {
-                 expires: crate::now_f64() + 600.0,
-                 random_blobs: std::collections::VecDeque::new(),
-                 interface_id: 7,
-+                medium: crate::path_table::PathMedium::Network,
-                 packet_hash: Some(path_hash),
-             },
-         );
-@@ -1474,6 +1484,7 @@ mod async_save_tests {
+@@ -1231,6 +1240,7 @@ mod announce_clean_tests {
+                     expires: now + 600.0,
+                     random_blobs: std::collections::VecDeque::new(),
+                     interface_id: 7,
++                    medium: crate::path_table::PathMedium::Network,
+                     packet_hash: Some(hash),
+                 },
+             );
+@@ -1444,6 +1454,7 @@ mod async_save_tests {
                  expires: crate::now_f64() + 600.0,
                  random_blobs: std::collections::VecDeque::new(),
                  interface_id: 7,
@@ -762,7 +824,7 @@ index 7327d22..dc92509 100644
                  packet_hash: Some([0x33; 32]),
              },
          );
-@@ -1590,6 +1601,7 @@ mod async_save_tests {
+@@ -1670,6 +1681,7 @@ mod async_save_tests {
                      expires: crate::now_f64() + 600.0,
                      random_blobs: std::collections::VecDeque::new(),
                      interface_id: 7,
@@ -771,10 +833,10 @@ index 7327d22..dc92509 100644
                  },
              );
 diff --git a/crates/rns-transport/src/actor/rpc.rs b/crates/rns-transport/src/actor/rpc.rs
-index be4f325..beaa224 100644
+index d1ddeb2..c3e1b92 100644
 --- a/crates/rns-transport/src/actor/rpc.rs
 +++ b/crates/rns-transport/src/actor/rpc.rs
-@@ -262,6 +262,41 @@ impl TransportActor {
+@@ -373,6 +373,41 @@ impl TransportActor {
                      self.suppress_path_interface(dest, interface_id, duration)
                  }))
              }
@@ -816,11 +878,23 @@ index be4f325..beaa224 100644
              TransportQuery::DropAnnounceQueues => {
                  for entry in self.interfaces.values_mut() {
                      entry.announce_queue.clear();
+diff --git a/crates/rns-transport/src/actor/tests/bitrate_timing.rs b/crates/rns-transport/src/actor/tests/bitrate_timing.rs
+index bbd828c..5468d3d 100644
+--- a/crates/rns-transport/src/actor/tests/bitrate_timing.rs
++++ b/crates/rns-transport/src/actor/tests/bitrate_timing.rs
+@@ -35,6 +35,7 @@ fn unknown_and_zero_bitrates_use_finite_timeout_defaults() {
+             expires: crate::now_f64() + 600.0,
+             random_blobs: std::collections::VecDeque::new(),
+             interface_id: 7,
++            medium: crate::path_table::PathMedium::Network,
+             packet_hash: None,
+         },
+     );
 diff --git a/crates/rns-transport/src/constants.rs b/crates/rns-transport/src/constants.rs
-index 1747689..a6d48a1 100644
+index a596c2e..aa1621b 100644
 --- a/crates/rns-transport/src/constants.rs
 +++ b/crates/rns-transport/src/constants.rs
-@@ -52,6 +52,12 @@ pub const MAX_RANDOM_BLOBS: usize = 64;
+@@ -84,6 +84,12 @@ pub const MAX_RANDOM_BLOBS: usize = 64;
  /// Max local rebroadcasts before stopping.
  pub const LOCAL_REBROADCASTS_MAX: u32 = 2;
  
@@ -830,10 +904,10 @@ index 1747689..a6d48a1 100644
 +/// heard on many interfaces cannot grow the table without limit.
 +pub const MAX_PATH_SLOTS: usize = 3;
 +
- /// Path request timeout (seconds).
+ /// Base timeout for recursive path discovery, in seconds. A discovered
+ /// slow-media return budget can extend the actual admission deadline.
  pub const PATH_REQUEST_TIMEOUT: f64 = 15.0;
- 
-@@ -279,6 +285,72 @@ pub enum PathState {
+@@ -322,6 +328,72 @@ pub enum PathState {
      Responsive = 0x02,
  }
  
@@ -903,19 +977,19 @@ index 1747689..a6d48a1 100644
 +    }
 +}
 +
- /// Configured operating mode for an interface.
+ /// Local interface policy used for announce forwarding and path discovery.
+ /// These modes are not a reachability signal transmitted to upstream peers.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
- pub enum InterfaceMode {
 diff --git a/crates/rns-transport/src/messages.rs b/crates/rns-transport/src/messages.rs
-index a96aae4..8d810ae 100644
+index 9663ccf..7a5e637 100644
 --- a/crates/rns-transport/src/messages.rs
 +++ b/crates/rns-transport/src/messages.rs
-@@ -809,6 +809,23 @@ pub enum TransportQuery {
-         dest: [u8; 16],
-         duration: f64,
-     },
-+    /// Set the global medium preference for the active path slot and re-rank
-+    /// known destinations. Response: `IntResult(destinations_rerouted)`.
+@@ -1163,6 +1163,23 @@ pub enum DetachReason {
+ pub enum TransportQuery {
+     /// Return currently non-expired paths; presence is not proof of reachability.
+     GetPathTable,
++    /// Set global path-medium preference and rerank known destinations.
++    /// Response: `IntResult(destinations_rerouted)`.
 +    SetPathMediumPreference {
 +        preference: crate::constants::PathMediumPreference,
 +    },
@@ -931,18 +1005,18 @@ index a96aae4..8d810ae 100644
 +    GetPathSlots {
 +        dest: [u8; 16],
 +    },
-     DropAnnounceQueues,
-     GetBlackholedIdentities,
-     BlackholeIdentity {
-@@ -917,6 +934,7 @@ pub enum TransportQuery {
- #[derive(Debug)]
+     /// Read metadata, counters and optional synchronous driver inspection.
+     /// Missing counters report zero; absent online state reports true. Rate fields
+     /// are currently zero placeholders, not measured throughput.
+@@ -1408,6 +1425,7 @@ pub enum TransportQuery {
+ #[non_exhaustive]
  pub enum TransportQueryResponse {
      PathTable(Vec<PathTableRpcEntry>),
 +    PathSlots(PathSlotsRpcEntry),
      InterfaceStats(Vec<InterfaceStatRpcEntry>),
-     RateTable(Vec<RateTableRpcEntry>),
-     Announces(Vec<AnnounceRpcEntry>),
-@@ -950,6 +968,32 @@ pub struct PathTableRpcEntry {
+     TrafficTotals(TrafficTotalsRpcEntry),
+     LinkDistribution(Vec<LinkDistributionRpcEntry>),
+@@ -1479,6 +1497,32 @@ pub struct PathTableRpcEntry {
      pub interface_role: InterfaceRole,
  }
  
@@ -972,46 +1046,44 @@ index a96aae4..8d810ae 100644
 +    pub expired: bool,
 +}
 +
- #[derive(Debug, Clone)]
- pub struct InterfaceStatRpcEntry {
-     pub id: InterfaceId,
+ /// Interface metadata and sampled counters, as the transport actor reports
+ /// them and as a shared instance's `interface_stats` RPC carries them. Driver
+ /// counters use independent atomic reads, so this is not a coherent instant
 diff --git a/crates/rns-transport/src/path_table.rs b/crates/rns-transport/src/path_table.rs
-index e051675..23a7728 100644
+index 567be1b..92a9b28 100644
 --- a/crates/rns-transport/src/path_table.rs
 +++ b/crates/rns-transport/src/path_table.rs
-@@ -8,6 +8,8 @@ use crate::constants::{
+@@ -9,6 +9,8 @@ use crate::constants::{
  use crate::messages::InterfaceId;
  use rns_wire::types::DestHash;
  
 +pub use crate::constants::{MAX_PATH_SLOTS, PathMedium, PathMediumPreference};
 +
- /// One known path to a destination.
+ /// Stored route metadata for a destination. Fields are caller-writable; this
+ /// record alone does not establish a live interface or reachable peer.
  #[derive(Debug, Clone)]
- pub struct PathEntry {
-@@ -22,6 +24,9 @@ pub struct PathEntry {
-     /// anti-replay memory on long-lived paths.
+@@ -25,6 +27,9 @@ pub struct PathEntry {
+     /// exceed that size. The helper does not authenticate or deduplicate blobs.
      pub random_blobs: VecDeque<[u8; 10]>,
      pub interface_id: InterfaceId,
 +    /// Medium of the interface this path was learned on, captured at insert so
 +    /// ranking never has to reach back into the interface table.
 +    pub medium: PathMedium,
-     /// Hash of the cached announce packet — used to satisfy CacheRequest
-     /// without holding the full packet bytes.
+     /// Hash used to locate a cached announce packet. The record does not own
+     /// its bytes, and a corresponding cache file may be unavailable.
      pub packet_hash: Option<[u8; 32]>,
-@@ -44,6 +49,7 @@ impl PathEntry {
+@@ -49,6 +54,7 @@ impl PathEntry {
              expires,
              random_blobs: VecDeque::new(),
              interface_id,
 +            medium: path_medium(interface_mode),
              packet_hash: None,
+             used: 0.0,
          }
-     }
-@@ -86,22 +92,78 @@ impl PathEntry {
+@@ -88,31 +94,96 @@ impl PathEntry {
      }
  }
  
--/// Destination-hash → path mapping plus a parallel liveness state map so we
--/// can probe unresponsive paths without rewriting the entries.
 +/// A path candidate carried by an inbound announce, before it becomes a
 +/// [`PathEntry`]. Ranking is a pure read over this so callers can order their
 +/// own bookkeeping (announce table, rebroadcast dedup) before mutating.
@@ -1029,6 +1101,9 @@ index e051675..23a7728 100644
 +    /// The learning interface is temporarily barred from installing paths for
 +    /// this destination (probe or link-establishment failure).
 +    pub suppressed: bool,
++    /// The learning interface has higher gravity than the active slot's
++    /// interface, so the same emission may replace the path (Transport.py).
++    pub higher_gravity: bool,
 +}
 +
 +/// Where a ranked candidate belongs.
@@ -1044,8 +1119,11 @@ index e051675..23a7728 100644
 +    Reject,
 +}
 +
-+/// Destination-hash → ranked path slots, plus a parallel liveness state map so
-+/// we can probe unresponsive paths without rewriting the entries.
+ /// Destination-keyed routes and separately stored path-state labels. Ordinary
+ /// lookup/iteration includes expired entries; `get_live`/`iter_live` keep
+ /// retained entries (`PathEntry::is_retained`) and check neither interface
+ /// health nor reachability. State labels are supplied
+ /// by callers and can exist without a route. This table does not probe peers.
 +///
 +/// `entries` holds the active route per destination — every legacy accessor
 +/// (`get`, `has_path`, `hops_to`, `iter`) reads it, so routing is unchanged for
@@ -1084,13 +1162,9 @@ index e051675..23a7728 100644
 +        self.preference
 +    }
 +
-     /// Insert or replace a path entry. The parallel liveness state is
-     /// cleared so a fresh/replacement entry never inherits a stale
-     /// `Responsive`/`Unresponsive` reading from its predecessor. `get_state`
-@@ -113,9 +175,15 @@ impl PathTable {
-     /// sites (announce install, PathResponse install, tunnel path restore, disk
-     /// load), so the invariant is enforced here: state is never older than the
-     /// entry it describes.
+     /// Insert or replace a route without validating its fields, and remove the
+     /// old state label so `get_state` returns `Unknown`. Mutation through
+     /// `get_mut` does not perform this reset.
 +    ///
 +    /// Backup slots for the same route are dropped so the alternate ring never
 +    /// shadows the freshly installed active path; alternates on other
@@ -1103,7 +1177,7 @@ index e051675..23a7728 100644
          self.entries.insert(hash, entry);
      }
  
-@@ -145,29 +213,39 @@ impl PathTable {
+@@ -143,31 +214,39 @@ impl PathTable {
          self.get_live(dest_hash).map(|e| e.hops)
      }
  
@@ -1114,8 +1188,8 @@ index e051675..23a7728 100644
          self.entries.remove(dest_hash)
      }
  
--    /// Drop every path whose interface id matches — used when an interface
--    /// goes down so we don't keep routing through a dead transport.
+-    /// Remove every route whose interface ID matches. Associated state labels
+-    /// remain until separately removed, replaced or cleaned by a full cull.
 +    /// Drop every slot whose interface id matches — used when an interface goes
 +    /// down so we don't keep routing through a dead transport. Destinations
 +    /// whose active path is dropped promote their best live alternate, so a
@@ -1129,6 +1203,7 @@ index e051675..23a7728 100644
 +        self.drop_active_where(|entry| entry.interface_id == interface_id)
      }
  
+-    /// Remove routes through this next hop, leaving their state labels intact.
      pub fn drop_all_via_next_hop(&mut self, next_hop: &[u8; 16]) -> usize {
 -        let before = self.entries.len();
 -        self.entries.retain(|_, e| e.next_hop != Some(*next_hop));
@@ -1138,11 +1213,13 @@ index e051675..23a7728 100644
 +        self.drop_active_where(|entry| entry.next_hop == Some(next_hop))
      }
  
--    /// Force-expire a path and cull immediately. Useful when the caller
--    /// already knows the path is bad (e.g. a link proof failed) and
+-    /// Set a present route's expiry to zero, then run a full expired-route cull
+-    /// across the table. Return whether the target entry existed before the
+-    /// operation. The cull uses the current wall clock and can remove other
+-    /// expired entries too. A 0-hop route survives, as upstream's does.
 +    /// Force-drop a destination's route and cull immediately. Useful when the
 +    /// caller already knows the path is bad (e.g. a link proof failed) and
-     /// shouldn't wait for the periodic cull cycle.
++    /// shouldn't wait for the periodic cull cycle.
 +    ///
 +    /// Backups are dropped too: callers use this to make a destination
 +    /// *unrouted* (path rediscovery, `DropPath` RPC), so silently promoting an
@@ -1153,38 +1230,101 @@ index e051675..23a7728 100644
          if let Some(entry) = self.entries.get_mut(dest_hash) {
              entry.expires = 0.0;
              self.cull_expired();
-@@ -189,17 +267,17 @@ impl PathTable {
+@@ -188,19 +267,18 @@ impl PathTable {
+             .unwrap_or(PathState::Unknown)
      }
  
-     /// Full cull pass. Prefer `cull_expired_batch` on the hot path to bound
--    /// per-tick work.
+-    /// Scan all routes, remove unretained entries and remove every state label
+-    /// without a remaining route. Return the number of routes removed.
++    /// Full cull pass. Prefer `cull_expired_batch` on the hot path to bound
 +    /// per-tick work. Expired alternates are dropped first so a destination
 +    /// whose active path expired can only promote a still-live alternate.
 +    /// Returns the number of expired active paths removed.
      pub fn cull_expired(&mut self) -> usize {
 -        let before = self.entries.len();
--        self.entries.retain(|_, entry| !entry.is_expired());
+-        self.entries.retain(|_, entry| entry.is_retained());
 -        self.states
 -            .retain(|hash, _| self.entries.contains_key(hash));
 -        before - self.entries.len()
-+        self.retain_backups(|entry| !entry.is_expired());
-+        self.drop_active_where(|entry| entry.is_expired())
++        self.retain_backups(|entry| entry.is_retained());
++        self.drop_active_where(|entry| !entry.is_retained())
      }
  
-     /// Batched cull — removes at most `limit` expired entries so the actor
--    /// cannot stall on a very large path table.
+-    /// Remove at most `limit` unretained routes and their state labels. The limit
+-    /// bounds removals, not scanning time: finding those entries can examine
+-    /// the entire table. Unrelated orphan state labels are not cleaned here.
++    /// Batched cull — removes at most `limit` expired entries so the actor
 +    /// cannot stall on a very large path table. Alternates are only inspected
 +    /// for the destinations in this batch, keeping per-tick work bounded.
      pub fn cull_expired_batch(&mut self, limit: usize) -> usize {
          let to_remove: Vec<DestHash> = self
              .entries
-@@ -212,21 +290,321 @@ impl PathTable {
+@@ -213,6 +291,7 @@ impl PathTable {
          for hash in &to_remove {
              self.entries.remove(hash.as_bytes());
              self.states.remove(hash.as_bytes());
 +            self.promote_best_backup(hash, self.preference);
          }
          count
+     }
+@@ -243,6 +322,10 @@ impl PathTable {
+     /// than `PATH_POOL_USED_TARGET` paths are used. Returns the removed count
+     /// and, with `check_unused`, the never-used count before removal and the
+     /// target.
++    ///
++    /// Alternates are held to the same expiry / missing-interface / linger
++    /// rules first, so a destination whose active slot is culled promotes the
++    /// best surviving alternate instead of going unrouted.
+     pub fn cull(
+         &mut self,
+         now: f64,
+@@ -251,6 +334,17 @@ impl PathTable {
+         hop_limiter: u8,
+         bitrate_of: impl Fn(InterfaceId) -> Option<u64>,
+     ) -> (usize, Option<(usize, usize)>) {
++        let is_stale = |entry: &PathEntry| {
++            let bitrate = bitrate_of(entry.interface_id);
++            let slow = bitrate.is_some_and(|b| b > 0 && b < PATH_SLOW_BITRATE);
++            let factor = if slow { PATH_SLOW_LINGER_FACTOR } else { 1.0 };
++            let local = entry.hops == 0;
++            (!local && now > entry.expires)
++                || bitrate.is_none()
++                || (!local && entry.used == 0.0 && now > entry.timestamp + linger * factor)
++                || entry.hops > hop_limiter
++        };
++        self.retain_backups(|entry| !is_stale(entry));
+         let mut stale: Vec<DestHash> = Vec::new();
+         let mut unused: Vec<(u8, f64, DestHash)> = Vec::new();
+         let mut used_count = 0usize;
+@@ -262,13 +356,7 @@ impl PathTable {
+             } else if check_unused {
+                 unused.push((u8::from(slow), entry.expires, *hash));
+             }
+-            let factor = if slow { PATH_SLOW_LINGER_FACTOR } else { 1.0 };
+-            let local = entry.hops == 0;
+-            if (!local && now > entry.expires)
+-                || bitrate.is_none()
+-                || (!local && entry.used == 0.0 && now > entry.timestamp + linger * factor)
+-                || entry.hops > hop_limiter
+-            {
++            if is_stale(entry) {
+                 stale.push(*hash);
+             }
+         }
+@@ -285,27 +373,340 @@ impl PathTable {
+             });
+             stale.extend(unused.into_iter().take(cull_count).map(|(_, _, hash)| hash));
+         }
++        let preference = self.preference;
+         let mut removed = 0;
+         for hash in &stale {
+             if self.entries.remove(hash.as_bytes()).is_some() {
+                 removed += 1;
+             }
+             self.states.remove(hash.as_bytes());
++            self.promote_best_backup(hash, preference);
+         }
+         (removed, unused_count)
      }
  
 -    /// Drop paths whose interface id is no longer active.
@@ -1260,7 +1400,8 @@ index e051675..23a7728 100644
 +        let random_seen = active.has_random_blob(&candidate.random_blob);
 +        let path_timebase = path_timebase_from_random_blobs(active.random_blobs.iter());
 +        let timebase_allows = if candidate.hops <= active.hops {
-+            !random_seen && candidate.emitted > path_timebase
++            (!random_seen && candidate.emitted > path_timebase)
++                || (candidate.emitted == path_timebase && candidate.higher_gravity)
 +        } else if active.is_expired() || candidate.emitted > path_timebase {
 +            !random_seen
 +        } else if candidate.emitted == path_timebase {
@@ -1461,6 +1602,17 @@ index e051675..23a7728 100644
 +        }
 +    }
 +
++    /// Drop the alternate slot for one route, if any. Used after a caller
++    /// rewrites the active slot in place onto that route.
++    pub fn forget_backup_route(
++        &mut self,
++        dest_hash: &[u8; 16],
++        interface_id: InterfaceId,
++        next_hop: Option<[u8; 16]>,
++    ) {
++        self.drop_backup_slot(&(*dest_hash).into(), interface_id, next_hop);
++    }
++
 +    fn drop_backup_slot(
 +        &mut self,
 +        hash: &DestHash,
@@ -1505,7 +1657,7 @@ index e051675..23a7728 100644
      }
  
      pub fn len(&self) -> usize {
-@@ -263,10 +641,153 @@ fn path_expiry(mode: InterfaceMode) -> u64 {
+@@ -342,10 +743,154 @@ fn path_expiry(mode: InterfaceMode) -> u64 {
      }
  }
  
@@ -1621,6 +1773,7 @@ index e051675..23a7728 100644
 +            random_blob: blob,
 +            emitted: announce_timebase(&blob),
 +            suppressed: false,
++            higher_gravity: false,
 +        }
 +    }
 +
@@ -1659,7 +1812,7 @@ index e051675..23a7728 100644
      #[test]
      fn test_path_table_basic() {
          let mut table = PathTable::new();
-@@ -391,6 +912,448 @@ mod tests {
+@@ -541,6 +1086,448 @@ mod tests {
          assert!(!result);
      }
  

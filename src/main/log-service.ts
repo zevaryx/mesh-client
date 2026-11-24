@@ -1,12 +1,14 @@
-import { release as osRelease } from 'node:os';
-
 import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
 import { formatBuildInfoLogFragment } from '../shared/buildInfo';
+import type { LogEntry } from '../shared/electron-api.types';
 import { formatLogFileTimestamp } from '../shared/formatLogTimestamp';
+import { resolveLogProtocolFromChannel } from '../shared/logProtocolChannelResolve';
+import type { MeshProtocol } from '../shared/meshProtocol';
+import { resolveOsReleaseTag } from './osReleaseTag';
 import {
   sanitizeForConsoleEcho,
   sanitizeForLogSink,
@@ -24,19 +26,18 @@ export function formatRuntimeLogTag(): string {
       : 'unknown';
   const packaged =
     typeof app !== 'undefined' && typeof app.isPackaged === 'boolean' ? app.isPackaged : false;
-  return `platform=${process.platform} arch=${process.arch} os=${osRelease()} electron=${process.versions.electron} node=${process.versions.node} app=${appVersion} packaged=${packaged} ${formatBuildInfoLogFragment()}`;
+  return `platform=${process.platform} arch=${process.arch} os=${resolveOsReleaseTag()} electron=${process.versions.electron} node=${process.versions.node} app=${appVersion} packaged=${packaged} ${formatBuildInfoLogFragment()}`;
 }
 
 /**
  * One line per device connect: `[Connection] …` plus {@link formatRuntimeLogTag}.
  * Pass only trusted or pre-sanitized fragments in `detail`; the full line is sanitized again in {@link appendLine}.
+ * When `protocol` is omitted, ownership is resolved from `stack=` in `detail` (shared if absent).
  */
-export function logDeviceConnection(detail: string): void {
-  appendLine(
-    'debug',
-    'main',
-    `[Connection] ${sanitizeLogMessage(detail)} ${formatRuntimeLogTag()}`,
-  );
+export function logDeviceConnection(detail: string, protocol?: MeshProtocol): void {
+  const message = `[Connection] ${sanitizeLogMessage(detail)} ${formatRuntimeLogTag()}`;
+  const resolved = protocol ?? resolveLogProtocolFromChannel({ source: 'main', message });
+  appendLine('debug', 'main', message, resolved);
 }
 
 const LOG_FILENAME = 'mesh-client.log';
@@ -66,20 +67,47 @@ function stripConsoleStyles(msg: string): string {
     .trim();
 }
 
-interface LogEntry {
-  ts: number;
-  level: LogLevel;
-  source: string;
-  message: string;
-}
 const recentEntries: LogEntry[] = [];
 
 export type LogLevel = 'log' | 'info' | 'warn' | 'error' | 'debug';
+
+/** `app_settings` key: `'1'` includes debug/info/log on disk + Log panel; default off. */
+export const VERBOSE_LOGGING_SETTING_KEY = 'verboseLogging';
 
 let logFilePath: string | null = null;
 let mainWindowRef: BrowserWindow | null = null;
 const pendingBuffer: string[] = [];
 let appendChain: Promise<void> = Promise.resolve();
+/** When false, debug/info/log are not persisted or broadcast (warn/error always are). */
+let verboseLoggingEnabled = process.env.MESH_CLIENT_VERBOSE_LOG === '1';
+
+export function isVerboseLoggingEnabled(): boolean {
+  return verboseLoggingEnabled;
+}
+
+/** Apply verbose gate and notify the renderer Log panel. */
+export function setVerboseLoggingEnabled(enabled: boolean): void {
+  verboseLoggingEnabled = enabled;
+  const win = mainWindowRef;
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.send('log:verboseChanged', { enabled });
+  } catch (e: unknown) {
+    console.debug(
+      '[main/log-service] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+  }
+}
+
+function isVerboseOnlyLevel(level: LogLevel): boolean {
+  return level === 'debug' || level === 'info' || level === 'log';
+}
+
+/** Packaged launch smokes read these from mesh-client.log even when verbose logging is off. */
+function isAlwaysPersistedLogMessage(message: string): boolean {
+  return message.includes('[Startup] renderer loaded:');
+}
 
 function getLogFilePath(): string {
   if (!logFilePath) {
@@ -93,8 +121,12 @@ function getLogFilePath(): string {
  * rename it to {@link LOG_BACKUP_FILENAME} first so restart-then-export still keeps
  * the hung/prior session (size rotation alone only kicks in at {@link LOG_MAX_BYTES}).
  * Call from app.whenReady before other heavy init.
+ * Env `MESH_CLIENT_VERBOSE_LOG=1` enables debug/info/log persistence for this process.
  */
 export function initLogFile(): void {
+  if (process.env.MESH_CLIENT_VERBOSE_LOG === '1') {
+    verboseLoggingEnabled = true;
+  }
   recentEntries.length = 0;
   const p = getLogFilePath();
   const backup = path.join(path.dirname(p), LOG_BACKUP_FILENAME);
@@ -162,21 +194,40 @@ export async function flushLogBeforeQuit(): Promise<void> {
   await appendChain;
 }
 
-function formatLine(ts: number, level: LogLevel, source: string, message: string): string {
+function formatLine(
+  ts: number,
+  level: LogLevel,
+  source: string,
+  message: string,
+  protocol?: MeshProtocol,
+): string {
   const safe = message.length > MAX_LINE_LENGTH ? message.slice(0, MAX_LINE_LENGTH) + '…' : message;
-  return `${formatLogFileTimestamp(ts)} [${level}] [${source}] ${safe}\n`;
+  const protoSeg = protocol ? ` [proto=${protocol}]` : '';
+  return `${formatLogFileTimestamp(ts)} [${level}] [${source}]${protoSeg} ${safe}\n`;
 }
 
 /**
  * Append a line to the log file and broadcast to renderer.
  * All levels are recorded; UI filters by level.
  */
-function pushRecent(ts: number, level: LogLevel, source: string, message: string): void {
+function pushRecent(
+  ts: number,
+  level: LogLevel,
+  source: string,
+  message: string,
+  protocol?: MeshProtocol,
+): void {
   let msg = message;
   if (msg.length > MAX_IPC_MESSAGE_LENGTH) {
     msg = msg.slice(0, MAX_IPC_MESSAGE_LENGTH) + '…';
   }
-  recentEntries.push({ ts, level, source, message: msg });
+  recentEntries.push({
+    ts,
+    level,
+    source,
+    message: msg,
+    ...(protocol ? { protocol } : {}),
+  });
   if (recentEntries.length > RECENT_MAX) {
     recentEntries.splice(0, recentEntries.length - RECENT_MAX);
   }
@@ -193,18 +244,32 @@ export function getRecentLines(): LogEntry[] {
  * Append one log line to the on-disk log and to the renderer. Every message is passed through
  * {@link sanitizeLogMessage} first so renderer IPC, stdout/stderr hooks, and main console
  * all persist single-line, control-char-free entries (GitHub/CodeQL untrusted-to-file guidance).
+ * Debug/info/log are dropped when verbose logging is off (warn/error always persist).
  */
-export function appendLine(level: LogLevel, source: string, message: string): void {
+export function appendLine(
+  level: LogLevel,
+  source: string,
+  message: string,
+  protocol?: MeshProtocol,
+): void {
+  if (
+    isVerboseOnlyLevel(level) &&
+    !verboseLoggingEnabled &&
+    !isAlwaysPersistedLogMessage(message)
+  ) {
+    return;
+  }
   message = sanitizeLogMessage(message);
   // Source is embedded in the log line; sanitize so the whole line is control-char-free.
   source = sanitizeLogMessage(source);
+  const resolved = protocol ?? resolveLogProtocolFromChannel({ source, message });
   const ts = Date.now();
-  pushRecent(ts, level, source, message);
-  const line = formatLine(ts, level, source, message);
+  pushRecent(ts, level, source, message, resolved);
+  const line = formatLine(ts, level, source, message, resolved);
 
   if (!logFilePath) {
     pendingBuffer.push(line);
-    broadcastLine(ts, level, source, message);
+    broadcastLine(ts, level, source, message, resolved);
     return;
   }
 
@@ -225,7 +290,7 @@ export function appendLine(level: LogLevel, source: string, message: string): vo
       }
     });
 
-  broadcastLine(ts, level, source, message);
+  broadcastLine(ts, level, source, message, resolved);
 }
 
 async function rotateLogIfNeeded(): Promise<void> {
@@ -236,12 +301,21 @@ async function rotateLogIfNeeded(): Promise<void> {
       const backup = path.join(path.dirname(p), LOG_BACKUP_FILENAME);
       await fs.promises.rename(p, backup);
     }
-  } catch {
-    // catch-no-log-ok: stat throws when the file doesn't exist yet; rotation skipped
+  } catch (e: unknown) {
+    console.debug(
+      '[main/log-service] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
   }
 }
 
-function broadcastLine(ts: number, level: LogLevel, source: string, message: string): void {
+function broadcastLine(
+  ts: number,
+  level: LogLevel,
+  source: string,
+  message: string,
+  protocol?: MeshProtocol,
+): void {
   const win = mainWindowRef;
   if (!win || win.isDestroyed()) return;
   let msg = message;
@@ -249,7 +323,13 @@ function broadcastLine(ts: number, level: LogLevel, source: string, message: str
     msg = msg.slice(0, MAX_IPC_MESSAGE_LENGTH) + '…';
   }
   try {
-    win.webContents.send('log:line', { ts, level, source, message: msg });
+    win.webContents.send('log:line', {
+      ts,
+      level,
+      source,
+      message: msg,
+      ...(protocol ? { protocol } : {}),
+    });
   } catch (e) {
     debugLogService('[log-service] broadcastLine send failed', e);
   }
@@ -295,24 +375,67 @@ function debugLogService(context: string, err: unknown): void {
   original.debug(sanitizeForConsoleEcho(`${context} ${detail}`));
 }
 
+function stringifyArg(a: unknown): string {
+  let piece: string;
+  if (a instanceof Error) piece = a.stack ?? a.message;
+  else if (typeof a === 'object' && a !== null) {
+    try {
+      piece = JSON.stringify(a);
+    } catch (e) {
+      debugLogService('[log-service] stringifyArgs JSON.stringify failed', e);
+      piece = '[unserializable]';
+    }
+  } else {
+    piece = String(a);
+  }
+  return sanitizeForLogSink(piece);
+}
+
+const CONSOLE_FORMAT_TOKEN_RE = /%[sdifjoOc%]/g;
+
+/**
+ * Expand one console format token the way Node's `util.format` does, using the same
+ * stringification as plain arguments. `%c` (CSS) consumes its argument and prints nothing.
+ */
+function formatConsoleToken(token: string, value: unknown): string {
+  switch (token) {
+    case '%d':
+      if (typeof value === 'bigint') return `${value}n`;
+      // Number(symbol) throws; util.format prints NaN.
+      if (typeof value === 'symbol') return 'NaN';
+      return String(Number(value));
+    case '%i':
+      return typeof value === 'bigint' ? `${value}n` : String(parseInt(String(value), 10));
+    case '%f':
+      return String(parseFloat(String(value)));
+    case '%c':
+      return '';
+    default:
+      return stringifyArg(value);
+  }
+}
+
+/**
+ * Join console arguments for the disk log / Log panel. When the first argument is a string,
+ * `%s` / `%d` / `%i` / `%f` / `%j` / `%o` / `%O` / `%c` / `%%` are expanded from the following
+ * arguments (AGENTS.md asks for literal format strings in main); leftovers are appended.
+ */
 function stringifyArgs(args: unknown[]): string {
-  return args
-    .map((a) => {
-      let piece: string;
-      if (a instanceof Error) piece = a.stack ?? a.message;
-      else if (typeof a === 'object' && a !== null) {
-        try {
-          piece = JSON.stringify(a);
-        } catch (e) {
-          debugLogService('[log-service] stringifyArgs JSON.stringify failed', e);
-          piece = '[unserializable]';
-        }
-      } else {
-        piece = String(a);
-      }
-      return sanitizeForLogSink(piece);
-    })
-    .join(' ');
+  const [first, ...rest] = args;
+  // Like util.format: a lone string (no arguments to substitute) is left exactly as written.
+  if (typeof first !== 'string' || rest.length === 0 || !first.includes('%')) {
+    return args.map(stringifyArg).join(' ');
+  }
+  let next = 0;
+  const formatted = first.replace(CONSOLE_FORMAT_TOKEN_RE, (token) => {
+    // `%%` is the only token ending in `%`; it is an escaped percent sign and takes no argument.
+    if (token.endsWith('%')) return '%';
+    if (next >= rest.length) return token;
+    const value = rest[next];
+    next += 1;
+    return formatConsoleToken(token, value);
+  });
+  return [sanitizeForLogSink(formatted), ...rest.slice(next).map(stringifyArg)].join(' ');
 }
 
 let consolePatched = false;
@@ -328,9 +451,20 @@ function echoToOriginal(fn: (msg: string) => void, msg: string): void {
   }
 }
 
+/** Closed stdout/stderr pipe (#1492 AppImage). */
+function isStdioEpipe(err: unknown): boolean {
+  return err instanceof Error && (err as NodeJS.ErrnoException).code === 'EPIPE';
+}
+
 function resolveMainSource(): 'sdk' | 'main' {
   const stack = new Error().stack ?? '';
   return stack.includes('node_modules/@meshtastic') ? 'sdk' : 'main';
+}
+
+/** Stamp console lines via tag/message resolution (no broad stack filename map). */
+function appendConsoleLine(level: LogLevel, message: string): void {
+  const source = resolveMainSource();
+  appendLine(level, source, message, resolveLogProtocolFromChannel({ source, message }));
 }
 
 /**
@@ -346,33 +480,33 @@ export function patchMainConsole(): void {
   console.log = (...args: unknown[]) => {
     const joined = stringifyArgs(args);
     const safe = sanitizeForLogSink(joined);
-    appendLine('log', resolveMainSource(), safe);
+    appendConsoleLine('log', safe);
     echoToOriginal(original.log, sanitizeForConsoleEcho(joined));
   };
   console.info = (...args: unknown[]) => {
     const joined = stringifyArgs(args);
     const safe = sanitizeForLogSink(joined);
-    appendLine('info', resolveMainSource(), safe);
+    appendConsoleLine('info', safe);
     echoToOriginal(original.info, sanitizeForConsoleEcho(joined));
   };
   console.warn = (...args: unknown[]) => {
     const joined = stringifyArgs(args);
     const safe = sanitizeForLogSink(joined);
-    appendLine('warn', resolveMainSource(), safe);
+    appendConsoleLine('warn', safe);
     const ts = formatLogFileTimestamp(Date.now());
     echoToOriginal(original.warn, sanitizeForConsoleEcho(`[${ts}] ${safe}`));
   };
   console.error = (...args: unknown[]) => {
     const joined = stringifyArgs(args);
     const safe = sanitizeForLogSink(joined);
-    appendLine('error', resolveMainSource(), safe);
+    appendConsoleLine('error', safe);
     const ts = formatLogFileTimestamp(Date.now());
     echoToOriginal(original.error, sanitizeForConsoleEcho(`[${ts}] ${safe}`));
   };
   console.debug = (...args: unknown[]) => {
     const joined = stringifyArgs(args);
     const safe = sanitizeForLogSink(joined);
-    appendLine('debug', resolveMainSource(), safe);
+    appendConsoleLine('debug', safe);
   };
 
   // Capture process.stdout/stderr text writes (some deps log without console.*)
@@ -388,8 +522,20 @@ export function patchMainConsole(): void {
       } catch (e) {
         debugLogService('[log-service] patchStream write hook', e);
       }
-      return origWrite.apply(this, args as Parameters<typeof origWrite>);
+      try {
+        return origWrite.apply(this, args as Parameters<typeof origWrite>);
+      } catch (e) {
+        if (isStdioEpipe(e)) return false;
+        throw e;
+      }
     };
+    // Electron 45.3.x / Node 24.22.x: no default stdio 'error' listeners, so any
+    // 'error' (EPIPE or otherwise) with zero listeners → uncaughtException.
+    // A no-op listener suppresses that; disk logging remains the source of truth.
+    stream.on('error', (err) => {
+      if (isStdioEpipe(err)) return;
+      debugLogService(`[log-service] ${source} stream error`, err);
+    });
   };
   patchStream(process.stdout, 'log', 'stdout');
   patchStream(process.stderr, 'warn', 'stderr');
@@ -468,5 +614,5 @@ export function forwardRendererConsoleMessage(details: {
   const msg = sanitizeLogMessage(stripConsoleStyles(details.message));
   if (isDroppableMeshtasticSdkLogLine(msg)) return;
   if (isDroppableRendererConsoleNoise(msg)) return;
-  appendLine(mapped, src, msg);
+  appendLine(mapped, src, msg, resolveLogProtocolFromChannel({ source: src, message: msg }));
 }

@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { mergeAppSetting } from '../lib/appSettingsStorage';
+import { nextChatReceivedAt, resetChatReceiptClockForTests } from '../lib/chatReceiveOrder';
 import { connectionDriver } from '../lib/drivers/ConnectionDriver';
 import { packetRouter } from '../lib/drivers/PacketRouter';
 import { attachMeshcoreIngest } from '../lib/ingest/meshcoreIngest';
@@ -33,6 +34,7 @@ import {
   registerReticulumSession,
   type ReticulumSessionApi,
 } from '../lib/sessions/reticulumSession';
+import { computeMeshcoreDmAckWaitMs, MESHCORE_DM_ACK_TIMEOUT_MIN_MS } from '../lib/timeConstants';
 import { mockConsoleWarn } from '../lib/vitestConsoleMock';
 import { setConnection } from '../stores/connectionStore';
 import { addIdentity, useIdentityStore } from '../stores/identityStore';
@@ -47,6 +49,16 @@ const ID_MC_FAIL = 'id-send-mc-fail';
 const ID_MC_DM = 'id-send-mc-dm';
 
 const ID_MT = 'id-send-mt';
+
+/** Little-endian first word = nodeId; remaining zeros → pubkeyToNodeId === nodeId. */
+function meshcoreKeyForNodeId(nodeId: number): Uint8Array {
+  const b = new Uint8Array(32);
+  b[0] = nodeId & 0xff;
+  b[1] = (nodeId >>> 8) & 0xff;
+  b[2] = (nodeId >>> 16) & 0xff;
+  b[3] = (nodeId >>> 24) & 0xff;
+  return b;
+}
 const ID_MC = 'id-send-mc';
 const ID_RT = 'id-send-rt';
 
@@ -89,10 +101,19 @@ function ref<T>(current: T): { current: T } {
 function registerHopAckTracker(selfId: number): Map<number, PendingDmAckEntry> {
   const pendingAcks = new Map<number, PendingDmAckEntry>();
   setMeshcoreDmAckPendingImpl((params) => {
-    armMeshcoreDmAckPending(params, {
-      pendingAcks,
-      getSelfNodeId: () => selfId,
-    });
+    const hopsAway =
+      params.destNodeId != null
+        ? (useNodeStore.getState().nodes[params.identityId]?.[params.destNodeId]?.hopsAway ?? 0)
+        : 0;
+    const effectiveWaitMs = computeMeshcoreDmAckWaitMs(params.estTimeoutMs, hopsAway);
+    armMeshcoreDmAckPending(
+      { ...params, estTimeoutMs: effectiveWaitMs },
+      {
+        pendingAcks,
+        getSelfNodeId: () => selfId,
+        hopsAway,
+      },
+    );
   });
   return pendingAcks;
 }
@@ -158,8 +179,7 @@ function attachDmAckSideEffects(
   return attachMeshcoreConnSideEffects(conn, ctx);
 }
 
-function seedMeshcoreDmSender(identityId: string, peerId: number): void {
-  const pubKey = new Uint8Array(32).fill(0xab);
+function seedMeshcoreDmSender(identityId: string, peerId: number, hopsAway?: number): void {
   addIdentity({
     id: identityId,
     protocol: meshcoreProtocol,
@@ -172,7 +192,8 @@ function seedMeshcoreDmSender(identityId: string, peerId: number): void {
   upsertNode(identityId, {
     nodeId: peerId,
     longName: 'Peer',
-    publicKey: pubKey,
+    publicKey: meshcoreKeyForNodeId(peerId),
+    ...(hopsAway != null ? { hopsAway } : {}),
   });
 }
 
@@ -294,7 +315,7 @@ describe('useSendMessage', () => {
     result.current('hello', 0);
 
     expect(warn).toHaveBeenCalledWith(
-      '[useSendMessage] Meshtastic runtime not mounted and no RF handle',
+      'mcL1124 [useSendMessage] Meshtastic runtime not mounted and no RF handle',
     );
     warn.mockRestore();
   });
@@ -524,7 +545,7 @@ describe('useSendMessage', () => {
           upsertNode(ID_MC, {
             nodeId: peerId,
             longName: 'Peer',
-            publicKey: new Uint8Array(32).fill(3),
+            publicKey: meshcoreKeyForNodeId(peerId),
           });
           addMessage(ID_MC, {
             id: 'older-message',
@@ -605,7 +626,6 @@ describe('useSendMessage', () => {
     const handle = { kind: 'rf' };
     vi.mocked(connectionDriver.getHandle).mockReturnValue(handle);
     const peerId = 0x22;
-    const pubKey = new Uint8Array(32).fill(3);
     addIdentity({
       id: ID_MC_DM,
       protocol: meshcoreProtocol,
@@ -618,7 +638,7 @@ describe('useSendMessage', () => {
     upsertNode(ID_MC_DM, {
       nodeId: peerId,
       longName: 'Peer',
-      publicKey: pubKey,
+      publicKey: meshcoreKeyForNodeId(peerId),
     });
 
     const { result } = renderHook(() => useSendMessage(ID_MC_DM));
@@ -881,7 +901,7 @@ describe('useSendMessage', () => {
     }
   });
 
-  it('marks a MeshCore DM failed after estTimeout when no hop ACK arrives', async () => {
+  it('marks a MeshCore DM failed after the hop-ACK floor when no hop ACK arrives', async () => {
     const estTimeoutMs = 5_000;
     const ackCrc = 0xabcd;
     const peerId = 0x22;
@@ -905,7 +925,14 @@ describe('useSendMessage', () => {
       );
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(estTimeoutMs - 1);
+        await vi.advanceTimersByTimeAsync(estTimeoutMs);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MESHCORE_DM_ACK_TIMEOUT_MIN_MS - estTimeoutMs - 1);
       });
       expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
         'sending',
@@ -918,6 +945,99 @@ describe('useSendMessage', () => {
         'failed',
       );
       expect(pendingAcks.size).toBe(0);
+    } finally {
+      clearHopAckTracker(pendingAcks);
+      sendSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a multi-hop MeshCore DM pending until the 45s floor despite short firmware estTimeout', async () => {
+    const estTimeoutMs = 5_000;
+    const ackCrc = 0xabcd;
+    const peerId = 0x22;
+    const pendingAcks = registerHopAckTracker(7);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sendSpy = vi.spyOn(meshcoreProtocol, 'sendMessage').mockResolvedValue({
+      packetId: ackCrc,
+      estTimeoutMs,
+    });
+    try {
+      vi.mocked(connectionDriver.getHandle).mockReturnValue({ kind: 'rf' });
+      seedMeshcoreDmSender(ID_MC_DM, peerId, 2);
+
+      const { result } = renderHook(() => useSendMessage(ID_MC_DM));
+      result.current('dm multi-hop', -1, peerId);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MESHCORE_DM_ACK_TIMEOUT_MIN_MS - 1);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'failed',
+      );
+    } finally {
+      clearHopAckTracker(pendingAcks);
+      sendSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors a MeshCore DM firmware estTimeout longer than the 45s floor', async () => {
+    const estTimeoutMs = 60_000;
+    const ackCrc = 0xabcd;
+    const peerId = 0x22;
+    const pendingAcks = registerHopAckTracker(7);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sendSpy = vi.spyOn(meshcoreProtocol, 'sendMessage').mockResolvedValue({
+      packetId: ackCrc,
+      estTimeoutMs,
+    });
+    try {
+      vi.mocked(connectionDriver.getHandle).mockReturnValue({ kind: 'rf' });
+      seedMeshcoreDmSender(ID_MC_DM, peerId, 2);
+
+      const { result } = renderHook(() => useSendMessage(ID_MC_DM));
+      result.current('dm long wait', -1, peerId);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MESHCORE_DM_ACK_TIMEOUT_MIN_MS);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(estTimeoutMs - MESHCORE_DM_ACK_TIMEOUT_MIN_MS - 1);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'sending',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(Object.values(useMessageStore.getState().messages[ID_MC_DM] ?? {})[0]?.status).toBe(
+        'failed',
+      );
     } finally {
       clearHopAckTracker(pendingAcks);
       sendSpy.mockRestore();
@@ -1271,5 +1391,111 @@ describe('useSendMessage', () => {
       undefined,
     );
     saveReticulum.mockRestore();
+  });
+});
+
+describe('own MeshCore sends save their receipt', () => {
+  const HOUR = 3_600_000;
+
+  beforeEach(() => {
+    useIdentityStore.setState({ identities: {}, activeIdentityId: null });
+    useMessageStore.setState({ messages: {} });
+    useNodeStore.setState({ nodes: {} });
+    setMeshcoreDmAckPendingImpl(() => undefined);
+    vi.mocked(connectionDriver.getHandle).mockReturnValue({ kind: 'rf' });
+    vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessage').mockResolvedValue(undefined);
+    // Receipts run ahead of the wall clock after a set-back (or a same-millisecond backlog), so
+    // a saved stamp of Date.now() would not hold the place the live row has.
+    nextChatReceivedAt(Date.now() + HOUR);
+  });
+
+  afterEach(() => {
+    resetChatReceiptClockForTests();
+    vi.mocked(connectionDriver.getHandle).mockReturnValue(null);
+  });
+
+  function storedReceipt(identityId: string, payload: string): number | undefined {
+    return Object.values(useMessageStore.getState().messages[identityId] ?? {}).find(
+      (m) => m.payload === payload,
+    )?.receivedAt;
+  }
+
+  function savedReceipts(payload: string, status: string): unknown[] {
+    return vi
+      .mocked(window.electronAPI.db.saveMeshcoreMessage)
+      .mock.calls.map(([row]) => row)
+      .filter((row) => row.payload === payload && row.status === status)
+      .map((row) => row.received_at);
+  }
+
+  it('saves a channel send with the receipt the live row holds', async () => {
+    const sendSpy = vi.spyOn(meshcoreProtocol, 'sendMessage').mockResolvedValue({});
+    try {
+      addIdentity({
+        id: ID_MC,
+        protocol: meshcoreProtocol,
+        signature: 'sig-mc',
+        transports: [],
+        createdAt: 1,
+        lastSeenAt: 1,
+      });
+      setConnection(ID_MC, { status: 'configured', myNodeNum: 7 });
+      const { result } = renderHook(() => useSendMessage(ID_MC));
+      result.current('receipt channel', 3);
+      await vi.waitFor(() => {
+        expect(savedReceipts('receipt channel', 'acked')).toHaveLength(1);
+      });
+      const live = storedReceipt(ID_MC, 'receipt channel');
+      expect(live).toBeGreaterThan(Date.now());
+      expect(savedReceipts('receipt channel', 'acked')).toEqual([live]);
+    } finally {
+      sendSpy.mockRestore();
+    }
+  });
+
+  it('saves a pending DM with the receipt the live row holds', async () => {
+    const sendSpy = vi
+      .spyOn(meshcoreProtocol, 'sendMessage')
+      .mockResolvedValue({ packetId: 0x5151, estTimeoutMs: 5_000 });
+    try {
+      seedMeshcoreDmSender(ID_MC_DM, 0x22);
+      const { result } = renderHook(() => useSendMessage(ID_MC_DM));
+      result.current('receipt dm', -1, 0x22);
+      await vi.waitFor(() => {
+        expect(savedReceipts('receipt dm', 'sending')).toHaveLength(1);
+      });
+      const live = storedReceipt(ID_MC_DM, 'receipt dm');
+      expect(live).toBeGreaterThan(Date.now());
+      expect(savedReceipts('receipt dm', 'sending')).toEqual([live]);
+    } finally {
+      sendSpy.mockRestore();
+    }
+  });
+
+  it('saves a failed send with the receipt the live row holds', async () => {
+    const sendSpy = vi
+      .spyOn(meshcoreProtocol, 'sendMessage')
+      .mockImplementation(() => Promise.reject(new Error('rf down')));
+    try {
+      addIdentity({
+        id: ID_MC_FAIL,
+        protocol: meshcoreProtocol,
+        signature: 'sig-mc-fail',
+        transports: [],
+        createdAt: 1,
+        lastSeenAt: 1,
+      });
+      setConnection(ID_MC_FAIL, { status: 'configured', myNodeNum: 7 });
+      const { result } = renderHook(() => useSendMessage(ID_MC_FAIL));
+      result.current('receipt failed', 0);
+      await vi.waitFor(() => {
+        expect(savedReceipts('receipt failed', 'failed')).toHaveLength(1);
+      });
+      const live = storedReceipt(ID_MC_FAIL, 'receipt failed');
+      expect(live).toBeGreaterThan(Date.now());
+      expect(savedReceipts('receipt failed', 'failed')).toEqual([live]);
+    } finally {
+      sendSpy.mockRestore();
+    }
   });
 });

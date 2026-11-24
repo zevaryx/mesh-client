@@ -4,6 +4,7 @@ import { MESHTASTIC_BROADCAST_NODE_NUM } from '@/shared/nodeNameUtils';
 
 import type { MessageRecord } from '../stores/messageStore';
 import type { NodeRecord } from '../stores/nodeStore';
+import { nextChatReceivedAt, resetChatReceiptClockForTests } from './chatReceiveOrder';
 import {
   chatMessageToMessageRecord,
   groupChatReactionsByParentKey,
@@ -81,6 +82,21 @@ describe('store record adapters (merge precedence)', () => {
     expect(back.to).toBeUndefined();
   });
 
+  it('round-trips rxPathHashSizeBytes through MessageRecord', () => {
+    const msg: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Peer',
+      payload: 'hi',
+      channel: 0,
+      timestamp: 1,
+      rxHops: 2,
+      rxPathHashSizeBytes: 3,
+    };
+    const record = chatMessageToMessageRecord(msg);
+    expect(record.rxPathHashSizeBytes).toBe(3);
+    expect(messageRecordToChatMessage(record).rxPathHashSizeBytes).toBe(3);
+  });
+
   it('round-trips rxHops and viaStoreForward through MessageRecord', () => {
     const rfMsg: ChatMessage = {
       sender_id: 3,
@@ -141,6 +157,7 @@ describe('store record adapters (merge precedence)', () => {
       numRxDupe: 5,
       numPacketsRx: 6,
       numPacketsTx: 7,
+      noiseFloor: -110,
       publicKeyHex: 'ab'.repeat(32),
       temperature: 20,
       relativeHumidity: 40,
@@ -162,6 +179,7 @@ describe('store record adapters (merge precedence)', () => {
         num_rx_dupe: 5,
         num_packets_rx: 6,
         num_packets_tx: 7,
+        noise_floor: -110,
         public_key_hex: 'ab'.repeat(32),
         env_temperature: 20,
         env_humidity: 40,
@@ -185,6 +203,8 @@ describe('store record adapters (merge precedence)', () => {
       last_heard: 0,
       latitude: null,
       longitude: null,
+      env_wind_gust: 9.5,
+      env_pm100: 42,
     });
     expect(back.channelUtilization).toBe(42.5);
     expect(back.airUtilTx).toBe(3.1);
@@ -196,6 +216,7 @@ describe('store record adapters (merge precedence)', () => {
         numRxDupe: 5,
         numPacketsRx: 6,
         numPacketsTx: 7,
+        noiseFloor: -110,
         publicKeyHex: 'ab'.repeat(32),
         temperature: 20,
         relativeHumidity: 40,
@@ -205,8 +226,35 @@ describe('store record adapters (merge precedence)', () => {
         lux: 30,
         windSpeed: 5,
         windDirection: 180,
+        windGust: 9.5,
+        pm100Standard: 42,
       }),
     );
+  });
+
+  it('preserves expanded env fields through meshNodeToNodeRecord and getIdentityNode path', () => {
+    const node = meshNodeToNodeRecord({
+      node_id: 3,
+      long_name: 'Sensor',
+      short_name: 'SN',
+      hw_model: 'T-Beam',
+      snr: 0,
+      rssi: 0,
+      battery: 0,
+      last_heard: 1,
+      latitude: null,
+      longitude: null,
+      env_wind_gust: 4.2,
+      env_pm100: 17,
+      env_pm10: 3,
+    });
+    expect(node.windGust).toBe(4.2);
+    expect(node.pm100Standard).toBe(17);
+    expect(node.pm10Standard).toBe(3);
+    const mesh = nodeRecordToMeshNode(node);
+    expect(mesh.env_wind_gust).toBe(4.2);
+    expect(mesh.env_pm100).toBe(17);
+    expect(mesh.env_pm10).toBe(3);
   });
 
   it('nodeRecordsToMeshNodeMap merges legacy fields when spread under hook merge pattern', () => {
@@ -308,6 +356,23 @@ describe('store record adapters (merge precedence)', () => {
     expect(record.status).toBe('acked');
     expect(record.reticulumDeliveryMethod).toBe('propagated');
     expect(messageRecordToChatMessage(record).reticulumDeliveryMethod).toBe('propagated');
+  });
+
+  it('resumes the receipt clock after a saved Reticulum receipt that runs ahead of this clock', () => {
+    try {
+      const savedAhead = Date.now() + 60 * 60_000;
+      const record = reticulumDbRowToMessageRecord({
+        sender_id: 'aa'.repeat(16),
+        payload: 'saved before a set-back',
+        timestamp: savedAhead,
+        message_hash: 'ee'.repeat(16),
+        received_at: savedAhead,
+      });
+      expect(record.receivedAt).toBe(savedAhead);
+      expect(nextChatReceivedAt()).toBe(savedAhead + 1);
+    } finally {
+      resetChatReceiptClockForTests();
+    }
   });
 
   it('rehydrates paper received_via and delivery_method from DB', () => {
@@ -461,6 +526,7 @@ describe('nodeRecordsToMeshNodeMap cache invalidation', () => {
     ['co2', { co2: 640 }],
     ['keyManuallyVerified', { keyManuallyVerified: true }],
     ['hasXeddsaSigned', { hasXeddsaSigned: true }],
+    ['noiseFloor', { noiseFloor: -110 }],
   ];
 
   it.each(fieldUpdates)('re-exports the node when %s changes', (_field, update) => {

@@ -31,5 +31,5 @@ void previewI18n
     );
   })
   .catch((error: unknown) => {
-    console.error('Mobile prototype failed to load', error);
+    console.error('mcL1565 Mobile prototype failed to load', error);
   });

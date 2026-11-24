@@ -1,9 +1,14 @@
 import { removeRendererStorageItem, setRendererStorageItem } from '@/renderer/lib/rendererStorage';
+import { parseConnectHostPort } from '@/shared/connectHost';
 import { isTwelveHexBleMac, normalizeBleMac } from '@/shared/normalizeBleMac';
 
 import { parseStoredJson } from './parseStoredJson';
+import { peekLastSerialClaimPort } from './serialPortClaim';
 import { LAST_SERIAL_PORT_KEY } from './serialPortSignature';
 import type { ConnectionType, MeshProtocol } from './types';
+
+/** Meshtastic native TCP streaming port — never a MeshCom KISS endpoint. */
+const MESHTASTIC_NATIVE_TCP_PORT = 4403;
 
 export const BLE_SELECTION_CLEARED_EVENT = 'mesh-client:ble-selection-cleared';
 
@@ -14,6 +19,11 @@ export interface LastConnection {
   bleDeviceName?: string;
   /** Formatted BLE MAC when known (macOS UUID deviceId + CoreBluetoothCache address). */
   bleMac?: string;
+  /**
+   * Last known host↔radio BLE RSSI (dBm) from scan or GATT link meter.
+   * CoreBluetooth often has no live RSSI after connect — used to seed the Connection panel meter.
+   */
+  bleRssi?: number;
   serialPortId?: string;
 }
 
@@ -32,27 +42,34 @@ export function loadLastConnection(protocol: MeshProtocol): LastConnection | nul
   );
 }
 
-export function saveLastConnection(protocol: MeshProtocol, connection: LastConnection): void {
+/** @returns false when the write threw. */
+export function saveLastConnection(protocol: MeshProtocol, connection: LastConnection): boolean {
   try {
     setRendererStorageItem(lastConnectionKey(protocol), JSON.stringify(connection));
+    return true;
   } catch (error) {
-    console.warn('[lastConnectionStorage] saveLastConnection failed', error);
+    console.warn('mcL0857 [lastConnectionStorage] saveLastConnection failed', error);
+    return false;
   }
 }
 
-export function clearLastConnection(protocol: MeshProtocol): void {
+/** @returns false when the removal threw. */
+export function clearLastConnection(protocol: MeshProtocol): boolean {
   try {
     removeRendererStorageItem(lastConnectionKey(protocol));
-  } catch {
-    // catch-no-log-ok localStorage unavailable in tests or private mode
+    return true;
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/lastConnectionStorage] catch:', e);
+    return false;
   }
 }
 
 export function loadLastBleDeviceId(protocol: MeshProtocol): string | null {
   try {
     return localStorage.getItem(lastBleDeviceKey(protocol));
-  } catch {
-    // catch-no-log-ok localStorage unavailable in tests or private mode
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/lastConnectionStorage] catch:', e);
+
     return null;
   }
 }
@@ -60,8 +77,8 @@ export function loadLastBleDeviceId(protocol: MeshProtocol): string | null {
 export function clearLastBleDeviceId(protocol: MeshProtocol): void {
   try {
     removeRendererStorageItem(lastBleDeviceKey(protocol));
-  } catch {
-    // catch-no-log-ok localStorage unavailable in tests or private mode
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/lastConnectionStorage] catch:', e);
   }
 }
 
@@ -70,11 +87,21 @@ export function clearStoredBleSelection(protocol: MeshProtocol): void {
   clearLastBleDeviceId(protocol);
 }
 
-export function notifyBleSelectionCleared(protocol: MeshProtocol): void {
+/** Optional BLE endpoint identity so listeners can remove one history row without using MRU. */
+export interface BleSelectionClearedDetail {
+  protocol: MeshProtocol;
+  bleDeviceId?: string;
+  bleMac?: string;
+}
+
+export function notifyBleSelectionCleared(
+  protocol: MeshProtocol,
+  endpoint?: Pick<BleSelectionClearedDetail, 'bleDeviceId' | 'bleMac'>,
+): void {
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
   window.dispatchEvent(
-    new CustomEvent<{ protocol: MeshProtocol }>(BLE_SELECTION_CLEARED_EVENT, {
-      detail: { protocol },
+    new CustomEvent<BleSelectionClearedDetail>(BLE_SELECTION_CLEARED_EVENT, {
+      detail: { protocol, ...endpoint },
     }),
   );
 }
@@ -92,21 +119,62 @@ export function resolveLastBlePeripheralId(protocol: MeshProtocol): string | und
   return deviceId ?? mac ?? undefined;
 }
 
-/** Meshtastic HTTP/TCP or MeshCore TCP host (stored as `http`/`tcp` connection type). */
+/** Meshtastic HTTP/TCP, MeshCore TCP, or MeshCom KISS/TCP / EXTUDP host. */
 export function resolveLastHttpAddress(protocol: MeshProtocol): string | undefined {
   const last = loadLastConnection(protocol);
-  if (last?.type !== 'http' && last?.type !== 'tcp') return undefined;
-  const addr = last.httpAddress?.trim();
+  if (last?.type !== 'http' && last?.type !== 'tcp' && last?.type !== 'udp') return undefined;
+  if (typeof last.httpAddress !== 'string') return undefined;
+  const addr = last.httpAddress.trim();
   return addr || undefined;
 }
 
+/**
+ * MeshCom KISS is stored as `http` (`meshcomConnectionType`). A `tcp` lastConnection on
+ * MeshCom is either Meshtastic native-TCP bleed (drop) or a mistyped KISS record (reconnect as http).
+ */
+export function isMeshcomMeshtasticOnlyTcpLastConnection(
+  last: Pick<LastConnection, 'type' | 'httpAddress'>,
+): boolean {
+  if (last.type !== 'tcp') return false;
+  const addr = last.httpAddress?.trim();
+  if (!addr) return true;
+  const { host, port } = parseConnectHostPort(addr, 0);
+  const normalizedHost = host.toLowerCase();
+  if (normalizedHost === 'meshtastic.local' || normalizedHost.endsWith('.meshtastic.local')) {
+    return true;
+  }
+  // Explicit :4403 is Meshtastic native TCP; bare hosts keep parse default 0 and stay usable.
+  return addr.includes(':') && port === MESHTASTIC_NATIVE_TCP_PORT;
+}
+
+/** KISS host for MeshCom reconnect/auto-connect, or null when the record should be dropped. */
+export function resolveMeshcomKissReconnectAddress(
+  last: Pick<LastConnection, 'type' | 'httpAddress'>,
+): string | null {
+  if (last.type === 'http' || last.type === 'tcp') {
+    if (isMeshcomMeshtasticOnlyTcpLastConnection(last)) return null;
+    const addr = last.httpAddress?.trim();
+    return addr || null;
+  }
+  return null;
+}
+
 export function resolveLastSerialPortId(protocol: MeshProtocol): string | null {
-  const last = loadLastConnection(protocol);
-  if (last?.serialPortId) return last.serialPortId;
   try {
+    const last = loadLastConnection(protocol);
+    if (last?.serialPortId) return last.serialPortId;
+    if (protocol === 'meshcom') {
+      const claimed = peekLastSerialClaimPort('meshcom');
+      const rawId =
+        claimed && 'portId' in claimed && typeof claimed.portId === 'string'
+          ? claimed.portId
+          : null;
+      const portId = rawId?.trim();
+      return portId || null;
+    }
     return localStorage.getItem(LAST_SERIAL_PORT_KEY);
-  } catch {
-    // catch-no-log-ok localStorage unavailable in tests or private mode
+  } catch (e: unknown) {
+    console.debug('[renderer/lib/lastConnectionStorage] catch:', e);
     return null;
   }
 }
@@ -180,7 +248,7 @@ export function buildMeshtasticConnectionParamsFromLastConnection(
     if (!httpAddress) return null;
     return { type: 'http', httpAddress, serialPort: null };
   }
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Runtime guard protects external or callback-mutated state.
+
   if (last.type === 'tcp') {
     const httpAddress = last.httpAddress?.trim();
     if (!httpAddress) return null;

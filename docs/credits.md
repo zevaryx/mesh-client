@@ -4,16 +4,16 @@
 
 **[Joey (NV0N)](https://github.com/rinchen)** created the original [Meshtastic Mac Client](https://github.com/Colorado-Mesh/meshtastic_mac_client): a Python/PyQt6 desktop app for macOS. Driven by the lack of native, BLE-capable options for macOS, Joey initially shared the tool with the Colorado Meshtastic community. As interest grew, he matured the app by integrating MeshCore and Reticulum support to meet expanding user needs.
 
-**[dude.eth](https://github.com/defidude)** ported the concept to Electron, enabling cross-platform support across Mac, Linux, and Windows.
+**[M3SHGH0ST](https://github.com/cj-vana)** has made significant contributions to mesh-client (more than 100,000 lines of code), spanning core product work across the Electron app and related systems.
 
 ### Contributors
 
+- [dude.eth](https://github.com/defidude) - Ported the concept to Electron, enabling cross-platform support across Mac, Linux, and Windows
 - megabear - KD5IHC created the icon
 - [Soord](https://github.com/soord)
 - [WB3IHY](https://github.com/WB3IHY)
 - [Letark](https://github.com/Letark) - Apple code signing & notarization CI
 - FuzzyChaos (ADL) - Donation for devices
-- [M3SHGH0ST](https://github.com/cj-vana)
 - [M0Rf30](https://github.com/M0Rf30) - Flatpak Electron packaging
 - [ashortgrayble](https://github.com/ashortgrayble) - Colorado Mesh style guide (color scales, type, radius and elevation)
 - [W0RMT](https://github.com/RobertMTalbot)
@@ -33,9 +33,10 @@ We were inspired by features from these projects:
 - [meshcore-open](https://github.com/zjs81/meshcore-open): Flutter client for MeshCore devices
 - [meshtastic-cli](https://github.com/statico/meshtastic-cli): Terminal UI for monitoring Meshtastic mesh networks
 - [Mesh Monitor](https://meshmonitor.org/): Web-based mesh network monitoring dashboard
-- [CoreScope](https://github.com/Kpa-clawbot/CoreScope): Self-hosted MeshCore network analyzer with RF analytics, packet visualization, and topology tools
+- [CoreScope](https://github.com/Kpa-clawbot/CoreScope): Self-hosted MeshCore network analyzer; inspired Live traffic packet visualization, hop animation, and regional CoreScope feeds
+- [MeshCore Beacon](https://github.com/MeshCore-Beacon/beacon-docs): Public MeshCore map/API contract; inspired regional Beacon feeds and live packet observation grouping on the Live traffic map
 - [Ratspeak](https://github.com/ratspeak/Ratspeak): Primary reference for the Reticulum/rsReticulum/rsLXMF stack, sidecar IPC patterns, and peer interop ([rsReticulum](https://github.com/ratspeak/rsReticulum), [rsLXMF](https://github.com/ratspeak/rsLXMF))
-- [MECP](https://mecp.radio/) ([GitHub](https://github.com/xiang-dev-1/MECP)): Mesh Emergency Communication Protocol — structured emergency text for LoRa mesh (engine GPLv3; language packs CC BY 4.0)
+- [MECP](https://mecp.radio/) ([protocol](https://github.com/mecp-org/MECP), [engine/app](https://github.com/mecp-org/mecp-app)): Mesh Emergency Communication Protocol — structured emergency text for LoRa mesh (engine GPLv3; language packs CC BY 4.0; protocol CC0)
 - [MeshCoreTracker](https://github.com/CopIXus/MeshCoreTracker): GPS tracker firmware for MeshCore radios; inspired parsing of compact tracker-fix messages (`!MT1`) with role tags and rename-safe, identity-based TAK marker IDs
 - [MeshcoreToTAK](https://github.com/CopIXus/MeshcoreToTAK): MeshCore-to-TAK gateway firmware; inspired role-based CoT styling, ordered unit-name filters, MeshCore channel to TAK GeoChat mirroring, and MIL-STD-2525 contact symbology
 
@@ -60,7 +61,7 @@ Application source (Electron main / preload / renderer) is **GPL-3.0-or-later**;
 | Source / file                                                                                                                                                                                                                          | License           | Role                                                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `micron-parser-js`                                                                                                                                                                                                                     | MIT               | Nomad Micron (.mu) → HTML (RFnexus)                                                                                                                              |
-| `src/renderer/lib/mecp/engine/` ([xiang-dev-1/MECP](https://github.com/xiang-dev-1/MECP))                                                                                                                                              | GPLv3             | MECP encode/decode engine                                                                                                                                        |
+| `src/renderer/lib/mecp/engine/` ([mecp-org/mecp-app](https://github.com/mecp-org/mecp-app); freetext from [mecp-org/MECP](https://github.com/mecp-org/MECP) 1.4.1)                                                                     | GPLv3             | MECP encode/decode engine                                                                                                                                        |
 | `src/renderer/lib/mecp/languages/*.json`                                                                                                                                                                                               | CC BY 4.0         | MECP localized code/category strings (see upstream `LICENSE-LANGUAGES`)                                                                                          |
 | `resources/geo/cities15000.tsv` ([GeoNames](https://www.geonames.org/))                                                                                                                                                                | CC BY 4.0         | Offline place lookup for weather forecasts on the map (`scripts/build-geo-gazetteer.mjs`)                                                                        |
 | `reticulum-sidecar/vendor/ratspeak_vault.rs` ([ratspeak/Ratspeak](https://github.com/ratspeak/Ratspeak))                                                                                                                               | AGPL-3.0-or-later | Ratspeak identity vault (Argon2id passcode sealing); upstream commit cited in the file header                                                                    |
@@ -89,12 +90,15 @@ modifying their data. No model, vocabulary, language-ID file or translation WASM
 The optional offline engine bundles [wllama](https://github.com/ngxson/wllama) and
 [llama.cpp](https://github.com/ggml-org/llama.cpp) under MIT. Their notices ship in
 `dist-electron/main/ai-licenses/`. After explicit download, the catalog offers Apache-2.0
-[Qwen2.5](https://huggingface.co/Qwen) weights, plus
-[Llama 3.2](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct) under the
+[Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) weights, plus
+[Llama 3.2](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct) under the
 [Llama 3.2 Community License](https://github.com/meta-llama/llama-models/blob/main/models/llama3_2/LICENSE).
 Built with Llama. Llama downloads include the full license and Meta attribution notice.
-The Llama GGUF quantization is published by
-[bartowski](https://huggingface.co/bartowski).
+GGUF quantizations are published by [Qwen](https://huggingface.co/Qwen) and
+[bartowski](https://huggingface.co/bartowski). On Apple
+Silicon, optional MLX 4-bit packs come from [mlx-community](https://huggingface.co/mlx-community)
+and run via [mlx-swift](https://github.com/ml-explore/mlx-swift) /
+[mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) in the staged `mesh-ai-mlx` helper.
 Immutable revisions, sizes and checksums are in `src/main/ai/local/modelManifest.ts`.
 No model weights ship in the installer.
 

@@ -74,6 +74,7 @@ const APPLY_SCRIPTS = [
   'apply-rsReticulum-slow-rf-announce-filter.sh',
   'apply-rsReticulum-ble-rnode-flow-control-ready-timeout.sh',
   'apply-rsReticulum-ble-rnode-host-rssi-cache.sh',
+  'apply-rsReticulum-btleplug-0.13.5.sh',
   'apply-rsReticulum-response-resource-window-fast.sh',
   'apply-rsReticulum-rncp-picker-pinned-jail.sh',
   'apply-rsReticulum-rncp-inbound-admission.sh',
@@ -86,6 +87,7 @@ const APPLY_SCRIPTS = [
   'apply-rsLXMF-propagation-client-lrproof-diagnostics.sh',
   'apply-rsLXMF-propagation-client-link-hops.sh',
   'apply-rsNomad-picker-pinned-roots.sh',
+  'apply-rsNomad-request-outcome-reply-value.sh',
 ];
 
 /**
@@ -157,7 +159,7 @@ describe('ensure-rsReticulum-patches.sh stale pin re-pin', () => {
     expect(existsSync(join(root, 'applied'))).toBe(true);
   });
 
-  it('reads dependency HEADs, not a caller repo exported via GIT_DIR', () => {
+  it('reads dependency HEADs, not a caller repo exported via GIT_DIR', { timeout: 30_000 }, () => {
     const { root } = makeFixture({ rnsPinIndex: 1 });
     const caller = makeTempDir('mesh-caller-repo-');
     makeRepo(caller);

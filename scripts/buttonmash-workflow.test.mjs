@@ -8,10 +8,10 @@ const config = JSON.parse(readFileSync('buttonmash.config.json', 'utf8'));
 
 // Buttonmash compiles every ignore pattern case-insensitively.
 const isIgnored = (message) =>
-  config.detectors.ignorePatterns.some((pattern) =>
-    // eslint-disable-next-line security/detect-non-literal-regexp -- Patterns come from the checked-in CI config.
-    new RegExp(pattern, 'i').test(message),
-  );
+  config.detectors.ignorePatterns.some((pattern) => {
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+    return new RegExp(pattern, 'i').test(message); // eslint-disable-line security/detect-non-literal-regexp -- checked-in CI config
+  });
 
 // "Reset <sound event>" in App > Notification sounds: the event names the settings screen shows.
 const soundSettings = readFileSync('src/renderer/components/NotificationSoundSettings.tsx', 'utf8');
@@ -24,10 +24,10 @@ const soundStrings = JSON.parse(
   readFileSync('src/renderer/locales/en/translation.json', 'utf8'),
 ).notificationSounds;
 const isSafeName = (name) =>
-  config.guardrails.destructive.safeNames.some((pattern) =>
-    // eslint-disable-next-line security/detect-non-literal-regexp -- Patterns come from the checked-in CI config.
-    new RegExp(pattern, 'i').test(name),
-  );
+  config.guardrails.destructive.safeNames.some((pattern) => {
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+    return new RegExp(pattern, 'i').test(name); // eslint-disable-line security/detect-non-literal-regexp -- checked-in CI config
+  });
 
 describe('Buttonmash CI', () => {
   it('runs the Vite renderer through the browser-safe Electron API stub', () => {
@@ -41,11 +41,11 @@ describe('Buttonmash CI', () => {
     expect(workflow).toContain('persist-credentials: false');
     expect(workflow).toContain('uses: ./.github/actions/setup-node-pnpm');
     expect(workflow).toContain("node-version: '22.23.2'");
-    expect(workflow).toContain('uses: cj-vana/buttonmash@d97dee5635d1a5432af0a26d60fb5b7038f2e4eb');
+    expect(workflow).toContain('uses: cj-vana/buttonmash@4928771df5625a6cb72207aa5201687e24849184');
     expect(workflow).toContain(
       'uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
     );
-    expect(workflow).toContain("version: '0.3.1'");
+    expect(workflow).toContain("version: '0.5.0'");
     expect(config.seed).toBe('ci');
     expect(config.budget).toMatchObject({
       maxActions: 350,

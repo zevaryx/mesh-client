@@ -68,6 +68,22 @@ describe('rrc-db-handlers validation', () => {
       }),
     ).toThrow('kind invalid');
   });
+
+  it('db:insertRrcMessage rejects a malformed reaction target or op', () => {
+    const handler = handlers.get('db:insertRrcMessage');
+    const base = {
+      message_id: 'r1',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: '👍',
+      timestamp: Date.now(),
+    };
+    expect(() => handler?.(event, { ...base, react_to: 'not-hex' })).toThrow('react_to invalid');
+    expect(() => handler?.(event, { ...base, react_to: '11'.repeat(8), react_op: 2 })).toThrow(
+      'react_op invalid',
+    );
+  });
 });
 
 describe('rrc-db-handlers with real DB', () => {
@@ -145,6 +161,96 @@ describe('rrc-db-handlers with real DB', () => {
     expect(insert(event, payload)).toEqual({ changes: 1 });
     expect(insert(event, payload)).toEqual({ changes: 0 });
     expect(list(event, HUB, 'lobby')).toHaveLength(1);
+  });
+
+  it('keeps the first receipt and lists the most recently stored lines, whatever their sender clock', () => {
+    const insert = handlers.get('db:insertRrcMessage')!;
+    const list = handlers.get('db:listRrcMessages')!;
+    const sentAt = [1_700_000_000_000, 1_700_000_060_000, 1_699_992_800_000];
+    sentAt.forEach((timestamp, index) => {
+      insert(event, {
+        message_id: `line-${index + 1}`,
+        hub_hash: HUB,
+        room: 'lobby',
+        kind: 'msg',
+        body: `line ${index + 1}`,
+        timestamp,
+        received_at: 1_700_000_000_000 + index * 60_000,
+      });
+    });
+    insert(event, {
+      message_id: 'line-3',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: 'line 3',
+      timestamp: sentAt[2],
+      received_at: 1_700_000_900_000,
+    });
+    const rows = list(event, HUB, 'lobby', 2) as { body: string; received_at: number }[];
+    expect(rows.map((row) => [row.body, row.received_at])).toEqual([
+      ['line 2', 1_700_000_060_000],
+      ['line 3', 1_700_000_120_000],
+    ]);
+  });
+
+  it('stores no receipt for one that is not a non-negative integer', () => {
+    const insert = handlers.get('db:insertRrcMessage')!;
+    const list = handlers.get('db:listRrcMessages')!;
+    insert(event, {
+      message_id: 'bad-receipt',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: 'bad',
+      timestamp: Date.now(),
+      received_at: 1.5,
+    });
+    const rows = list(event, HUB, 'lobby') as { body: string; received_at: number | null }[];
+    expect(rows.map((row) => [row.body, row.received_at])).toEqual([['bad', null]]);
+  });
+
+  it('round-trips reaction target and op, lowercasing the target', () => {
+    const insert = handlers.get('db:insertRrcMessage')!;
+    const list = handlers.get('db:listRrcMessages')!;
+    const now = Date.now();
+    insert(event, {
+      message_id: 'chat',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: 'ship it?',
+      timestamp: now,
+    });
+    insert(event, {
+      message_id: 'apply',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: '👍',
+      timestamp: now + 1,
+      react_to: 'A41B9C33D2E05F18',
+    });
+    insert(event, {
+      message_id: 'retract',
+      hub_hash: HUB,
+      room: 'lobby',
+      kind: 'msg',
+      body: '👍',
+      timestamp: now + 2,
+      react_to: 'a41b9c33d2e05f18',
+      react_op: 1,
+    });
+    const rows = list(event, HUB, 'lobby') as {
+      message_id: string;
+      react_to: string | null;
+      react_op: number | null;
+    }[];
+    expect(rows.map((r) => [r.message_id, r.react_to, r.react_op])).toEqual([
+      ['chat', null, null],
+      ['apply', 'a41b9c33d2e05f18', null],
+      ['retract', 'a41b9c33d2e05f18', 1],
+    ]);
   });
 
   it('deleteByRoom removes only that room', () => {

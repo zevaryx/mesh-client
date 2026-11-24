@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { runConnectionPanelStorageMigrations } from '@/renderer/lib/connectionPanelStorageMigrations';
+import { markLaunchMilestone } from '@/renderer/lib/launchTimings';
 import { getPreparedRendererPreferences } from '@/renderer/lib/rendererPreferences';
 import {
   forgetUnavailableStartupCredentials,
@@ -69,8 +70,9 @@ export function SecureSecretsStartup({
     try {
       await forgetUnavailableStartupCredentials(unavailableKeys);
       retry();
-    } catch {
-      // catch-no-log-ok never expose protected storage errors or credential values
+    } catch (e: unknown) {
+      console.debug('[renderer/components/SecureSecretsStartup] catch:', e);
+
       setUnavailableKeys(getUnavailableStartupCredentialKeys());
       setAcknowledged(false);
       setForgetFailed(true);
@@ -93,10 +95,11 @@ export function SecureSecretsStartup({
       .then(() => {
         if (!active) return;
         runConnectionPanelStorageMigrations();
+        markLaunchMilestone('secretsReady');
         setState('ready');
       })
-      .catch(() => {
-        // catch-no-log-ok initializer logs a sanitized failure; show safe recovery copy
+      .catch((e: unknown) => {
+        console.debug('[renderer/components/SecureSecretsStartup] catch:', e);
         if (active) {
           setUnavailableKeys(secretsAttempted ? getUnavailableStartupCredentialKeys() : []);
           setState('error');

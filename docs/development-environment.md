@@ -11,7 +11,7 @@ These requirements apply to all platforms.
 - Git
 - Node.js **22.15.0+** and pnpm **12+** (`package.json` `engines`; the repo pins **`packageManager`** to a specific pnpm release — use [Corepack](https://nodejs.org/api/corepack.html) when available, or `npm install -g corepack@latest` / `npm install -g pnpm@<pin>` on Node 25+ where Corepack is not bundled). `pnpm install` fails on engine mismatch. After pulling a pnpm major bump, `preinstall` and `pnpm run dev` print an upgrade banner with the exact install command if your local pnpm is too old or the wrong major.
 - [CI](https://github.com/Colorado-Mesh/mesh-client/blob/main/.github/workflows/ci.yaml) uses Node 22
-- Python **3.14** + `pip` (needed for MkDocs documentation build and yamllint; `docs/requirements.txt` has no Python 3.15 wheels and the install is `--only-binary`)
+- Python **3.x** + `pip` (needed for MkDocs documentation build and yamllint; docs/yamllint installs use `--only-binary` with hash-locked requirements)
 
 Verify:
 
@@ -21,6 +21,19 @@ node --version
 pnpm --version
 ```
 
+### First run (humans and AIs)
+
+Use this short recipe on a fresh clone (agents: same order):
+
+1. `node scripts/check-environment.mjs` (works before pnpm is installed).
+2. After Node/pnpm exist, prefer `pnpm run setup:dev` — installs Semgrep, yamllint, native build deps, and actionlint; ensures Rust/`cargo` + clippy; sets `git config core.hooksPath .githooks`; re-runs `check:environment`; then smokes with `pnpm run typecheck` when `node_modules` exists. Or follow printed `→` hints / individual `setup:*` scripts.
+3. `pnpm install` (or `pnpm install --frozen-lockfile` on a clean clone).
+4. `pnpm run setup:dev` again (or at least `pnpm run check:environment`) — must exit 0.
+5. Optional UI smoke: `pnpm run dev`.
+6. Before commit/push: confirm `git config core.hooksPath` is `.githooks`; run `pnpm run check:changed` before push.
+
+OS-specific install notes are below. Deeper tooling tables live in [Helper scripts](#8-helper-scripts-auto-install-where-possible).
+
 ### Environment check
 
 Run the automated checklist after cloning (works before pnpm is installed):
@@ -28,15 +41,16 @@ Run the automated checklist after cloning (works before pnpm is installed):
 ```bash
 node scripts/check-environment.mjs # before pnpm install
 pnpm install
-pnpm run check:environment # re-check after install
+pnpm run setup:dev # preferred: install required tools, re-check, typecheck smoke
+# or: pnpm run check:environment
 pnpm run dev
 ```
 
-**Required** checks (must pass): Git, Node.js, pnpm, `node_modules`, and platform-native build tools (Xcode CLT on macOS, `g++`/`make` on Linux, MSVC `cl` on Windows).
+**Required** checks (must pass): Git, Node.js, pnpm, `node_modules`, platform-native build tools (Xcode CLT on macOS, `g++`/`make` on Linux, MSVC `cl` on Windows), **Semgrep**, **yamllint**, **Rust/`cargo`**, and **cargo clippy**. Semgrep App login / `SEMGREP_APP_TOKEN` are **not** required (registry network access is needed for the public rule packs).
 
-**Optional** checks (warnings only): Python/pip, Rust, actionlint, yamllint, a Docker-compatible container engine (Podman preferred), act, and Linux `dialout` group membership. For local CI you can use **container mode** (`pnpm run act:ci` — act + Podman/Docker) or **host mode** (`pnpm run act:ci:native` — no container engine). Fix optional items when you need docs builds, pre-commit hooks, Reticulum sidecar work, local CI parity, or USB serial on Linux.
+**Optional** checks (warnings only): Python/pip, `cargo llvm-cov`, actionlint, a Docker-compatible container engine (Podman preferred), act, Playwright, and Linux `dialout` group membership. For local CI you can use **container mode** (`pnpm run act:ci` — act + Podman/Docker) or **host mode** (`pnpm run act:ci:native` — no container engine). Fix optional items when you need docs builds, workflow linting, local CI parity, sidecar coverage reports, or USB serial on Linux.
 
-Use the printed `→` hints and `setup:*` scripts (`setup:build-deps`, `setup:actionlint`, `setup:dialout`) to fix failures. See [Helper scripts (auto-install where possible)](#8-helper-scripts-auto-install-where-possible) below.
+Use the printed `→` hints and `setup:*` scripts (`setup:dev`, `setup:semgrep`, `setup:yamllint`, `setup:build-deps`, `setup:actionlint`, `setup:dialout`) to fix failures. See [Helper scripts (auto-install where possible)](#8-helper-scripts-auto-install-where-possible) below.
 
 ### MkDocs (documentation) tooling
 
@@ -44,12 +58,12 @@ Docs are built with MkDocs Material.
 
 1. Create and activate a local virtual environment (recommended on macOS/Homebrew Python because of PEP 668 externally managed environments):
    - macOS/Linux:
-     - `python3.14 -m venv .venv`
+     - `python3 -m venv .venv`
      - `source .venv/bin/activate`
    - Windows PowerShell:
-     - `py -3.14 -m venv .venv`
+     - `py -3 -m venv .venv`
      - `.\.venv\Scripts\Activate.ps1`
-2. Install the docs dependencies with Python 3.14 (not 3.15: `pyyaml==6.0.3` in `docs/requirements.txt` has no cp315 wheel and the install is `--only-binary`, matching [CI](ci-cd.md)):
+2. Install the docs dependencies (hash-locked `--only-binary`, matching [CI](ci-cd.md)):
    - `pnpm run docs:install`
    - or (manual): `python3 -m pip install --require-hashes --only-binary=:all: -r docs/requirements.txt`
 3. Build locally:
@@ -64,9 +78,9 @@ If `pnpm run docs:install` fails with `externally-managed-environment`, activate
 ```bash
 git clone https://github.com/Colorado-Mesh/mesh-client
 cd mesh-client
-node scripts/check-environment.mjs # optional but recommended on first clone
+node scripts/check-environment.mjs # recommended on first clone
 pnpm install
-pnpm run check:environment # re-check after install
+pnpm run setup:dev # required tools + check:environment + typecheck smoke
 ```
 
 If you are updating from an older clone, use a clean install when troubleshooting native module issues:
@@ -410,12 +424,13 @@ flatpak run --command=flatpak-builder-lint org.freedesktop.Sdk \
 
 #### Test
 
-| Script          | Description                            |
-| --------------- | -------------------------------------- |
-| `test`          | Run tests in watch mode (Vitest)       |
-| `test:run`      | Run tests once (CI mode)               |
-| `test:coverage` | Run tests once with V8 coverage report |
-| `test:verbose`  | Run tests with verbose output          |
+| Script              | Description                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------------------ |
+| `test`              | Run tests in watch mode (Vitest)                                                                 |
+| `test:run`          | Run tests once (CI mode)                                                                         |
+| `test:coverage`     | Run tests once with V8 coverage report                                                           |
+| `coverage:hotspots` | Worst files by uncovered lines from `coverage/coverage-summary.json` (run `test:coverage` first) |
+| `test:verbose`      | Run tests with verbose output                                                                    |
 
 #### Lint / Format
 
@@ -437,32 +452,35 @@ flatpak run --command=flatpak-builder-lint org.freedesktop.Sdk \
 
 #### Quality checks
 
-| Script                                | Description                                                             |
-| ------------------------------------- | ----------------------------------------------------------------------- |
-| `check:audit-ignores`                 | Warn when an ignored audit GHSA has a patch (needs network)             |
-| `check:codeql-extensions`             | Verify CodeQL extension allowlist for custom queries                    |
-| `check:console-log`                   | Fail on bare `console.log` in production paths                          |
-| `check:db-migrations`                 | Verify SQLite migrations are valid                                      |
-| `check:electron-security`             | Verify Electron security settings (CSP, sandbox, etc.)                  |
-| `check:environment`                   | Verify local dev prerequisites (run after clone)                        |
-| `check:flatpak`                       | Lint Flatpak manifest and wrapper scripts                               |
-| `check:flatpak-offline-pnpm`          | PR/release offline Flatpak pnpm store vN + lockfile coverage            |
-| `check:i18n`                          | Verify English keys, unused keys, and locale quality rules              |
-| `check:i18n:branch`                   | Run i18n quality checks on keys new/changed vs `HEAD` only              |
-| `check:insecure-temp-files`           | Predictable `os.tmpdir()` writes (CodeQL `js/insecure-temporary-file`)  |
-| `check:ipc-contract`                  | Verify IPC channel contracts between main/preload/renderer              |
-| `check:licenses`                      | Allowlist dependency licenses (`pnpm licenses list` + SPDX policy)      |
-| `check:log-injection`                 | Detect unsanitized user data in log calls                               |
-| `check:log-panel-filter`              | Verify log panel filter wiring                                          |
-| `check:log-service-sinks`             | Verify log service sink configuration                                   |
-| `check:pinned-majors`                 | Warn when a pinned override is behind a newer npm major (needs network) |
-| `check:protocol-string-gates`         | Enforce protocol capability gates over string compares                  |
-| `check:reticulum-decommissioned-hubs` | Keep TS/Rust decommissioned hub lists aligned                           |
-| `check:reticulum-interface-modes`     | Keep TS/Rust Reticulum interface-mode catalogs aligned                  |
-| `check:reticulum-sidecar`             | Full-feature `cargo fmt` + Clippy + test (skips when `cargo` missing)   |
-| `check:silent-catches`                | Detect empty or unlogged catch blocks                                   |
-| `check:url-hostname-sanitization`     | Verify URL hostname sanitization helpers                                |
-| `check:xss-patterns`                  | Detect risky DOM/HTML sink patterns                                     |
+| Script                                | Description                                                                                                                           |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `check:audit-ignores`                 | Warn when an ignored audit GHSA has a patch (needs network)                                                                           |
+| `check:codeql-extensions`             | Verify CodeQL extension allowlist for custom queries                                                                                  |
+| `check:console-log`                   | Fail on bare `console.log` in production paths                                                                                        |
+| `check:log-ids`                       | Require unique registered `mcL####` on production `console.warn`/`error`                                                              |
+| `check:db-migrations`                 | Verify SQLite migrations are valid                                                                                                    |
+| `check:electron-security`             | Verify Electron security settings (CSP, sandbox, etc.)                                                                                |
+| `check:environment`                   | Verify local dev prerequisites (run after clone)                                                                                      |
+| `check:flatpak`                       | Lint Flatpak manifest and wrapper scripts                                                                                             |
+| `check:flatpak-offline-pnpm`          | PR/release offline Flatpak pnpm store vN + lockfile coverage                                                                          |
+| `check:i18n`                          | Verify English keys, unused keys, and locale quality rules                                                                            |
+| `check:i18n:branch`                   | Run i18n quality checks on keys new/changed vs `HEAD` only                                                                            |
+| `check:insecure-temp-files`           | Predictable `os.tmpdir()` writes (CodeQL `js/insecure-temporary-file`)                                                                |
+| `check:ipc-contract`                  | Verify IPC channel contracts between main/preload/renderer                                                                            |
+| `check:licenses`                      | Allowlist dependency licenses (`pnpm licenses list` + SPDX policy)                                                                    |
+| `check:log-injection`                 | Unsanitized error args in `console.*` under recursive `src/main/**` (includes debug)                                                  |
+| `check:log-panel-filter`              | Verify log panel filter wiring                                                                                                        |
+| `check:log-service-sinks`             | Verify log service sink configuration                                                                                                 |
+| `check:main-bundle`                   | Production main `index.js` size budget (same suite as `bundle-size.yaml`)                                                             |
+| `check:pinned-majors`                 | Warn when a pinned override is behind a newer npm major (needs network)                                                               |
+| `check:protocol-string-gates`         | Enforce protocol capability gates over string compares                                                                                |
+| `check:reticulum-decommissioned-hubs` | Keep TS/Rust decommissioned hub lists aligned                                                                                         |
+| `check:reticulum-interface-modes`     | Keep TS/Rust Reticulum interface-mode catalogs aligned                                                                                |
+| `check:reticulum-sidecar`             | Full-feature `cargo fmt` + Clippy + test (skips when `cargo` missing)                                                                 |
+| `check:semgrep`                       | Semgrep `p/typescript` `p/javascript` `p/nodejs` `p/security-audit` + `.semgrep.yml` (local pre-commit / release; not GitHub Actions) |
+| `check:silent-catches`                | Detect empty or unlogged catch blocks                                                                                                 |
+| `check:url-hostname-sanitization`     | Verify URL hostname sanitization helpers                                                                                              |
+| `check:xss-patterns`                  | Detect risky DOM/HTML sink patterns                                                                                                   |
 
 #### Documentation
 
@@ -513,7 +531,10 @@ flatpak run --command=flatpak-builder-lint org.freedesktop.Sdk \
 | `reticulum:sidecar:test`        | Full-feature `cargo test` (clones the `.rsstack/` workspace if needed)                                                          |
 | `setup:actionlint`              | Install actionlint for GitHub workflow linting                                                                                  |
 | `setup:build-deps`              | Install native build dependencies                                                                                               |
+| `setup:dev`                     | First-run: required tools + hooksPath + `check:environment` + typecheck smoke                                                   |
 | `setup:dialout`                 | Add user to dialout group for serial port access (Linux)                                                                        |
+| `setup:semgrep`                 | Install Semgrep (App login not required)                                                                                        |
+| `setup:yamllint`                | Install yamllint (brew/apt/hash-locked pip)                                                                                     |
 | `update`                        | Update pnpm deps, Rust toolchain (rustup), rebuild sidecar                                                                      |
 
 #### Lifecycle (automatic)
@@ -566,9 +587,10 @@ Installed via `pnpm install` (from `package.json`):
 
 Not installed by pnpm (install separately when needed):
 
-- `actionlint` (recommended for workflow linting; run `pnpm run setup:actionlint` or install system-wide)
-- `yamllint` (required for YAML linting; install via `pip install yamllint` or `brew install yamllint` on macOS)
-- **Rust / `cargo`** (optional; Reticulum sidecar — see [Reticulum sidecar](#reticulum-sidecar-optional); prefer [rustup](https://rustup.rs/)). `rust-toolchain.toml` installs clippy/rustfmt/llvm-tools-preview on first build in `reticulum-sidecar/`. Optional: `cargo install cargo-llvm-cov` for `pnpm run reticulum:sidecar:coverage`.
+- `actionlint` (recommended for workflow linting; run `pnpm run setup:actionlint` or `pnpm run setup:dev`)
+- `yamllint` (**required** for `check:environment` and pre-commit YAML lint; `pnpm run setup:yamllint` or brew/apt/pip)
+- **Semgrep** (**required locally** for `check:environment` and always-on pre-commit `check:semgrep`; not run in GitHub Actions). Run `git config core.hooksPath .githooks` and `pnpm run setup:semgrep` (pin in `scripts/requirements-semgrep.txt`; brew/pipx/pip). App login is **not** required. Config is tracked at [`.semgrep.yml`](../.semgrep.yml). Findings may be false positives — research before dismissing; if wrong for this repo, update `.semgrep.yml` or add a narrow `nosemgrep` with a reason (see `scripts/check-semgrep.mjs`). Semgrep and ESLint are separate: after Semgrep-driven edits, lint the touched files — `nosemgrep` does not replace `eslint-disable` (see AGENTS.md **Semgrep × ESLint**).
+- **Rust / `cargo` + clippy** (**required** for `check:environment`; prefer [rustup](https://rustup.rs/); `pnpm run setup:dev` prints a non-interactive rustup recipe and can `rustup component add clippy`). Needed for the Reticulum sidecar — see [Reticulum sidecar](#reticulum-sidecar-optional). `rust-toolchain.toml` installs clippy/rustfmt/llvm-tools-preview on first build in `reticulum-sidecar/`. Optional: `cargo install cargo-llvm-cov` for `pnpm run reticulum:sidecar:coverage`.
 - Podman or Docker (Docker-compatible engine) and `act` (optional for container CI — `act:*`; host CI uses `act:*:native` without a container engine)
 - Python 3 + `venv` + MkDocs Python deps (for docs checks/builds)
 
@@ -590,7 +612,7 @@ Pull-request CI selects merge-base-related tests across these project jobs. Merg
 
 #### Playwright Electron E2E
 
-Standalone suite under [`e2e/`](../e2e/) launches the **unpackaged** production build with Playwright’s Electron API (`playwright._electron.launch`), using [`resolveLocalElectronBin()`](../scripts/start-electron.mjs) and an isolated `--user-data-dir` (`mesh-e2e-*` under the OS temp dir). Specs cover startup, preload IPC, tabs, window lifecycle, protocol switch, settings relaunch, empty states, reload, locale, diagnostics shell, and save-dialog cancel — not BLE/serial/MQTT/hardware or Reticulum sidecar flows.
+Standalone suite under [`e2e/`](../e2e/) launches the **unpackaged** production build with Playwright’s Electron API (`playwright._electron.launch`), using [`resolveLocalElectronBin()`](../scripts/start-electron.mjs) and an isolated `--user-data-dir` (`mesh-e2e-*` under the OS temp dir). Specs cover startup, preload IPC, tabs, the per-protocol panel matrix (every rail section and sub-tab for Meshtastic, MeshCore and Reticulum), window lifecycle, protocol switch, settings relaunch, empty states, reload, locale, diagnostics shell, and save-dialog cancel — not BLE/serial/MQTT/hardware or Reticulum sidecar flows.
 
 | Command                    | Purpose                                                              |
 | -------------------------- | -------------------------------------------------------------------- |
@@ -602,7 +624,7 @@ Constraints:
 
 - **`workers: 1`** — main uses `requestSingleInstanceLock()`; parallel launches flake.
 - **Linux:** set `MESH_CLIENT_DISABLE_GPU=1` (harness does this); CI uses `xvfb-run -a`. Local headless Linux needs `DISPLAY` for direct `pnpm run test:e2e`, or wrap with `xvfb-run -a` (`pnpm run check:environment` warns when `DISPLAY` is unset).
-- **Not** wired into pre-commit, `pnpm run test:run`, or `pnpm run check:pr`. Daily + manual CI: [`.github/workflows/e2e.yaml`](../.github/workflows/e2e.yaml).
+- **Not** wired into pre-commit, `pnpm run test:run`, or `pnpm run check:pr`. Daily + manual CI: [`.github/workflows/e2e.yaml`](../.github/workflows/e2e.yaml). Path-filtered PR job: [`e2e-panels.yaml`](../.github/workflows/e2e-panels.yaml) runs the panel matrix on Linux when renderer shell/panel code changes (not required).
 
 Monolithic protocol runtimes (`useMeshtasticRuntime`, `useMeshcoreRuntime`) also use **source contract tests** (read `.ts` files and assert wiring strings) where full `renderHook` integration would require heavy BLE/MQTT mocking; see `*.reconnect*.test.ts` beside those runtimes. Another example: [`meshtasticRuntimeWireEffects.diagnostics.contract.test.ts`](../src/renderer/lib/meshtastic/meshtasticRuntimeWireEffects.diagnostics.contract.test.ts) asserts LocalStats / RF hop-SNR still call `processNodeUpdate` from `meshtasticNodeSideEffects` / `meshtasticRawPacketSideEffects`.
 
@@ -632,6 +654,7 @@ Other useful commands:
 - `pnpm run check:pr` (before opening/updating a PR: full lint + typecheck + `typecheck:strict-shared` + full `test:run`)
 - `pnpm run test:ui` / `test:logic` / `test:main` (single Vitest project)
 - `pnpm run test:coverage` (CI coverage report; used by `act:tests:native`)
+- `pnpm run coverage:hotspots` (rank uncovered lines from `coverage/coverage-summary.json`)
 - `pnpm run test:coverage:merge` (merge sharded CI blob reports locally)
 - `pnpm run reticulum:sidecar:coverage` (optional local HTML; CI threshold in `tests.yaml`)
 - `pnpm run test:verbose` (verbose failures)
@@ -671,6 +694,17 @@ When `CSC_LINK` is unset, local `dist:mac` can skip signing/notarization. Releas
 
 ### Build analysis
 
+Enforce the production main `index.js` budget (same suite as CI `bundle-size.yaml`):
+
+```bash
+pnpm run check:main-bundle
+```
+
+Pre-commit path-gates this when `src/main/` or the esbuild main-build scripts are staged. On
+failure, follow the printed remediation: move bulky code into a sibling esbuild entry, prefer
+externals, analyze the metafile. **Do not raise** `MAIN_BUNDLE_SIZE_BUDGET_BYTES` unless the
+developer explicitly asks (agents must prompt — see [AGENTS.md](../AGENTS.md) Bundle CI).
+
 To analyze the main process bundle size and composition:
 
 ```bash
@@ -700,8 +734,8 @@ Hook order (authoritative source: [`.githooks/pre-commit`](../.githooks/pre-comm
 5. When `src/renderer/locales/en/translation.json` is staged: `pnpm run i18n:auto-translate` (incremental vs `HEAD` English, not `--all`) and re-stage `src/renderer/locales/` — see [Internationalization](#9-internationalization-i18n)
 6. ESLint on **staged** JS/TS with `--cache` (skip when none staged)
 7. `pnpm run typecheck` (full tree); path-gated `typecheck:strict-shared` when `src/shared/` or `tsconfig.strict.json` staged
-8. Always-on: `check:electron-security`, `check:log-injection`, `check:log-service-sinks`, `check:codeql-extensions`, `check:insecure-temp-files`, `check:console-log`, `check:silent-catches`, `check:url-hostname-sanitization`, `check:xss-patterns`, `check:protocol-string-gates`, `check:log-panel-filter`, `check:licenses`; `check:i18n` when English locale staged else `check:i18n:branch`
-9. Path-gated: `check:flatpak`, `check:db-migrations`, `check:ipc-contract`, `check:reticulum-interface-modes`, `check:reticulum-decommissioned-hubs`, `check:reticulum-sidecar` (when `cargo` on `PATH` and sidecar paths staged)
+8. Always-on: `check:electron-security`, `check:log-injection`, `check:log-service-sinks`, `check:codeql-extensions`, `check:insecure-temp-files`, `check:console-log`, `check:silent-catches`, `check:log-ids`, `check:semgrep` (`p/typescript`, `p/javascript`, `p/nodejs`, `p/security-audit`, `.semgrep.yml`; findings may be wrong — research before dismissing, then update `.semgrep.yml` / narrow `nosemgrep` if truly incorrect), `check:url-hostname-sanitization`, `check:xss-patterns`, `check:protocol-string-gates`, `check:log-panel-filter`, `check:licenses`; `check:i18n` when English locale staged else `check:i18n:branch`
+9. Path-gated: `check:flatpak`, `check:db-migrations`, `check:main-bundle` (when `src/main/` or esbuild main-build scripts staged), `check:ipc-contract`, `check:reticulum-interface-modes`, `check:reticulum-decommissioned-hubs`, `check:reticulum-sidecar` (when `cargo` on `PATH` and sidecar paths staged)
 10. `pnpm audit --audit-level=high` only when dependency manifests staged; `actionlint` when `.github/workflows/*` staged; `yamllint` when any `*.yaml` / `*.yml` staged
 11. `pnpm run test:staged` (`scripts/precommit-tests.mjs`: staged-only `vitest related`; full suite when vitest config/setup mocks or dependency manifests change; skip when no source/test staged)
 
@@ -751,23 +785,31 @@ macOS and Windows **installer** builds still require native `pnpm run dist:mac` 
 
 ### 8) Helper scripts (auto-install where possible)
 
-These scripts try to install optional tooling automatically. If they fail (for example, missing `sudo`/admin rights), follow the manual steps in this doc instead.
+These scripts try to install required and optional tooling automatically. If they fail (for example, missing `sudo`/admin rights), follow the manual steps in this doc instead.
 
-0. Verify your environment (recommended after a fresh clone):
+0. Preferred one-shot after Node/pnpm exist (and again after `pnpm install`):
+   - `pnpm run setup:dev` — build-deps, Semgrep, yamllint, Rust/clippy hints, actionlint, `core.hooksPath=.githooks`, then `check:environment` + typecheck smoke
+1. Verify your environment only:
    - `node scripts/check-environment.mjs` (before `pnpm install`)
    - `pnpm run check:environment` (after `pnpm install`)
-1. Install `actionlint` (used by the git pre-commit hook):
+2. Install `actionlint` (used by the git pre-commit hook when workflows are staged):
    - `pnpm run setup:actionlint`
    - This installs into `.githooks/bin` so the hook can find it.
-2. Install `yamllint` (required by the git pre-commit hook):
-   - Install manually via pip: `pip install yamllint`
-   - macOS alternative: `brew install yamllint`
-   - Linux alternative: `sudo apt install yamllint` (Debian/Ubuntu) or `sudo dnf install yamllint` (Fedora)
-3. Install native build dependencies:
+3. Install `yamllint` (**required** by `check:environment` and the git pre-commit hook):
+   - `pnpm run setup:yamllint`
+   - Or: `brew install yamllint` / `sudo apt install yamllint` / hash-locked `pip install --user --require-hashes --only-binary=:all: -r scripts/requirements-yamllint.txt`
+4. Install Semgrep (**required** by `check:environment` and always-on pre-commit `check:semgrep`; **not** in GitHub Actions):
+   - `pnpm run setup:semgrep`
+   - Or: macOS `brew install semgrep` / `pipx install semgrep` / `pip install semgrep`
+   - Semgrep App login / `SEMGREP_APP_TOKEN` are **not** required.
+   - Policy file [`.semgrep.yml`](../.semgrep.yml) is tracked in git (do not ignore it).
+5. Install native build dependencies:
    - `pnpm run setup:build-deps`
    - Linux/macOS: attempts to install what native builds need (requires sudo where applicable).
    - Windows: prints a message to install Visual Studio Build Tools manually.
-4. (Linux only) Fix serial port permissions:
+6. Install Rust (**required** for `check:environment`; prefer [rustup](https://rustup.rs/)):
+   - `pnpm run setup:dev` prints a non-interactive rustup recipe when `cargo` is missing and runs `rustup component add clippy` when needed.
+7. (Linux only) Fix serial port permissions:
    - `pnpm run setup:dialout`
    - Adds your user to the `dialout` group (requires sudo + re-login).
 
@@ -943,7 +985,8 @@ Log out/in after changing groups.
 LoRa BLE uses the reticulum-sidecar **btleplug** GATT stack on Linux (same as macOS/Windows) — not Web Bluetooth / Noble.
 
 - Requires a working BlueZ stack (`systemctl status bluetooth`, `rfkill list`)
-- Flatpak builds need Bluetooth allowed (`--allow=bluetooth` + BlueZ talk-name)
+- Flatpak builds need Bluetooth allowed (`--allow=bluetooth` + `--system-talk-name=org.bluez`)
+- In-app PIN pairing (Meshtastic / MeshCore) uses BlueZ D-Bus from Electron main (`src/main/linux-bluez/`), not `bluetoothctl`
 - ATT MTU / write sizing follows sidecar negotiation via `bleAttWriteLimit.ts` (spec min 23)
 
 Pairing failures and BlueZ steps: [BLE known issues](troubleshooting.md#ble-known-issues).

@@ -27,6 +27,11 @@ describe('BrowserWindow creation', () => {
     expect(INDEX_SOURCE).toContain('minWidth: 900');
     expect(INDEX_SOURCE).toContain('minHeight: 600');
   });
+
+  it('wires window-state persistence through attachWindowStatePersistence', () => {
+    // Behavioral coverage lives in windowState.test.ts (listeners before restore, close save).
+    expect(INDEX_SOURCE).toContain('attachWindowStatePersistence(win,');
+  });
 });
 
 describe('renderer origin recovery loads', () => {
@@ -73,6 +78,8 @@ describe('renderer origin recovery loads', () => {
       checkRendererOriginStorageHealth: checkHealth,
       sanitizeLogMessage: (message: string) => message,
       console: { debug: vi.fn() },
+      // loadRenderer starts the main-owned sampler after a trusted app URL loads (#1358).
+      rendererMemoryAutoSampler: { start: vi.fn(), stop: vi.fn() },
     };
     const start = INDEX_SOURCE.indexOf('const loadRenderer = async (beforeLoad?');
     const end = INDEX_SOURCE.indexOf('  reloadMainRenderer = loadRenderer;', start);
@@ -117,6 +124,8 @@ describe('renderer origin recovery loads', () => {
         'crossOriginIsolated:',
         false,
       );
+      expect(harness.state.rendererMemoryAutoSampler.stop).toHaveBeenCalledTimes(1);
+      expect(harness.state.rendererMemoryAutoSampler.start).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -138,6 +147,8 @@ describe('renderer origin recovery loads', () => {
         'crossOriginIsolated:',
         true,
       );
+      expect(harness.state.rendererMemoryAutoSampler.stop).toHaveBeenCalledTimes(1);
+      expect(harness.state.rendererMemoryAutoSampler.start).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -405,8 +416,10 @@ describe('Web Serial window ownership', () => {
     ) => void;
 
     const ipcStart = INDEX_SOURCE.indexOf('// ─── IPC: Serial port selected by user');
-    // The serial handlers end where the (moved) bluetoothctl handlers are registered.
-    const ipcEnd = INDEX_SOURCE.indexOf('// ─── IPC: bluetoothctl pairing helpers', ipcStart);
+    const ipcEnd = INDEX_SOURCE.indexOf(
+      '// ─── IPC: Linux BlueZ pairing (D-Bus; see ipc/linux-bluetooth-handlers.ts)',
+      ipcStart,
+    );
     expect(ipcStart).toBeGreaterThan(-1);
     expect(ipcEnd).toBeGreaterThan(ipcStart);
     runInNewContext(
@@ -600,7 +613,7 @@ describe('Web Serial window ownership', () => {
 
       expect(callback).toHaveBeenCalledExactlyOnceWith('');
       expect(harness.state.console.warn).toHaveBeenCalledWith(
-        '[IPC] Serial port selection callback stale after timeout — auto-cancelling',
+        'mcL0062 [IPC] Serial port selection callback stale after timeout — auto-cancelling',
       );
       expect(clearSpy).toHaveBeenCalled();
       expect(harness.state.lastSerialPortIds.size).toBe(0);
@@ -650,6 +663,17 @@ describe('Linux Web Bluetooth device selection', () => {
     expect(INDEX_SOURCE).toContain("appendSwitch('enable-blink-features', 'Serial')");
     expect(INDEX_SOURCE).not.toContain("'Serial,WebBluetooth'");
     expect(INDEX_SOURCE).not.toContain("appendSwitch('enable-features', 'WebBluetooth')");
+  });
+
+  it('disables Chromium out-of-process audio on win32 for WASAPI session reliability (#1487)', () => {
+    const switchCall =
+      "appendSwitch('disable-features', 'AudioServiceOutOfProcess,AudioServiceSandbox')";
+    const switchIdx = INDEX_SOURCE.indexOf(switchCall);
+    expect(switchIdx).toBeGreaterThan(-1);
+    const guardIdx = INDEX_SOURCE.lastIndexOf("if (process.platform === 'win32')", switchIdx);
+    expect(guardIdx).toBeGreaterThan(-1);
+    const between = INDEX_SOURCE.slice(guardIdx, switchIdx);
+    expect(between).not.toMatch(/^}/m);
   });
 });
 

@@ -38,6 +38,7 @@ import {
 } from '@/renderer/lib/meshtastic/meshtasticMqttModuleApply';
 import { validateMeshtasticSerialModuleApply } from '@/renderer/lib/meshtastic/meshtasticSerialModuleApply';
 import type { ConfigTargetContext } from '@/renderer/lib/types';
+import { useTemperatureUnitStore } from '@/renderer/stores/temperatureUnitStore';
 
 import { ConfigApplyNotice } from './ConfigApplyNotice';
 import { ConfirmModal } from './ConfirmModal';
@@ -151,6 +152,11 @@ function isValidRtttl(s: string): boolean {
 const INPUT_EVENT_VALUES = [0, 10, 17, 18, 19, 20, 27, 24] as const;
 
 const SERIAL_MODE_VALUES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+
+/** Modes present in the protobuf enum but not implemented by firmware (verified
+ *  v2.7.26.54e0d8d and master, 2026-11-18: SerialModule.cpp handleReceived has no
+ *  LOG/LOGTEXT branch and console override is disallowed for them). */
+const SERIAL_MODES_UNIMPLEMENTED_BY_FIRMWARE = new Set([9 /* LOG */, 10 /* LOGTEXT */]);
 
 const TAK_TEAM_COLOR_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] as const;
 
@@ -557,6 +563,9 @@ export default function ModulePanel({
     setTelEnvEnabled(cfgBool(cfg.environmentMeasurementEnabled, false));
     setTelEnvInterval(cfgNum(cfg.environmentUpdateInterval, 1800));
     setTelEnvScreenEnabled(cfgBool(cfg.environmentScreenEnabled, false));
+    // Device env-screen °F is form state only — do not clobber App °C/°F on hydrate
+    // (Radio Display Units / Telemetry / Layers own the App preference; hydrate often
+    // ships environmentDisplayFahrenheit=false even when Display Units is Imperial).
     setTelEnvFahrenheit(cfgBool(cfg.environmentDisplayFahrenheit, false));
     setTelAirQualityEnabled(cfgBool(cfg.airQualityEnabled, false));
     setTelAirQualityInterval(cfgNum(cfg.airQualityInterval, 0));
@@ -594,6 +603,8 @@ export default function ModulePanel({
     setSerialEnabled(cfgBool(cfg.enabled, false));
     setSerialEcho(cfgBool(cfg.echo, false));
     setSerialBaud(cfgNum(cfg.baud, 38400));
+    setSerialMode(cfgNum(cfg.mode, 0));
+    setSerialOverrideConsole(cfgBool(cfg.overrideConsoleSerialPort, false));
   });
 
   useSyncFormFromConfig(moduleConfigs.rangeTest, (cfg) => {
@@ -710,7 +721,8 @@ export default function ModulePanel({
         if (!stillCurrent()) return;
         addToast(t('modulePanel.sectionSent', { name: sectionLabel }), 'success');
       } catch (err: unknown) {
-        // catch-no-log-ok commit failure surfaced in module panel toast
+        console.debug('[renderer/components/ModulePanel] catch:', err);
+
         if (!stillCurrent()) return;
         addToast(
           t('modulePanel.commitFailed', {
@@ -723,7 +735,7 @@ export default function ModulePanel({
       }
     } catch (err: unknown) {
       if (!stillCurrent()) return;
-      console.warn('[ModulePanel] apply failed ' + errLikeToLogString(err));
+      console.warn('mcL0467 [ModulePanel] apply failed ' + errLikeToLogString(err));
       addToast(
         t('modulePanel.failed', {
           message: isMeshtasticConfigApplyTimeout(err)
@@ -750,7 +762,7 @@ export default function ModulePanel({
       // Apply base must be the live slice — never last-known-only display merge.
       value = buildMeshtasticModuleApplyValue(moduleCase, liveConfigs[moduleCase], uiOverrides);
     } catch (err: unknown) {
-      console.warn('[ModulePanel] build apply value failed ' + errLikeToLogString(err));
+      console.warn('mcL0468 [ModulePanel] build apply value failed ' + errLikeToLogString(err));
       addToast(
         t('modulePanel.failed', {
           message: formatMeshtasticModuleApplyError(err, t),
@@ -785,7 +797,7 @@ export default function ModulePanel({
   };
 
   return (
-    <div className="w-full space-y-4">
+    <div data-panel-anchor="Modules" className="w-full space-y-4">
       <h2 className="text-ink-200 text-xl font-semibold">{t('modulePanel.title')}</h2>
 
       {!isConnected && (
@@ -1061,6 +1073,11 @@ export default function ModulePanel({
           options={serialModeOptions}
           description={t('modulePanel.fields.serialModeDesc')}
         />
+        {SERIAL_MODES_UNIMPLEMENTED_BY_FIRMWARE.has(serialMode) ? (
+          <p className="text-xs text-orange-300" role="note">
+            {t('modulePanel.hints.serialLogModeUnsupported')}
+          </p>
+        ) : null}
         <ConfigToggle
           label={t('modulePanel.fields.serialOverrideConsole')}
           checked={serialOverrideConsole}
@@ -1413,7 +1430,10 @@ export default function ModulePanel({
           <ConfigToggle
             label={t('modulePanel.fields.telEnvFahrenheit')}
             checked={telEnvFahrenheit}
-            onChange={setTelEnvFahrenheit}
+            onChange={(v) => {
+              setTelEnvFahrenheit(v);
+              useTemperatureUnitStore.getState().setUseFahrenheit(v);
+            }}
             disabled={disabled || !telEnvEnabled}
             description={t('modulePanel.fields.telEnvFahrenheitDesc')}
           />
@@ -1523,7 +1543,7 @@ export default function ModulePanel({
             addToast(t('modulePanel.cannedMessagesApplied'), 'success');
           } catch (err) {
             if (!stillCurrent()) return;
-            console.warn('[ModulePanel] canned messages failed ' + errLikeToLogString(err));
+            console.warn('mcL0469 [ModulePanel] canned messages failed ' + errLikeToLogString(err));
             addToast(
               t('modulePanel.failed', {
                 message: isMeshtasticConfigApplyTimeout(err)
@@ -2338,7 +2358,7 @@ export default function ModulePanel({
               addToast(t('modulePanel.rtttlSaved'), 'success');
             } catch (err) {
               if (!stillCurrent()) return;
-              console.warn('[ModulePanel] RTTTL apply failed ' + errLikeToLogString(err));
+              console.warn('mcL0470 [ModulePanel] RTTTL apply failed ' + errLikeToLogString(err));
               addToast(
                 t('modulePanel.failed', {
                   message: isMeshtasticConfigApplyTimeout(err)

@@ -120,7 +120,10 @@ export function registerSerialBridgeIpcHandlers(deps: SerialBridgeDeps): SerialB
       link.mux = new MeshcoreTcpMux({
         writeToRadio: (frame) => {
           link.device.write(frame).catch((err: unknown) => {
-            console.warn('[serial] write failed:', sanitizeLogMessage(errorMessageText(err)));
+            console.warn(
+              'mcL1525 [serial] write failed:',
+              sanitizeLogMessage(errorMessageText(err)),
+            );
           });
         },
         deliver: (target, frame) => {
@@ -196,7 +199,9 @@ export function registerSerialBridgeIpcHandlers(deps: SerialBridgeDeps): SerialB
       else deliver(link, null, bytes);
     });
     device.onClose((reason) => {
-      console.warn(`[serial] ${sanitizeLogMessage(portId)} closed: ${sanitizeLogMessage(reason)}`);
+      console.warn(
+        `mcL1526 [serial] ${sanitizeLogMessage(portId)} closed: ${sanitizeLogMessage(reason)}`,
+      );
       dropLink(link);
       for (const member of link.members.values()) {
         member.send(WEB_SERIAL_CLOSED_EVENT, link.id, reason);

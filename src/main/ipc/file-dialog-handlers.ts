@@ -24,7 +24,7 @@ import { createIpcRateLimiter } from '../ipcRateLimit';
 import { exportLogTo, getLogPath, sanitizeLogMessage } from '../log-service';
 import { readMecpReceivedLogForExport } from '../mecp-received-log';
 import { readFileUpTo } from '../readFileUpTo';
-import { errorMessageText } from '../sanitize-log-message';
+import { writeReticulumAttachmentCacheFile } from '../reticulum-attachment-store';
 import {
   buildSupportBundleZip,
   defaultSupportBundleFilename,
@@ -126,7 +126,10 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       }
       return null;
     } catch (err) {
-      console.error('[IPC] log:export failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0120 [IPC] log:export failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -164,8 +167,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
         return null;
       } catch (err) {
         console.error(
-          '[IPC] support:exportBundle failed:',
-          sanitizeLogMessage(errorMessageText(err)),
+          'mcL0121 [IPC] support:exportBundle failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         throw err;
       }
@@ -193,7 +196,10 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       await fs.promises.writeFile(result.filePath, text, 'utf8');
       return { success: true, path: result.filePath };
     } catch (err) {
-      console.error('[IPC] chat:export failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0122 [IPC] chat:export failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -221,8 +227,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       return { success: true as const, path: result.filePath };
     } catch (err) {
       console.error(
-        '[IPC] mecp:exportReceivedLog failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0123 [IPC] mecp:exportReceivedLog failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -271,7 +277,10 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       await fs.promises.writeFile(result.filePath, xml, 'utf8');
       return { success: true, path: result.filePath };
     } catch (err) {
-      console.error('[IPC] gps:exportGpx failed:', sanitizeLogMessage(errorMessageText(err)));
+      console.error(
+        'mcL0124 [IPC] gps:exportGpx failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
       throw err;
     }
   });
@@ -302,17 +311,20 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
         if (result.canceled || !result.filePath) return { success: false };
         targetPath = result.filePath;
       } else {
-        const dir = path.join(app.getPath('userData'), 'reticulum', 'attachments');
-        await fs.promises.mkdir(dir, { recursive: true });
-        const safeName = fileName.replace(/[^\w.-]+/g, '_').slice(0, 120) || 'attachment';
-        targetPath = path.join(dir, `${Date.now()}-${safeName}`);
+        // Safe-receive: sanitised name, risky extensions quarantined, mode 0600, no overwrite.
+        const written = await writeReticulumAttachmentCacheFile(
+          path.join(app.getPath('userData'), 'reticulum', 'attachments'),
+          fileName,
+          buf,
+        );
+        return { success: true, path: written.path };
       }
       await fs.promises.writeFile(targetPath, buf);
       return { success: true, path: targetPath };
     } catch (err) {
       console.error(
-        '[IPC] chat:saveReticulumAttachment failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0125 [IPC] chat:saveReticulumAttachment failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -344,8 +356,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       return { filename, data: new Uint8Array(data) };
     } catch (err) {
       console.error(
-        '[IPC] meshtastic:xmodemPickUpload failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0129 [IPC] meshtastic:xmodemPickUpload failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -362,6 +374,11 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       if (!(data instanceof Uint8Array) || data.length === 0) {
         throw new Error('meshtastic:xmodemSaveDownload: data must be non-empty Uint8Array');
       }
+      if (data.byteLength > MESHTASTIC_XMODEM_UPLOAD_MAX_BYTES) {
+        throw new Error(
+          `File too large (max ${MESHTASTIC_XMODEM_UPLOAD_MAX_BYTES / (1024 * 1024)} MB)`,
+        );
+      }
       if (!mainWindow) return { success: false };
       try {
         const result = await dialog.showSaveDialog(mainWindow, {
@@ -373,8 +390,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
         return { success: true, path: result.filePath };
       } catch (err) {
         console.error(
-          '[IPC] meshtastic:xmodemSaveDownload failed:',
-          sanitizeLogMessage(errorMessageText(err)),
+          'mcL0130 [IPC] meshtastic:xmodemSaveDownload failed:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         throw err;
       }
@@ -397,8 +414,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
       return raw;
     } catch (err) {
       console.error(
-        '[IPC] meshcore:openJsonFile failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0132 [IPC] meshcore:openJsonFile failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }

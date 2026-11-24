@@ -1,11 +1,16 @@
 // @vitest-environment node
 import { readdirSync, readFileSync } from 'fs';
-import { dirname, join, normalize } from 'path';
+import path, { dirname, join, normalize } from 'path';
 import { describe, expect, it } from 'vitest';
 
-const INDEX_SOURCE = readFileSync(join(__dirname, 'index.ts'), 'utf-8');
-const PRELOAD_SOURCE = readFileSync(join(__dirname, '../preload/index.ts'), 'utf-8');
-const TCP_BRIDGE_SOURCE = readFileSync(join(__dirname, 'ipc/tcp-bridge.ts'), 'utf-8');
+import { assertPathInsideRoot, joinUnderRoot, resolveUnderRoot } from '../shared/pathUnderRoot';
+
+const INDEX_SOURCE = readFileSync(joinUnderRoot(__dirname, 'index.ts'), 'utf-8');
+const PRELOAD_SOURCE = readFileSync(
+  joinUnderRoot(dirname(__dirname), 'preload', 'index.ts'),
+  'utf-8',
+);
+const TCP_BRIDGE_SOURCE = readFileSync(joinUnderRoot(__dirname, 'ipc', 'tcp-bridge.ts'), 'utf-8');
 const SECURE_SECRETS_IPC_SOURCE = readFileSync(
   join(__dirname, 'ipc/secure-secrets-handlers.ts'),
   'utf-8',
@@ -28,11 +33,8 @@ const MAIN_IPC_SOURCE = [
   readFileSync(join(__dirname, 'ipc/log-handlers.ts'), 'utf-8'),
   readFileSync(join(__dirname, 'ipc/chat-content-handlers.ts'), 'utf-8'),
   readFileSync(join(__dirname, 'ipc/gatt-handlers.ts'), 'utf-8'),
+  readFileSync(join(__dirname, 'ipc/app-settings-handlers.ts'), 'utf-8'),
 ].join('\n');
-const BLUETOOTHCTL_IPC_SOURCE = readFileSync(
-  join(__dirname, 'ipc/bluetoothctl-handlers.ts'),
-  'utf-8',
-);
 const GATT_IPC_SOURCE = readFileSync(join(__dirname, 'ipc/gatt-handlers.ts'), 'utf-8');
 const APP_SETTINGS_IPC_SOURCE = readFileSync(
   join(__dirname, 'ipc/app-settings-handlers.ts'),
@@ -87,9 +89,10 @@ describe('renderer origin cutover (source contract)', () => {
 
   it('hydrates operational state before mounting any protocol effects', () => {
     const renderer = readFileSync(join(__dirname, '../renderer/main.tsx'), 'utf8');
-    const hydration = renderer.indexOf(
-      'await Promise.all([hydrateDurableRendererSettings(), hydrateIncidentStore()])',
-    );
+    expect(renderer).toContain('hydrateScheduledBroadcastsStore()');
+    expect(renderer).toContain('hydrateTeamRosterStore()');
+    const hydration = renderer.indexOf('hydrateDurableRendererSettings()');
+    expect(renderer).toContain('hydrateIncidentStore()');
     expect(hydration).toBeGreaterThan(renderer.indexOf('async function prepareRendererStorage()'));
     expect(hydration).toBeLessThan(renderer.indexOf('installRendererPreferencePersistence();'));
     expect(renderer.indexOf('installDevElectronApiStubIfNeeded();')).toBeLessThan(
@@ -103,6 +106,18 @@ describe('renderer origin cutover (source contract)', () => {
       renderer.indexOf('async function finishRendererStorage()'),
     );
     expect(finalization).toBeLessThan(renderer.indexOf('installRendererPreferencePersistence();'));
+    // Saved read marks are converted once, after the write-through (so the done flag reaches
+    // SQLite) and before App mounts (finishRendererStorage runs before SecureSecretsStartup's
+    // children render).
+    const persistence = renderer.indexOf('installRendererPreferencePersistence();');
+    expect(persistence).toBeGreaterThan(-1);
+    const markConversion = renderer.indexOf('convertSavedReadMarksOnce();');
+    expect(markConversion).toBeGreaterThan(persistence);
+    // The receipt clock resumes above the saved marks after the conversion lowers them, at every
+    // start, before App reads a mark.
+    const markSeed = renderer.indexOf('observeSavedReadMarks();');
+    expect(markSeed).toBeGreaterThan(markConversion);
+    expect(markSeed).toBeLessThan(renderer.indexOf('if (import.meta.env.DEV)'));
     expect(renderer.indexOf('<SecureSecretsStartup prepare=')).toBeLessThan(
       renderer.indexOf('<App />'),
     );
@@ -127,6 +142,27 @@ describe('notification audio metadata CSP', () => {
   it('permits local blob metadata probes without allowing remote media', () => {
     const html = readFileSync(join(__dirname, '../renderer/index.html'), 'utf-8');
     expect(/media-src\s+([^;]+)/.exec(html)?.[1]).toBe("'self' blob:");
+  });
+});
+
+describe('live map pop-out page (source contract)', () => {
+  const csp = (file: string) =>
+    /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(
+      readFileSync(join(__dirname, '../renderer', file), 'utf-8'),
+    )?.[1];
+
+  it('ships with the main renderer CSP and as a build entry', () => {
+    expect(csp('live-map.html')).toBeDefined();
+    expect(csp('live-map.html')).toBe(csp('index.html'));
+    const viteConfig = readFileSync(join(__dirname, '../../vite.config.mts'), 'utf-8');
+    expect(viteConfig).toContain("'src/renderer/live-map.html'");
+  });
+
+  it('registers the pop-out windows with the main window and the shared preload', () => {
+    const registration = INDEX_SOURCE.slice(INDEX_SOURCE.indexOf('registerLiveMapWindows({'));
+    expect(registration).toContain('getMainWindow: () => mainWindow');
+    expect(registration).toContain("preloadPath: path.join(__dirname, '../preload/index.js')");
+    expect(registration).toContain('allowDevServer: !app.isPackaged');
   });
 });
 
@@ -164,11 +200,23 @@ describe('GATT BLE disconnect handling (source contract)', () => {
     );
   });
 
+  it('skips render-process-gone dialogs for clean-exit and during app quit', () => {
+    expect(INDEX_SOURCE).toMatch(
+      /render-process-gone[\s\S]{0,400}details\.reason === 'clean-exit'[\s\S]{0,120}isQuitting/,
+    );
+    const handler = INDEX_SOURCE.slice(
+      INDEX_SOURCE.indexOf("'render-process-gone'"),
+      INDEX_SOURCE.indexOf("'render-process-gone'") + 600,
+    );
+    expect(handler).not.toContain('showErrorBox');
+    expect(handler).toContain('showCrashReportDialog');
+  });
+
   it('resolves meshtastic:tcp-write with no-socket instead of rejecting when the socket is gone', () => {
     expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'no-socket'");
     expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'reject'");
     expect(TCP_BRIDGE_SOURCE).toMatch(
-      /writeMissing === 'no-socket'[\s\S]{0,200}console\.debug\(`\[IPC\] \$\{writeChannel\}: no active socket`\)[\s\S]{0,80}return 'no-socket'/,
+      /writeMissing === 'no-socket'[\s\S]{0,200}console\.debug\('\[IPC]', writeChannel \+ ': no active socket'\)[\s\S]{0,80}return 'no-socket'/,
     );
     expect(TCP_BRIDGE_SOURCE).toContain('meshtasticTcpWriteErrorIsNoSocket');
     expect(TCP_BRIDGE_SOURCE).toMatch(/sock\.destroyed \|\| sock\.writableEnded/);
@@ -182,8 +230,10 @@ describe('GATT BLE disconnect handling (source contract)', () => {
     const end = GATT_IPC_SOURCE.indexOf("ipcMain.handle('gatt:stop-scan'");
     const handler = GATT_IPC_SOURCE.slice(start, end);
     expect(handler).toContain("bleCoexistenceCoordinator.withScan('gatt'");
-    expect(handler).toContain('gattSidecarProxy.startScan(sessionId)');
+    expect(handler).toContain('gattSidecarProxy.startScan(sessionId, scanOpts)');
     expect(handler).toContain("code: 'scan_busy'");
+    expect(handler).toContain('isGattSessionProfile(sessionId)');
+    expect(handler).toMatch(/meshtastic, meshcore, or meshcom/);
   });
 
   it('returns scan_busy from bleCoexistence:acquireScan without throwing', () => {
@@ -218,37 +268,46 @@ describe('MeshCore packet log IPC (source contract)', () => {
 });
 
 describe('Meshtastic MQTT waypoint IPC (source contract)', () => {
-  it('registers publishWaypoint handler with validation', () => {
+  it('registers publishWaypoint handler with sibling validation loader', () => {
     expect(MAIN_IPC_SOURCE).toContain("ipcMain.handle('mqtt:publishWaypoint'");
-    expect(MAIN_IPC_SOURCE).toContain('validateMqttPublishWaypointArgs');
+    expect(MAIN_IPC_SOURCE).toContain('loadValidateMqttPublishWaypointArgs');
+  });
+
+  it('validates geofence radius and bounding box in sibling validation module', () => {
+    const validationSource = readFileSync(
+      join(__dirname, 'mqttPublishWaypointValidation.ts'),
+      'utf-8',
+    );
+    expect(validationSource).toContain('waypoint.geofenceRadius invalid');
+    expect(validationSource).toContain('waypoint.boundingBox invalid');
+    expect(validationSource).toContain('waypoint.boundingBox ordering invalid');
   });
 });
 
 describe('MQTT forwarder dropped-event logs (source contract)', () => {
   it('sanitizes dynamic MQTT fields when mainWindow is not ready', () => {
-    // One push helper sanitizes the dynamic detail of every dropped event...
+    // One push helper (ipc/mqtt-handlers.ts) logs every dropped event with a literal format
+    // string (Semgrep unsafe-formatstring) and sanitizes the dynamic detail...
     expect(MAIN_IPC_SOURCE).toMatch(
-      /dropped \(mainWindow not ready\)`,\s*sanitizeLogMessage\(detail\)\)/,
+      /'\[main\] %s dropped \(mainWindow not ready\)',\s*label,\s*sanitizeLogMessage\(detail\)/,
     );
     // ...and each forwarder with a dynamic field passes it as that detail (path-specific).
     expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:status',\s*s\)/);
     expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:error',\s*msg\)/);
     expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:clientId',\s*id\)/);
-    expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:status \(meshcore\)',\s*s\)/);
-    expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:error \(meshcore\)',\s*msg\)/);
-    expect(MAIN_IPC_SOURCE).toMatch(/'mqtt:clientId \(meshcore\)',\s*id\)/);
+    // MeshCore and MeshCom share one adapter loop; the protocol is part of the label.
+    expect(MAIN_IPC_SOURCE).toMatch(/`mqtt:status \(\$\{protocol\}\)`,\s*s\)/);
+    expect(MAIN_IPC_SOURCE).toMatch(/`mqtt:error \(\$\{protocol\}\)`,\s*msg\)/);
+    expect(MAIN_IPC_SOURCE).toMatch(/`mqtt:clientId \(\$\{protocol\}\)`,\s*id\)/);
+    expect(MAIN_IPC_SOURCE).toMatch(/\[meshcoreMqttAdapter, 'meshcore'\]/);
+    expect(MAIN_IPC_SOURCE).toMatch(/\[meshcomMqttAdapter, 'meshcom'\]/);
   });
 
-  it('sanitizes Linux bluetoothctl spawn-error log paths', () => {
-    expect(BLUETOOTHCTL_IPC_SOURCE).toMatch(
-      /bluetooth-unpair error:',\s*sanitizeLogMessage\(msg\)/,
-    );
-    expect(BLUETOOTHCTL_IPC_SOURCE).toMatch(
-      /bluetooth-start-scan error:',\s*sanitizeLogMessage\(msg\)/,
-    );
-    expect(BLUETOOTHCTL_IPC_SOURCE).toMatch(
-      /bluetooth-connect error:',\s*sanitizeLogMessage\(msg\)/,
-    );
+  it('sanitizes Linux BlueZ bluetooth IPC error log paths', () => {
+    const linuxBt = readFileSync(join(__dirname, 'ipc/linux-bluetooth-handlers.ts'), 'utf-8');
+    expect(linuxBt).toMatch(/bluetooth-unpair error:',\s*sanitizeLogMessage\(msg\)/);
+    expect(linuxBt).toMatch(/bluetooth-start-scan error:',\s*sanitizeLogMessage\(msg\)/);
+    expect(linuxBt).toMatch(/bluetooth-connect error:',\s*sanitizeLogMessage\(msg\)/);
   });
 });
 
@@ -282,6 +341,13 @@ describe('MeshCore DB IPC (source contract)', () => {
     expect(MAIN_IPC_SOURCE).toContain('last_advert = CASE WHEN ? IS NOT NULL');
   });
 
+  it('registers forgetMeshcoreContactAdvert to clear last_advert', () => {
+    expect(MAIN_IPC_SOURCE).toContain("'db:forgetMeshcoreContactAdvert'");
+    expect(MAIN_IPC_SOURCE).toContain(
+      'UPDATE meshcore_contacts SET last_advert = NULL WHERE node_id = ?',
+    );
+  });
+
   it('saveMeshcoreContact uses UPSERT that preserves favorited on conflict', () => {
     const DATABASE_SOURCE = readFileSync(join(__dirname, '../main/database.ts'), 'utf-8');
     expect(MAIN_IPC_SOURCE).toContain("'db:saveMeshcoreContact'");
@@ -301,19 +367,21 @@ describe('MeshCore DB IPC (source contract)', () => {
       /for \(let i = 0; i < contacts\.length; i \+= MESHCORE_CONTACTS_BATCH_MAX\)/,
     );
     expect(MAIN_IPC_SOURCE).toContain('contacts.slice(i, i + MESHCORE_CONTACTS_BATCH_MAX)');
-    expect(MAIN_IPC_SOURCE).toContain('return saveMeshcoreContactsBatch(rows)');
+    expect(MAIN_IPC_SOURCE).toContain(
+      'return saveMeshcoreContactsBatch(rows, radioSnapshotBefore)',
+    );
     expect(MAIN_IPC_SOURCE).not.toContain('max 500 contacts per batch');
     expect(MAIN_IPC_SOURCE).not.toMatch(/saved \+= saveMeshcoreContactsBatch/);
   });
 });
 
-const RENDERER_ROOT = join(__dirname, '../renderer');
-const SRC_ROOT = join(__dirname, '..');
+const SRC_ROOT = dirname(__dirname);
+const RENDERER_ROOT = joinUnderRoot(SRC_ROOT, 'renderer');
 
 function listRendererSources(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
+    const full = joinUnderRoot(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...listRendererSources(full));
       continue;
@@ -511,18 +579,42 @@ function localInitializers(source: string, name: string): string[] {
   return out;
 }
 
+function resolveModuleBase(fromFile: string, spec: string): string | null {
+  if (spec.startsWith('@/')) {
+    return resolveUnderRoot(SRC_ROOT, spec.slice(2));
+  }
+  if (!spec.startsWith('.')) return null;
+  const normalized = spec.replace(/\\/g, '/');
+  if (!normalized.includes('..')) {
+    const relative = normalized.replace(/^\.\//, '');
+    return resolveUnderRoot(dirname(fromFile), relative);
+  }
+  const parts = dirname(fromFile).split(/[/\\]/);
+  for (const segment of normalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  const resolved = parts.join(path.sep);
+  try {
+    return assertPathInsideRoot(SRC_ROOT, resolved);
+  } catch {
+    return null;
+  }
+}
+
 function resolveModule(
   fromFile: string,
   spec: string,
   sources: ReadonlyMap<string, string>,
 ): string | null {
-  const base = spec.startsWith('@/')
-    ? join(SRC_ROOT, spec.slice(2))
-    : spec.startsWith('.')
-      ? join(dirname(fromFile), spec)
-      : null;
+  const base = resolveModuleBase(fromFile, spec);
   if (!base) return null;
-  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts')]) {
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, joinUnderRoot(base, 'index.ts')]) {
     const normalized = normalize(candidate);
     if (sources.has(normalized)) return normalized;
   }
@@ -622,17 +714,20 @@ describe('Persistent app settings IPC (source contract)', () => {
     expect(APP_SETTINGS_IPC_SOURCE).toContain("'meshtasticLastRfSelfNodeId'");
     expect(APP_SETTINGS_IPC_SOURCE).toContain("'meshcoreLastSelfNodeId'");
     // Missing allowlist entries fail silently, so pin the Reticulum keys explicitly.
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'reticulumAutostart'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'reticulumAutoResendOnAnnounce'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'autoUpdateDownloadEnabled'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'reticulumLastSelfLxmfHash'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'use24HourTime'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHTASTIC_REMOTE_ADMIN_KEY_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_SYNC_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_LAST_POST_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_REPEATER_CREDENTIAL_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('isAppSettingsKeyAllowed');
+    expect(MAIN_IPC_SOURCE).toContain("'reticulumAutostart'");
+    expect(MAIN_IPC_SOURCE).toContain("'reticulumAutoResendOnAnnounce'");
+    expect(MAIN_IPC_SOURCE).toContain("'autoUpdateDownloadEnabled'");
+    expect(MAIN_IPC_SOURCE).toContain("'reticulumLastSelfLxmfHash'");
+    expect(MAIN_IPC_SOURCE).toContain("'use24HourTime'");
+    expect(MAIN_IPC_SOURCE).toContain("'meshcomCallsignWatchlist'");
+    expect(MAIN_IPC_SOURCE).toContain('VERBOSE_LOGGING_SETTING_KEY');
+    expect(MAIN_IPC_SOURCE).toContain('MESHCOM_CALLSIGN_WATCHLIST_MAX_VALUE_LENGTH');
+    expect(MAIN_IPC_SOURCE).toContain('MESHTASTIC_REMOTE_ADMIN_KEY_SETTING_PREFIX');
+    expect(MAIN_IPC_SOURCE).toContain('MESHCORE_ROOM_SYNC_SETTING_PREFIX');
+    expect(MAIN_IPC_SOURCE).toContain('MESHCORE_ROOM_LAST_POST_SETTING_PREFIX');
+    expect(MAIN_IPC_SOURCE).toContain('MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX');
+    expect(MAIN_IPC_SOURCE).toContain('MESHCORE_REPEATER_CREDENTIAL_SETTING_PREFIX');
+    expect(MAIN_IPC_SOURCE).toContain('isAppSettingsKeyAllowed');
   });
 
   it('allowlists every renderer key persisted via appSettings:set', () => {
@@ -698,10 +793,18 @@ describe('Persistent app settings IPC (source contract)', () => {
         'reticulumRmapPublishIfac',
       ]),
     );
+    const retentionFlatMap =
+      allowListBlock.includes("['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc']") &&
+      allowListBlock.includes('MessageRetentionEnabled') &&
+      allowListBlock.includes('MessageRetentionCount');
     const missing = rendererKeys.filter(
       (key) =>
         !allowListBlock.includes(`'${key}'`) &&
-        !prefixes.some((prefix) => key.startsWith(prefix) && key.length > prefix.length),
+        !prefixes.some((prefix) => key.startsWith(prefix) && key.length > prefix.length) &&
+        !(
+          retentionFlatMap &&
+          /^(meshtastic|meshcore|meshcom|reticulum|rrc)MessageRetention(Enabled|Count)$/.test(key)
+        ),
     );
     expect(missing).toEqual([]);
   });
@@ -731,8 +834,10 @@ describe('External link routing (source contract)', () => {
 
   it('logs rejected external link opens instead of leaving unhandled rejections', () => {
     expect(INDEX_SOURCE).toContain('shell.openExternal(target.toString()).catch((e: unknown) => {');
-    expect(INDEX_SOURCE).toContain("'[main] external link open failed'");
-    expect(INDEX_SOURCE).toContain('sanitizeLogMessage(errorMessageText(e))');
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0060 [main] external link open failed'");
+    expect(MAIN_IPC_SOURCE).toContain(
+      'sanitizeLogMessage(e instanceof Error ? e.message : String(e))',
+    );
   });
 });
 
@@ -753,11 +858,11 @@ describe('About dialog crash guard (source contract)', () => {
     expect(INDEX_SOURCE).toMatch(
       /function applyAboutPanelOptions\(\): void \{[\s\S]*?if \(process\.platform === 'win32'\) \{\s*return;\s*\}/,
     );
-    expect(INDEX_SOURCE).toContain("'[main] about dialog failed'");
+    expect(INDEX_SOURCE).toContain("'mcL0056 [main] about dialog failed'");
     expect(INDEX_SOURCE).toContain(
       'dialog.showErrorBox(`About ${appName}`, `${appName}\\nVersion ${version}`);',
     );
-    expect(INDEX_SOURCE).toContain("'[main] about dialog fallback failed'");
+    expect(INDEX_SOURCE).toContain("'mcL0057 [main] about dialog fallback failed'");
     expect(INDEX_SOURCE).not.toContain('showMessageBox(`About ${appName}`');
   });
 
@@ -765,7 +870,7 @@ describe('About dialog crash guard (source contract)', () => {
     expect(INDEX_SOURCE).toContain('function openHelpExternalLink(');
     expect(INDEX_SOURCE).toContain('function buildHelpMenuExternalLinkItems(');
     expect(INDEX_SOURCE).toContain('[main] help link: openExternal url=');
-    expect(INDEX_SOURCE).toContain('[main] help link: openExternal failed');
+    expect(INDEX_SOURCE).toContain('mcL0053 [main] help link: openExternal failed');
     expect(INDEX_SOURCE).toContain(
       'void shell.openExternal(target.toString() /* parseHttpOrHttpsUrl */).catch((e: unknown) => {',
     );
@@ -780,8 +885,20 @@ describe('IPC sender validation on high-value handlers (source contract)', () =>
     expect(MAIN_IPC_SOURCE).toMatch(
       /ipcMain\.handle\('db:saveMessage'[\s\S]*?validateIpcSender\(event\)/,
     );
+    // Registered from the `identity-hydration.js` sibling with the injected sender check, which
+    // must run inside the handler before the database is opened (behaviour in
+    // identityHydrationSnapshot.test.ts).
+    const hydrationSource = readFileSync(join(__dirname, 'identityHydrationSnapshot.ts'), 'utf-8');
+    const start = hydrationSource.indexOf("ipcMain.handle('db:getMessages'");
+    expect(start).toBeGreaterThan(-1);
+    const next = hydrationSource.indexOf('ipcMain.handle(', start + 1);
+    const handler = hydrationSource.slice(start, next > start ? next : undefined);
+    const senderCheck = handler.indexOf("assertIpcSender(event, 'db:getMessages')");
+    expect(senderCheck).toBeGreaterThan(-1);
+    expect(senderCheck).toBeLessThan(handler.indexOf("getDbForIpc('db:getMessages')"));
+    // index.ts hands its own sender check to the sibling.
     expect(MAIN_IPC_SOURCE).toMatch(
-      /ipcMain\.handle\('db:getMessages'[\s\S]*?validateIpcSender\(event\)/,
+      /registerIdentityHydrationIpcHandlers\(\{[\s\S]*?assertIpcSender,[\s\S]*?\}\)/,
     );
   });
 
@@ -901,6 +1018,16 @@ describe('Reticulum sidecar IPC handlers (source contract)', () => {
     expect(RETICULUM_HANDLERS_SOURCE).toContain("ipcMain.handle('reticulum:validateConfig'");
     expect(INDEX_SOURCE).toContain('registerReticulumDbIpcHandlers');
     expect(INDEX_SOURCE).toContain('registerRrcDbIpcHandlers');
+    expect(INDEX_SOURCE).toContain('registerScheduledBroadcastIpcHandlers');
+    expect(INDEX_SOURCE).toContain('team-roster-handlers.js');
+    expect(INDEX_SOURCE).toContain('registerTeamRosterIpcHandlers');
+    expect(INDEX_SOURCE).toContain('team-roster-handlers-fallback.js');
+    expect(INDEX_SOURCE).toContain('registerTeamRosterIpcFallbackHandlers');
+    expect(INDEX_SOURCE).toContain('meshcom-db-handlers.js');
+    expect(INDEX_SOURCE).toContain('registerMeshcomDbIpcHandlers');
+    expect(INDEX_SOURCE).toContain('meshcom-db-handlers-fallback.js');
+    expect(INDEX_SOURCE).toContain('loadMeshcomUdpBridge.js');
+    expect(INDEX_SOURCE).toContain('loadMeshcomUdpBridge');
     expect(RETICULUM_DB_HANDLERS_SOURCE).toContain("ipcMain.handle('db:getReticulumMessages'");
     expect(RETICULUM_DB_HANDLERS_SOURCE).toContain("ipcMain.handle('db:saveReticulumMessage'");
     expect(RETICULUM_DB_HANDLERS_SOURCE).toContain("'db:searchReticulumMessages'");
@@ -991,7 +1118,7 @@ describe('Native crash observability (source contract)', () => {
     );
     expect(INDEX_SOURCE).toContain('crashReporter.start({ uploadToServer: false })');
     expect(INDEX_SOURCE).toContain("'[main] crashDumps path:'");
-    expect(INDEX_SOURCE).toContain("'[main] child-process-gone:'");
+    expect(INDEX_SOURCE).toContain("'mcL0138 [main] child-process-gone:'");
   });
 
   it('registers mesh-tiles as a privileged scheme before ready and handles it', () => {
@@ -1001,6 +1128,13 @@ describe('Native crash observability (source contract)', () => {
     expect(INDEX_SOURCE).toContain('createMeshTilesProtocolHandler');
   });
 
+  it('registers mesh-weather as a privileged scheme before ready and handles it', () => {
+    expect(INDEX_SOURCE).toContain("scheme: 'mesh-weather'");
+    expect(INDEX_SOURCE).toContain("protocol.handle(\n      'mesh-weather'");
+    expect(INDEX_SOURCE).toContain('createWeatherProtocolHandler');
+    expect(INDEX_SOURCE).toContain('registerWeatherIpcHandlers');
+  });
+
   it('flushes logs on uncaught errors and records will-quit breadcrumbs', () => {
     expect(INDEX_SOURCE).toContain('void flushLogBeforeQuit()');
     expect(INDEX_SOURCE).toContain('flushLogBeforeQuit()');
@@ -1008,9 +1142,10 @@ describe('Native crash observability (source contract)', () => {
   });
 
   it('uses shared Meshtastic Bluetooth PIN helpers in bluetooth-pair IPC', () => {
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain("from '../../shared/meshtasticBluetoothPin'");
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('formatMeshtasticBluetoothPin');
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('parseMeshtasticBluetoothPin');
+    const linuxBt = readFileSync(join(__dirname, 'ipc/linux-bluetooth-handlers.ts'), 'utf-8');
+    expect(linuxBt).toContain("from '../../shared/meshtasticBluetoothPin'");
+    expect(linuxBt).toContain('formatMeshtasticBluetoothPin');
+    expect(linuxBt).toContain('parseMeshtasticBluetoothPin');
   });
 });
 
@@ -1045,33 +1180,46 @@ describe('Unread app badge wiring (source contract)', () => {
   it('reapplies the latest unread count on focus and before best-effort tray updates', () => {
     expect(INDEX_SOURCE).toMatch(/win\.on\('focus', \(\) => \{[^}]*refreshUnreadAppBadge\(\)/);
     expect(INDEX_SOURCE).toMatch(/lastTrayUnreadCount = n;\s*refreshUnreadAppBadge\(\);/);
-    expect(INDEX_SOURCE).toContain("'[main] app unread badge update failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0068 [main] app unread badge update failed:'");
   });
 });
 
 describe('Native Electron call guards (source contract)', () => {
   it('keeps tray, badge, and power-save native calls best-effort', () => {
-    expect(INDEX_SOURCE).toContain("'[main] tray icon load failed:'");
-    expect(INDEX_SOURCE).toContain("'[main] tray unread icon overlay failed:'");
-    expect(INDEX_SOURCE).toContain("'[main] tray setup failed:'");
-    expect(INDEX_SOURCE).toContain("'[main] tray unread update failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0048 [main] tray icon load failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0049 [main] tray unread icon overlay failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0050 [main] tray setup failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0070 [main] tray unread update failed:'");
+    expect(INDEX_SOURCE).toContain('loadPaintTrayUnreadDot()(');
     expect(INDEX_SOURCE).toContain('function startPowerSaveBlocker(): void');
     expect(INDEX_SOURCE).toContain('function stopPowerSaveBlocker(): void');
-    expect(INDEX_SOURCE).toContain("'[main] powerSaveBlocker start failed:'");
-    expect(INDEX_SOURCE).toContain("'[main] powerSaveBlocker stop failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0071 [main] powerSaveBlocker start failed:'");
+    expect(INDEX_SOURCE).toContain("'mcL0072 [main] powerSaveBlocker stop failed:'");
+    expect(INDEX_SOURCE).toContain('shouldHoldPowerSaveBlocker(');
+    expect(INDEX_SOURCE).toContain('meshtasticConnectionType');
+    expect(INDEX_SOURCE).toContain('meshcoreConnectionType');
+    expect(INDEX_SOURCE).toContain('isAnyMqttConnected()');
+    expect(INDEX_SOURCE).toContain('isReticulumSidecarRunning()');
+    expect(INDEX_SOURCE).toContain('reticulumConfigDirHasEnabledLocalRadio');
+    // appSettings:* moved to ipc/app-settings-handlers.ts; index.ts injects the resync.
+    expect(APP_SETTINGS_IPC_SOURCE).toContain(
+      'if (key === PREVENT_SLEEP_SETTING_KEY) deps.onPreventSleepChange?.();',
+    );
+    expect(INDEX_SOURCE).toContain('onPreventSleepChange: syncPowerSaveBlocker');
+    expect(APP_SETTINGS_IPC_SOURCE).toContain("'preventSleepWhileConnected'");
   });
 
   it('logs native IPC helper failures locally before fallback or rejection', () => {
-    expect(MAIN_IPC_SOURCE).toContain("'[IPC] notify:message failed:'");
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0106 [IPC] notify:message failed:'");
     expect(SECURE_SECRETS_IPC_SOURCE).toContain(
       'const secureSecretStore = new SecureSecretStore(deps.getDatabase)',
     );
     expect(MAIN_IPC_SOURCE).toContain('registerSecureSecretsIpcHandlers({ getDatabase })');
     expect(MAIN_IPC_SOURCE).not.toContain("ipcMain.handle('storage:decrypt'");
-    expect(MAIN_IPC_SOURCE).toContain("'[IPC] app:getLoginItem failed:'");
-    expect(MAIN_IPC_SOURCE).toContain("'[IPC] app:setLoginItem failed:'");
-    expect(MAIN_IPC_SOURCE).toContain("'[IPC] app:showEmojiPanel failed:'");
-    expect(MAIN_IPC_SOURCE).toContain("'[IPC] meshcore:openJsonFile failed:'");
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0108 [IPC] app:getLoginItem failed:'");
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0109 [IPC] app:setLoginItem failed:'");
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0112 [IPC] app:showEmojiPanel failed:'");
+    expect(MAIN_IPC_SOURCE).toContain("'mcL0132 [IPC] meshcore:openJsonFile failed:'");
   });
 
   it('guards fatal startup error dialog fallback', () => {
@@ -1141,10 +1289,13 @@ describe('Native Electron call guards (source contract)', () => {
     expect(INDEX_SOURCE).toContain('await clipboard.writeText(text)');
   });
 
-  it('bounds bluetooth-start-scan with a 15 s timeout', () => {
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('BLUETOOTH_START_SCAN_TIMEOUT_MS = 15_000');
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain("ipcMain.handle('bluetooth-start-scan'");
-    expect(BLUETOOTHCTL_IPC_SOURCE).toContain('bluetooth-start-scan: timed out after 15 s');
+  it('bounds bluetooth-start-scan with a 15 s timeout via BlueZ D-Bus', () => {
+    const linuxBt = readFileSync(join(__dirname, 'ipc/linux-bluetooth-handlers.ts'), 'utf-8');
+    const bluezClient = readFileSync(join(__dirname, 'linux-bluez/client.ts'), 'utf-8');
+    expect(MAIN_IPC_SOURCE).toContain('registerLinuxBluetoothIpcHandlers()');
+    expect(linuxBt).toContain("ipcMain.handle('bluetooth-start-scan'");
+    expect(bluezClient).toContain("'bluetooth-start-scan'");
+    expect(bluezClient).toContain('15_000');
   });
 
   it('reads meshcore import JSON via fs.promises.readFile', () => {
@@ -1159,6 +1310,9 @@ describe('Native Electron call guards (source contract)', () => {
     );
     expect(MAIN_IPC_SOURCE).toMatch(
       /ipcMain\.on\('device-connected'[\s\S]*?validateIpcSender\(event\)/,
+    );
+    expect(MAIN_IPC_SOURCE).toMatch(
+      /ipcMain\.on\('device-connected'[\s\S]*?normalizePowerSaveLinkType\(connectionType\)/,
     );
     expect(MAIN_IPC_SOURCE).toMatch(
       /ipcMain\.on\('device-disconnected'[\s\S]*?validateIpcSender\(event\)/,
@@ -1177,6 +1331,9 @@ describe('notification sound preferences', () => {
     expect(APP_SETTINGS_IPC_SOURCE).toContain('const APP_SETTINGS_MAX_VALUE_LENGTH = 256;');
     expect(PRELOAD_SOURCE).toContain("ipcRenderer.invoke('notificationSounds:choose')");
     expect(PRELOAD_SOURCE).toContain("ipcRenderer.invoke('notificationSounds:read', event, id)");
+    expect(PRELOAD_SOURCE).toContain(
+      "ipcRenderer.invoke('notificationSounds:playWav', dataBase64)",
+    );
   });
 });
 

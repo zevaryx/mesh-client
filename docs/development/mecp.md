@@ -8,11 +8,13 @@ Developer reference for MECP compose, alerts, audit log, ALERT_APP ingest, or cr
 MECP/<severity>/<codes> [freetext]
 ```
 
+- Protocol adherence: **MECP 1.4.1** (`MECP_PROTOCOL_VERSION`)
 - Severity: `0` MAYDAY, `1` URGENT, `2` SAFETY, `3` ROUTINE
-- Codes: letter + two digits (`M01`, `M16` medical supply drop, …); drill `D01`/`D02` set `isDrill` (suppresses alerts). Labels come from vendored language packs under `languages/`
+- Codes: letter + two digits (`M01`, `M16` medical supply drop, …); drill `D01`/`D02` set `isDrill` (suppresses alerts). Labels come from vendored language packs under `languages/`. Beacon §B (B01/B02/B03) is semantic-only in the protocol — Incident Command's ACK/confirm/cancel workflow is app policy, not a mandated wire state machine
 - Max **200** UTF-8 bytes (`MAX_MESSAGE_BYTES`)
-- Vendored engine: [`src/renderer/lib/mecp/engine/`](../../src/renderer/lib/mecp/engine/) from [xiang-dev-1/MECP](https://github.com/xiang-dev-1/MECP) (GPLv3)
-- Language packs: [`src/renderer/lib/mecp/languages/`](../../src/renderer/lib/mecp/languages/) (CC BY 4.0)
+- Freetext conventions (pax, GPS, Duration/`R03`, `#tag`, `@lang`, `@HHMM`, `~callsign`) follow [mecp-org/MECP](https://github.com/mecp-org/MECP) §6.1 patterns vendored under [`engine/freetext/`](../../src/renderer/lib/mecp/engine/freetext/). R03 Duration uses `min`/`h`/`d` only (`30s` is freetext); any positive total with no 1440-minute cap; first unit-bearing match by position wins; unit-bearing values must not be read from digits after a decimal mark (`1.5h` is not 5 h). `@HHMM` is the sender's local time (display as sent; no zone on the wire)
+- Vendored engine: [`src/renderer/lib/mecp/engine/`](../../src/renderer/lib/mecp/engine/) adapted from [mecp-org/mecp-app](https://github.com/mecp-org/mecp-app) (GPLv3); freetext decode follows MECP 1.4.1 §6.1 (`freetext/patterns.json` from [mecp-org/MECP v1.4.1](https://github.com/mecp-org/MECP/releases/tag/v1.4.1) — strict duration **encode** without spaces; decode still accepts spaced inbound tokens; decoders strip one trailing CR/LF)
+- Language packs: [`src/renderer/lib/mecp/languages/`](../../src/renderer/lib/mecp/languages/) from [mecp-org/MECP](https://github.com/mecp-org/MECP) (CC BY 4.0). Shipped packs are those reachable from `mecpLanguageForAppLocale` (Greek `el` and other upstream packs without an app UI locale are omitted until a locale is added)
 - Overview / video: [mecp.radio](https://mecp.radio/)
 - App wrappers: `mecpMessages.ts` (`MECP_REGEX`, `tryParseMecp`), `mecpAlert.ts`, `mecpRebroadcast.ts`
 
@@ -29,7 +31,11 @@ MECP/<severity>/<codes> [freetext]
    - **Alert throttle** ([`mecpAlertThrottle.ts`](../../src/renderer/lib/mecp/mecpAlertThrottle.ts)): the watcher calls `recordMecpAlert` once per live non-drill message. More than `MECP_ALERT_THROTTLE_MAX` (3) alerts from one sender inside `MECP_ALERT_THROTTLE_WINDOW_MS` (10 min), or `MECP_ALERT_FLOOD_MAX_SENDERS` (5) other senders inside `MECP_ALERT_FLOOD_WINDOW_MS` (1 min), silences the tone and toast. The report is still upserted with `quiet: true`, so the row exists but is created already seen and never drives the standing banner (S19). One `notifyMecpAlertsSuppressed` toast per window (sender toast offers **Block sender**). `ChatPanel` reads `isMecpAlertThrottled` without counting
    - Optional RF rebroadcast (§ below)
    - Upserts eligible MECP into the Incident Command store — see [Incident Command](#incident-command). Live: peer reports plus B03/R01/B02 control updates, excluding history, store-and-forward, tapback and invalid severity. Seed (mount snapshot or DB rows): records older than `INCIDENT_SEED_MAX_AGE_MS` (24h) are dropped before any handling, and new reports honor resolved tombstones. Own traffic is skipped except own B01/B03 beacon control (not via S&F/tapback), so Resolve can send B03. Records stored by the bulk message-store writers (`wasMessageBulkLoaded`, tracked per stored record object) always take the silent seed path even when hydration lands after mount; a DB row never demotes a live record already in the store
-4. Chat channel/DM chips and the overflow `ChatChannelSwitcher` (rows + trigger) show a static severity-colored `ShieldAlert` (`MecpUnreadIcon`) for the most severe **unread** MECP in that view (`computeUnreadMecpSeverityByView`, same watermark as unread counts). The Incident tab badge counts open MAYDAY/URGENT only, drills included (`incidentTabBadgeCount`, S9); quit confirmation still uses non-drill `openMaydayUrgentCount`
+4. Chat channel/DM chips and the overflow `ChatChannelSwitcher` (rows + trigger) show a static severity-colored `ShieldAlert` (`MecpUnreadIcon`) for the most severe **unread** MECP in that view (`computeUnreadMecpSeverityByView`, same watermark as unread counts). The Incident tab badge counts every open Incident-panel row, any severity, drills included (`incidentTabBadgeCount`, S9); quit confirmation still uses non-drill `openMaydayUrgentCount`
+
+5. The TAK relay (`takChannelRelay.ts`, `takDirectMessages.ts`) hands a heard report to TAK clients in words via [`takMecpText.ts`](../../src/renderer/lib/tak/takMecpText.ts): severity, code meanings from the pack for the app's locale (loaded when a TAK sink starts), people, position and leftover free text, with the raw code line below, matching MeshCore TAK Bridge (`Mecp.describe` in Colorado-Mesh/meshcore-kotlin)
+6. Open incidents with coordinates (the Map's incident layer) go to TAK clients as spot markers: [`takIncidentMarkers.ts`](../../src/renderer/lib/tak/takIncidentMarkers.ts) builds the list from the Incident Command store, `useTakInboundChat` sends it over `tak:setIncidentMarkers` while a sink is up, and main ([`incident-cot.ts`](../../src/main/tak/incident-cot.ts), `TakServerManager.setIncidentMarkers`) validates it, writes new or changed markers, deletes resolved ones (a peer's B03 clears the beacon but leaves the incident open), refreshes the rest and sends them to clients that connect. Local clients only
+7. ATAK's emergency alarm (opt-in `mecpAlarm` in `takRelayPrefsStore`, off by default): `takIncidentMarkers` sets a marker's `alarm` (the sender's name) for an unresolved, positioned, non-drill MAYDAY that is not local-origin, not from a blocked sender (`mecpBlockStore`, by the id and the protocol the report was first heard on, since a relay keeps the sender's id) and whose beacon has not been cancelled since it last opened. It starts only while the incident is unseen, which leaves out throttled (`quiet`) and history-seeded incidents, created seen, and keeps sounding once seen until one of the rest stops being true. All the deciding is in the renderer; main keeps only what needs the sockets. `parseTakIncidentMarkers` refuses `alarm` on anything but a non-drill MAYDAY, and `TakServerManager.setIncidentMarkers`, diffing the list as it does for markers, sends `b-a-o-tbl` to the local clients when a marker gains the field, linked to the marker, and `b-a-o-can` when it drops it or goes (`buildIncidentAlarmCot`), as MeshCore TAK Bridge's `raiseAlert` / `cancelAlert` do. The alarm is not refreshed: its stale time is `INCIDENT_MARKER_STALE_MS` (30 minutes) from when it was sent, which bounds an alarm whose cancel never arrives, as when the server stops (no cancel is sent then, as in the bridge). Clients that connect later get the marker only
 
 Default tone shapes and timings: [notification-sounds.md — Default MECP tone shapes](../notification-sounds.md#default-mecp-tone-shapes).
 
@@ -75,12 +81,13 @@ If ever revisited, it needs at least: a dedicated ≥10s `ALERT_APP` pacer cover
 
 ## RF rebroadcast (default off)
 
-- App → MECP section: rules `{ enabled, bidirectional, endpointA, endpointB }` (Meshtastic/MeshCore channel indices 0–7)
+- App → MECP section: rules `{ enabled, bidirectional, endpointA, endpointB }` (Meshtastic/MeshCore channel indices 0–7, or Reticulum LXMF peer / RRC hub+room)
 - One-way **A→B** by default; **Bidirectional** toggle enables B→A
 - Trigger: new inbound MECP with `receivedVia` `rf`/`both` (not mqtt-only); skip own/history/drill
+- **Reticulum sources:** LXMF DMs via `messageStore` + `useMecpAlertWatcher`; RRC room `msg` lines via `handleRrcMecpInbound` (`rrcMecpInbound.ts`) because RRC chat lives in `rrcSessionStore`
 - Loop guard: payload+dest fingerprint TTL
-- After each successful bridge send: short follow-up notice `MECP from <sender> via <Meshtastic|MeshCore> (<channel name>)` (not a wire MECP; channel **name**, not index)
-- Implementation: `mecpRebroadcast.ts` + `sendMecpRebroadcast.ts`
+- After each successful bridge send: short follow-up notice `MECP from <sender> via <Meshtastic|MeshCore|Reticulum> (<channel or room name>)` (not a wire MECP)
+- Implementation: `mecpRebroadcast.ts` + `sendMecpRebroadcast.ts` + `rrcMecpInbound.ts`
 
 ## Incident Command
 

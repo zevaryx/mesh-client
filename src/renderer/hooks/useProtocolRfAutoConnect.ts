@@ -3,11 +3,13 @@ import { useEffect, useRef } from 'react';
 import { reconnectBleWithScan } from '@/renderer/lib/bleReconnectHelper';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import {
+  clearLastConnection,
   clearStoredBleSelection,
-  type LastConnection,
+  isMeshcomMeshtasticOnlyTcpLastConnection,
   loadLastBleDeviceId,
   loadLastConnection,
   notifyBleSelectionCleared,
+  resolveMeshcomKissReconnectAddress,
   saveLastConnection,
 } from '@/renderer/lib/lastConnectionStorage';
 import {
@@ -26,6 +28,7 @@ import {
 } from '@/renderer/lib/protocolRfAutoConnectGate';
 import { awaitReticulumBleCoexistenceClear } from '@/renderer/lib/reticulum/reticulumStartupAutostartGate';
 import type { RfConnectAutomaticFn } from '@/renderer/lib/rfConnectionTypes';
+import { tryGetMeshcomSession } from '@/renderer/lib/sessions/meshcomSession';
 import { tryGetMeshcoreSession } from '@/renderer/lib/sessions/meshcoreSession';
 import { tryGetMeshtasticSession } from '@/renderer/lib/sessions/meshtasticSession';
 import { POWER_RESUME_MESHCORE_MESHTASTIC_SETTLE_MS } from '@/renderer/lib/timeConstants';
@@ -50,13 +53,18 @@ function sleep(ms: number): Promise<void> {
 }
 
 /** Protocol session is registered in a parent useEffect — wait before RF connect. */
-async function waitForProtocolSession(protocol: 'meshtastic' | 'meshcore'): Promise<boolean> {
+async function waitForProtocolSession(
+  protocol: 'meshtastic' | 'meshcore' | 'meshcom',
+): Promise<boolean> {
   const deadline = Date.now() + SESSION_READY_MAX_WAIT_MS;
   while (Date.now() < deadline) {
     if (protocol === 'meshtastic' && tryGetMeshtasticSession()) {
       return true;
     }
     if (protocol === 'meshcore' && tryGetMeshcoreSession()) {
+      return true;
+    }
+    if (protocol === 'meshcom' && tryGetMeshcomSession()) {
       return true;
     }
     await sleep(SESSION_READY_POLL_MS);
@@ -76,8 +84,8 @@ function watchPrimaryAutoConnectAttempt(protocol: MeshProtocol, attempt: Promise
     .finally(() => {
       notifyPrimaryAutoConnectSettledIfNeeded(protocol);
     })
-    .catch(() => {
-      // catch-no-log-ok — reconnectBleWithScan awaits this rejected attempt
+    .catch((e: unknown) => {
+      console.debug('[renderer/hooks/useProtocolRfAutoConnect] catch:', e);
     });
 }
 
@@ -127,7 +135,6 @@ export function useProtocolRfAutoConnect({
     resetProtocolRfAutoConnectCancel(protocol);
 
     const lastBleId = lastConnection.bleDeviceId ?? loadLastBleDeviceId(protocol);
-    const isLinux = window.electronAPI.getPlatform() === 'linux';
     let cancelled = false;
 
     const isCancelled = () => cancelled || isProtocolRfAutoConnectCancelled(protocol);
@@ -141,7 +148,9 @@ export function useProtocolRfAutoConnect({
     const startAutoConnectTimeout = () => {
       clearAutoConnectTimeout();
       timeoutRef.current = setTimeout(() => {
-        console.warn(`[useProtocolRfAutoConnect] ${protocol} auto-connect timed out after 30s`);
+        console.warn(
+          `mcL0762 [useProtocolRfAutoConnect] ${protocol} auto-connect timed out after 30s`,
+        );
       }, 30_000);
     };
     const onAutoConnectCancelled = () => {
@@ -158,24 +167,26 @@ export function useProtocolRfAutoConnect({
         shouldClearMeshcoreBleSelectionForError(error)
       ) {
         clearStoredBleSelection('meshcore');
-        notifyBleSelectionCleared('meshcore');
+        notifyBleSelectionCleared('meshcore', {
+          bleDeviceId: lastBleId ?? undefined,
+        });
       }
       clearAutoConnectTimeout();
       console.warn(
-        `[useProtocolRfAutoConnect] ${protocol} ${transport} auto-connect failed: ${errLikeToLogString(error)}`,
+        `mcL0763 [useProtocolRfAutoConnect] ${protocol} ${transport} auto-connect failed: ${errLikeToLogString(error)}`,
       );
       notifyPrimaryAutoConnectSettledIfNeeded(protocol);
     };
     const isAutoConnectAbortError = (error: unknown): boolean =>
       error instanceof DOMException && error.name === 'AbortError';
 
-    const runBleAutoConnect = async (bleId: string) => {
+    const runBleAutoConnect = async (bleId: string): Promise<boolean> => {
       if (protocol === 'meshcore' && meshcoreTargetsSharedMeshtasticBlePeripheral(bleId)) {
         console.debug(
           `[useProtocolRfAutoConnect] meshcore BLE auto-connect skipped — same peripheral as Meshtastic (${bleId})`,
         );
         onAutoConnectCancelled();
-        return;
+        return false;
       }
 
       if (isRendererGattBlePlatform()) {
@@ -186,7 +197,7 @@ export function useProtocolRfAutoConnect({
           `[useProtocolRfAutoConnect] ${protocol} BLE auto-connect cancelled after coexistence wait`,
         );
         onAutoConnectCancelled();
-        return;
+        return false;
       }
 
       if (isNobleBleDualRadioSecondary(protocol)) {
@@ -196,7 +207,7 @@ export function useProtocolRfAutoConnect({
             `[useProtocolRfAutoConnect] ${protocol} BLE auto-connect cancelled after primary settle`,
           );
           onAutoConnectCancelled();
-          return;
+          return false;
         }
         const primary = getNobleBleDualRadioPrimaryProtocol();
         if (primary === 'meshtastic' || primary === 'meshcore') {
@@ -208,7 +219,7 @@ export function useProtocolRfAutoConnect({
             `[useProtocolRfAutoConnect] ${protocol} BLE auto-connect cancelled after protocol settle`,
           );
           onAutoConnectCancelled();
-          return;
+          return false;
         }
       }
 
@@ -217,7 +228,7 @@ export function useProtocolRfAutoConnect({
           `[useProtocolRfAutoConnect] ${protocol} BLE auto-connect cancelled before connect`,
         );
         onAutoConnectCancelled();
-        return;
+        return false;
       }
 
       const matchIds = [bleId, lastConnection.bleMac].filter(
@@ -246,7 +257,15 @@ export function useProtocolRfAutoConnect({
         },
         { matchIds },
       );
+      if (isCancelled()) {
+        console.debug(
+          `[useProtocolRfAutoConnect] ${protocol} BLE auto-connect cancelled after connect`,
+        );
+        onAutoConnectCancelled();
+        return false;
+      }
       clearAutoConnectTimeout();
+      return true;
     };
 
     const onSerialAutoConnectFailed = (error: unknown) => {
@@ -254,18 +273,20 @@ export function useProtocolRfAutoConnect({
         onAutoConnectCancelled();
         return;
       }
-      if (lastBleId && !isLinux) {
+      if (lastBleId) {
         console.warn(
-          `[useProtocolRfAutoConnect] serial auto-connect failed for ${protocol}; falling back to BLE noble scan: ${errLikeToLogString(error)}`,
+          `mcL0764 [useProtocolRfAutoConnect] serial auto-connect failed for ${protocol}; falling back to BLE GATT scan: ${errLikeToLogString(error)}`,
         );
-        const bleLast: LastConnection = {
-          type: 'ble',
-          bleDeviceId: lastBleId,
-          bleDeviceName: lastConnection.bleDeviceName,
-        };
-        saveLastConnection(protocol, bleLast);
         runBleAutoConnect(lastBleId)
-          .then(() => {
+          .then((finished) => {
+            // Promote to BLE only after reconnectBleWithScan finishes. Cancel and
+            // shared-peripheral skips resolve without connecting and must keep serial.
+            if (!finished) return;
+            saveLastConnection(protocol, {
+              type: 'ble',
+              bleDeviceId: lastBleId,
+              bleDeviceName: lastConnection.bleDeviceName,
+            });
             clearAutoConnectTimeout();
             notifyPrimaryAutoConnectSettledIfNeeded(protocol);
           })
@@ -291,6 +312,10 @@ export function useProtocolRfAutoConnect({
     };
 
     const runStartupAutoConnect = async (): Promise<void> => {
+      if (protocol !== 'meshtastic' && protocol !== 'meshcore' && protocol !== 'meshcom') {
+        onAutoConnectCancelled();
+        return;
+      }
       const ready = await waitForProtocolSession(protocol);
       if (isCancelled()) {
         onAutoConnectCancelled();
@@ -298,7 +323,7 @@ export function useProtocolRfAutoConnect({
       }
       if (!ready) {
         console.warn(
-          `[useProtocolRfAutoConnect] ${protocol} auto-connect skipped — runtime session never registered`,
+          `mcL0765 [useProtocolRfAutoConnect] ${protocol} auto-connect skipped — runtime session never registered`,
         );
         onAutoConnectCancelled();
         return;
@@ -321,9 +346,10 @@ export function useProtocolRfAutoConnect({
         return;
       }
 
-      if (lastConnection.type === 'ble' && lastBleId && !isLinux) {
+      if (lastConnection.type === 'ble' && lastBleId) {
         runBleAutoConnect(lastBleId)
-          .then(() => {
+          .then((finished) => {
+            if (!finished) return;
             clearAutoConnectTimeout();
             notifyPrimaryAutoConnectSettledIfNeeded(protocol);
           })
@@ -337,7 +363,37 @@ export function useProtocolRfAutoConnect({
         return;
       }
 
-      if (lastConnection.type === 'http' || lastConnection.type === 'tcp') {
+      if (
+        lastConnection.type === 'http' ||
+        lastConnection.type === 'tcp' ||
+        lastConnection.type === 'udp'
+      ) {
+        // MeshCom KISS is stored as `http`. Drop Meshtastic-only tcp bleed; mistyped
+        // tcp records with a usable KISS address reconnect as http.
+        if (protocol === 'meshcom' && lastConnection.type === 'tcp') {
+          if (isMeshcomMeshtasticOnlyTcpLastConnection(lastConnection)) {
+            console.warn(
+              'mcL0766 [useProtocolRfAutoConnect] meshcom auto-connect skipped — ignoring Meshtastic-only tcp lastConnection',
+            );
+            clearLastConnection('meshcom');
+            onAutoConnectCancelled();
+            return;
+          }
+          const kissAddr = resolveMeshcomKissReconnectAddress(lastConnection);
+          if (kissAddr) {
+            startAutoConnectTimeout();
+            connectAutomaticRef
+              .current('http', kissAddr)
+              .then(() => {
+                clearAutoConnectTimeout();
+                notifyPrimaryAutoConnectSettledIfNeeded(protocol);
+              })
+              .catch(onTcpAutoConnectFailed);
+            return;
+          }
+          onAutoConnectCancelled();
+          return;
+        }
         const addr = lastConnection.httpAddress?.trim();
         if (addr) {
           startAutoConnectTimeout();
@@ -366,7 +422,12 @@ export function useProtocolRfAutoConnect({
     return () => {
       cancelled = true;
     };
-  }, [enabled, protocol, state.status]);
+    // Intentionally omit state.status: connectAutomatic → prepareRfConnect flips status to
+    // connecting and must not re-run cleanup (that would set cancelled and skip serial→BLE
+    // fallback). Cancel only on unmount / enabled|protocol change, or via
+    // cancelProtocolRfAutoConnect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- see comment above
+  }, [enabled, protocol]);
 
   useEffect(
     () => () => {

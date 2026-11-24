@@ -3,6 +3,15 @@ import type { MeshNode, MQTTSettings, MQTTStatus } from '../renderer/lib/types';
 import type { AiAPI } from './ai-types';
 import type { BeaconFeedApi } from './beacon';
 import type {
+  ElevationCacheStats,
+  ElevationHgtEstimate,
+  ElevationHgtEstimateRequest,
+  ElevationHgtProgress,
+  ElevationProfileRequest,
+  ElevationProfileResult,
+  ElevationResult,
+} from './elevation/types';
+import type {
   EnvironmentReading,
   EnvironmentTelemetryRow,
   EnvironmentTelemetrySource,
@@ -19,9 +28,18 @@ import type {
 } from './games-types';
 import type { GeoResolvedPlace, GeoResolvePlaceRequest } from './geoPlace';
 import type { IncidentSnapshot } from './incidentTypes';
+import type { LiveMapWindowApi } from './liveMapWindow';
+import type { MapOverlayImportResult } from './mapOverlays/types';
 import type { MeshProtocol } from './meshProtocol';
 import type { NotificationSoundsApi } from './notificationSounds';
-import type { OfflineMapBasemapId } from './offlineMaps/basemapRegistry';
+import type { MapSourceId, OfflineMapBasemapId } from './offlineMaps/basemapRegistry';
+import type {
+  AddXyzSourceRequest,
+  CustomMapSourceInfo,
+  CustomMapSourceResult,
+  ImportMbtilesRequest,
+  MbtilesPickResult,
+} from './offlineMaps/customMapSources';
 import type {
   PathCapability,
   RemoteAddressBookRow,
@@ -46,6 +64,7 @@ import type {
   UpsertRemoteAddressRequest,
   UpsertRemoteInboundPolicyRequest,
 } from './remote-types';
+import type { RendererMemoryAutoSamplePayload } from './rendererMemoryAutoSample';
 import type {
   ReticulumConfigValidateResult,
   ReticulumSidecarEvent,
@@ -67,10 +86,16 @@ import type {
   RrcMultiSessionSnapshot,
   RrcPartRequest,
   RrcSendRequest,
+  RrcSendResponse,
   RrcSessionSnapshot,
   RrcSetNicknameRequest,
   RrcUpsertHubRequest,
 } from './rrc-types';
+import type {
+  ScheduledBroadcastInput,
+  ScheduledBroadcastLastResult,
+  ScheduledBroadcastRow,
+} from './scheduledBroadcastTypes';
 import type { ServiceAnnouncementFetchResult } from './serviceAnnouncementFeed';
 import type { SupportBundleMode } from './support-bundle.types';
 import type {
@@ -85,6 +110,7 @@ import type {
   TakDmStatusUpdate,
   TAKEnrollmentRequest,
   TAKInboundChat,
+  TakIncidentMarker,
   TAKNodeUpdate,
   TAKRemoteCredentialSummary,
   TAKRemoteSettings,
@@ -93,6 +119,12 @@ import type {
   TAKSettings,
   TakStyleSettings,
 } from './tak-types';
+import type {
+  TeamMember,
+  TeamMemberInput,
+  TeamMemberLinkInput,
+  TeamMemberLinkRosterInput,
+} from './teamRosterTypes';
 import type { TranslationAPI } from './translation-types';
 import type {
   VoiceAudioRequest,
@@ -101,6 +133,15 @@ import type {
   VoiceOkResponse,
   VoiceStatusResponse,
 } from './voice-types';
+import type {
+  RadarFrames,
+  WeatherGrid,
+  WeatherGridRequest,
+  WeatherPointForecast,
+  WeatherPointRequest,
+  WeatherRadarFramesRequest,
+  WeatherResult,
+} from './weather/types';
 import type { WebBridgeDataChange, WebBridgeLinkChange } from './webBridgeDataSync';
 
 export type { MeshProtocol, SupportBundleMode };
@@ -179,6 +220,8 @@ export interface SavedMessage {
   radioNodeId?: number | null;
   /** Channel identity key (`channelIdentityKey.ts`); null for DMs or unkeyed history. */
   channelKey?: string | null;
+  /** First local receipt in ms (`chatReceivedAt.ts`); null for rows saved before it was kept. */
+  receivedAt?: number | null;
 }
 
 export interface SavedNode {
@@ -275,6 +318,11 @@ export interface LogEntry {
   level: string;
   source: string;
   message: string;
+  /**
+   * Owning radio stack. Absent means shared/app-wide (shown in every tab).
+   * Stamped in the main process; persisted as `proto=<value>` in the log file.
+   */
+  protocol?: MeshProtocol;
 }
 
 export interface ChatExportMessage {
@@ -326,6 +374,12 @@ export interface OutboxEntry {
   groupTotal: number | null;
   /** `'emergency'` rows skip the 24h drain age cap and retry indefinitely (EMCOMM WS2). */
   priority: OutboxPriority;
+  /**
+   * Identity that queued the row. Null on legacy rows: those still drain with whichever
+   * radio for `protocol` is connected. A set id drains and shows only while that identity
+   * is the connected one.
+   */
+  identityId?: string | null;
 }
 
 export type OutboxPriority = 'normal' | 'emergency';
@@ -355,7 +409,7 @@ export interface RendererLivenessSnapshot {
 
 // ─── ElectronAPI interface ────────────────────────────────────────────────────
 
-export type BlePeripheralOwner = 'gatt:meshtastic' | 'gatt:meshcore' | 'reticulum';
+export type BlePeripheralOwner = 'gatt:meshtastic' | 'gatt:meshcore' | 'gatt:meshcom' | 'reticulum';
 
 export type BleScanOwner = 'gatt' | 'reticulum';
 
@@ -387,13 +441,43 @@ export type BleCoexistenceAcquireScanResult =
 
 export interface ElectronAPI {
   beacon: BeaconFeedApi;
+  liveMap: LiveMapWindowApi;
   translation: TranslationAPI;
   ai: AiAPI;
   // ─── Database operations ────────────────────────────────────────────────────
   db: {
+    /** True when this launch created the SQLite database (a fresh install). */
+    wasCreatedThisLaunch: () => Promise<boolean>;
     getIncidents: () => Promise<IncidentSnapshot>;
     saveIncidents: (snapshot: IncidentSnapshot) => Promise<void>;
     seedIncidents: (legacyJson: string | null) => Promise<IncidentSnapshot>;
+    listScheduledBroadcasts: () => Promise<ScheduledBroadcastRow[]>;
+    saveScheduledBroadcast: (input: ScheduledBroadcastInput) => Promise<ScheduledBroadcastRow>;
+    deleteScheduledBroadcast: (slot: number) => Promise<void>;
+    clearScheduledBroadcasts: () => Promise<void>;
+    claimScheduledBroadcastDue: (
+      slot: number,
+      expectedNextDueAt: number,
+      nextDueAt: number,
+      claimedAt: number,
+    ) => Promise<{ claimed: boolean }>;
+    setScheduledBroadcastResult: (
+      slot: number,
+      lastAttemptAt: number,
+      lastResult: ScheduledBroadcastLastResult,
+    ) => Promise<void>;
+    listTeamMembers: () => Promise<TeamMember[]>;
+    allocateTeamUnitId: () => Promise<number>;
+    upsertTeamMember: (input: TeamMemberInput) => Promise<TeamMember>;
+    deleteTeamMember: (unitId: number) => Promise<void>;
+    setTeamMemberLink: (input: TeamMemberLinkInput) => Promise<TeamMember>;
+    setTeamMemberLinkRoster: (input: TeamMemberLinkRosterInput) => Promise<TeamMember>;
+    removeTeamMemberLink: (
+      unitId: number,
+      protocol: MeshProtocol,
+      durableKey: string,
+    ) => Promise<TeamMember>;
+    clearTeamMembers: () => Promise<void>;
     saveMessage: (message: {
       sender_id: number;
       sender_name: string;
@@ -412,13 +496,26 @@ export interface ElectronAPI {
       rxHops?: number;
       radioNodeId?: number;
       channelKey?: string;
+      /** First local receipt in ms; stored on the first save only. */
+      receivedAt?: number;
     }) => Promise<void>;
 
     getMessages: (channel?: number, limit?: number) => Promise<SavedMessage[]>;
+    /**
+     * One-shot Meshtastic cold hydrate: nodes + MeshCore contact hops + messages.
+     * Prefer over separate getNodes / getMeshcoreContacts / getMessages round-trips.
+     */
+    getMeshtasticIdentityHydration: (messageLimit?: number) => Promise<{
+      nodes: SavedNode[];
+      meshcoreContacts: unknown[];
+      messages: SavedMessage[];
+    }>;
     /** Distinct Meshtastic DM peers for History (survives message hydrate cap). */
     listMeshtasticDmPeers: (ownNodeId: number, limit?: number) => Promise<DmPeerRow[]>;
 
     saveNode: (node: MeshNode) => Promise<void>;
+    /** Batched NodeDB / reconnect upserts (one SQLite transaction per chunk). */
+    saveNodes: (nodes: MeshNode[]) => Promise<{ saved: number; dropped: number }>;
 
     saveNodePath: (nodeId: number, lastHeard: number, buffer: Buffer) => Promise<void>;
 
@@ -443,6 +540,8 @@ export interface ElectronAPI {
     pruneNodesByCount: (maxCount: number) => Promise<DbPruneResult>;
     pruneMessagesByCount: (maxCount: number) => Promise<DbPruneResult>;
     pruneMeshcoreMessagesByCount: (maxCount: number) => Promise<DbPruneResult>;
+    pruneMeshcomMessagesByCount: (maxCount: number) => Promise<DbPruneResult>;
+    pruneMeshcomContactsByCount: (maxCount: number) => Promise<DbPruneResult>;
     pruneReticulumMessagesByCount: (maxCount: number) => Promise<DbPruneResult>;
     listRrcMessages: (
       hubHash: string,
@@ -458,6 +557,10 @@ export interface ElectronAPI {
         kind: string;
         body: string;
         timestamp: number;
+        react_to?: string | null;
+        react_op?: number | null;
+        /** First local receipt in ms; null on lines saved before it was kept. */
+        received_at?: number | null;
       }[]
     >;
     insertRrcMessage: (message: {
@@ -469,6 +572,11 @@ export interface ElectronAPI {
       kind: string;
       body: string;
       timestamp: number;
+      /** rrc-extensions.md `K_REACT_TO` target id (16 hex). */
+      react_to?: string | null;
+      react_op?: number | null;
+      /** First local receipt in ms; stored on the first insert only. */
+      received_at?: number | null;
     }) => Promise<{ changes: number }>;
     /**
      * Nick cache for one hub. Survives transcript clears / retention pruning, so
@@ -520,8 +628,14 @@ export interface ElectronAPI {
       bytes: number;
       source: 'user-agent' | 'renderer-process';
       sessionId?: string;
+      jsHeapBytes?: number;
+      totalJsHeapBytes?: number;
+      domNodes?: number;
     }) => Promise<void>;
-    /** Compact summary for Support bundles (no raw rows). */
+    /**
+     * Summary plus retention-bounded timestamped rows for Support / debug exports
+     * (GitHub and Developer).
+     */
     getRendererMemorySampleSummary: () => Promise<{
       count: number;
       firstAt: number | null;
@@ -529,7 +643,21 @@ export interface ElectronAPI {
       minBytes: number | null;
       maxBytes: number | null;
       spanMs: number | null;
+      samples: {
+        capturedAt: number;
+        bytes: number;
+        source: 'user-agent' | 'renderer-process';
+        appVersion: string | null;
+        sessionId: string | null;
+        jsHeapBytes: number | null;
+        totalJsHeapBytes: number | null;
+        domNodes: number | null;
+      }[];
     }>;
+    /** Main-owned start + 2h process working-set samples (already persisted in SQLite). */
+    onRendererMemoryAutoSample: (
+      callback: (sample: RendererMemoryAutoSamplePayload) => void,
+    ) => () => void;
     deleteNodesBySource: (source: string) => Promise<number>;
     migrateRfStubNodes: () => Promise<number>;
     deleteNodesWithoutLongname: () => Promise<number>;
@@ -546,11 +674,81 @@ export interface ElectronAPI {
     ) => Promise<void>;
 
     getMeshcoreMessages: (channelIdx?: number, limit?: number) => Promise<unknown[]>;
+    /**
+     * Fair MeshCore hydrate: newest global rows ∪ newest per logical channel
+     * (quiet group slots are not crowded out by Public traffic).
+     */
+    getMeshcoreMessagesForHydration: (limits?: {
+      globalLimit?: number;
+      perChannelLimit?: number;
+      roomLimit?: number;
+    }) => Promise<unknown[]>;
+    /**
+     * One-shot MeshCore cold hydrate: contacts + nodes + hop history + fair message window.
+     * Prefer over separate getMeshcoreContacts / getNodes / hop / messages round-trips.
+     */
+    getMeshcoreIdentityHydration: (limits?: {
+      globalLimit?: number;
+      perChannelLimit?: number;
+      roomLimit?: number;
+    }) => Promise<{
+      contacts: unknown[];
+      nodes: SavedNode[];
+      hopHistory: {
+        node_id: number;
+        timestamp: number;
+        hops: number | null;
+        snr: number | null;
+        rssi: number | null;
+      }[];
+      messages: unknown[];
+    }>;
     /** Distinct MeshCore DM peers (`channel_idx = -1`) for History. */
     listMeshcoreDmPeers: (ownNodeId: number, limit?: number) => Promise<DmPeerRow[]>;
     searchMessages: (query: string, limit?: number) => Promise<SavedMessage[]>;
     searchMeshcoreMessages: (query: string, limit?: number) => Promise<unknown[]>;
     getMeshcoreContacts: () => Promise<unknown[]>;
+    getMeshcomMessages: (
+      identityId?: string,
+      channelIdx?: number,
+      limit?: number,
+    ) => Promise<unknown[]>;
+    saveMeshcomMessage: (message: {
+      identity_id?: string | null;
+      msg_id?: string | null;
+      from_call?: string | null;
+      to_call_or_group?: string | null;
+      text: string;
+      channel_idx?: number | null;
+      path?: string | null;
+      rssi?: number | null;
+      snr?: number | null;
+      hw_id?: number | null;
+      received_via?: string | null;
+      timestamp: number;
+      status?: string | null;
+      received_at?: number | null;
+    }) => Promise<{ changes: number }>;
+    /** Status-only update — does not overwrite text or timestamp. */
+    updateMeshcomMessageStatus: (args: {
+      identity_id: string;
+      msg_id: string;
+      status: string;
+    }) => Promise<{ changes: number }>;
+    getMeshcomContacts: (identityId?: string) => Promise<unknown[]>;
+    getMeshcomDbDegraded: () => Promise<{ degraded: boolean }>;
+    saveMeshcomContact: (contact: {
+      callsign: string;
+      identity_id?: string | null;
+      node_id: number;
+      lat?: number | null;
+      lon?: number | null;
+      batt?: number | null;
+      hw_id?: number | null;
+      last_heard?: number | null;
+      favorited?: number | boolean | null;
+    }) => Promise<{ changes: number }>;
+    deleteMeshcomContact: (identityId: string, callsign: string) => Promise<{ changes: number }>;
     updateMeshcoreMessageSender: (
       messageId: number,
       senderId: number,
@@ -586,8 +784,12 @@ export interface ElectronAPI {
       delivery_attempts?: number | null;
       next_delivery_attempt_at?: number | null;
       attachment_path?: string | null;
+      /** JSON array of `{ path, fileName, mimeType }` for multi-file LXMF attachments. */
+      attachments_json?: string | null;
       audio_mode?: number | null;
       audio_duration_sec?: number | null;
+      /** First local receipt in ms; stored when the row is first inserted only. */
+      received_at?: number | null;
     }) => Promise<void>;
     markStaleReticulumOutbound: (
       identityId: string,
@@ -692,9 +894,13 @@ export interface ElectronAPI {
       reply_preview_text?: string | null;
       reply_preview_sender?: string | null;
       rx_hops?: number | null;
+      /** MeshCore on-air path hash width (1/2/3); null when unknown or direct. */
+      rx_path_hash_bytes?: number | null;
       room_server_id?: number | null;
       radio_node_id?: number | null;
       channel_key?: string | null;
+      /** First local receipt in ms; stored when the row is first inserted only. */
+      received_at?: number | null;
     }) => Promise<void>;
     saveMeshcoreContact: (contact: {
       node_id: number;
@@ -729,6 +935,7 @@ export interface ElectronAPI {
         on_radio?: number | null;
         last_synced_from_radio?: string | null;
       }[],
+      radioSnapshotBefore?: string,
     ) => Promise<number>;
     updateMeshcoreContactRfTransport: (
       nodeId: number,
@@ -741,6 +948,11 @@ export interface ElectronAPI {
       advLat: number | null,
       advLon: number | null,
       advName?: string | null,
+    ) => Promise<void>;
+    /** Clears last_advert (and optional position) ignoring the monotonic update guard. */
+    forgetMeshcoreContactAdvert: (
+      nodeId: number,
+      opts?: { clearPosition?: boolean },
     ) => Promise<void>;
     updateMeshcoreContactType: (nodeId: number, contactType: number) => Promise<void>;
     updateMeshcoreContactLastRf: (
@@ -776,6 +988,7 @@ export interface ElectronAPI {
     deleteMeshcoreContactsByAge: (days: number) => Promise<void>;
     pruneMeshcoreContactsByCount: (maxCount: number) => Promise<DbPruneResult>;
     clearMeshcoreRepeaters: () => Promise<void>;
+    clearMeshcoreRooms: () => Promise<void>;
     markAllMeshcoreContactsOffRadio: () => Promise<void>;
     getMeshcoreContactCount: () => Promise<number>;
     deleteMeshcoreContactsWithoutPubkey: () => Promise<{
@@ -814,12 +1027,17 @@ export interface ElectronAPI {
     clearPositionHistory: () => Promise<void>;
     saveEnvironmentTelemetry: (
       protocol: MeshProtocol,
+      identityId: string,
       nodeId: number,
       recordedAt: number,
       reading: EnvironmentReading,
       source: EnvironmentTelemetrySource,
     ) => Promise<{ changes: number } | undefined>;
     getEnvironmentTelemetry: (sinceMs: number) => Promise<EnvironmentTelemetryRow[]>;
+    claimLegacyEnvironmentTelemetryIdentity: (
+      protocol: MeshProtocol,
+      identityId: string,
+    ) => Promise<{ changes: number } | undefined>;
     clearEnvironmentTelemetry: () => Promise<{ changes: number } | undefined>;
     pruneEnvironmentTelemetry: () => Promise<number | undefined>;
     saveMeshcoreHopHistory: (
@@ -1003,6 +1221,16 @@ export interface ElectronAPI {
         icon?: number;
         lockedTo?: number;
         expire?: number;
+        geofenceRadius?: number;
+        boundingBox?: {
+          longitudeWestI: number;
+          latitudeSouthI: number;
+          longitudeEastI: number;
+          latitudeNorthI: number;
+        };
+        notifyOnEnter?: boolean;
+        notifyOnExit?: boolean;
+        notifyFavoritesOnly?: boolean;
       };
     }) => Promise<number>;
     publishProxy: (args: {
@@ -1063,7 +1291,10 @@ export interface ElectronAPI {
     cb: (payload: { sessionId: GattBleSessionId; bytes: Uint8Array }) => void,
   ) => () => void;
   onGattIssue: (cb: (payload: GattBleIssuePayload) => void) => () => void;
-  startGattScanning: (sessionId: GattBleSessionId) => Promise<GattBleStartScanResult>;
+  startGattScanning: (
+    sessionId: GattBleSessionId,
+    opts?: { timeoutSecs?: number },
+  ) => Promise<GattBleStartScanResult>;
   stopGattScanning: (sessionId: GattBleSessionId) => Promise<void>;
   connectGatt: (sessionId: GattBleSessionId, peripheralId: string) => Promise<GattBleConnectResult>;
   disconnectGatt: (sessionId: GattBleSessionId) => Promise<void>;
@@ -1137,6 +1368,12 @@ export interface ElectronAPI {
     openUrl: (url: string) => Promise<boolean>;
   };
 
+  // ─── Local vector map overlays (KML / KMZ / GeoJSON) ─────────────────────────
+  mapOverlays: {
+    /** Opens the OS file dialog in main; the renderer never supplies a path. */
+    import: () => Promise<MapOverlayImportResult>;
+  };
+
   // ─── Offline map tile cache ──────────────────────────────────────────────────
   offlineMaps: {
     estimate: (req: {
@@ -1178,7 +1415,16 @@ export interface ElectronAPI {
       }[];
       sources: Record<string, { tileCount: number; diskBytes: number }>;
     }>;
-    clear: (source?: OfflineMapBasemapId | 'all') => Promise<{ ok: boolean }>;
+    clear: (source?: MapSourceId | 'all') => Promise<{ ok: boolean }>;
+    /** User-confirmed custom XYZ sources and imported MBTiles packages (main-process allowlist). */
+    custom: {
+      list: () => Promise<CustomMapSourceInfo[]>;
+      addXyz: (req: AddXyzSourceRequest) => Promise<CustomMapSourceResult>;
+      remove: (id: string) => Promise<{ ok: boolean }>;
+      /** Opens the OS file dialog in main; the renderer never supplies a path. */
+      pickMbtiles: () => Promise<MbtilesPickResult>;
+      importMbtiles: (req: ImportMbtilesRequest) => Promise<CustomMapSourceResult>;
+    };
     onProgress: (
       cb: (info: {
         jobId: string;
@@ -1217,7 +1463,11 @@ export interface ElectronAPI {
   };
 
   // ─── Connection status ───────────────────────────────────────────────────────
-  notifyDeviceConnected: (source?: 'meshtastic' | 'meshcore') => void;
+  /** `connectionType` is the renderer's ConnectionType (ble/serial/tcp/http) when known. */
+  notifyDeviceConnected: (
+    source?: 'meshtastic' | 'meshcore',
+    connectionType?: string | null,
+  ) => void;
   notifyDeviceDisconnected: (source?: 'meshtastic' | 'meshcore') => void;
   setTrayUnread: (count: number) => void;
   quitApp: () => Promise<void>;
@@ -1331,6 +1581,24 @@ export interface ElectronAPI {
     openJsonFile: () => Promise<string | null>;
   };
 
+  /** MeshCom EXTUDP (:1799) + KISS/TCP (:8001) bridges. */
+  meshcom: {
+    udp: {
+      connect: (host: string) => Promise<void>;
+      write: (bytes: number[]) => Promise<void>;
+      disconnect: () => Promise<void>;
+      onData: (cb: (bytes: Uint8Array) => void) => () => void;
+      onDisconnected: (cb: () => void) => () => void;
+    };
+    tcp: {
+      connect: (host: string, port: number) => Promise<void>;
+      write: (bytes: number[]) => Promise<void>;
+      disconnect: () => Promise<void>;
+      onData: (cb: (bytes: Uint8Array) => void) => () => void;
+      onDisconnected: (cb: () => void) => () => void;
+    };
+  };
+
   // ─── Meshtastic HTTP bridge ───────────────────────────────────────────────────
   http: {
     preflight: (host: string, tls: boolean) => Promise<void>;
@@ -1349,7 +1617,7 @@ export interface ElectronAPI {
     probeHttpRtt: (host: string, tls: boolean) => Promise<number | null>;
     probeTcpRtt: (host: string, port: number) => Promise<number | null>;
     getSessionMeter: (
-      protocol: 'meshtastic' | 'meshcore',
+      protocol: 'meshtastic' | 'meshcore' | 'meshcom',
     ) => Promise<{ rttMs: number | null } | null>;
   };
 
@@ -1379,6 +1647,31 @@ export interface ElectronAPI {
   // ─── Place lookup (weather forecast map layer) ──────────────────────────────
   geo: {
     resolvePlace: (request: GeoResolvePlaceRequest) => Promise<GeoResolvedPlace | null>;
+  };
+
+  // ─── Internet weather (map overlays; main-side fetches) ─────────────────────
+  weather: {
+    pointForecast: (request: WeatherPointRequest) => Promise<WeatherResult<WeatherPointForecast>>;
+    grid: (request: WeatherGridRequest) => Promise<WeatherResult<WeatherGrid>>;
+    radarFrames: (request: WeatherRadarFramesRequest) => Promise<WeatherResult<RadarFrames>>;
+    clearMemoryCache: () => Promise<{ ok: true }>;
+  };
+
+  // ─── Terrain elevation / LOS profile (map tool; main-side fetches + HGT cache)
+  elevation: {
+    sampleProfile: (
+      request: ElevationProfileRequest,
+    ) => Promise<ElevationResult<ElevationProfileResult>>;
+    estimateHgt: (
+      request: ElevationHgtEstimateRequest,
+    ) => Promise<ElevationResult<ElevationHgtEstimate>>;
+    downloadHgt: (
+      request: ElevationHgtEstimateRequest & { jobId?: string },
+    ) => Promise<ElevationResult<{ completed: number; failed: number }>>;
+    cancelHgtDownload: (jobId: string) => Promise<{ ok: boolean }>;
+    cacheStats: () => Promise<ElevationCacheStats>;
+    clearCache: () => Promise<{ ok: true }>;
+    onHgtProgress: (cb: (progress: ElevationHgtProgress) => void) => () => void;
   };
 
   // ─── GPS / position export ───────────────────────────────────────────────────
@@ -1525,6 +1818,11 @@ export interface ElectronAPI {
      * with no marker; ignored while no sink has started.
      */
     setDirectPeers: (peers: TakDirectPeer[]) => Promise<void>;
+    /**
+     * Replace the open MECP emergencies shown as markers on TAK clients' maps; ignored while no
+     * sink has started.
+     */
+    setIncidentMarkers: (markers: TakIncidentMarker[]) => Promise<void>;
     /** How relayed nodes are styled: user unit filters over each node's advertised role. */
     getStyleSettings: () => Promise<TakStyleSettings>;
     /** Validate, save, and apply style settings; resolves with what was saved. */
@@ -1604,7 +1902,7 @@ export interface ElectronAPI {
       getStatus: () => Promise<RrcMultiSessionSnapshot>;
       join: (opts: RrcJoinRequest) => Promise<{ ok: boolean; error?: string }>;
       part: (opts: RrcPartRequest) => Promise<{ ok: boolean; error?: string }>;
-      send: (opts: RrcSendRequest) => Promise<{ ok: boolean; error?: string }>;
+      send: (opts: RrcSendRequest) => Promise<RrcSendResponse>;
       setNickname: (opts: RrcSetNicknameRequest) => Promise<{ ok: boolean; error?: string }>;
       getRooms: (hubDestHash?: string) => Promise<{ rooms: RrcSessionSnapshot['rooms'] }>;
     };
@@ -1705,6 +2003,9 @@ export interface ElectronAPI {
     clear: () => Promise<void>;
     export: () => Promise<string | null>;
     onLine: (cb: (entry: LogEntry) => void) => () => void;
+    /** Whether debug/info/log are persisted (warn/error always are). */
+    isVerboseEnabled: () => Promise<boolean>;
+    onVerboseChanged: (cb: (enabled: boolean) => void) => () => void;
     /** Main-process log line: `[Connection] …` + runtime tag (sanitized in main). */
     logDeviceConnection: (detail: string) => Promise<void>;
   };

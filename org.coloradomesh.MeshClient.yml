@@ -96,28 +96,28 @@ modules:
         path: .
       - flatpak/generated-sources.json
       - type: archive
-        url: https://github.com/pnpm/pnpm/releases/download/v12.14.0/pnpm-linux-x64.tar.gz
-        sha256: 3910c3852136bed5bc1511b9137a45fd4357ed6b3970d9d08893641e9005867e
+        url: https://github.com/pnpm/pnpm/releases/download/v12.17.0/pnpm-linux-x64.tar.gz
+        sha256: 2c58959fd5df5cb9f4e72784c08a60ffc7ee558fed9b04b22254e29112203a51
         dest: pnpm-vendor
         # pnpm tarball has root-level `pnpm` + `dist/`; default strip-components:1 drops the binary.
         strip-components: 0
         only-arches: [x86_64]
       - type: archive
-        url: https://github.com/pnpm/pnpm/releases/download/v12.14.0/pnpm-linux-arm64.tar.gz
-        sha256: cfc780b9e690549e6633e1045fb1fb6ef84e390711e2099e6ccbae91c32456ea
+        url: https://github.com/pnpm/pnpm/releases/download/v12.17.0/pnpm-linux-arm64.tar.gz
+        sha256: ce5a5b95a9974a0bbd713a5ef74416dbcd0e3fdf11f69ea92c5995b9c18ccb47
         dest: pnpm-vendor
         strip-components: 0
         only-arches: [aarch64]
       - type: archive
-        url: https://github.com/electron/electron/releases/download/v45.0.0/electron-v45.0.0-linux-x64.zip
-        sha256: 22f6a10bd3f7fef987ddbb379d3375ce664ad0c98a9a50f80c89f1718a0c3e3a
+        url: https://github.com/electron/electron/releases/download/v45.4.1/electron-v45.4.1-linux-x64.zip
+        sha256: e1d077c7a087d7e344350ea0c5cd2b7dc5af3d9bf7979474f38e0fc1a560b875
         dest: electron-prebuilt
         # Electron zip has root-level `electron` + `locales/` + `resources/`; default strip-components:1 flattens them.
         strip-components: 0
         only-arches: [x86_64]
       - type: archive
-        url: https://github.com/electron/electron/releases/download/v45.0.0/electron-v45.0.0-linux-arm64.zip
-        sha256: a80d92b1ad6c111545a12632b8a75cedce614a41866e500810d4050d947f90e9
+        url: https://github.com/electron/electron/releases/download/v45.4.1/electron-v45.4.1-linux-arm64.zip
+        sha256: 3da04c450fa682e3b80961e92a918a1c2a1a10796527a7e63dec7b8e466b6334
         dest: electron-prebuilt
         strip-components: 0
         only-arches: [aarch64]

@@ -3,13 +3,21 @@ import path from 'path';
 
 import {
   DARK_BASEMAP_CACHE_REVISION,
-  isOfflineMapBasemapId,
+  isMapSourceId,
+  type MapSourceId,
   type OfflineMapBasemapId,
 } from '@/shared/offlineMaps/basemapRegistry';
+import {
+  CUSTOM_SOURCE_CACHE_MAX_BYTES,
+  isCustomMapSourceId,
+} from '@/shared/offlineMaps/customMapSources';
 import { TILE_CACHE_MAX_BYTES } from '@/shared/offlineMaps/tileMath';
+import { joinUnderRoot } from '@/shared/pathUnderRoot';
+
+import { sanitizeLogMessage } from '../sanitize-log-message';
 
 export interface TileCacheCoords {
-  basemapId: OfflineMapBasemapId;
+  basemapId: MapSourceId;
   z: number;
   x: number;
   y: number;
@@ -57,7 +65,7 @@ export function parseTileCoords(
   xRaw: string,
   yRaw: string,
 ): TileCacheCoords | null {
-  if (!isOfflineMapBasemapId(basemapId)) return null;
+  if (!isMapSourceId(basemapId)) return null;
   if (!/^\d+$/.test(zRaw) || !/^\d+$/.test(xRaw)) return null;
   const retina = yRaw.endsWith('@2x');
   const yDigits = retina ? yRaw.slice(0, -3) : yRaw;
@@ -80,27 +88,25 @@ export class TileCache {
   private statsInitialized = false;
   private statsInit: Promise<void> | null = null;
   private evictionInFlight: Promise<void> | null = null;
+  private readonly sourceEvictionInFlight = new Map<string, Promise<void>>();
   private manifestChain: Promise<void> = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly rootDir: string,
     private readonly maxBytes: number = TILE_CACHE_MAX_BYTES,
+    private readonly customSourceMaxBytes: number = CUSTOM_SOURCE_CACHE_MAX_BYTES,
   ) {}
 
   private manifestPath(): string {
-    return path.join(this.rootDir, 'manifest.json');
+    return joinUnderRoot(this.rootDir, 'manifest.json');
   }
 
   private tilePath(c: TileCacheCoords): string {
-    return path.join(
-      this.rootDir,
-      c.basemapId,
-      ...(c.basemapId === 'dark' ? [DARK_BASEMAP_CACHE_REVISION] : []),
-      String(c.z),
-      String(c.x),
-      tileFileName(c.y, c.retina === true),
-    );
+    const segments: string[] = [c.basemapId];
+    if (c.basemapId === 'dark') segments.push(DARK_BASEMAP_CACHE_REVISION);
+    segments.push(String(c.z), String(c.x), tileFileName(c.y, c.retina === true));
+    return joinUnderRoot(this.rootDir, ...segments);
   }
 
   async ensureRoot(): Promise<void> {
@@ -134,8 +140,12 @@ export class TileCache {
       }
       if (!Array.isArray(parsed.regions)) parsed.regions = [];
       return parsed;
-    } catch {
-      // catch-no-log-ok missing/corrupt manifest → empty
+    } catch (e: unknown) {
+      console.debug(
+        '[main/offline-maps/tile-cache] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+
       return emptyManifest();
     }
   }
@@ -153,14 +163,16 @@ export class TileCache {
     await this.ensureRoot();
     manifest.lastUpdated = Date.now();
     const dest = this.manifestPath();
-    const tmp = path.join(this.rootDir, `manifest.${process.pid}.${Date.now()}.tmp`);
+    const tmp = joinUnderRoot(this.rootDir, `manifest.${process.pid}.${Date.now()}.tmp`);
     try {
       await fs.writeFile(tmp, JSON.stringify(manifest, null, 2), 'utf8');
       await fs.rename(tmp, dest);
     } catch (e: unknown) {
-      await fs.unlink(tmp).catch(() => {
-        // catch-no-log-ok cleanup
-      });
+      console.debug(
+        '[main/offline-maps/tile-cache] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      await fs.unlink(tmp).catch(() => {});
       throw e;
     }
   }
@@ -219,8 +231,11 @@ export class TileCache {
     if (this.persistTimer != null) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      void this.persistSourceStatsNow().catch(() => {
-        // catch-no-log-ok best-effort debounce flush
+      void this.persistSourceStatsNow().catch((e: unknown) => {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       });
     }, MANIFEST_PERSIST_DEBOUNCE_MS);
   }
@@ -245,12 +260,19 @@ export class TileCache {
       const buf = await fs.readFile(this.tilePath(c));
       // Touch mtime for LRU
       const now = new Date();
-      await fs.utimes(this.tilePath(c), now, now).catch(() => {
-        // catch-no-log-ok utimes best-effort
+      await fs.utimes(this.tilePath(c), now, now).catch((e: unknown) => {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       });
       return buf;
-    } catch {
-      // catch-no-log-ok cache miss
+    } catch (e: unknown) {
+      console.debug(
+        '[main/offline-maps/tile-cache] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+
       return null;
     }
   }
@@ -263,8 +285,11 @@ export class TileCache {
     try {
       const st = await fs.stat(dest);
       replacedBytes = st.size;
-    } catch {
-      // catch-no-log-ok new file
+    } catch (e: unknown) {
+      console.debug(
+        '[main/offline-maps/tile-cache] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
     await fs.writeFile(dest, data);
     if (replacedBytes > 0) {
@@ -273,6 +298,9 @@ export class TileCache {
       this.applySourceDelta(c.basemapId, 1, data.byteLength);
     }
     this.schedulePersistSourceStats();
+    if (isCustomMapSourceId(c.basemapId)) {
+      await this.evictCustomSourceIfNeeded(c.basemapId);
+    }
     await this.evictIfNeeded();
   }
 
@@ -292,9 +320,9 @@ export class TileCache {
     });
   }
 
-  async clearSource(basemapId: OfflineMapBasemapId): Promise<void> {
+  async clearSource(basemapId: MapSourceId): Promise<void> {
     await this.ensureStats();
-    await fs.rm(path.join(this.rootDir, basemapId), { recursive: true, force: true });
+    await fs.rm(joinUnderRoot(this.rootDir, basemapId), { recursive: true, force: true });
     const removed = this.sourceStats.get(basemapId);
     if (removed) {
       this.totalBytes = Math.max(0, this.totalBytes - removed.diskBytes);
@@ -325,22 +353,30 @@ export class TileCache {
       let names: string[];
       try {
         names = await fs.readdir(dir);
-      } catch {
-        // catch-no-log-ok
+      } catch (e: unknown) {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         return;
       }
       for (const name of names) {
         if (name === 'manifest.json' || name.endsWith('.tmp')) continue;
-        const full = path.join(dir, name);
+        const full = joinUnderRoot(dir, name);
         let st;
         try {
           st = await fs.stat(full);
-        } catch {
-          // catch-no-log-ok race
+        } catch (e: unknown) {
+          console.debug(
+            '[main/offline-maps/tile-cache] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+
           continue;
         }
         if (st.isDirectory()) {
-          const nextId = basemapId ?? (isOfflineMapBasemapId(name) ? name : null);
+          const nextId = basemapId ?? (isMapSourceId(name) ? name : null);
           await walk(full, nextId);
         } else if (st.isFile() && name.endsWith('.png') && basemapId) {
           const cur = bySource.get(basemapId) ?? { tileCount: 0, diskBytes: 0 };
@@ -364,6 +400,76 @@ export class TileCache {
     }
   }
 
+  /**
+   * Per-source quota for custom XYZ sources: a single provider cannot crowd out the shared cache.
+   * Evicts that source's oldest tiles (by mtime) down to ~90% of the quota; single-flight per source.
+   */
+  private async evictCustomSourceIfNeeded(id: MapSourceId): Promise<void> {
+    const used = this.sourceStats.get(id)?.diskBytes ?? 0;
+    if (used <= this.customSourceMaxBytes) return;
+    let run = this.sourceEvictionInFlight.get(id);
+    if (!run) {
+      run = this.runCustomSourceEviction(id).finally(() => {
+        this.sourceEvictionInFlight.delete(id);
+      });
+      this.sourceEvictionInFlight.set(id, run);
+    }
+    await run;
+  }
+
+  private async runCustomSourceEviction(id: MapSourceId): Promise<void> {
+    const lowWater = Math.floor(this.customSourceMaxBytes * 0.9);
+    const entries: { file: string; mtimeMs: number; size: number }[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      let names: string[];
+      try {
+        names = await fs.readdir(dir);
+      } catch (e: unknown) {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
+        return;
+      }
+      for (const name of names) {
+        const full = joinUnderRoot(dir, name);
+        let st;
+        try {
+          st = await fs.stat(full);
+        } catch (e: unknown) {
+          console.debug(
+            '[main/offline-maps/tile-cache] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+
+          continue;
+        }
+        if (st.isDirectory()) await walk(full);
+        else if (st.isFile() && name.endsWith('.png')) {
+          entries.push({ file: full, mtimeMs: st.mtimeMs, size: st.size });
+        }
+      }
+    };
+    await walk(joinUnderRoot(this.rootDir, id));
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    let removed = 0;
+    for (const e of entries) {
+      if ((this.sourceStats.get(id)?.diskBytes ?? 0) <= lowWater) break;
+      try {
+        await fs.unlink(e.file);
+        this.applySourceDelta(id, -1, -e.size);
+        removed += 1;
+      } catch (e: unknown) {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+      }
+    }
+    if (removed > 0) this.schedulePersistSourceStats();
+  }
+
   /** Evict oldest tiles down to ~90% of maxBytes (hysteresis / low-water mark). */
   private async runEviction(): Promise<void> {
     const lowWater = Math.floor(this.maxBytes * 0.9);
@@ -371,32 +477,40 @@ export class TileCache {
 
     interface Entry {
       file: string;
-      basemapId: OfflineMapBasemapId;
+      basemapId: MapSourceId;
       mtimeMs: number;
       size: number;
     }
     const entries: Entry[] = [];
 
-    const walk = async (dir: string, basemapId: OfflineMapBasemapId | null): Promise<void> => {
+    const walk = async (dir: string, basemapId: MapSourceId | null): Promise<void> => {
       let names: string[];
       try {
         names = await fs.readdir(dir);
-      } catch {
-        // catch-no-log-ok
+      } catch (e: unknown) {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         return;
       }
       for (const name of names) {
         if (name === 'manifest.json' || name.endsWith('.tmp')) continue;
-        const full = path.join(dir, name);
+        const full = joinUnderRoot(dir, name);
         let st;
         try {
           st = await fs.stat(full);
-        } catch {
-          // catch-no-log-ok race
+        } catch (e: unknown) {
+          console.debug(
+            '[main/offline-maps/tile-cache] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+
           continue;
         }
         if (st.isDirectory()) {
-          const nextId = basemapId ?? (isOfflineMapBasemapId(name) ? name : null);
+          const nextId = basemapId ?? (isMapSourceId(name) ? name : null);
           if (nextId) await walk(full, nextId);
         } else if (st.isFile() && name.endsWith('.png') && basemapId) {
           entries.push({ file: full, basemapId, mtimeMs: st.mtimeMs, size: st.size });
@@ -413,8 +527,11 @@ export class TileCache {
         await fs.unlink(e.file);
         this.applySourceDelta(e.basemapId, -1, -e.size);
         removed += 1;
-      } catch {
-        // catch-no-log-ok race
+      } catch (e: unknown) {
+        console.debug(
+          '[main/offline-maps/tile-cache] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       }
     }
     if (removed > 0) {
@@ -423,6 +540,10 @@ export class TileCache {
   }
 }
 
-export function createTileCache(userDataPath: string, maxBytes?: number): TileCache {
-  return new TileCache(path.join(userDataPath, 'tile-cache'), maxBytes);
+export function createTileCache(
+  userDataPath: string,
+  maxBytes?: number,
+  customSourceMaxBytes?: number,
+): TileCache {
+  return new TileCache(joinUnderRoot(userDataPath, 'tile-cache'), maxBytes, customSourceMaxBytes);
 }

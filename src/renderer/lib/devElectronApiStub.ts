@@ -1,7 +1,13 @@
 import type { OutboxEntry, OutboxEntryInput } from '@/shared/electron-api.types';
 import { parseLegacyIncidentStorage } from '@/shared/incidentStorage';
 import type { IncidentSnapshot } from '@/shared/incidentTypes';
+import type { ScheduledBroadcastInput } from '@/shared/scheduledBroadcastTypes';
 import type { TakStyleSettings } from '@/shared/tak-types';
+import type {
+  TeamMemberInput,
+  TeamMemberLinkInput,
+  TeamMemberLinkRosterInput,
+} from '@/shared/teamRosterTypes';
 
 /* eslint-disable @typescript-eslint/require-await -- no-op async IPC stubs for browser dev */
 const noop = (): void => {};
@@ -32,7 +38,25 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       disconnect: noopAsync,
       onUpdate: noopUnsub,
     },
+    liveMap: {
+      available: false,
+      open: noopAsync,
+      close: noopAsync,
+      getOpen: async () => [],
+      publish: noop,
+      onState: noopUnsub,
+      onNodeSelected: noopUnsub,
+      init: async () => null,
+      onSnapshot: noopUnsub,
+      onApplyView: noopUnsub,
+      reportView: noop,
+      selectNode: noop,
+      setAlwaysOnTop: async () => false,
+      dock: noopAsync,
+    },
     db: {
+      // The browser lane has no database file, so it never offers first-run setup.
+      wasCreatedThisLaunch: async () => false,
       getIncidents: async () => incidents ?? { incidents: {}, resolvedTombstones: {} },
       saveIncidents: async (snapshot: IncidentSnapshot) => {
         incidents = structuredClone(snapshot);
@@ -41,10 +65,99 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
         incidents ??= parseLegacyIncidentStorage(legacyJson);
         return structuredClone(incidents);
       },
+      listScheduledBroadcasts: async () => [],
+      saveScheduledBroadcast: async (input: ScheduledBroadcastInput) => ({
+        slot: input.slot,
+        label: input.label ?? '',
+        text: input.text ?? '',
+        enabled: input.enabled ?? false,
+        interval: input.interval ?? 'weekly',
+        timeOfDayMin: input.timeOfDayMin ?? 540,
+        weekday: input.weekday ?? null,
+        dayOfMonth: input.dayOfMonth ?? null,
+        anchorYmd: input.anchorYmd ?? null,
+        nextDueAt: input.nextDueAt ?? null,
+        lastAttemptAt: input.lastAttemptAt ?? null,
+        lastResult: input.lastResult ?? null,
+        targets: input.targets ?? [],
+        updatedAt: Date.now(),
+      }),
+      deleteScheduledBroadcast: noopAsync,
+      clearScheduledBroadcasts: noopAsync,
+      claimScheduledBroadcastDue: async () => ({ claimed: true }),
+      setScheduledBroadcastResult: noopAsync,
+      listTeamMembers: async () => [],
+      allocateTeamUnitId: async () => 1,
+      upsertTeamMember: async (input: TeamMemberInput) => ({
+        unitId: input.unitId,
+        callsign: input.callsign,
+        role: input.role ?? null,
+        isSelf: input.isSelf ?? false,
+        onRoster: input.onRoster ?? false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        links: [],
+      }),
+      deleteTeamMember: noopAsync,
+      setTeamMemberLink: async (input: TeamMemberLinkInput) => ({
+        unitId: input.unitId,
+        callsign: 'stub',
+        role: null,
+        isSelf: false,
+        onRoster: input.onRoster === true,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        links: [
+          {
+            protocol: input.protocol,
+            durableKey: input.durableKey,
+            nodeId: input.nodeId ?? null,
+            longName: input.longName ?? null,
+            identityId: input.identityId ?? null,
+            onRoster: input.onRoster === true,
+          },
+        ],
+      }),
+      setTeamMemberLinkRoster: async (input: TeamMemberLinkRosterInput) => ({
+        unitId: input.unitId,
+        callsign: 'stub',
+        role: null,
+        isSelf: false,
+        onRoster: input.onRoster,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        links: [
+          {
+            protocol: input.protocol,
+            durableKey: input.durableKey,
+            nodeId: null,
+            longName: null,
+            identityId: null,
+            onRoster: input.onRoster,
+          },
+        ],
+      }),
+      removeTeamMemberLink: async (unitId: number) => ({
+        unitId,
+        callsign: 'stub',
+        role: null,
+        isSelf: false,
+        onRoster: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        links: [],
+      }),
+      clearTeamMembers: noopAsync,
       saveMessage: noopAsync,
       getMessages: async () => [],
+      getMeshtasticIdentityHydration: async () => ({
+        nodes: [],
+        meshcoreContacts: [],
+        messages: [],
+      }),
       listMeshtasticDmPeers: async () => [],
       saveNode: noopAsync,
+      saveNodes: async () => ({ saved: 0, dropped: 0 }),
       saveNodePath: noopAsync,
       getNodes: async () => [],
       clearMessages: noopAsync,
@@ -58,6 +171,8 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       pruneNodesByCount: async () => ({ changes: 0 }),
       pruneMessagesByCount: async () => ({ changes: 0 }),
       pruneMeshcoreMessagesByCount: async () => ({ changes: 0 }),
+      pruneMeshcomMessagesByCount: async () => ({ changes: 0 }),
+      pruneMeshcomContactsByCount: async () => ({ changes: 0 }),
       pruneReticulumMessagesByCount: async () => ({ changes: 0 }),
       listRrcMessages: async () => [],
       insertRrcMessage: async () => ({ changes: 0 }),
@@ -89,6 +204,13 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       updateMessageReceivedVia: noopAsync,
       updateMessagePacketId: noopAsync,
       getMeshcoreMessages: async () => [],
+      getMeshcoreMessagesForHydration: async () => [],
+      getMeshcoreIdentityHydration: async () => ({
+        contacts: [],
+        nodes: [],
+        hopHistory: [],
+        messages: [],
+      }),
       listMeshcoreDmPeers: async () => [],
       getReticulumMessages: async () => [],
       clearReticulumMessages: async () => ({ changes: 0 }),
@@ -106,6 +228,13 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       searchMessages: async () => [],
       searchMeshcoreMessages: async () => [],
       getMeshcoreContacts: async () => [],
+      getMeshcomMessages: async () => [],
+      saveMeshcomMessage: async () => ({ changes: 0 }),
+      updateMeshcomMessageStatus: async () => ({ changes: 0 }),
+      getMeshcomContacts: async () => [],
+      getMeshcomDbDegraded: async () => ({ degraded: false }),
+      saveMeshcomContact: async () => ({ changes: 0 }),
+      deleteMeshcomContact: async () => ({ changes: 0 }),
       saveMeshcoreMessage: noopAsync,
       updateMeshcoreMessageSender: noopAsync,
       saveMeshcoreContact: noopAsync,
@@ -125,6 +254,7 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       deleteMeshcoreContactsByAge: noopAsync,
       pruneMeshcoreContactsByCount: async () => ({ changes: 0 }),
       clearMeshcoreRepeaters: noopAsync,
+      clearMeshcoreRooms: noopAsync,
       markAllMeshcoreContactsOffRadio: noopAsync,
       getMeshcoreContactCount: async () => 0,
       deleteMeshcoreContactsWithoutPubkey: async () => ({ deleted: 0, excludedStubCount: 0 }),
@@ -138,6 +268,7 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       clearPositionHistory: noopAsync,
       saveEnvironmentTelemetry: async () => ({ changes: 0 }),
       getEnvironmentTelemetry: async () => [],
+      claimLegacyEnvironmentTelemetryIdentity: async () => ({ changes: 0 }),
       clearEnvironmentTelemetry: async () => ({ changes: 0 }),
       pruneEnvironmentTelemetry: async () => 0,
       saveMeshcoreHopHistory: async () => true,
@@ -242,6 +373,9 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       fetch: async () => ({ status: 'offline' as const }),
       openUrl: async () => false,
     },
+    mapOverlays: {
+      import: async () => ({ ok: false as const, code: 'cancelled' as const }),
+    },
     offlineMaps: {
       estimate: async () => ({ tileCount: 0, sizeEstimateBytes: 0, withinCaps: true }),
       download: async () => ({ jobId: 'stub' }),
@@ -332,6 +466,22 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       },
       openJsonFile: async () => null,
     },
+    meshcom: {
+      udp: {
+        connect: noopAsync,
+        write: noopAsync,
+        disconnect: noopAsync,
+        onData: noopUnsub,
+        onDisconnected: noopUnsub,
+      },
+      tcp: {
+        connect: noopAsync,
+        write: noopAsync,
+        disconnect: noopAsync,
+        onData: noopUnsub,
+        onDisconnected: noopUnsub,
+      },
+    },
     http: {
       preflight: noopAsync,
       connect: noopAsync,
@@ -389,6 +539,8 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       clear: noopAsync,
       export: async () => null,
       onLine: noopUnsub,
+      isVerboseEnabled: async () => false,
+      onVerboseChanged: noopUnsub,
       logDeviceConnection: noopAsync,
     },
     tak: {
@@ -423,6 +575,7 @@ export function createDevElectronApiStub(): typeof window.electronAPI {
       setDirectMessaging: async () => {},
       dmStatus: async () => {},
       setDirectPeers: async () => {},
+      setIncidentMarkers: async () => {},
       onInboundChat: noopUnsub,
     },
     bleCoexistence: {

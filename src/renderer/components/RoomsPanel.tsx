@@ -21,7 +21,9 @@ import {
   PARENT_HOVER_ATTR,
   RotateCw,
   Search,
+  Server,
   Star,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react-motion';
@@ -38,21 +40,29 @@ import { useTranslation } from 'react-i18next';
 
 import { MessageTranslateButton } from '@/renderer/components/chat/MessageTranslateButton';
 import { TranslatedMessageBlock } from '@/renderer/components/chat/TranslatedMessageBlock';
+import { useChatOrder } from '@/renderer/hooks/useChatOrder';
 import { useConversationSummary } from '@/renderer/hooks/useConversationSummary';
+import { useDropStaleDividerRowSize } from '@/renderer/hooks/useDropStaleDividerRowSize';
 import { useMeshcoreRoomLoginQueueRevision } from '@/renderer/hooks/useMeshcoreRoomLoginQueueRevision';
 import { useMeshcoreRoomSessionRevision } from '@/renderer/hooks/useMeshcoreRoomSessionRevision';
+import { useStarredMessages } from '@/renderer/hooks/useStarredMessages';
 import { useAppWindowActivity } from '@/renderer/lib/appWindowActivity';
 import {
-  loadMutedViews,
   loadPersistedRoomsLastRead,
-  loadStarred,
   mergeRoomLastReadWatermark,
   notifyPersistedRoomsLastReadChanged,
-  saveMutedViews,
+  removePersistedRoomsLastReadForRoom,
   savePersistedRoomsLastRead,
-  saveStarred,
   type StarredMessage,
 } from '@/renderer/lib/chatPanelProtocolStorage';
+import {
+  chatReadOrderMs,
+  chatReceivedAtMs,
+  chatSummaryOrderMs,
+  compareChatReceiveOrder,
+  isChatReadOrderPoisoned,
+  latestChatReadMs,
+} from '@/renderer/lib/chatReceiveOrder';
 import { ROOM_LOGIN_PROGRESS_DOT } from '@/renderer/lib/connectionHeaderStatus';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { useParentIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
@@ -74,7 +84,7 @@ import {
 import { mergeDisplayedRoomPostChunks } from '@/renderer/lib/meshcoreRoomChunkMerge';
 import {
   listMeshcoreRoomCredentialNodeIds,
-  setMeshcoreRoomCredential,
+  meshcoreRoomHasSavedGuestCredential,
 } from '@/renderer/lib/meshcoreRoomCredentialStorage';
 import {
   getMeshcoreRoomLoginQueueSnapshot,
@@ -82,12 +92,18 @@ import {
   meshcoreRoomLoginQueueSize,
 } from '@/renderer/lib/meshcoreRoomLoginQueue';
 import {
+  buildMeshcoreRoomMembershipContext,
+  isMeshcoreRoomJoined,
+} from '@/renderer/lib/meshcoreRoomMembership';
+import {
   disableMeshcoreRoomAutoLogin,
   forgetMeshcoreRoomSavedSecrets,
   getMeshcoreRoomSavedSecretsSummary,
+  saveMeshcoreRoomSessionPasswordIfUnsaved,
 } from '@/renderer/lib/meshcoreRoomSavedSecrets';
 import {
   meshcoreCancelAllRoomLogins,
+  meshcoreCancelRoomLogin,
   meshcoreGetRoomSession,
   meshcoreIsRoomLoggedIn,
   meshcoreIsRoomLoginAbortError,
@@ -98,18 +114,20 @@ import {
 import { resolveMeshcoreRoomSidebarMarker } from '@/renderer/lib/meshcoreRoomSidebarMarker';
 import { computeRoomUnreadCounts } from '@/renderer/lib/meshcoreRoomsUnread';
 import {
+  clearMeshcoreRoomLastPostAt,
   getMeshcoreRoomLastPostAt,
   getMeshcoreRoomSyncConfig,
   setMeshcoreRoomSyncConfig,
 } from '@/renderer/lib/meshcoreRoomSyncStorage';
 import { isMeshcoreDmExcludedHwModel } from '@/renderer/lib/meshcoreUtils';
-import { clampReadWatermarkMs, effectiveMessageTimestampMs } from '@/renderer/lib/nodeStatus';
-import type { ChatMessage, MeshNode } from '@/renderer/lib/types';
+import type { ChatMessage, ConnectionType, MeshNode } from '@/renderer/lib/types';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
+import { MESHCORE_ROOMS_DOCS_URL } from '@/shared/docsSite';
 import { formatIsoDate, formatIsoDateTime } from '@/shared/formatIsoDate';
 import { touch } from '@/shared/touch';
 
+import { useConversationMutes } from '../hooks/useConversationMutes';
 import {
   CHAT_SCROLL_END_THRESHOLD,
   CHAT_UNREAD_DIVIDER_ESTIMATE_EXTRA_PX,
@@ -125,14 +143,17 @@ import {
   scheduleVirtualRowRemeasure,
 } from '../lib/chatScrollUtils';
 import { CatchUpButton } from './chat/CatchUpButton';
+import { ChatOrderButton } from './chat/ChatOrderButton';
 import { ChatSummaryCard } from './chat/ChatSummaryCard';
 import { ConversationLayout, useConversationLayoutMode } from './chat/ConversationLayout';
+import { RadioChatSyncButton } from './chat/RadioChatSyncButton';
 import { ChatComposer } from './ChatComposer';
 import { ChatPayloadText } from './ChatPayloadText';
 import { ConfirmModal } from './ConfirmModal';
 import { MessageStatusBadge } from './MessageStatusBadge';
 import { useToast } from './Toast';
 import { Button, IconButton } from './ui/Button';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import {
   CHECKBOX_CLASS,
   FIELD_LABEL_CLASS,
@@ -174,8 +195,9 @@ const ROOMS_DETAILS_COLLAPSED_STORAGE_KEY = 'mesh-client:rooms:detailsCollapsed'
 function readDetailsPinned(): boolean {
   try {
     return localStorage.getItem(ROOMS_DETAILS_COLLAPSED_STORAGE_KEY) !== 'true';
-  } catch {
-    // catch-no-log-ok localStorage may be unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/components/RoomsPanel] catch:', e);
+
     return true;
   }
 }
@@ -185,7 +207,7 @@ interface Props {
   messages: ChatMessage[];
   myNodeNum: number;
   isConnected: boolean;
-  connectionType?: 'ble' | 'serial' | 'http' | 'tcp' | null;
+  connectionType?: ConnectionType | null;
   /** True when the Rooms tab panel is visible (for mark-read while viewing). */
   isActive?: boolean;
   initialRoomTarget?: number | null;
@@ -200,6 +222,7 @@ interface Props {
       forceRelogin?: boolean;
     },
   ) => Promise<void>;
+  onSyncRadioChats?: () => Promise<void>;
   onLoginAllSaved?: (roomNodeIds: number[]) => Promise<void>;
   onCancelRoomLogin: (nodeId: number) => void;
   onLeaveRoom: (nodeId: number) => Promise<void>;
@@ -207,6 +230,8 @@ interface Props {
   onSendRoomAdminCli: (nodeId: number, command: string) => Promise<string>;
   /** Jump to Repeaters & Rooms ops for this room (infrastructure CLI / ACL). */
   onOpenRepeaterOps?: (nodeId: number) => void;
+  /** Jump to Network → Room servers (discovered BBS directory). */
+  onOpenRoomServers?: () => void;
   onMessageNode?: (nodeNum: number) => void;
   onToggleFavorite?: (nodeId: number, favorited: boolean) => void;
   /** Ref for scroll-to-top (Rooms tab inner message stream). */
@@ -241,7 +266,10 @@ function canDmMeshcorePoster(
 interface RecognizedPoster {
   senderId: number;
   senderName: string;
+  /** Stamped time of the poster's latest post (shown, like the post itself). */
   lastPostAt: number;
+  /** When that post arrived here; the list is ordered by it. */
+  lastArrivedAt: number;
   node?: MeshNode;
 }
 
@@ -253,17 +281,19 @@ function buildRecognizedPosters(
   const byId = new Map<number, RecognizedPoster>();
   for (const m of roomPosts) {
     if (m.sender_id === 0) continue;
+    const arrivedAt = chatReceivedAtMs(m);
     const existing = byId.get(m.sender_id);
-    if (!existing || m.timestamp > existing.lastPostAt) {
+    if (!existing || arrivedAt > existing.lastArrivedAt) {
       byId.set(m.sender_id, {
         senderId: m.sender_id,
         senderName: m.sender_name || nodes.get(m.sender_id)?.long_name || unknownLabel,
         lastPostAt: m.timestamp,
+        lastArrivedAt: arrivedAt,
         node: nodes.get(m.sender_id),
       });
     }
   }
-  return [...byId.values()].sort((a, b) => b.lastPostAt - a.lastPostAt);
+  return [...byId.values()].sort((a, b) => b.lastArrivedAt - a.lastArrivedAt);
 }
 
 export default function RoomsPanel({
@@ -277,11 +307,13 @@ export default function RoomsPanel({
   onInitialRoomConsumed,
   onLoginRoom,
   onLoginAllSaved,
+  onSyncRadioChats,
   onCancelRoomLogin,
   onLeaveRoom,
   onSendRoomPost,
   onSendRoomAdminCli,
   onOpenRepeaterOps,
+  onOpenRoomServers,
   onMessageNode,
   onToggleFavorite,
   scrollToTopRef,
@@ -322,6 +354,10 @@ export default function RoomsPanel({
   );
   const [savedPasswordsOpen, setSavedPasswordsOpen] = useState(false);
   const [forgetConfirmNodeId, setForgetConfirmNodeId] = useState<number | null>(null);
+  /** Room id captured when Leave is clicked; null when the confirm dialog is closed. */
+  const [leaveConfirmRoomId, setLeaveConfirmRoomId] = useState<number | null>(null);
+  /** Room id for Remove from Chat Rooms confirm; null when closed. */
+  const [removeConfirmRoomId, setRemoveConfirmRoomId] = useState<number | null>(null);
   const loginAttemptGenRef = useRef<Map<number, number>>(new Map());
   const leaveAttemptGenRef = useRef<Map<number, number>>(new Map());
   const consumedInitialRoomRef = useRef<number | null>(null);
@@ -343,7 +379,8 @@ export default function RoomsPanel({
     persistedRoomsLastReadRef.current = persistedRoomsLastRead;
   }, [persistedRoomsLastRead]);
   const [streamView, setStreamView] = useState<'posts' | 'starred'>('posts');
-  const [starred, setStarred] = useState<StarredMessage[]>(() => loadStarred('meshcore'));
+  // Shared with the Chat panel and the inbox: every change applies to the stored list.
+  const { starred, updateStarred } = useStarredMessages('meshcore');
   const layoutMode = useConversationLayoutMode();
   /** Phones: the room list and the open room take turns filling the panel. */
   const [compactPane, setCompactPane] = useState<'list' | 'conversation'>(() =>
@@ -361,7 +398,7 @@ export default function RoomsPanel({
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [jumpDate, setJumpDate] = useState('');
   const [filterSender, setFilterSender] = useState<number | null>(null);
-  const [mutedViews, setMutedViews] = useState<Set<string>>(() => loadMutedViews('meshcore'));
+  const [mutedViews, setMutedViews] = useConversationMutes('meshcore');
   const [roomListCollapsed, setRoomListCollapsed] = useState(
     () => localStorage.getItem(ROOMS_LIST_COLLAPSED_STORAGE_KEY) === 'true',
   );
@@ -411,33 +448,62 @@ export default function RoomsPanel({
 
   useImperativeHandle(scrollToTopRef, () => scrollToTop, [scrollToTop]);
 
-  const roomServers = useMemo(
+  const membershipCtx = useMemo(
     () =>
-      Array.from(nodes.values())
-        .filter((n) => n.hw_model === 'Room')
-        .sort((a, b) => {
-          const aFav = a.favorited ? 1 : 0;
-          const bFav = b.favorited ? 1 : 0;
-          if (aFav !== bFav) return bFav - aFav;
-          return (a.long_name ?? '').localeCompare(b.long_name ?? '');
-        }),
-    [nodes],
+      buildMeshcoreRoomMembershipContext({
+        nodes: nodes.values(),
+        messages,
+        roomsLastRead: persistedRoomsLastRead,
+        isLoggedIn: (nodeId) => roomSessionRevision >= 0 && meshcoreIsRoomLoggedIn(nodeId),
+        hasSavedGuestCredential: (nodeId) =>
+          storedRoomIds.has(nodeId) || meshcoreRoomHasSavedGuestCredential(nodeId),
+      }),
+    [messages, nodes, persistedRoomsLastRead, roomSessionRevision, storedRoomIds],
   );
+
+  const roomServers = useMemo(() => {
+    const all = Array.from(nodes.values()).filter((n) => n.hw_model === 'Room');
+    return all
+      .filter((n) => {
+        // Keep an explicitly opened conversation visible before engage signals persist.
+        if (selectedRoomId === n.node_id) return true;
+        return isMeshcoreRoomJoined(n.node_id, membershipCtx);
+      })
+      .sort((a, b) => {
+        const aFav = a.favorited ? 1 : 0;
+        const bFav = b.favorited ? 1 : 0;
+        if (aFav !== bFav) return bFav - aFav;
+        return (a.long_name ?? '').localeCompare(b.long_name ?? '');
+      });
+  }, [membershipCtx, nodes, selectedRoomId]);
+
+  const roomOrderItems = roomServers.map((room) => ({
+    id: String(room.node_id),
+    name: room.long_name ?? String(room.node_id),
+  }));
+  const roomOrder = useChatOrder(`meshcore:${myNodeNum}:rooms`, roomOrderItems);
+  const roomById = new Map(roomServers.map((room) => [room.node_id, room]));
+  const orderedRoomServers = roomOrder.ids.flatMap((id) => roomById.get(Number(id)) ?? []);
 
   const activeRoom = selectedRoomId != null ? nodes.get(selectedRoomId) : undefined;
 
   const roomPosts = useMemo(() => {
     if (selectedRoomId == null) return [];
-    const posts = messages
-      .filter((m) => m.roomServerId === selectedRoomId)
-      .sort((a, b) => a.timestamp - b.timestamp);
+    // Chunks of a long post are stamped one after another by the room server, but our own post
+    // (stamped by this computer) can arrive between them, so assemble chunks in stamp order.
+    // Then list posts in arrival order (`chatReceiveOrder.ts`); each keeps the server's clock.
+    const posts = mergeDisplayedRoomPostChunks(
+      messages
+        .filter((m) => m.roomServerId === selectedRoomId)
+        .sort((a, b) => a.timestamp - b.timestamp || compareChatReceiveOrder(a, b)),
+    ).sort((a, b) => compareChatReceiveOrder(a, b));
     const nameByNodeId = new Map<number, string>();
     for (const [id, node] of nodes) {
       const name = node.long_name?.trim();
       if (name) nameByNodeId.set(id, name);
     }
     return repairMeshcoreRoomUnknownSenderNames(
-      repairMeshcoreHydrationStaleRoomSends(mergeDisplayedRoomPostChunks(posts)),
+      repairMeshcoreHydrationStaleRoomSends(posts),
       nameByNodeId,
     );
   }, [messages, nodes, selectedRoomId]);
@@ -448,6 +514,9 @@ export default function RoomsPanel({
       aiEnabled
         ? roomPosts.map((m) => ({
             at: m.timestamp,
+            // Catch up picks "since last read" posts by arrival, like the read mark, and skips the
+            // posts the unread counts skip.
+            order: chatSummaryOrderMs(m),
             sender: m.sender_name.slice(0, 120),
             body: m.payload,
           }))
@@ -463,6 +532,7 @@ export default function RoomsPanel({
       unreadDividerTimestamp ||
       (selectedRoomId != null ? persistedRoomsLastRead[selectedRoomId] : 0) ||
       0,
+    watermarkClock: 'arrival',
     messages: summaryMessages,
     available: selectedRoomId != null,
     history:
@@ -494,7 +564,7 @@ export default function RoomsPanel({
     const indices = new Set<number>();
     let prevDayKey = '';
     for (let i = 0; i < filteredRoomPosts.length; i++) {
-      const dayKey = getChatDayKey(filteredRoomPosts[i].timestamp);
+      const dayKey = getChatDayKey(chatReceivedAtMs(filteredRoomPosts[i]));
       if (dayKey !== prevDayKey) {
         indices.add(i);
         prevDayKey = dayKey;
@@ -506,7 +576,9 @@ export default function RoomsPanel({
   const unreadStartIndex = useMemo(() => {
     if (searchQuery.trim() || unreadDividerTimestamp === 0) return -1;
     for (let i = 0; i < filteredRoomPosts.length; i++) {
-      if (filteredRoomPosts[i].timestamp > unreadDividerTimestamp) return i;
+      const post = filteredRoomPosts[i];
+      if (isChatReadOrderPoisoned(post)) continue;
+      if (chatReadOrderMs(post) > unreadDividerTimestamp) return i;
     }
     return -1;
   }, [filteredRoomPosts, searchQuery, unreadDividerTimestamp]);
@@ -530,17 +602,22 @@ export default function RoomsPanel({
     [estimatePostSize],
   );
 
+  const postRowKey = useCallback(
+    (index: number) => {
+      const post = filteredRoomPosts[index];
+      if (!post) return `room-slot-${index}`;
+      return roomPostVirtualizerKey(post, index);
+    },
+    [filteredRoomPosts],
+  );
+
   const postVirtualizer = useVirtualizer({
     count: filteredRoomPosts.length,
     getScrollElement: () => streamRef.current,
     estimateSize: estimatePostSize,
     measureElement: measurePostElement,
     overscan: 10,
-    getItemKey: (index) => {
-      const post = filteredRoomPosts[index];
-      if (!post) return `room-slot-${index}`;
-      return roomPostVirtualizerKey(post, index);
-    },
+    getItemKey: (index) => postRowKey(index),
     anchorTo: 'end',
     followOnAppend: true,
     scrollEndThreshold: CHAT_SCROLL_END_THRESHOLD,
@@ -553,6 +630,15 @@ export default function RoomsPanel({
 
   const postVirtualizerRef = useRef(postVirtualizer);
   postVirtualizerRef.current = postVirtualizer;
+
+  useDropStaleDividerRowSize({
+    unreadStartIndex,
+    count: filteredRoomPosts.length,
+    rowKey: postRowKey,
+    estimateSize: estimatePostSize,
+    virtualizerRef: postVirtualizerRef,
+    containerRef: streamRef,
+  });
 
   const schedulePostRowRemeasure = useCallback((rowIndex: number) => {
     scheduleVirtualRowRemeasure(
@@ -569,7 +655,8 @@ export default function RoomsPanel({
       if (selectedRoomId == null) return null;
       return getMeshcoreRoomLastPostAt(selectedRoomId);
     }
-    return Math.max(...roomPosts.map((m) => m.timestamp));
+    // Posts are in arrival order: show the stamped time of the one that arrived last.
+    return roomPosts[roomPosts.length - 1].timestamp;
   }, [roomPosts, selectedRoomId]);
 
   const lastSyncAt =
@@ -597,11 +684,7 @@ export default function RoomsPanel({
 
   const markSelectedRoomRead = useCallback(() => {
     if (selectedRoomId == null || roomPosts.length === 0) return;
-    const nowMs = Date.now();
-    const latest = clampReadWatermarkMs(
-      Math.max(...roomPosts.map((m) => effectiveMessageTimestampMs(m.timestamp, nowMs))),
-      nowMs,
-    );
+    const latest = latestChatReadMs(roomPosts);
     setPersistedRoomsLastRead((prev) => mergeRoomLastReadWatermark(prev, selectedRoomId, latest));
   }, [roomPosts, selectedRoomId]);
 
@@ -610,7 +693,7 @@ export default function RoomsPanel({
       savePersistedRoomsLastRead(persistedRoomsLastRead);
       notifyPersistedRoomsLastReadChanged();
     } catch (e) {
-      console.warn('[RoomsPanel] persist rooms lastRead failed ' + errLikeToLogString(e));
+      console.warn('mcL0605 [RoomsPanel] persist rooms lastRead failed ' + errLikeToLogString(e));
     }
   }, [persistedRoomsLastRead]);
 
@@ -838,12 +921,36 @@ export default function RoomsPanel({
     setSyncConfigDirty(false);
   }, []);
 
+  const syncConfigDirtyRef = useRef(syncConfigDirty);
+  useEffect(() => {
+    syncConfigDirtyRef.current = syncConfigDirty;
+  }, [syncConfigDirty]);
+
+  // Auto-login and auto-sync also change outside this panel: logging in with Remember password
+  // turns auto-login on, and a wrong password turns both off. Keep the selected room's switches
+  // on the stored values without discarding unsaved Auto-sync edits.
+  useEffect(() => {
+    const refresh = () => {
+      const nodeId = selectedRoomIdRef.current;
+      if (nodeId == null) return;
+      const config = getMeshcoreRoomSyncConfig(nodeId);
+      setAutoLoginOnConnect(config.autoLoginOnConnect ?? false);
+      if (!syncConfigDirtyRef.current) {
+        setSyncEnabled(config.enabled);
+        setSyncInterval(config.intervalMinutes);
+      }
+    };
+    window.addEventListener('mesh-client:appSettings', refresh);
+    return () => {
+      window.removeEventListener('mesh-client:appSettings', refresh);
+    };
+  }, []);
+
   const handleStopAutoLogin = useCallback(
     async (nodeId: number) => {
       await disableMeshcoreRoomAutoLogin(nodeId);
       if (selectedRoomId === nodeId) {
         setAutoLoginOnConnect(false);
-        setSyncConfigDirty(false);
       }
       refreshStoredRooms();
     },
@@ -870,6 +977,15 @@ export default function RoomsPanel({
         if (!enabled) {
           await disableMeshcoreRoomAutoLogin(nodeId);
         } else {
+          await saveMeshcoreRoomSessionPasswordIfUnsaved(nodeId);
+          if (!meshcoreRoomHasSavedGuestCredential(nodeId)) {
+            // The room logged out under the switch: with no session and no saved password,
+            // connect auto-login could never use the setting, so leave it off.
+            if (selectedRoomIdRef.current === nodeId) setAutoLoginOnConnect(false);
+            addToast(t('roomsPanel.autoLoginRequiresSavedPassword'), 'error');
+            refreshStoredRooms();
+            return;
+          }
           await setMeshcoreRoomSyncConfig(nodeId, {
             enabled: prev.enabled,
             intervalMinutes: prev.intervalMinutes,
@@ -877,9 +993,9 @@ export default function RoomsPanel({
           });
           clearMeshcoreRoomAutoLoginFailure(nodeId);
         }
-        if (selectedRoomIdRef.current === nodeId) setSyncConfigDirty(false);
+        // Auto-login saves on its own; an unsaved Auto-sync edit keeps its Save button.
       } catch (e: unknown) {
-        console.warn('[RoomsPanel] save auto-login failed ' + errLikeToLogString(e));
+        console.warn('mcL0606 [RoomsPanel] save auto-login failed ' + errLikeToLogString(e));
         if (selectedRoomIdRef.current === nodeId) {
           setAutoLoginOnConnect(getMeshcoreRoomSyncConfig(nodeId).autoLoginOnConnect ?? false);
         }
@@ -1011,10 +1127,16 @@ export default function RoomsPanel({
     selectedRoomId,
   ]);
 
+  const savedGuestRoomIds = useMemo(
+    () => [...storedRoomIds].filter((id) => meshcoreRoomHasSavedGuestCredential(id)),
+    [storedRoomIds],
+  );
+
   const handleLoginAllSaved = useCallback(() => {
     if (!onLoginAllSaved) return;
+    const guestIds = new Set(savedGuestRoomIds);
     const targets = roomServers
-      .filter((r) => storedRoomIds.has(r.node_id) && !meshcoreIsRoomLoggedIn(r.node_id))
+      .filter((r) => guestIds.has(r.node_id) && !meshcoreIsRoomLoggedIn(r.node_id))
       .map((r) => r.node_id);
     if (targets.length === 0) return;
     for (const nodeId of targets) {
@@ -1023,12 +1145,12 @@ export default function RoomsPanel({
     }
     void onLoginAllSaved(targets)
       .catch((e: unknown) => {
-        console.warn('[RoomsPanel] loginAllSaved failed ' + errLikeToLogString(e));
+        console.warn('mcL0607 [RoomsPanel] loginAllSaved failed ' + errLikeToLogString(e));
       })
       .finally(() => {
         setLocalLoginRoomIds(new Set());
       });
-  }, [onLoginAllSaved, roomServers, storedRoomIds]);
+  }, [onLoginAllSaved, roomServers, savedGuestRoomIds]);
 
   const handleLogin = useCallback(() => {
     if (selectedRoomId == null) return;
@@ -1067,29 +1189,29 @@ export default function RoomsPanel({
 
   const handleSaveSyncConfig = useCallback(async () => {
     if (selectedRoomId == null) return;
-    if (autoLoginOnConnect && !storedRoomIds.has(selectedRoomId)) {
-      const session = meshcoreGetRoomSession(selectedRoomId);
-      if (session) {
-        await setMeshcoreRoomCredential(selectedRoomId, {
-          guestPassword: session.guestPassword,
-          ...(session.adminPassword.length > 0 ? { adminPassword: session.adminPassword } : {}),
-        });
+    try {
+      if (autoLoginOnConnect && (await saveMeshcoreRoomSessionPasswordIfUnsaved(selectedRoomId))) {
         refreshStoredRooms();
       }
+      await setMeshcoreRoomSyncConfig(selectedRoomId, {
+        enabled: syncEnabled,
+        intervalMinutes: syncInterval,
+        autoLoginOnConnect,
+      });
+      setSyncConfigDirty(false);
+    } catch (e: unknown) {
+      // Keep the edit and its Save button so it can be saved again.
+      console.warn('mcL0608 [RoomsPanel] save sync settings failed ' + errLikeToLogString(e));
+      addToast(t('roomsPanel.syncSaveFailed'), 'error');
     }
-    await setMeshcoreRoomSyncConfig(selectedRoomId, {
-      enabled: syncEnabled,
-      intervalMinutes: syncInterval,
-      autoLoginOnConnect,
-    });
-    setSyncConfigDirty(false);
   }, [
+    addToast,
     autoLoginOnConnect,
     refreshStoredRooms,
     selectedRoomId,
-    storedRoomIds,
     syncEnabled,
     syncInterval,
+    t,
   ]);
 
   const roomViewKey = selectedRoomId != null ? `room:${selectedRoomId}` : 'room:none';
@@ -1106,14 +1228,17 @@ export default function RoomsPanel({
     });
   }, []);
 
-  const toggleMuteView = useCallback((viewKey: string) => {
-    setMutedViews((prev) => {
-      const next = new Set(prev);
-      if (next.has(viewKey)) next.delete(viewKey);
-      else next.add(viewKey);
-      return next;
-    });
-  }, []);
+  const toggleMuteView = useCallback(
+    (viewKey: string) => {
+      setMutedViews((prev) => {
+        const next = new Set(prev);
+        if (next.has(viewKey)) next.delete(viewKey);
+        else next.add(viewKey);
+        return next;
+      });
+    },
+    [setMutedViews],
+  );
 
   const handleRoomListToggle = useCallback(() => {
     setRoomListCollapsed((prev) => {
@@ -1136,10 +1261,6 @@ export default function RoomsPanel({
     },
     [filteredRoomPosts],
   );
-
-  useEffect(() => {
-    saveMutedViews('meshcore', mutedViews);
-  }, [mutedViews]);
 
   useEffect(() => {
     setShowSearch(false);
@@ -1197,10 +1318,6 @@ export default function RoomsPanel({
   const canAdminRoom = selectedRoomId != null && meshcoreRoomCanAdmin(selectedRoomId);
 
   useEffect(() => {
-    saveStarred('meshcore', starred);
-  }, [starred]);
-
-  useEffect(() => {
     if (streamView !== 'posts' || !scrollToRowKey) return;
     const index = findIndexByRowKey(roomPosts, scrollToRowKey, roomPostRowKey);
     if (index >= 0) {
@@ -1216,7 +1333,7 @@ export default function RoomsPanel({
   const toggleStar = useCallback(
     (msg: ChatMessage) => {
       const starId = roomMsgStarId(msg);
-      setStarred((prev) => {
+      updateStarred((prev) => {
         if (prev.some((s) => s.starId === starId)) {
           return prev.filter((s) => s.starId !== starId);
         }
@@ -1234,7 +1351,7 @@ export default function RoomsPanel({
         return [...prev, entry];
       });
     },
-    [roomViewKey],
+    [roomViewKey, updateStarred],
   );
 
   const handleRefreshAcl = useCallback(async () => {
@@ -1247,7 +1364,7 @@ export default function RoomsPanel({
       setAclEntries(parsed);
       setAclFetchedAt(Date.now());
     } catch (e: unknown) {
-      console.warn('[RoomsPanel] fetch ACL failed ' + errLikeToLogString(e));
+      console.warn('mcL0609 [RoomsPanel] fetch ACL failed ' + errLikeToLogString(e));
       setAclError(e instanceof Error ? e.message : t('roomsPanel.membersAclFetchFailed'));
       setAclEntries([]);
     } finally {
@@ -1332,8 +1449,95 @@ export default function RoomsPanel({
 
   const handleLeaveRoom = useCallback(() => {
     if (selectedRoomId == null || !isConnected) return;
-    startRoomLeave(selectedRoomId, () => onLeaveRoom(selectedRoomId));
-  }, [isConnected, onLeaveRoom, selectedRoomId, startRoomLeave]);
+    setLeaveConfirmRoomId(selectedRoomId);
+  }, [isConnected, selectedRoomId]);
+
+  const cancelLeaveRoomConfirm = useCallback(() => {
+    setLeaveConfirmRoomId(null);
+  }, []);
+
+  const confirmLeaveRoom = useCallback(() => {
+    if (leaveConfirmRoomId == null || !isConnected) return;
+    const nodeId = leaveConfirmRoomId;
+    setLeaveConfirmRoomId(null);
+    startRoomLeave(nodeId, () => onLeaveRoom(nodeId));
+  }, [isConnected, leaveConfirmRoomId, onLeaveRoom, startRoomLeave]);
+
+  const handleRemoveFromRooms = useCallback(() => {
+    if (selectedRoomId == null) return;
+    setRemoveConfirmRoomId(selectedRoomId);
+  }, [selectedRoomId]);
+
+  const cancelRemoveFromRoomsConfirm = useCallback(() => {
+    setRemoveConfirmRoomId(null);
+  }, []);
+
+  const confirmRemoveFromRooms = useCallback(() => {
+    const nodeId = removeConfirmRoomId;
+    if (nodeId == null) return;
+    setRemoveConfirmRoomId(null);
+    void (async () => {
+      try {
+        // Cancel in-flight / queued login so a late success cannot re-surface the room.
+        meshcoreCancelRoomLogin(nodeId);
+        if (meshcoreIsRoomLoggedIn(nodeId) && isConnected) {
+          await onLeaveRoom(nodeId);
+        }
+        const secrets = getMeshcoreRoomSavedSecretsSummary(nodeId);
+        if (secrets.hasCredential || secrets.syncEnabled || secrets.autoLoginOnConnect) {
+          await forgetMeshcoreRoomSavedSecrets(nodeId);
+        } else {
+          const prev = getMeshcoreRoomSyncConfig(nodeId);
+          if (prev.enabled || prev.autoLoginOnConnect) {
+            await setMeshcoreRoomSyncConfig(nodeId, {
+              enabled: false,
+              intervalMinutes: prev.intervalMinutes,
+              autoLoginOnConnect: false,
+            });
+          }
+        }
+        const node = nodes.get(nodeId);
+        if (node?.favorited && onToggleFavorite) {
+          onToggleFavorite(nodeId, false);
+        }
+        removePersistedRoomsLastReadForRoom(nodeId);
+        setPersistedRoomsLastRead((prev) => {
+          if (prev[nodeId] == null) return prev;
+          const next: Record<number, number> = {};
+          for (const [id, ts] of Object.entries(prev)) {
+            const n = Number(id) >>> 0;
+            if (n !== nodeId >>> 0) next[n] = ts;
+          }
+          return next;
+        });
+        await clearMeshcoreRoomLastPostAt(nodeId);
+        // Only clear selection/pane when the user has not switched rooms mid-removal.
+        if (selectedRoomIdRef.current === nodeId) {
+          setSelectedRoomId(null);
+          if (layoutMode.compact) setCompactPane('list');
+        }
+        refreshStoredRooms();
+      } catch (e: unknown) {
+        console.warn('mcL0610 [RoomsPanel] remove from rooms failed ' + errLikeToLogString(e));
+        addToast(t('roomsPanel.removeFromRoomsFailed'), 'error');
+      }
+    })();
+  }, [
+    addToast,
+    isConnected,
+    layoutMode.compact,
+    nodes,
+    onLeaveRoom,
+    onToggleFavorite,
+    refreshStoredRooms,
+    removeConfirmRoomId,
+    t,
+  ]);
+
+  useEffect(() => {
+    setLeaveConfirmRoomId(null);
+    setRemoveConfirmRoomId(null);
+  }, [selectedRoomId, isActive]);
 
   const handleOpenRepeaterOps = useCallback(() => {
     if (selectedRoomId == null || !onOpenRepeaterOps) return;
@@ -1357,14 +1561,14 @@ export default function RoomsPanel({
       : '';
   const savedRoomsNotLoggedInCount = useMemo(() => {
     touch(roomSessionRevision);
-    return roomServers.filter(
-      (r) => storedRoomIds.has(r.node_id) && !meshcoreIsRoomLoggedIn(r.node_id),
-    ).length;
-  }, [roomServers, roomSessionRevision, storedRoomIds]);
-  const savedRoomCount = useMemo(
-    () => roomServers.filter((r) => storedRoomIds.has(r.node_id)).length,
-    [roomServers, storedRoomIds],
-  );
+    const guestIds = new Set(savedGuestRoomIds);
+    return roomServers.filter((r) => guestIds.has(r.node_id) && !meshcoreIsRoomLoggedIn(r.node_id))
+      .length;
+  }, [roomServers, roomSessionRevision, savedGuestRoomIds]);
+  const savedRoomCount = useMemo(() => {
+    const guestIds = new Set(savedGuestRoomIds);
+    return roomServers.filter((r) => guestIds.has(r.node_id)).length;
+  }, [roomServers, savedGuestRoomIds]);
   const loginAllSavedDisabled = !isConnected || savedRoomsNotLoggedInCount === 0;
   const loginAllSavedDisabledReason = !isConnected
     ? t('roomsPanel.loginAllSavedDisabledNotConnected')
@@ -1409,8 +1613,8 @@ export default function RoomsPanel({
     setDetailsPinned(open);
     try {
       localStorage.setItem(ROOMS_DETAILS_COLLAPSED_STORAGE_KEY, String(!open));
-    } catch {
-      // catch-no-log-ok localStorage may be unavailable
+    } catch (e: unknown) {
+      console.debug('[renderer/components/RoomsPanel] catch:', e);
     }
   };
   const roomIsMuted = mutedViews.has(roomViewKey);
@@ -1440,7 +1644,7 @@ export default function RoomsPanel({
             }));
             await window.electronAPI.chat.export(msgs);
           } catch (e: unknown) {
-            console.warn('[RoomsPanel] export failed ' + errLikeToLogString(e));
+            console.warn('mcL0611 [RoomsPanel] export failed ' + errLikeToLogString(e));
           }
         })();
       },
@@ -1457,9 +1661,17 @@ export default function RoomsPanel({
           },
         ]
       : []),
+    {
+      id: 'remove-from-rooms',
+      label: t('roomsPanel.removeFromRooms'),
+      description: t('roomsPanel.removeFromRoomsHint'),
+      icon: <Trash2 aria-hidden className="h-4 w-4" size={16} />,
+      disabled: selectedRoomId == null || selectedRoomLeaveLoading,
+      onSelect: handleRemoveFromRooms,
+    },
   ];
 
-  const roomRows = roomServers.map((room) => {
+  const roomRows = orderedRoomServers.map((room) => {
     const count = postCountByRoom.get(room.node_id) ?? 0;
     const selected = selectedRoomId === room.node_id;
     const unread = selected ? 0 : (roomUnreadCounts.get(room.node_id) ?? 0);
@@ -1575,11 +1787,28 @@ export default function RoomsPanel({
 
   const listColumn = (
     <>
-      <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-2 border-b pr-2 pl-3">
+      {/* The list column is 288px wide: icon actions share the title row, text actions get
+          their own row so the title is never squeezed. */}
+      <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-1.5 border-b pr-2 pl-3">
         <h2 className="text-ink-100 min-w-0 flex-1 truncate text-sm font-semibold">
           {t('roomsPanel.title')}{' '}
           <span className="text-muted font-normal tabular-nums">({roomServers.length})</span>
         </h2>
+        <ChatOrderButton items={roomOrderItems} ids={roomOrder.ids} onSave={roomOrder.save} />
+        {onSyncRadioChats && (
+          <RadioChatSyncButton onSync={onSyncRadioChats} disabled={!isConnected} feedback="toast" />
+        )}
+        {!layoutMode.compact && (
+          <IconButton
+            size="sm"
+            aria-label={t('roomsPanel.collapseRoomList')}
+            aria-expanded
+            onClick={handleRoomListToggle}
+            icon={<PanelLeftClose aria-hidden className="h-4 w-4" size={16} />}
+          />
+        )}
+      </div>
+      <div className="border-ink-800 flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2">
         {onLoginAllSaved && roomServers.length > 0 ? (
           <Button
             size="sm"
@@ -1596,16 +1825,25 @@ export default function RoomsPanel({
             {t('roomsPanel.loginAllSaved')}
           </Button>
         ) : null}
-        {!layoutMode.compact && (
-          <IconButton
+        {onOpenRoomServers ? (
+          <Button
             size="sm"
-            aria-label={t('roomsPanel.collapseRoomList')}
-            aria-expanded
-            onClick={handleRoomListToggle}
-            icon={<PanelLeftClose aria-hidden className="h-4 w-4" size={16} />}
-          />
-        )}
+            onClick={onOpenRoomServers}
+            aria-label={t('roomsPanel.browseRoomServersAria')}
+            title={t('roomsPanel.browseRoomServersHint')}
+          >
+            <Server aria-hidden className="h-3.5 w-3.5" size={14} />
+            {t('roomsPanel.browseRoomServers')}
+          </Button>
+        ) : null}
+        <span className="flex-1" />
+        <DocsSiteLink href={MESHCORE_ROOMS_DOCS_URL} />
       </div>
+      {onOpenRoomServers ? (
+        <p className="text-muted border-ink-800 shrink-0 border-b px-3 py-2 text-xs">
+          {t('roomsPanel.joinedListHint')}
+        </p>
+      ) : null}
       {roomServers.length > 0 && (
         <ul
           aria-label={t('roomsPanel.sidebarLegendTitle')}
@@ -1710,7 +1948,21 @@ export default function RoomsPanel({
       )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {roomServers.length === 0 ? (
-          <p className="text-muted px-3 py-4 text-sm">{t('roomsPanel.noRoomsYet')}</p>
+          <div className="flex flex-col items-stretch gap-3 px-3 py-4">
+            <p className="text-muted text-sm">{t('roomsPanel.noJoinedRoomsYet')}</p>
+            {onOpenRoomServers ? (
+              <Button
+                size="sm"
+                variant="primary"
+                className="self-start"
+                onClick={onOpenRoomServers}
+                aria-label={t('roomsPanel.browseRoomServersAria')}
+              >
+                <Server aria-hidden className="h-3.5 w-3.5" size={14} />
+                {t('roomsPanel.browseRoomServers')}
+              </Button>
+            ) : null}
+          </div>
         ) : (
           <ul aria-label={t('roomsPanel.title')}>{roomRows}</ul>
         )}
@@ -1734,6 +1986,18 @@ export default function RoomsPanel({
       icon={<PanelLeftOpen aria-hidden className="h-4 w-4" size={16} />}
     />
   ) : null;
+
+  const roomDetailsButton = (
+    <IconButton
+      aria-label={t('roomsPanel.details')}
+      aria-pressed={detailsOpen}
+      active={detailsOpen ? 'brand' : false}
+      onClick={() => {
+        setDetailsOpen(!detailsOpen);
+      }}
+      icon={<Info aria-hidden className="h-4 w-4" size={16} />}
+    />
+  );
 
   const conversationHeader =
     selectedRoomId != null ? (
@@ -1817,15 +2081,7 @@ export default function RoomsPanel({
                 }
               />
             )}
-            <IconButton
-              aria-label={t('roomsPanel.details')}
-              aria-pressed={detailsOpen}
-              active={detailsOpen ? 'brand' : false}
-              onClick={() => {
-                setDetailsOpen(!detailsOpen);
-              }}
-              icon={<Info aria-hidden className="h-4 w-4" size={16} />}
-            />
+            {roomDetailsButton}
             <IconButton
               aria-label={
                 selectedRoomLeaveLoading ? t('roomsPanel.leavingRoom') : t('roomsPanel.leaveRoom')
@@ -1841,6 +2097,27 @@ export default function RoomsPanel({
               entries={moreActions}
             />
           </div>
+        )}
+        {/* Login & sync settings (auto-login, auto-sync) stay reachable before login. */}
+        {!loggedIn && (
+          <>
+            {roomDetailsButton}
+            <MenuButton
+              aria-label={t('roomsPanel.moreActions')}
+              menuLabel={t('roomsPanel.moreActions')}
+              icon={<Ellipsis aria-hidden className="h-4 w-4" size={16} />}
+              entries={[
+                {
+                  id: 'remove-from-rooms',
+                  label: t('roomsPanel.removeFromRooms'),
+                  description: t('roomsPanel.removeFromRoomsHint'),
+                  icon: <Trash2 aria-hidden className="h-4 w-4" size={16} />,
+                  disabled: selectedRoomId == null,
+                  onSelect: handleRemoveFromRooms,
+                },
+              ]}
+            />
+          </>
         )}
       </header>
     ) : null;
@@ -1902,7 +2179,8 @@ export default function RoomsPanel({
                   {t('roomsPanel.stopAutoLogin')}
                 </Button>
               )}
-              {selectedRoomSecretsSummary.hasCredential &&
+              {selectedRoomId != null &&
+                meshcoreRoomHasSavedGuestCredential(selectedRoomId) &&
                 !selectedRoomSecretsSummary.autoLoginOnConnect && (
                   <Button
                     size="sm"
@@ -1955,7 +2233,7 @@ export default function RoomsPanel({
   );
 
   const detailsPanel =
-    selectedRoomId != null && loggedIn ? (
+    selectedRoomId != null ? (
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-2 border-b pr-2 pl-3">
           <h3 className="text-ink-100 min-w-0 flex-1 truncate text-sm font-semibold">
@@ -1982,11 +2260,13 @@ export default function RoomsPanel({
                   void handleAutoLoginOnConnectChange(selectedRoomId, checked);
                 }}
                 disabled={
-                  !storedRoomIds.has(selectedRoomId) && !meshcoreIsRoomLoggedIn(selectedRoomId)
+                  !meshcoreRoomHasSavedGuestCredential(selectedRoomId) &&
+                  !meshcoreIsRoomLoggedIn(selectedRoomId)
                 }
                 label={t('roomsPanel.autoLoginOnConnect')}
                 description={
-                  !storedRoomIds.has(selectedRoomId) && !meshcoreIsRoomLoggedIn(selectedRoomId)
+                  !meshcoreRoomHasSavedGuestCredential(selectedRoomId) &&
+                  !meshcoreIsRoomLoggedIn(selectedRoomId)
                     ? t('roomsPanel.autoLoginRequiresSavedPassword')
                     : t('roomsPanel.autoLoginOnConnectTooltip')
                 }
@@ -2044,6 +2324,15 @@ export default function RoomsPanel({
                 {t('roomsPanel.forgetSavedPassword')}
               </Button>
             )}
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={handleRemoveFromRooms}
+              disabled={selectedRoomLeaveLoading}
+              aria-label={t('roomsPanel.removeFromRooms')}
+            >
+              {t('roomsPanel.removeFromRooms')}
+            </Button>
           </section>
 
           <section aria-labelledby="rooms-details-members-heading" className="space-y-3">
@@ -2354,7 +2643,7 @@ export default function RoomsPanel({
                       <div className="flex items-center gap-3 py-2">
                         <div className="border-ink-700 flex-1 border-t" />
                         <span className="text-muted shrink-0 text-xs font-medium">
-                          {formatDayLabel(m.timestamp, t)}
+                          {formatDayLabel(chatReceivedAtMs(m), t)}
                         </span>
                         <div className="border-ink-700 flex-1 border-t" />
                       </div>
@@ -2482,7 +2771,8 @@ export default function RoomsPanel({
                                   onClick={() => {
                                     void writeClipboardText(m.payload).catch((err: unknown) => {
                                       console.warn(
-                                        '[RoomsPanel] copy failed ' + errLikeToLogString(err),
+                                        'mcL0612 [RoomsPanel] copy failed ' +
+                                          errLikeToLogString(err),
                                       );
                                     });
                                   }}
@@ -2657,6 +2947,11 @@ export default function RoomsPanel({
                 sendingButtonLabel={t('roomsPanel.posting')}
                 mentionNodes={mentionNodes}
                 onSendChunk={handleSendChunk}
+                roomMacroMatch={(plan) =>
+                  plan.kind === 'meshcore-room' &&
+                  selectedRoomId != null &&
+                  plan.roomNodeId === selectedRoomId
+                }
               />
             )}
           </div>
@@ -2666,7 +2961,7 @@ export default function RoomsPanel({
   );
 
   return (
-    <div className="text-ink-100 flex h-full min-h-0 w-full min-w-0">
+    <div data-panel-anchor="Rooms" className="text-ink-100 flex h-full min-h-0 w-full min-w-0">
       {forgetConfirmNodeId != null && (
         <ConfirmModal
           title={t('roomsPanel.forgetSavedPasswordConfirmTitle')}
@@ -2679,6 +2974,28 @@ export default function RoomsPanel({
           onCancel={() => {
             setForgetConfirmNodeId(null);
           }}
+        />
+      )}
+      {leaveConfirmRoomId != null && (
+        <ConfirmModal
+          title={t('roomsPanel.leaveRoomConfirmTitle')}
+          message={t('roomsPanel.leaveRoomConfirmMessage')}
+          confirmLabel={t('roomsPanel.leaveRoom')}
+          danger
+          confirmDisabled={!isConnected || leaveLoadingRoomIds.has(leaveConfirmRoomId)}
+          onConfirm={confirmLeaveRoom}
+          onCancel={cancelLeaveRoomConfirm}
+        />
+      )}
+      {removeConfirmRoomId != null && (
+        <ConfirmModal
+          title={t('roomsPanel.removeFromRoomsConfirmTitle')}
+          message={t('roomsPanel.removeFromRoomsConfirmMessage')}
+          confirmLabel={t('roomsPanel.removeFromRooms')}
+          danger
+          confirmDisabled={leaveLoadingRoomIds.has(removeConfirmRoomId)}
+          onConfirm={confirmRemoveFromRooms}
+          onCancel={cancelRemoveFromRoomsConfirm}
         />
       )}
       <ConversationLayout

@@ -95,7 +95,14 @@ const mockMapInstance = {
   invalidateSize: vi.fn(),
   getContainer: vi.fn(() => document.createElement('div')),
   createPane: vi.fn().mockReturnValue({ style: {} }),
-  getBounds: vi.fn().mockReturnValue({ isValid: () => false }),
+  getBounds: vi.fn().mockReturnValue({
+    isValid: () => false,
+    getNorth: () => 1,
+    getSouth: () => 0,
+    getEast: () => 1,
+    getWest: () => 0,
+  }),
+  attributionControl: { addAttribution: vi.fn(), removeAttribution: vi.fn() },
 };
 
 vi.mock('react-leaflet', () => ({
@@ -125,6 +132,11 @@ vi.mock('leaflet', () => ({
   divIcon: vi.fn().mockReturnValue({}),
   icon: leafletIconMock,
   latLngBounds: vi.fn().mockReturnValue({ isValid: () => false }),
+  DomEvent: {
+    disableClickPropagation: vi.fn(),
+    disableScrollPropagation: vi.fn(),
+    off: vi.fn(),
+  },
 }));
 
 const defaultFilter = {
@@ -169,6 +181,55 @@ describe('MapPanel accessibility', () => {
       expect(screen.getByTestId('map-container')).toBeInTheDocument();
     },
   );
+
+  it('links Docs to the maps guide when live traffic modes are available', () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshtastic"
+        meshtasticPackets={[]}
+      />,
+    );
+    expect(screen.getByRole('link', { name: /docs/i })).toHaveAttribute(
+      'href',
+      'https://colorado-mesh.github.io/mesh-client/maps/',
+    );
+  });
+
+  it('links MeshMap on MeshCom overview and exposes Send POS when wired', async () => {
+    const user = userEvent.setup();
+    const onSendPositionOnAir = vi.fn().mockResolvedValue(undefined);
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshcom"
+        onSendPositionOnAir={onSendPositionOnAir}
+      />,
+    );
+    expect(screen.getByRole('link', { name: /Open MeshCom MeshMap/i })).toHaveAttribute(
+      'href',
+      'https://meshmap.oevsv.at/',
+    );
+    await user.click(screen.getByRole('button', { name: /Send MeshCom position on the air/i }));
+    expect(onSendPositionOnAir).toHaveBeenCalled();
+  });
+
+  it('does not show MeshMap link on MeshCore overview', () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshcore"
+        meshcorePackets={[]}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: /Open MeshCom MeshMap/i })).toBeNull();
+  });
 
   it.each(['meshcore', 'meshtastic'] as const)(
     'restores %s traffic mode after leaving the map without keeping its map DOM alive',
@@ -868,6 +929,42 @@ describe('MapPanel layer controls', () => {
       />,
     );
     expect(markerMock).not.toHaveBeenCalled();
+  });
+
+  it('does not synthesize a Node-0 self marker when myNodeNum is 0', () => {
+    markerMock.mockClear();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const peerId = 0xabc;
+    const nodes = new Map<number, MeshNode>([
+      [
+        peerId,
+        {
+          node_id: peerId,
+          long_name: 'SP2ONG-1',
+          short_name: 'SP2O',
+          hw_model: 'HELTEC-E290',
+          snr: 0,
+          battery: 91,
+          last_heard: nowSec,
+          latitude: 53.056,
+          longitude: 18.5616,
+        },
+      ],
+    ]);
+    const ourPosition: OurPosition = { lat: 53.056, lon: 18.5616, source: 'device' };
+    render(
+      <MapPanel
+        nodes={nodes}
+        myNodeNum={0}
+        locationFilter={defaultFilter}
+        ourPosition={ourPosition}
+        onLocateMe={vi.fn().mockResolvedValue(null)}
+        protocol="meshcom"
+      />,
+    );
+    // Only the real peer contact — no ghost selfFallback at node_id 0.
+    expect(markerMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Node-0/i)).toBeNull();
   });
 
   it.each(['meshtastic', 'meshcore'] as const)(

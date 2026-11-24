@@ -3,7 +3,6 @@ import { CayenneLpp } from '@liamcottle/meshcore.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 
-import { dedupeChannelPillsByIndex } from '@/renderer/lib/channelListDedupe';
 import { requestChatOutboxDrain } from '@/renderer/lib/chatOutboxDrain';
 /* eslint-disable @typescript-eslint/no-confusing-void-expression */
 import {
@@ -31,9 +30,11 @@ import { touch } from '@/shared/touch';
 import { bytesToHex } from '../../shared/hexBytes';
 import {
   isMeshcorePathHashMode,
-  meshcoreFirmwareSupportsMultibytePathHash,
+  meshcoreCompanionSupportsMultibytePathHash,
   type MeshcorePathHashMode,
   meshcorePathHashSizeFromTraceFlags,
+  meshcorePubkeyPathPrefix,
+  meshcoreRadioContactRoute,
 } from '../../shared/meshcorePathHash';
 import { withTimeout } from '../../shared/withTimeout';
 import { pushAppToast } from '../components/Toast';
@@ -57,7 +58,6 @@ import {
   mergeMeshcoreDbHydrationWithLive,
   mergeStubNodesFromMeshcoreMessages,
   MESHCORE_DEVICE_QUERY_APP_VER,
-  MESHCORE_DM_ACK_TIMEOUT_MIN_MS,
   MESHCORE_INIT_TIMEOUT_MS,
   MESHCORE_NEIGHBORS_PAGE_SIZE,
   MESHCORE_NEIGHBORS_TIMEOUT_MS,
@@ -108,7 +108,7 @@ import {
   shouldSkipBleReconnectAfterExhaustion,
 } from '../lib/bleReconnectExhaustLatch';
 import { verifyGattRfLink } from '../lib/bleReconnectHelper';
-import { MAX_IN_MEMORY_CHAT_MESSAGES, trimChatMessagesToMax } from '../lib/chatInMemoryBuffer';
+import { cayenneWireEntriesToEnvironmentReading } from '../lib/cayenneToEnvironmentReading';
 import { setMeshcoreDiagnosticsNodes } from '../lib/diagnosticsNodesRef';
 import { connectionDriver } from '../lib/drivers/ConnectionDriver';
 import type { OurPosition } from '../lib/gpsSource';
@@ -122,8 +122,8 @@ import {
   shouldPreserveStaticGpsForSelfNode,
 } from '../lib/gpsSource';
 import {
+  loadMeshcoreIdentityHydrationSnapshot,
   loadMeshcoreMessagesForHydration,
-  loadMeshcoreSavedHopRowsForHydration,
   meshcoreHydratedMessageRecords,
   syncNodesMapToIdentityStore,
 } from '../lib/hydrateIdentityStoresFromDb';
@@ -161,10 +161,10 @@ import {
 import { assignCayenneTemperatureFields } from '../lib/meshcore/meshcoreCayenneTemperature';
 import { ensureMeshcoreChatSenderInNodeStore } from '../lib/meshcore/meshcoreChatSenderNode';
 import { clearMeshcoreRepeaters } from '../lib/meshcore/meshcoreClearRepeaters';
+import { clearMeshcoreRooms } from '../lib/meshcore/meshcoreClearRooms';
 import { meshcoreCompanionProtocolVersionFromDeviceQuery } from '../lib/meshcore/meshcoreCompanionCli';
 import {
   attachMeshcoreContactCapacityPush,
-  clearMeshcoreFirmwareContactsFullLatch,
   getMeshcoreRadioMaxContacts,
   maybeRequestMeshcoreAutoOffloadForCount,
   maybeRequestMeshcoreAutoOffloadForError,
@@ -173,14 +173,17 @@ import {
   setMeshcoreRadioMaxContacts,
 } from '../lib/meshcore/meshcoreContactCapacityPush';
 import { takeMeshcoreDiscoverSelfCache } from '../lib/meshcore/meshcoreDiscoverSelfCache';
-import { armMeshcoreDmAckPending } from '../lib/meshcore/meshcoreDmAckRuntime';
+import {
+  armMeshcoreDmAckPending,
+  syncMeshcoreDmAckToMessageStore,
+} from '../lib/meshcore/meshcoreDmAckRuntime';
+import { meshcoreSendTextMessageWithNotFoundRestore } from '../lib/meshcore/meshcoreDmSend';
 import type {
   CayenneLppEntry,
   DeviceLogEntry,
   MeshCoreConnection,
   MeshcoreContactDbRow,
   MeshCoreContactRaw,
-  MeshcoreMessageDbRow,
   MeshCoreNeighborEntry,
   MeshCoreNeighborResult,
   MeshCoreNodeTelemetry,
@@ -194,7 +197,11 @@ import type {
   MeshcoreTraceResultEntry,
   RxPacketEntry,
 } from '../lib/meshcore/meshcoreHookTypes';
-import { fetchMeshcoreContactsForInit } from '../lib/meshcore/meshcoreInitContacts';
+import {
+  fetchMeshcoreContactsForInit,
+  MeshcoreContactsStallError,
+  MeshcoreContactsTimeoutError,
+} from '../lib/meshcore/meshcoreInitContacts';
 import {
   rememberedMeshcoreLiveAdvertName,
   rememberMeshcoreLiveAdvertName,
@@ -222,7 +229,23 @@ import {
   replaceMeshcorePubKeyRegistry,
   setMeshcorePubKeyRegistryRefSync,
 } from '../lib/meshcore/meshcorePubKeyRegistry';
-import { attachMeshcoreSerialTransportLossWatch } from '../lib/meshcore/meshcoreSerialTransportLoss';
+import {
+  applyMeshcoreQrImportToNodesMap,
+  importMeshcoreQr,
+  type MeshcoreQrImportResult,
+} from '../lib/meshcore/meshcoreQrIngest';
+import {
+  mergeLiveMapChanges,
+  readRadioChannels,
+  readRadioChats,
+  reconcileRadioChatChannels,
+  runRadioChatOperation,
+  waitForRadioChatSetup,
+} from '../lib/meshcore/meshcoreRadioChatSync';
+import {
+  attachMeshcoreSerialTransportLossWatch,
+  getSerialPortFromMeshcoreConnection,
+} from '../lib/meshcore/meshcoreSerialTransportLoss';
 import {
   clearMeshcoreOpenHopPendingUserTx,
   decideOpenHopUserTxAfterEnsureFailure,
@@ -244,6 +267,12 @@ import {
   yieldToMeshcoreTcpUserTxSends,
 } from '../lib/meshcore/meshcoreTcpInitBurst';
 import type { MeshcoreLppChannelEntry } from '../lib/meshcore/meshcoreTelemetryPush';
+import { type MeshcoreAnonBasicEntry, meshcoreAnonBasicFromParsed } from '../lib/meshcoreAnonBasic';
+import {
+  runMeshcoreAnonBasicRequest,
+  runMeshcoreAnonOwnerRequest,
+  runMeshcoreAnonRegionsRequest,
+} from '../lib/meshcoreAnonRequestRpc';
 import {
   buildMeshcoreOutboundTapbackWire,
   MESHCORE_TXT_TYPE_CLI_COMMAND,
@@ -255,6 +284,7 @@ import {
   resolveMeshcoreChannelMessageSender,
   resolveMeshcoreOutboundWireText,
 } from '../lib/meshcoreChannelText';
+import { markMeshcoreColdStoreHydrated } from '../lib/meshcoreColdStoreHydration';
 import {
   buildSetAutoaddConfigFrame,
   fetchMeshcoreAutoaddConfigFromConn,
@@ -278,7 +308,10 @@ import {
   buildMeshcoreGetNeighboursRequest,
   parseMeshcoreGetNeighboursResponse,
 } from '../lib/meshcoreGetNeighboursBinary';
-import { resolveRoomAdminPassword } from '../lib/meshcoreInfraAdminSecrets';
+import {
+  hasResolvableAdminPassword,
+  resolveRoomAdminPassword,
+} from '../lib/meshcoreInfraAdminSecrets';
 import { persistMeshcoreSelfNodeId } from '../lib/meshcoreLastSelfNodeId';
 import {
   clearMeshcoreLocallyDeletedContact,
@@ -287,12 +320,20 @@ import {
   restoreMeshcoreLocallyDeletedContactsFromStorage,
   shouldApplyMeshcoreContact,
 } from '../lib/meshcoreLocallyDeletedContacts';
+import { trimMeshcoreChatMessages } from '../lib/meshcoreMessageMemoryWindow';
 import { exportAndPersistMeshcoreMqttIdentity } from '../lib/meshcoreMqttIdentityExport';
 import { readMeshcoreMqttSettingsFromStorage } from '../lib/meshcoreMqttSettingsStorage';
 import { mergeMeshcoreNeighborPage } from '../lib/meshcoreNeighborPageMerge';
 import { buildMeshcoreOpenReactionWire } from '../lib/meshcoreOpenReaction';
 import {
+  type MeshcoreOwnerInfoEntry,
+  meshcoreOwnerInfoFromAnon,
+  meshcoreOwnerInfoSupported,
+  readMeshcoreOwnerInfo,
+} from '../lib/meshcoreOwnerInfo';
+import {
   parsePathHashModeFromDeviceQuery,
+  resolveMeshcoreCompanionPathHashMode,
   setMeshcorePathHashModeOnRadio,
 } from '../lib/meshcorePathHashMode';
 import {
@@ -301,11 +342,15 @@ import {
   meshcoreSnapshotContactPathFromContacts,
 } from '../lib/meshcoreRadioContactPath';
 import { waitForMeshcoreRadioSentAck } from '../lib/meshcoreRadioSentWait';
+import type { MeshcoreRegionDiscoveryCandidate } from '../lib/meshcoreRegionDiscovery';
 import {
   type MeshcoreRepeaterRpcPendingMap,
   setRepeaterAdminRpcPending,
 } from '../lib/meshcoreRepeaterAdminPending';
-import { resolveMeshcoreAdminHopsAway } from '../lib/meshcoreRepeaterAdminRouting';
+import {
+  resolveMeshcoreAdminHopsAway,
+  resolveMeshcorePingHopsAway,
+} from '../lib/meshcoreRepeaterAdminRouting';
 import { runMeshcoreRepeaterBinaryRequest } from '../lib/meshcoreRepeaterBinaryRequestRpc';
 import {
   isMeshcoreRepeaterCliDangerCommand,
@@ -316,6 +361,15 @@ import {
   type RepeaterPostRebootStatusScheduler,
 } from '../lib/meshcoreRepeaterPostRebootStatus';
 import {
+  clearMeshcoreRepeaterRouteEscalationForScope,
+  MESHCORE_OUT_PATH_UNKNOWN_BYTE,
+  type MeshcoreRepeaterRouteEscalationDeps,
+  type MeshcoreRepeaterRouteKind,
+  meshcoreRepeaterRouteKind,
+  withMeshcoreRepeaterLoginFallback,
+  withMeshcoreRepeaterRouteEscalation,
+} from '../lib/meshcoreRepeaterRouteEscalation';
+import {
   beginMeshcoreCliReplyHold,
   endMeshcoreCliReplyHold,
   meshcoreCliReplyHoldActive,
@@ -325,20 +379,37 @@ import {
 } from '../lib/meshcoreRepeaterRpcInFlight';
 import {
   assertMeshcoreRepeaterLoginOk,
+  meshcoreRepeaterHasResolvablePassword,
   meshcoreRepeaterLoginTimeoutPolicy,
   meshcoreRepeaterTryLoginWithPassword,
 } from '../lib/meshcoreRepeaterSession';
 import { runMeshcoreRepeaterStatusRequest } from '../lib/meshcoreRepeaterStatusRpc';
 import { runMeshcoreRepeaterTelemetryRequest } from '../lib/meshcoreRepeaterTelemetryRpc';
 import {
+  beginMeshcoreRepeaterTiming,
+  logMeshcoreRepeaterTimingSuccess,
+  logMeshcoreRepeaterTimingTimeout,
+  markMeshcoreRepeaterTimingPhase,
+} from '../lib/meshcoreRepeaterTiming';
+import {
   computeMeshcoreTracePrimeStrategy,
   evaluateMeshcorePingRouteAbort,
   MESHCORE_CLI_PREEMPT_TRACE_REASON,
+  meshcoreBestInboundRfOutboundPath,
+  meshcoreBlindSynthLacksRouteEvidence,
   meshcoreCanSynthesizeTracePath,
   meshcoreDirectRepeaterRelayPubKeys,
+  meshcoreHashSizeForTraceSeed,
   meshcoreIsUsableTraceStoredPath,
   meshcoreTraceCancelledForCliPreempt,
   meshcoreTraceDirectRetryEligible,
+  meshcoreTraceOutboundLegOfRoundTrip,
+  meshcoreTracePathMinByteLength,
+  meshcoreTracePingRadioHasNoRoute,
+  meshcoreTracePingRadioSaysDirect,
+  meshcoreTracePingTriesDirectFirst,
+  meshcoreTraceStoredPathFromOutbound,
+  meshcoreTraceZeroHopStoredPath,
   planMeshcoreRepeaterTraceRoute,
   resolveMeshcoreTraceOutPathSeed,
 } from '../lib/meshcoreRepeaterTracePath';
@@ -359,6 +430,7 @@ import {
   getMeshcoreRoomCredential,
   listMeshcoreRoomCredentialNodeIds,
   MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX,
+  meshcoreRoomHasSavedGuestCredential,
   setMeshcoreRoomCredential,
 } from '../lib/meshcoreRoomCredentialStorage';
 import {
@@ -368,7 +440,11 @@ import {
 } from '../lib/meshcoreRoomLoginPathSync';
 import { meshcoreIsRoomLoginQueued } from '../lib/meshcoreRoomLoginQueue';
 import { resolveMeshcoreRoomLoginRouteBytes } from '../lib/meshcoreRoomLoginRouteResolve';
-import { applyMeshcoreRoomLoginFailure } from '../lib/meshcoreRoomSavedSecrets';
+import { buildSendTxtMsgFrame } from '../lib/meshcoreRoomPostRpc';
+import {
+  applyMeshcoreRoomLoginFailure,
+  meshcoreRoomRememberedCredential,
+} from '../lib/meshcoreRoomSavedSecrets';
 import {
   meshcoreRoomPostSendErrorMessage,
   meshcoreRoomPostSendErrorStored,
@@ -393,11 +469,20 @@ import {
   meshcoreRoomLoginErrorIsNoRoute,
   meshcoreRoomLogout,
   meshcoreRoomLogoutFailureMessage,
-  meshcoreRoomTryRelogin,
+  meshcoreRoomTryEnsureCanPost,
   meshcoreThrowIfRoomLoginAborted,
   meshcoreTryRemoteServerLogin,
 } from '../lib/meshcoreRoomSession';
-import { pickMostOverdueRoom, type RoomSyncSchedulerNode } from '../lib/meshcoreRoomSyncScheduler';
+import {
+  meshcoreRoomStatusPingTraceResult,
+  meshcoreShouldPingRoomViaStatus,
+  runMeshcoreRoomStatusWithNotFoundRestore,
+} from '../lib/meshcoreRoomStatusPing';
+import {
+  isMeshcoreRoomSyncSelectable,
+  pickMostOverdueRoom,
+  type RoomSyncSchedulerNode,
+} from '../lib/meshcoreRoomSyncScheduler';
 import {
   getMeshcoreRoomLastPostAt,
   getMeshcoreRoomSyncConfig,
@@ -408,6 +493,7 @@ import {
   setMeshcoreRoomSyncConfig,
   touchMeshcoreRoomLastSyncAt,
 } from '../lib/meshcoreRoomSyncStorage';
+import { runMeshcoreSelfTelemetryRequest } from '../lib/meshcoreSelfTelemetryRpc';
 import {
   meshcoreMessageStoreId,
   meshcoreSortedStorePrior,
@@ -420,6 +506,7 @@ import {
 } from '../lib/meshcoreTelemetryPrivacy';
 import {
   cancelAllPendingMeshcoreTracePaths,
+  type MeshcoreTracePathResult,
   resetMeshcoreTracePathMultiplexOnDisconnect,
   startMeshcoreTracePathMultiplexed,
 } from '../lib/meshcoreTracePathMultiplex';
@@ -432,6 +519,7 @@ import {
   type MeshcoreTraceRoutePrimeMetrics,
   primeMeshcoreTraceRouteWithFallback,
 } from '../lib/meshcoreTraceRoutePrime';
+import { type MeshcoreTraceWirePath, meshcoreTraceWirePath } from '../lib/meshcoreTraceWirePath';
 import {
   coerceMeshcoreExportPrivateKeyResult,
   CONTACT_TYPE_LABELS,
@@ -456,6 +544,7 @@ import {
   meshcoreMinimalNodeFromAdvertEvent,
   meshcorePreviousAdvertNameForRebuild,
   meshcoreRemoveContactErrorMessage,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
   meshcoreScaledAdvLatLonToDeg,
   meshcoreSyntheticPlaceholderPubKeyHex,
   meshcoreTelemetryGpsAltitudeMeters,
@@ -491,7 +580,11 @@ import {
 import { getOfflineIdentityIdForProtocol } from '../lib/offlineProtocolIdentities';
 import { publishOurPositionReference } from '../lib/ourPositionReference';
 import { parseStoredJson } from '../lib/parseStoredJson';
-import { clearRadioSelfPosition } from '../lib/radioSelfPosition';
+import {
+  clearRadioSelfPosition,
+  readRadioSelfPosition,
+  recordRadioSelfPosition,
+} from '../lib/radioSelfPosition';
 import { reactionGlyphFromPicker } from '../lib/reactions';
 import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import {
@@ -505,6 +598,12 @@ import {
 } from '../lib/repeaterCommandService';
 import { createRepeaterRemoteRpcQueue } from '../lib/repeaterRemoteRpcQueue';
 import { createRfReconnectController } from '../lib/rfReconnectController';
+import { isSerialPostWakeUntrusted, noteSerialDeliveryFailure } from '../lib/serialDeliveryHealth';
+import {
+  beginSerialPostWakeUntrustedWindow,
+  runSerialDeliveryProbe,
+  serialDeadThresholdMs,
+} from '../lib/serialDeliveryProbe';
 import { registerMeshcoreSerialDisconnectTarget } from '../lib/serialDisconnectRouter';
 import {
   captureSerialIdentityForRediscovery,
@@ -513,30 +612,32 @@ import {
 import {
   escalateSerialReconnectExhaustion,
   forgetGrantedSerialPortBestEffort,
-  SERIAL_DEAD_THRESHOLD_MS,
   SERIAL_STALE_THRESHOLD_MS,
   SERIAL_WATCHDOG_INTERVAL_MS,
 } from '../lib/serialPortRecovery';
 import { LAST_SERIAL_PORT_KEY, persistSerialPortIdentity } from '../lib/serialPortSignature';
 import { registerMeshcoreSession } from '../lib/sessions/meshcoreSession';
+import { afterStartupDbPrune } from '../lib/startupDbPrune';
 import { getStoredMeshProtocol } from '../lib/storedMeshProtocol';
 import { messageRecordsToChatMessages, nodeRecordsToMeshNodeMap } from '../lib/storeRecordAdapters';
 import {
+  computeMeshcoreDmAckWaitMs,
   computeRoomPostTotalTimeoutMs,
   MESHCORE_MAX_RECONNECT_DELAY_MS,
   MESHCORE_PLANNED_REBOOT_RECONNECT_DELAY_MS,
   MESHCORE_POST_CONNECT_SELF_TELEMETRY_DRAIN_WAIT_MS,
   MESHCORE_POST_CONNECT_SELF_TELEMETRY_TIMEOUT_MS,
-  MESHCORE_REPEATER_PING_SETTLE_MAX_MS,
+  MESHCORE_REPEATER_ADMIN_RF_IDLE_MS,
+  MESHCORE_REPEATER_ADMIN_SENT_WAIT_MS,
+  MESHCORE_REPEATER_PING_SETTLE_SOFT_MS,
   MESHCORE_ROOM_AUTO_LOGIN_DEBOUNCE_MS,
-  MESHCORE_ROOM_LOGIN_HOP_BASE_MS,
-  MESHCORE_ROOM_LOGIN_HOP_INCREMENT_MS,
   MESHCORE_ROOM_LOGIN_ROUTE_RESOLVE_MAX_MS,
   MESHCORE_ROOM_LOGIN_TOTAL_TIMEOUT_MS,
   MESHCORE_ROOM_SYNC_MIN_MESH_TX_SPACING_MS,
   MESHCORE_ROOM_SYNC_ROUTE_RESOLVE_FAST_MS,
   MESHCORE_ROOM_SYNC_TICK_MS,
   MESHCORE_STATS_POLL_MS,
+  MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS,
   MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
   MESHCORE_WAITING_MESSAGES_POLL_MS,
   MESHCORE_WAITING_MESSAGES_SILENT_TIMEOUT_MS,
@@ -567,6 +668,7 @@ import {
   removeNode,
   useNodeStore,
 } from '../stores/nodeStore';
+import { useNoiseFloorHistoryStore } from '../stores/noiseFloorHistoryStore';
 import { computePathHash, usePathHistoryStore } from '../stores/pathHistoryStore';
 import { useRepeaterSignalStore } from '../stores/repeaterSignalStore';
 
@@ -670,6 +772,7 @@ export function useMeshcoreRuntime() {
   >([]);
   /** True once a contacts dump from the connected radio has been applied this session. */
   const [meshcoreRadioContactsLoaded, setMeshcoreRadioContactsLoaded] = useState(false);
+  const meshcoreRadioContactsLoadedRef = useRef(false);
   const [meshcorePubKeyHexByNodeId, setMeshcorePubKeyHexByNodeId] = useState<Map<number, string>>(
     new Map(),
   );
@@ -704,6 +807,25 @@ export function useMeshcoreRuntime() {
   const [meshcoreNeighborErrors, setMeshcoreNeighborErrors] = useState<Map<number, string>>(
     new Map(),
   );
+  const [meshcoreOwnerInfo, setMeshcoreOwnerInfo] = useState<Map<number, MeshcoreOwnerInfoEntry>>(
+    new Map(),
+  );
+  const meshcoreOwnerInfoRef = useRef<Map<number, MeshcoreOwnerInfoEntry>>(new Map());
+  const meshcoreOwnerInfoInFlightRef = useRef<Map<number, Promise<MeshcoreOwnerInfoEntry>>>(
+    new Map(),
+  );
+  /** Setup generation / identity that minted the current owner-info cache (invalid across reconnect). */
+  const meshcoreOwnerInfoCacheGenRef = useRef(-1);
+  const meshcoreOwnerInfoCacheIdentityRef = useRef<string | null>(null);
+  const [meshcoreAnonBasic, setMeshcoreAnonBasic] = useState<Map<number, MeshcoreAnonBasicEntry>>(
+    new Map(),
+  );
+  const meshcoreAnonBasicRef = useRef<Map<number, MeshcoreAnonBasicEntry>>(new Map());
+  const meshcoreAnonBasicInFlightRef = useRef<Map<number, Promise<MeshcoreAnonBasicEntry>>>(
+    new Map(),
+  );
+  const meshcoreAnonBasicCacheGenRef = useRef(-1);
+  const meshcoreAnonBasicCacheIdentityRef = useRef<string | null>(null);
   const [meshcoreCliHistories, setMeshcoreCliHistories] = useState<Map<number, CliHistoryEntry[]>>(
     new Map(),
   );
@@ -711,8 +833,9 @@ export function useMeshcoreRuntime() {
   const [manualAddContacts, setManualAddContacts] = useState<boolean>(() => {
     try {
       return localStorage.getItem(MANUAL_CONTACTS_KEY) === 'true';
-    } catch {
-      // catch-no-log-ok localStorage read error — return safe default
+    } catch (e: unknown) {
+      console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+
       return false;
     }
   });
@@ -733,6 +856,8 @@ export function useMeshcoreRuntime() {
   const mqttStatusRef = useRef<MQTTStatus>('disconnected');
 
   const connRef = useRef<MeshCoreConnection | null>(null);
+  /** True once this connection's DeviceInfo carried a path hash mode byte (v1.14+ frame). */
+  const meshcoreDeviceReportedPathHashModeRef = useRef(false);
   const meshcoreConnectTypeRef = useRef<'ble' | 'serial' | 'tcp'>('ble');
   const meshcoreIngressDetachRef = useRef<(() => void) | null>(null);
   const meshcoreIngestDetachRef = useRef<(() => void) | null>(null);
@@ -825,6 +950,23 @@ export function useMeshcoreRuntime() {
   const outPathMapRef = useRef<Map<number, Uint8Array>>(new Map());
   /** Last-seen companion outPathLen per node (packed hash size survives intermittent getContacts misses). */
   const radioContactPathLenByNodeRef = useRef<Map<number, number>>(new Map());
+  /** Filled after route-escalation deps useMemo; Room Ping reads this before that declaration. */
+  const meshcoreRepeaterRouteEscalationSharedDepsRef = useRef<
+    Pick<
+      MeshcoreRepeaterRouteEscalationDeps,
+      | 'resetContactPath'
+      | 'resolveRouteKind'
+      | 'escalationScope'
+      | 'captureEscalationContext'
+      | 'isEscalationContextCurrent'
+    >
+  >({
+    resetContactPath: () => Promise.resolve(false),
+    resolveRouteKind: () => 'unknown',
+    escalationScope: () => null,
+    captureEscalationContext: () => ({ identity: null, connection: null }),
+    isEscalationContextCurrent: () => false,
+  });
   const pathHashModeRef = useRef(state.pathHashMode);
   // nodeId → nickname (from JSON import or DB)
   const nicknameMapRef = useRef<Map<number, string>>(new Map());
@@ -874,15 +1016,22 @@ export function useMeshcoreRuntime() {
   const refreshOurPositionMeshCoreRef = useRef<() => Promise<OurPosition | null>>(() =>
     Promise.resolve(null),
   );
-  /** Post-connect self telemetry (altitude); assigned to {@link requestTelemetry} below. */
-  const requestTelemetryMeshCoreRef = useRef<
-    (nodeId: number, opts?: { timeoutMs?: number }) => Promise<void>
-  >(async () => {});
+  /** Drop superseded host/IP lookups so they cannot overwrite newer radio GPS. */
+  const refreshOurPositionGenerationRef = useRef(0);
+  /**
+   * Post-connect companion self telemetry (4-byte CMD_SEND_TELEMETRY_REQ → LPP GPS/altitude).
+   * Assigned to {@link requestSelfTelemetry} below (initConn runs earlier in the hook).
+   */
+  const requestSelfTelemetryMeshCoreRef = useRef<(opts?: { timeoutMs?: number }) => Promise<void>>(
+    async () => {},
+  );
   /** Rate-limit debug logs when optional packet-logger IPC publish fails. */
   const lastPacketLogPublishFailureLogAtRef = useRef(0);
   const meshcoreHookMountedRef = useRef(true);
   const repeaterCommandServiceRef = useRef<RepeaterCommandService | null>(null);
   const repeaterCliQueueRef = useRef(createMeshcoreRepeaterCliQueue());
+  /** Monotonic id so CLI exchanges never share an in-flight coalesce slot. */
+  const repeaterCliCoalesceSeqRef = useRef(0);
   const repeaterRemoteRpcRef = useRef(createRepeaterRemoteRpcQueue());
   const lastMeshcoreRoomSyncTxAtRef = useRef(0);
   const roomSyncSchedulerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -912,6 +1061,12 @@ export function useMeshcoreRuntime() {
   const prevStatsTimestampRef = useRef<number | null>(null);
   /** Periodic poll for local radio stats ({@link MESHCORE_STATS_POLL_MS}). */
   const meshcoreStatsPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  /**
+   * Connection that currently owns the in-flight stats poll. Concurrent getStats* on the same
+   * conn share one Stats event and hang; a newer conn supersedes so reconnect is not blocked by
+   * a retired promise, and late finally from the retired fetch cannot clear the new owner.
+   */
+  const meshcoreStatsInFlightConnRef = useRef<MeshCoreConnection | null>(null);
   const requestRepeaterStatusRef = useRef<((nodeId: number) => Promise<unknown>) | null>(null);
   const postRebootStatusSchedulerRef = useRef<RepeaterPostRebootStatusScheduler | null>(null);
   postRebootStatusSchedulerRef.current ??= createRepeaterPostRebootStatusScheduler(
@@ -947,123 +1102,149 @@ export function useMeshcoreRuntime() {
     if (meshcoreTcpBridgeDeadRef.current) {
       return;
     }
-    let coreStats: Awaited<ReturnType<MeshCoreConnection['getStatsCore']>>;
+    // meshcore.js getStats uses once(Stats)+type filter; overlapping polls / Promise.all drop waiters.
+    // Same connection: skip. Different/retired owner: supersede so reconnect can poll.
+    if (meshcoreStatsInFlightConnRef.current === conn) return;
+    meshcoreStatsInFlightConnRef.current = conn;
     try {
-      coreStats = await conn.getStatsCore();
-    } catch {
-      // catch-no-log-ok getStatsCore optional on some transports
-      return;
-    }
+      let coreStats: Awaited<ReturnType<MeshCoreConnection['getStatsCore']>>;
+      try {
+        coreStats = await conn.getStatsCore();
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
 
-    const core = coreStats.data;
-    // STATS CORE queue_len = PacketManager outbound total (MeshCore stats_binary_frames.md).
-    // Do not merge conn.getStatus(self): companion CMD_SEND_STATUS_REQ resolves the pubkey via
-    // lookupContactByPubKey; self is often not a contact row, so the request fails with NOT_FOUND.
-    const queueLenCapped = Math.min(
-      queueLenFromMeshCoreCoreStatsRaw(coreStats.raw, core.queueLen),
-      256,
-    );
-    if (queueLenCapped >= 250) {
-      const raw = coreStats.raw;
-      const rawHex =
-        raw != null && raw.length > 0
-          ? Array.from(raw)
-              .map((b) => b.toString(16).padStart(2, '0'))
-              .join('')
-          : 'none';
-      console.debug(
-        `[useMeshcoreRuntime] high queue depth=${queueLenCapped} meshcoreJsParsed=${core.queueLen} rawLen=${raw?.length ?? 0} rawHex=${rawHex}`,
+        return;
+      }
+      // Retired after reconnect — do not write into the active session.
+      if (connRef.current !== conn) return;
+
+      const core = coreStats.data;
+      // STATS CORE queue_len = PacketManager outbound total (MeshCore stats_binary_frames.md).
+      // Do not merge conn.getStatus(self): companion CMD_SEND_STATUS_REQ resolves the pubkey via
+      // lookupContactByPubKey; self is often not a contact row, so the request fails with NOT_FOUND.
+      const queueLenCapped = Math.min(
+        queueLenFromMeshCoreCoreStatsRaw(coreStats.raw, core.queueLen),
+        256,
       );
-    }
-    setQueueStatus({ free: 256 - queueLenCapped, maxlen: 256, res: 0 });
-    const now = Date.now();
-    setSelfInfo((prev) => (prev ? { ...prev, batteryMilliVolts: core.batteryMilliVolts } : prev));
+      if (queueLenCapped >= 250) {
+        const raw = coreStats.raw;
+        const rawHex =
+          raw != null && raw.length > 0
+            ? Array.from(raw)
+                .map((b) => b.toString(16).padStart(2, '0'))
+                .join('')
+            : 'none';
+        console.debug(
+          `[useMeshcoreRuntime] high queue depth=${queueLenCapped} meshcoreJsParsed=${core.queueLen} rawLen=${raw?.length ?? 0} rawHex=${rawHex}`,
+        );
+      }
+      setQueueStatus({ free: 256 - queueLenCapped, maxlen: 256, res: 0 });
+      const now = Date.now();
+      setSelfInfo((prev) => (prev ? { ...prev, batteryMilliVolts: core.batteryMilliVolts } : prev));
 
-    if (core.batteryMilliVolts > 0) {
-      const batteryLevel = meshcoreMilliVoltsToApproximateBatteryPercent(core.batteryMilliVolts);
-      const voltage = core.batteryMilliVolts / 1000;
-      setTelemetry((prev) =>
-        [...prev, { timestamp: now, voltage, batteryLevel }].slice(-MAX_TELEMETRY_POINTS),
-      );
-    }
+      if (core.batteryMilliVolts > 0) {
+        const batteryLevel = meshcoreMilliVoltsToApproximateBatteryPercent(core.batteryMilliVolts);
+        const voltage = core.batteryMilliVolts / 1000;
+        setTelemetry((prev) =>
+          [...prev, { timestamp: now, voltage, batteryLevel }].slice(-MAX_TELEMETRY_POINTS),
+        );
+      }
 
-    let radioStats: Awaited<ReturnType<MeshCoreConnection['getStatsRadio']>>;
-    let packetStats: Awaited<ReturnType<MeshCoreConnection['getStatsPackets']>>;
-    try {
-      [radioStats, packetStats] = await Promise.all([conn.getStatsRadio(), conn.getStatsPackets()]);
-    } catch {
-      // catch-no-log-ok getStatsRadio/getStatsPackets optional
-      return;
-    }
+      let radioStats: Awaited<ReturnType<MeshCoreConnection['getStatsRadio']>>;
+      let packetStats: Awaited<ReturnType<MeshCoreConnection['getStatsPackets']>>;
+      // Sequential: meshcore.js once(Stats) + type filter drops a parallel waiter on the first reply.
+      try {
+        radioStats = await conn.getStatsRadio();
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
 
-    const radio = radioStats.data;
-    const packet = packetStats.data;
+        return;
+      }
+      if (connRef.current !== conn) return;
 
-    let channelUtilization: number | undefined;
-    let airUtilTx: number | undefined;
+      try {
+        packetStats = await conn.getStatsPackets();
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
 
-    if (prevTxAirSecsRef.current !== null && prevStatsTimestampRef.current !== null) {
-      const deltaTxAirSecs = radio.txAirSecs - prevTxAirSecsRef.current;
-      const deltaTimeSecs = (now - prevStatsTimestampRef.current) / 1000;
-      if (deltaTimeSecs > 0 && deltaTxAirSecs >= 0) {
-        airUtilTx = (deltaTxAirSecs / deltaTimeSecs) * 100;
-        channelUtilization = airUtilTx;
+        return;
+      }
+      if (connRef.current !== conn) return;
+
+      const radio = radioStats.data;
+      const packet = packetStats.data;
+
+      let channelUtilization: number | undefined;
+      let airUtilTx: number | undefined;
+
+      if (prevTxAirSecsRef.current !== null && prevStatsTimestampRef.current !== null) {
+        const deltaTxAirSecs = radio.txAirSecs - prevTxAirSecsRef.current;
+        const deltaTimeSecs = (now - prevStatsTimestampRef.current) / 1000;
+        if (deltaTimeSecs > 0 && deltaTxAirSecs >= 0) {
+          airUtilTx = (deltaTxAirSecs / deltaTimeSecs) * 100;
+          channelUtilization = airUtilTx;
+        }
+      }
+
+      prevTxAirSecsRef.current = radio.txAirSecs;
+      prevStatsTimestampRef.current = now;
+
+      const localStats: MeshCoreLocalStats = {
+        batteryMilliVolts: core.batteryMilliVolts,
+        uptimeSecs: core.uptimeSecs,
+        queueLen: queueLenCapped,
+        noiseFloor: radio.noiseFloor,
+        lastRssi: radio.lastRssi,
+        lastSnr: radio.lastSnr,
+        txAirSecs: radio.txAirSecs,
+        rxAirSecs: radio.rxAirSecs,
+        recv: packet.recv,
+        sent: packet.sent,
+        nSentFlood: packet.nSentFlood,
+        nSentDirect: packet.nSentDirect,
+        nRecvFlood: packet.nRecvFlood,
+        nRecvDirect: packet.nRecvDirect,
+        nRecvErrors: packet.nRecvErrors ?? undefined,
+        channelUtilization,
+        airUtilTx,
+        fetchedAt: now,
+      };
+
+      const myNodeId = myNodeNumRef.current || state.myNodeNum;
+      if (myNodeId > 0) {
+        setNodes((prev) => {
+          const updated = new Map(prev);
+          const node = prev.get(myNodeId);
+          const fallbackName =
+            selfInfoRef.current?.name?.trim() || `Node-${myNodeId.toString(16).toUpperCase()}`;
+          updated.set(myNodeId, {
+            ...(node ?? {
+              node_id: myNodeId,
+              long_name: fallbackName,
+              short_name: '',
+              hw_model: 'Unknown',
+              battery: meshcoreMilliVoltsToApproximateBatteryPercent(core.batteryMilliVolts) ?? 0,
+              snr: radio.lastSnr,
+              rssi: radio.lastRssi,
+              last_heard: Math.floor(now / 1000),
+              latitude: null,
+              longitude: null,
+              hops_away: 0,
+            }),
+            voltage: core.batteryMilliVolts / 1000,
+            channel_utilization: channelUtilization ?? node?.channel_utilization,
+            air_util_tx: airUtilTx ?? node?.air_util_tx,
+            meshcore_local_stats: localStats,
+          });
+          return updated;
+        });
+      }
+      meshcoreLastDataReceivedRef.current = Date.now();
+    } finally {
+      if (meshcoreStatsInFlightConnRef.current === conn) {
+        meshcoreStatsInFlightConnRef.current = null;
       }
     }
-
-    prevTxAirSecsRef.current = radio.txAirSecs;
-    prevStatsTimestampRef.current = now;
-
-    const localStats: MeshCoreLocalStats = {
-      batteryMilliVolts: core.batteryMilliVolts,
-      uptimeSecs: core.uptimeSecs,
-      queueLen: queueLenCapped,
-      noiseFloor: radio.noiseFloor,
-      lastRssi: radio.lastRssi,
-      lastSnr: radio.lastSnr,
-      txAirSecs: radio.txAirSecs,
-      rxAirSecs: radio.rxAirSecs,
-      recv: packet.recv,
-      sent: packet.sent,
-      nSentFlood: packet.nSentFlood,
-      nSentDirect: packet.nSentDirect,
-      nRecvFlood: packet.nRecvFlood,
-      nRecvDirect: packet.nRecvDirect,
-      nRecvErrors: packet.nRecvErrors ?? undefined,
-      channelUtilization,
-      airUtilTx,
-    };
-
-    const myNodeId = myNodeNumRef.current || state.myNodeNum;
-    if (myNodeId > 0) {
-      setNodes((prev) => {
-        const updated = new Map(prev);
-        const node = prev.get(myNodeId);
-        const fallbackName =
-          selfInfoRef.current?.name?.trim() || `Node-${myNodeId.toString(16).toUpperCase()}`;
-        updated.set(myNodeId, {
-          ...(node ?? {
-            node_id: myNodeId,
-            long_name: fallbackName,
-            short_name: '',
-            hw_model: 'Unknown',
-            battery: meshcoreMilliVoltsToApproximateBatteryPercent(core.batteryMilliVolts) ?? 0,
-            snr: radio.lastSnr,
-            rssi: radio.lastRssi,
-            last_heard: Math.floor(now / 1000),
-            latitude: null,
-            longitude: null,
-            hops_away: 0,
-          }),
-          voltage: core.batteryMilliVolts / 1000,
-          channel_utilization: channelUtilization ?? node?.channel_utilization,
-          air_util_tx: airUtilTx ?? node?.air_util_tx,
-          meshcore_local_stats: localStats,
-        });
-        return updated;
-      });
-    }
-    meshcoreLastDataReceivedRef.current = Date.now();
   }, [state.myNodeNum]);
 
   const buildNodesFromContactsRef = useRef<
@@ -1149,6 +1330,18 @@ export function useMeshcoreRuntime() {
   }, [meshcoreTraceResults]);
 
   useEffect(() => {
+    meshcoreOwnerInfoRef.current = meshcoreOwnerInfo;
+  }, [meshcoreOwnerInfo]);
+
+  useEffect(() => {
+    meshcoreAnonBasicRef.current = meshcoreAnonBasic;
+  }, [meshcoreAnonBasic]);
+
+  useEffect(() => {
+    meshcoreRadioContactsLoadedRef.current = meshcoreRadioContactsLoaded;
+  }, [meshcoreRadioContactsLoaded]);
+
+  useEffect(() => {
     waitingMessagesCountRef.current = waitingMessagesCount;
   }, [waitingMessagesCount]);
 
@@ -1166,7 +1359,19 @@ export function useMeshcoreRuntime() {
   }, [state.myNodeNum]);
 
   useEffect(() => {
+    const prev = pathHashModeRef.current;
     pathHashModeRef.current = state.pathHashMode;
+    // Radio 0xFF does not encode path-hash width; stale history at the old width must not
+    // seed TRACE after the companion mode changes.
+    if (
+      isMeshcorePathHashMode(prev) &&
+      isMeshcorePathHashMode(state.pathHashMode) &&
+      prev !== state.pathHashMode
+    ) {
+      usePathHistoryStore.getState().clearAll();
+      outPathMapRef.current.clear();
+      radioContactPathLenByNodeRef.current.clear();
+    }
   }, [state.pathHashMode]);
 
   // Start stats polling when configured (after contacts dump — not during initConn).
@@ -1178,7 +1383,9 @@ export function useMeshcoreRuntime() {
         if (meshcoreInitConnInFlightRef.current) return;
         if (isMeshcoreTcpOpenHopDeadAccepted()) return;
         void fetchAndUpdateLocalStats().catch((e: unknown) => {
-          console.warn('[useMeshcoreRuntime] periodic stats poll failed ' + errLikeToLogString(e));
+          console.warn(
+            'mcL1190 [useMeshcoreRuntime] periodic stats poll failed ' + errLikeToLogString(e),
+          );
         });
       }, MESHCORE_STATS_POLL_MS);
 
@@ -1186,7 +1393,9 @@ export function useMeshcoreRuntime() {
       // before-dump can already show configured; interval will pick up once init finishes).
       if (!meshcoreInitConnInFlightRef.current) {
         void fetchAndUpdateLocalStats().catch((e: unknown) => {
-          console.warn('[useMeshcoreRuntime] initial stats fetch failed ' + errLikeToLogString(e));
+          console.warn(
+            'mcL1191 [useMeshcoreRuntime] initial stats fetch failed ' + errLikeToLogString(e),
+          );
         });
       }
     }
@@ -1218,7 +1427,9 @@ export function useMeshcoreRuntime() {
         triggerRoomAutoLoginRef.current();
       })
       .catch((e: unknown) => {
-        console.warn('[useMeshcoreRuntime] hydrate room settings failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1192 [useMeshcoreRuntime] hydrate room settings failed ' + errLikeToLogString(e),
+        );
       });
   }, [state.status]);
 
@@ -1264,7 +1475,7 @@ export function useMeshcoreRuntime() {
       await tryAutoLaunchMqtt('meshcore');
     })().catch((e: unknown) => {
       console.warn(
-        '[useMeshcoreRuntime] MQTT auto-launch after identity persist failed ' +
+        'mcL1193 [useMeshcoreRuntime] MQTT auto-launch after identity persist failed ' +
           errLikeToLogString(e),
       );
     });
@@ -1273,19 +1484,18 @@ export function useMeshcoreRuntime() {
   /** Reload MeshCore contacts + hop counts from SQLite (mount, and after disconnect). */
   const reloadMeshcoreNodesFromDb = useCallback(
     async (opts?: { hydrateMessages?: boolean; beforeCommit?: () => boolean }) => {
-      const [rows, dbMsgs, savedNodes] = await Promise.all([
-        window.electronAPI.db.getMeshcoreContacts(),
-        loadMeshcoreMessagesForHydration(),
-        loadMeshcoreSavedHopRowsForHydration(),
-      ]);
+      // The mount load runs before App's post-prune hydrate; without this wait it reads rows the
+      // startup prune is about to delete, and the later upsert hydrate never removes them.
+      await afterStartupDbPrune();
+      const snap = await loadMeshcoreIdentityHydrationSnapshot();
       if (opts?.beforeCommit && !opts.beforeCommit()) return;
 
-      const dbContacts = rows as MeshcoreContactDbRow[];
-      const meshcoreRows = dbMsgs;
+      const dbContacts = snap.contacts;
+      const meshcoreRows = snap.messages;
       const mappedPreview = mapMeshcoreDbRowsToChatMessages(meshcoreRows);
       const initial = buildMeshcoreNodeMapFromDb(
         dbContacts,
-        savedNodes,
+        snap.savedNodes,
         mappedPreview,
         myNodeNumRef.current,
       );
@@ -1336,8 +1546,15 @@ export function useMeshcoreRuntime() {
         setMessages((prev) => mergeMeshcoreDbHydrationWithLive(prev, mapped));
         // Send/reply/dedup read `messageStore`, so mount hydration has to land there too.
         if (storeId) {
-          upsertMessageRecordsForIdentity(storeId, meshcoreHydratedMessageRecords(mapped));
+          upsertMessageRecordsForIdentity(
+            storeId,
+            meshcoreHydratedMessageRecords(mapped, meshcoreRows),
+          );
         }
+      }
+      if (opts?.hydrateMessages && storeId) {
+        // App post-prune MeshCore refresh skips only for this identity bucket.
+        markMeshcoreColdStoreHydrated(storeId);
       }
     },
     [],
@@ -1350,7 +1567,9 @@ export function useMeshcoreRuntime() {
         beforeCommit: () =>
           !skipMountDbHydrationCommitRef.current && !meshcoreNodesAppliedRef.current,
       }).catch((e: unknown) => {
-        console.warn('[useMeshcoreRuntime] initial db reload failed ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1194 [useMeshcoreRuntime] initial db reload failed ' + errLikeToLogString(e),
+        );
       });
     });
   }, [reloadMeshcoreNodesFromDb]);
@@ -1429,7 +1648,7 @@ export function useMeshcoreRuntime() {
               return prev;
             }
             inserted = true;
-            return trimChatMessagesToMax([...prev, msg], MAX_IN_MEMORY_CHAT_MESSAGES);
+            return trimMeshcoreChatMessages([...prev, msg]);
           });
         });
         result = {
@@ -1463,7 +1682,7 @@ export function useMeshcoreRuntime() {
               }
               return prev;
             }
-            return trimChatMessagesToMax([...prev, result.message], MAX_IN_MEMORY_CHAT_MESSAGES);
+            return trimMeshcoreChatMessages([...prev, result.message]);
           });
         });
       }
@@ -1476,7 +1695,7 @@ export function useMeshcoreRuntime() {
             .saveMeshcoreMessage(messageToDbRow(result.message, myNodeNumRef.current))
             .catch((e: unknown) => {
               console.warn(
-                '[useMeshcoreRuntime] saveMeshcoreMessage error ' + errLikeToLogString(e),
+                'mcL1195 [useMeshcoreRuntime] saveMeshcoreMessage error ' + errLikeToLogString(e),
               );
             });
         }
@@ -1506,7 +1725,8 @@ export function useMeshcoreRuntime() {
               .saveMeshcoreMessage(messageToDbRow(result.message, myNodeNumRef.current))
               .catch((e: unknown) => {
                 console.warn(
-                  '[useMeshcoreRuntime] saveMeshcoreMessage (batch) error ' + errLikeToLogString(e),
+                  'mcL1196 [useMeshcoreRuntime] saveMeshcoreMessage (batch) error ' +
+                    errLikeToLogString(e),
                 );
               });
           }
@@ -1540,7 +1760,7 @@ export function useMeshcoreRuntime() {
               continue;
             }
           }
-          next = trimChatMessagesToMax([...next, msg], MAX_IN_MEMORY_CHAT_MESSAGES);
+          next = trimMeshcoreChatMessages([...next, msg]);
         }
         return next;
       });
@@ -1625,7 +1845,8 @@ export function useMeshcoreRuntime() {
           })
           .catch((e: unknown) => {
             console.warn(
-              '[useMeshcoreRuntime] saveMeshcoreContact (mqtt chat) error ' + errLikeToLogString(e),
+              'mcL1197 [useMeshcoreRuntime] saveMeshcoreContact (mqtt chat) error ' +
+                errLikeToLogString(e),
             );
           });
       }
@@ -1669,14 +1890,14 @@ export function useMeshcoreRuntime() {
         deferDbMerge?: boolean;
         /** Skip path-history writes during large radio contact sync. */
         deferPathHistory?: boolean;
+        /** Explicit sync must never publish a snapshot from a disconnected generation. */
+        assertCurrent?: () => void;
+        awaitPersistence?: boolean;
+        radioSnapshotBefore?: string;
       },
     ): Promise<Map<number, MeshNode>> => {
       const prevSnap = opts?.previousNodes ?? new Map<number, MeshNode>();
       const nextNodes = new Map<number, MeshNode>();
-      pubKeyMapRef.current.clear();
-      pubKeyPrefixMapRef.current.clear();
-      outPathMapRef.current.clear();
-      radioContactPathLenByNodeRef.current.clear();
       // Persisted hop counts from `nodes` are the source of truth across app restarts and
       // contact-table cleanups. Pre-fetch so each contact merge can fall back when the radio
       // reports no outPath and prevSnap has no entry yet.
@@ -1693,10 +1914,33 @@ export function useMeshcoreRuntime() {
         }
       } catch (e) {
         console.warn(
-          '[useMeshcoreRuntime] buildNodesFromContacts: getNodes for hops fallback ' +
+          'mcL1198 [useMeshcoreRuntime] buildNodesFromContacts: getNodes for hops fallback ' +
             errLikeToLogString(e),
         );
       }
+      opts?.assertCurrent?.();
+      const staged = opts?.awaitPersistence === true;
+      const baselinePubKeys = new Map(pubKeyMapRef.current);
+      const baselinePrefixes = new Map(pubKeyPrefixMapRef.current);
+      const baselinePaths = new Map(outPathMapRef.current);
+      const baselineNames = new Map(
+        contacts.map((contact) => {
+          const id = pubkeyToNodeId(contact.publicKey);
+          return [id, rememberedMeshcoreLiveAdvertName(id)] as const;
+        }),
+      );
+      const buildPubKeys = staged ? new Map<number, Uint8Array>() : pubKeyMapRef.current;
+      const buildPrefixes = staged ? new Map<string, number>() : pubKeyPrefixMapRef.current;
+      const buildPaths = staged ? new Map<number, Uint8Array>() : outPathMapRef.current;
+      const baselinePathLens = new Map(radioContactPathLenByNodeRef.current);
+      const buildPathLens = staged
+        ? new Map<number, number>()
+        : radioContactPathLenByNodeRef.current;
+      const advertNames = new Map<number, string>();
+      buildPubKeys.clear();
+      buildPrefixes.clear();
+      buildPaths.clear();
+      buildPathLens.clear();
       const pendingDbRows: ReturnType<typeof contactToDbRow>[] = [];
       for (const contact of contacts) {
         const base = meshcoreContactToMeshNode(contact);
@@ -1728,7 +1972,8 @@ export function useMeshcoreRuntime() {
             radioLastAdvert: contact.lastAdvert,
           },
         );
-        rememberMeshcoreLiveAdvertName(base.node_id, mergedAdvName);
+        if (staged) advertNames.set(base.node_id, mergedAdvName);
+        else rememberMeshcoreLiveAdvertName(base.node_id, mergedAdvName);
         const node: MeshNode = {
           ...base,
           last_heard,
@@ -1749,8 +1994,17 @@ export function useMeshcoreRuntime() {
           node.hw_model = mergedHwModel;
         }
         nextNodes.set(node.node_id, node);
-        pubKeyMapRef.current.set(node.node_id, contact.publicKey);
-        outPathMapRef.current.set(node.node_id, slicedPath);
+        buildPubKeys.set(node.node_id, contact.publicKey);
+        buildPaths.set(node.node_id, slicedPath);
+        // Keep the radio's own path length: 0 (zero-hop direct) and 0xFF/-1 (flood) both have
+        // an empty path, and the repeater route kind needs to tell them apart.
+        if (
+          opts?.contactsFromRadio &&
+          typeof contact.outPathLen === 'number' &&
+          Number.isFinite(contact.outPathLen)
+        ) {
+          buildPathLens.set(node.node_id, contact.outPathLen);
+        }
         const contactPathBytes = slicedPath.length > 0 ? Array.from(slicedPath) : [];
         if (!opts?.deferPathHistory && contactPathBytes.length > 0) {
           const pathHash = computePathHash(contactPathBytes);
@@ -1765,7 +2019,7 @@ export function useMeshcoreRuntime() {
         const prefix = Array.from(contact.publicKey.slice(0, 6))
           .map((b) => b.toString(16).padStart(2, '0'))
           .join('');
-        pubKeyPrefixMapRef.current.set(prefix, node.node_id);
+        buildPrefixes.set(prefix, node.node_id);
         // Save with on_radio=1 when contacts came from radio
         const now = new Date().toISOString();
         const onRadio = opts?.contactsFromRadio ? 1 : 0;
@@ -1780,22 +2034,45 @@ export function useMeshcoreRuntime() {
         );
         pendingDbRows.push(dbRow);
       }
-      replaceMeshcorePubKeyRegistry(
-        contacts
-          .map((contact): [number, Uint8Array] => [
-            pubkeyToNodeId(contact.publicKey),
-            contact.publicKey,
-          ])
-          .filter(([id]) => id !== 0),
-      );
-      copyMeshcorePubKeyRegistryToRefs(pubKeyMapRef.current, pubKeyPrefixMapRef.current);
-      if (pendingDbRows.length > 0) {
-        void window.electronAPI.db.saveMeshcoreContactsBatch(pendingDbRows).catch((e: unknown) => {
-          console.warn(
-            '[useMeshcoreRuntime] saveMeshcoreContactsBatch error ' + errLikeToLogString(e),
-          );
-        });
+      if (pendingDbRows.length > 0 || opts?.radioSnapshotBefore !== undefined) {
+        const persist =
+          opts?.radioSnapshotBefore !== undefined
+            ? window.electronAPI.db.saveMeshcoreContactsBatch(
+                pendingDbRows,
+                opts.radioSnapshotBefore,
+              )
+            : window.electronAPI.db.saveMeshcoreContactsBatch(pendingDbRows);
+        if (opts?.awaitPersistence) {
+          await persist;
+          opts.assertCurrent?.();
+        } else {
+          void persist.catch((e: unknown) => {
+            console.warn(
+              'mcL1199 [useMeshcoreRuntime] saveMeshcoreContactsBatch error ' +
+                errLikeToLogString(e),
+            );
+          });
+        }
       }
+      if (staged) {
+        opts?.assertCurrent?.();
+        mergeLiveMapChanges(baselinePubKeys, pubKeyMapRef.current, buildPubKeys);
+        mergeLiveMapChanges(baselinePrefixes, pubKeyPrefixMapRef.current, buildPrefixes);
+        mergeLiveMapChanges(baselinePaths, outPathMapRef.current, buildPaths);
+        pubKeyMapRef.current = buildPubKeys;
+        pubKeyPrefixMapRef.current = buildPrefixes;
+        outPathMapRef.current = buildPaths;
+        mergeLiveMapChanges(baselinePathLens, radioContactPathLenByNodeRef.current, buildPathLens);
+        radioContactPathLenByNodeRef.current = buildPathLens;
+        for (const [id, name] of advertNames) {
+          const liveName = rememberedMeshcoreLiveAdvertName(id);
+          if (liveName === baselineNames.get(id)) rememberMeshcoreLiveAdvertName(id, name);
+          else if (liveName && nextNodes.has(id))
+            nextNodes.set(id, { ...nextNodes.get(id)!, long_name: liveName });
+        }
+      }
+      replaceMeshcorePubKeyRegistry([...buildPubKeys].filter(([id]) => id !== 0));
+      copyMeshcorePubKeyRegistryToRefs(buildPubKeys, buildPrefixes);
       if (!opts?.deferDbMerge) {
         try {
           await mergeMeshcoreContactsFromDbIntoNodeMap(nextNodes, prevSnap, {
@@ -1804,7 +2081,9 @@ export function useMeshcoreRuntime() {
             nicknameByNodeId: nicknameMapRef.current,
           });
         } catch (e) {
-          console.warn('[useMeshcoreRuntime] loadContactsFromDb error ' + errLikeToLogString(e));
+          console.warn(
+            'mcL1200 [useMeshcoreRuntime] loadContactsFromDb error ' + errLikeToLogString(e),
+          );
         }
       }
 
@@ -1861,6 +2140,8 @@ export function useMeshcoreRuntime() {
 
       for (const [nodeId, tr] of meshcoreTraceResultsRef.current) {
         if (myNodeId > 0 && nodeId === myNodeId) continue;
+        // Room Status-ping synthetics are not TraceData — do not stamp hops_away from them.
+        if (tr.fromStatusPing) continue;
         const existing = nextNodes.get(nodeId);
         if (existing) {
           const traceHops = meshcoreTracePathLenToHops(tr.pathLen);
@@ -1915,13 +2196,32 @@ export function useMeshcoreRuntime() {
   );
 
   const deferMeshcoreDbContactMerge = useCallback(
-    async (nodeMap: Map<number, MeshNode>, prevSnap: Map<number, MeshNode>) => {
+    async (
+      nodeMap: Map<number, MeshNode>,
+      prevSnap: Map<number, MeshNode>,
+      assertCurrent?: () => void,
+    ) => {
       try {
+        const pubKeys = assertCurrent ? new Map(pubKeyMapRef.current) : pubKeyMapRef.current;
+        const prefixes = assertCurrent
+          ? new Map(pubKeyPrefixMapRef.current)
+          : pubKeyPrefixMapRef.current;
+        const nicknames = assertCurrent ? new Map(nicknameMapRef.current) : nicknameMapRef.current;
         await mergeMeshcoreContactsFromDbIntoNodeMap(nodeMap, prevSnap, {
-          pubKeyByNodeId: pubKeyMapRef.current,
-          pubKeyPrefixByHex: pubKeyPrefixMapRef.current,
-          nicknameByNodeId: nicknameMapRef.current,
+          pubKeyByNodeId: pubKeys,
+          pubKeyPrefixByHex: prefixes,
+          nicknameByNodeId: nicknames,
         });
+        assertCurrent?.();
+        if (assertCurrent) {
+          // Preserve live updates received while SQLite was loading this same session.
+          for (const [key, value] of pubKeyMapRef.current) pubKeys.set(key, value);
+          for (const [key, value] of pubKeyPrefixMapRef.current) prefixes.set(key, value);
+          for (const [key, value] of nicknameMapRef.current) nicknames.set(key, value);
+          pubKeyMapRef.current = pubKeys;
+          pubKeyPrefixMapRef.current = prefixes;
+          nicknameMapRef.current = nicknames;
+        }
         for (const [nodeId, node] of nodeMap) {
           const nick = nicknameMapRef.current.get(nodeId);
           if (nick) nodeMap.set(nodeId, { ...node, long_name: nick, short_name: '' });
@@ -1929,8 +2229,9 @@ export function useMeshcoreRuntime() {
         applyMeshcoreNodesToUi(nodeMap);
       } catch (e) {
         console.warn(
-          '[useMeshcoreRuntime] deferred db contact merge failed ' + errLikeToLogString(e),
+          'mcL1201 [useMeshcoreRuntime] deferred db contact merge failed ' + errLikeToLogString(e),
         );
+        if (assertCurrent) throw e;
       }
     },
     [applyMeshcoreNodesToUi],
@@ -1981,6 +2282,7 @@ export function useMeshcoreRuntime() {
           nodeId,
           outPathMapRef.current,
           meshcorePathUpdatePendingRef.current,
+          () => radioContactPathLenByNodeRef.current,
         );
       }
       // Path updates change hop counts; debounce a full contacts rebuild for updated outPathLen.
@@ -2025,7 +2327,7 @@ export function useMeshcoreRuntime() {
   /** Returned by {@link setupEventListeners}; run before `conn.close()` or replacing the connection. */
   const meshcoreConnEventListenersTeardownRef = useRef<(() => void) | null>(null);
   const teardownMeshcoreConnEventListeners = useCallback(
-    (opts?: { driverDisconnect?: boolean; driverIdentityId?: string }) => {
+    (opts?: { driverDisconnect?: boolean; driverIdentityId?: string }): Promise<void> => {
       if (meshcoreIngestDetachRef.current) {
         meshcoreIngestDetachRef.current();
         meshcoreIngestDetachRef.current = null;
@@ -2040,12 +2342,15 @@ export function useMeshcoreRuntime() {
           ? (meshcoreIdentityIdRef.current ?? meshcorePendingDriverIdentityRef.current)
           : null);
       const shouldDriverDisconnect = opts?.driverDisconnect !== false;
+      let driverDisconnectPromise = Promise.resolve();
       if (driverIdentity && shouldDriverDisconnect) {
         meshcoreDriverConnectedRef.current = false;
         meshcorePendingDriverIdentityRef.current = null;
-        void connectionDriver.disconnect(driverIdentity).catch((e: unknown) => {
-          console.debug('[useMeshcoreRuntime] driver disconnect ' + errLikeToLogString(e));
-        });
+        driverDisconnectPromise = connectionDriver
+          .disconnect(driverIdentity)
+          .catch((e: unknown) => {
+            console.debug('[useMeshcoreRuntime] driver disconnect ' + errLikeToLogString(e));
+          });
       } else if (meshcoreIngressDetachRef.current) {
         try {
           meshcoreIngressDetachRef.current();
@@ -2062,10 +2367,12 @@ export function useMeshcoreRuntime() {
       if (coverageIdentity) {
         clearHeardRepeatWindow(coverageIdentity);
         useRelayCoverageStore.getState().clearIdentity(coverageIdentity);
+        clearMeshcoreRepeaterRouteEscalationForScope(coverageIdentity);
       }
       clearMeshcorePubKeyRegistry();
       meshcoreConnEventListenersTeardownRef.current?.();
       meshcoreConnEventListenersTeardownRef.current = null;
+      return driverDisconnectPromise;
     },
     [],
   );
@@ -2123,13 +2430,15 @@ export function useMeshcoreRuntime() {
           : null;
         const lastAt = Math.max(meshcoreLastDataReceivedRef.current, driverLast ?? 0);
         const elapsed = Date.now() - lastAt;
-        if (elapsed > SERIAL_DEAD_THRESHOLD_MS) {
+        const deadMs = serialDeadThresholdMs(isSerialPostWakeUntrusted());
+        if (elapsed > deadMs) {
           console.warn(
-            `[useMeshcoreRuntime] watchdog: serial dead for ${elapsed}ms, triggering reconnect`,
+            `mcL1202 [useMeshcoreRuntime] watchdog: serial dead for ${elapsed}ms, triggering reconnect`,
           );
+          noteSerialDeliveryFailure({ reason: 'watchdog-dead', connectionType: 'serial' });
           handleMeshcoreConnectionLostRef.current();
         } else if (elapsed > SERIAL_STALE_THRESHOLD_MS) {
-          console.warn(`[useMeshcoreRuntime] watchdog: serial stale for ${elapsed}ms`);
+          console.warn(`mcL1203 [useMeshcoreRuntime] watchdog: serial stale for ${elapsed}ms`);
           setState((s) => {
             if (s.status === 'configured' || s.status === 'connected') {
               return { ...s, status: 'stale', lastDataReceived: lastAt };
@@ -2222,7 +2531,7 @@ export function useMeshcoreRuntime() {
         handleMeshcoreConnectionLostRef.current();
       })().catch((e: unknown) => {
         console.warn(
-          '[useMeshcoreRuntime] BLE poweredOn settle/reconnect ' + errLikeToLogString(e),
+          'mcL1204 [useMeshcoreRuntime] BLE poweredOn settle/reconnect ' + errLikeToLogString(e),
         );
       });
     });
@@ -2284,7 +2593,7 @@ export function useMeshcoreRuntime() {
         );
         return;
       }
-      console.warn('[useMeshcoreRuntime] Noble BLE disconnected');
+      console.warn('mcL1205 [useMeshcoreRuntime] Noble BLE disconnected');
       handleMeshcoreConnectionLostRef.current();
     });
   }, []);
@@ -2371,7 +2680,7 @@ export function useMeshcoreRuntime() {
     void promise.catch((e: unknown) => {
       if (isMeshcoreSetupAbortError(e)) return;
       console.warn(
-        '[useMeshcoreRuntime] observed parallel setup rejection ' + errLikeToLogString(e),
+        'mcL1206 [useMeshcoreRuntime] observed parallel setup rejection ' + errLikeToLogString(e),
       );
     });
   }, []);
@@ -2390,7 +2699,8 @@ export function useMeshcoreRuntime() {
       );
     } catch (e: unknown) {
       console.warn(
-        '[useMeshcoreRuntime] refreshMeshcoreAutoaddFromDevice error ' + errLikeToLogString(e),
+        'mcL1207 [useMeshcoreRuntime] refreshMeshcoreAutoaddFromDevice error ' +
+          errLikeToLogString(e),
       );
     }
   }, []);
@@ -2399,6 +2709,7 @@ export function useMeshcoreRuntime() {
   const initConn = useCallback(
     async (conn: MeshCoreConnection, setupGen: number, opts?: { driverIdentityId?: string }) => {
       meshcoreInitConnInFlightRef.current = true;
+      meshcoreDeviceReportedPathHashModeRef.current = false;
       meshcoreInitConnInFlightSetupGenRef.current = setupGen;
       try {
         connRef.current = conn;
@@ -2408,6 +2719,12 @@ export function useMeshcoreRuntime() {
         // meshcore.js runs deviceQuery(SupportedCompanionProtocolVersion) from onConnected() on the next
         // macrotask; register before any await so we capture that DeviceInfo (manufacturer string, build date).
         conn.once(MESHCORE_RESPONSE_DEVICE_INFO, (response: unknown) => {
+          if (
+            connRef.current === conn &&
+            isMeshcorePathHashMode(parsePathHashModeFromDeviceQuery(response).pathHashMode)
+          ) {
+            meshcoreDeviceReportedPathHashModeRef.current = true;
+          }
           setState((prev) => {
             const next = { ...prev };
             const r = response as { firmware_build_date?: string };
@@ -2442,7 +2759,9 @@ export function useMeshcoreRuntime() {
             }
           } catch (e) {
             if (isMeshcoreSetupAbortError(e)) return;
-            console.warn('[useMeshcoreRuntime] loadMessagesFromDb error ' + errLikeToLogString(e));
+            console.warn(
+              'mcL1208 [useMeshcoreRuntime] loadMessagesFromDb error ' + errLikeToLogString(e),
+            );
           }
         })();
 
@@ -2465,7 +2784,7 @@ export function useMeshcoreRuntime() {
           isCancelled: () => meshcoreSetupGenerationRef.current !== setupGen,
           onStallRetry: (info: { contactsBeforeStall: number; idleTimeoutMs: number }) => {
             console.warn(
-              `[useMeshcoreRuntime] initConn getContacts stalled after ${info.idleTimeoutMs}ms idle ` +
+              `mcL1209 [useMeshcoreRuntime] initConn getContacts stalled after ${info.idleTimeoutMs}ms idle ` +
                 `(${info.contactsBeforeStall} contacts) — retrying on same link`,
             );
           },
@@ -2494,14 +2813,12 @@ export function useMeshcoreRuntime() {
           void (async () => {
             try {
               const rawChannels = await channelsPromise;
-              setChannels(
-                dedupeChannelPillsByIndex(
-                  rawChannels.map((c) => ({ index: c.channelIdx, name: c.name, secret: c.secret })),
-                ),
-              );
+              setChannels((previous) => reconcileRadioChatChannels(previous, rawChannels));
             } catch (e) {
               if (isMeshcoreSetupAbortError(e)) return;
-              console.warn('[useMeshcoreRuntime] getChannels error ' + errLikeToLogString(e));
+              console.warn(
+                'mcL1210 [useMeshcoreRuntime] getChannels error ' + errLikeToLogString(e),
+              );
             }
           })();
         }
@@ -2574,7 +2891,8 @@ export function useMeshcoreRuntime() {
                 ? e
                 : new Error(errLikeToLogString(e) || 'OpenHop pending user TX failed');
             console.warn(
-              '[useMeshcoreRuntime] OpenHop user-TX first-RPC failed ' + errLikeToLogString(err),
+              'mcL1211 [useMeshcoreRuntime] OpenHop user-TX first-RPC failed ' +
+                errLikeToLogString(err),
             );
             rejectMeshcoreTcpLiveForUserTx(err);
           }
@@ -2624,7 +2942,8 @@ export function useMeshcoreRuntime() {
           } catch (e) {
             if (isMeshcoreSetupAbortError(e)) throw e;
             console.warn(
-              '[useMeshcoreRuntime] initConn db cache hydrate failed ' + errLikeToLogString(e),
+              'mcL1212 [useMeshcoreRuntime] initConn db cache hydrate failed ' +
+                errLikeToLogString(e),
             );
           }
         }
@@ -2800,7 +3119,7 @@ export function useMeshcoreRuntime() {
           ) {
             meshcoreTcpBridgeDeadRef.current = true;
             console.warn(
-              '[useMeshcoreRuntime] initConn getContacts failed after configured — keeping session ' +
+              'mcL1213 [useMeshcoreRuntime] initConn getContacts failed after configured — keeping session ' +
                 errLikeToLogString(e),
             );
             contactsRaw = [];
@@ -2831,7 +3150,7 @@ export function useMeshcoreRuntime() {
             await window.electronAPI.db.markAllMeshcoreContactsOffRadio();
           } catch (e) {
             console.warn(
-              '[useMeshcoreRuntime] initConn markAllMeshcoreContactsOffRadio failed ' +
+              'mcL1214 [useMeshcoreRuntime] initConn markAllMeshcoreContactsOffRadio failed ' +
                 errLikeToLogString(e),
             );
           }
@@ -2929,8 +3248,8 @@ export function useMeshcoreRuntime() {
                           // Attach .catch before finally cleanup so a losing race rejection
                           // cannot become an unhandled rejection after Promise.race settles.
                           void channelsWork
-                            .catch(() => {
-                              // catch-no-log-ok consumed; original rejection still races via channelsWork
+                            .catch((e: unknown) => {
+                              console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
                             })
                             .finally(() => {
                               settled = true;
@@ -2943,11 +3262,7 @@ export function useMeshcoreRuntime() {
                     : await channelsWork;
                 })(),
               );
-              setChannels(
-                dedupeChannelPillsByIndex(
-                  rawChannels.map((c) => ({ index: c.channelIdx, name: c.name, secret: c.secret })),
-                ),
-              );
+              setChannels((previous) => reconcileRadioChatChannels(previous, rawChannels));
               const getChannelsMs = Math.round(performance.now() - getChannelsStart);
               console.debug(
                 `[useMeshcoreRuntime] initConn getChannels ${getChannelsMs}ms (${rawChannels.length} channels)`,
@@ -2968,12 +3283,14 @@ export function useMeshcoreRuntime() {
                   meshcoreDeferredReconnectRef.current = true;
                 }
                 console.warn(
-                  '[useMeshcoreRuntime] getChannels skipped after TCP burst (bridge dead) ' +
+                  'mcL1215 [useMeshcoreRuntime] getChannels skipped after TCP burst (bridge dead) ' +
                     errLikeToLogString(e),
                 );
               } else {
                 rethrowMeshcoreSetupAbortFromTcpDead(e);
-                console.warn('[useMeshcoreRuntime] getChannels error ' + errLikeToLogString(e));
+                console.warn(
+                  'mcL1216 [useMeshcoreRuntime] getChannels error ' + errLikeToLogString(e),
+                );
                 assertInitConnStillLive();
               }
             }
@@ -3020,13 +3337,12 @@ export function useMeshcoreRuntime() {
           }
           const telemetryTimeoutMs =
             transportType === 'tcp' ? MESHCORE_POST_CONNECT_SELF_TELEMETRY_TIMEOUT_MS : undefined;
-          await requestTelemetryMeshCoreRef
-            .current(myNodeId, { timeoutMs: telemetryTimeoutMs })
+          await requestSelfTelemetryMeshCoreRef
+            .current({ timeoutMs: telemetryTimeoutMs })
             .catch((e: unknown) => {
               if (isMeshcoreTcpTransportDeadError(e) || isMeshcoreSetupAbortError(e)) return;
               console.debug(
-                '[useMeshcoreRuntime] post-connect self telemetry (altitude) ' +
-                  errLikeToLogString(e),
+                '[useMeshcoreRuntime] post-connect self telemetry ' + errLikeToLogString(e),
               );
             });
         };
@@ -3034,7 +3350,8 @@ export function useMeshcoreRuntime() {
         try {
           await processWaitingMessagesRef.current?.({ showSyncBanner: false });
         } catch (e: unknown) {
-          // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
+          console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+
           logMeshcoreWaitingMessagesDrainError(
             'initConn: proactive getWaitingMessages failed',
             e,
@@ -3079,7 +3396,8 @@ export function useMeshcoreRuntime() {
             if (isMeshcoreSetupAbortError(e)) throw e;
             rethrowMeshcoreSetupAbortFromTcpDead(e);
             console.warn(
-              '[useMeshcoreRuntime] setManualAddContacts (init) error ' + errLikeToLogString(e),
+              'mcL1217 [useMeshcoreRuntime] setManualAddContacts (init) error ' +
+                errLikeToLogString(e),
             );
           }
 
@@ -3087,7 +3405,9 @@ export function useMeshcoreRuntime() {
             setupGen,
             conn.syncDeviceTime().catch((e: unknown) => {
               rethrowMeshcoreSetupAbortFromTcpDead(e);
-              console.warn('[useMeshcoreRuntime] syncDeviceTime error ' + errLikeToLogString(e));
+              console.warn(
+                'mcL1218 [useMeshcoreRuntime] syncDeviceTime error ' + errLikeToLogString(e),
+              );
             }),
           );
           await awaitUnlessMeshcoreSetupCancelled(
@@ -3100,7 +3420,7 @@ export function useMeshcoreRuntime() {
               .catch((e: unknown) => {
                 rethrowMeshcoreSetupAbortFromTcpDead(e);
                 console.warn(
-                  '[useMeshcoreRuntime] getBatteryVoltage error ' + errLikeToLogString(e),
+                  'mcL1219 [useMeshcoreRuntime] getBatteryVoltage error ' + errLikeToLogString(e),
                 );
               }),
           );
@@ -3111,7 +3431,7 @@ export function useMeshcoreRuntime() {
             if (isMeshcoreSetupAbortError(e)) throw e;
             rethrowMeshcoreSetupAbortFromTcpDead(e);
             console.warn(
-              '[useMeshcoreRuntime] refreshMeshcoreAutoaddFromDevice error ' +
+              'mcL1220 [useMeshcoreRuntime] refreshMeshcoreAutoaddFromDevice error ' +
                 errLikeToLogString(e),
             );
           }
@@ -3136,7 +3456,8 @@ export function useMeshcoreRuntime() {
             if (isMeshcoreSetupAbortError(e)) throw e;
             rethrowMeshcoreSetupAbortFromTcpDead(e);
             console.warn(
-              '[useMeshcoreRuntime] initConn reapply flood scope failed ' + errLikeToLogString(e),
+              'mcL1221 [useMeshcoreRuntime] initConn reapply flood scope failed ' +
+                errLikeToLogString(e),
             );
           }
 
@@ -3146,6 +3467,9 @@ export function useMeshcoreRuntime() {
               conn.deviceQuery(MESHCORE_DEVICE_QUERY_APP_VER),
             );
             const pathFields = parsePathHashModeFromDeviceQuery(deviceInfo);
+            if (isMeshcorePathHashMode(pathFields.pathHashMode)) {
+              meshcoreDeviceReportedPathHashModeRef.current = true;
+            }
             setMeshcoreRadioMaxContacts(meshcoreMaxContactsFromDeviceQuery(deviceInfo));
             setState((prev) => {
               const next = { ...prev };
@@ -3182,16 +3506,16 @@ export function useMeshcoreRuntime() {
             } catch (e) {
               if (isMeshcoreSetupAbortError(e)) throw e;
               console.warn(
-                '[useMeshcoreRuntime] initConn adopt path hash mode failed ' +
+                'mcL1222 [useMeshcoreRuntime] initConn adopt path hash mode failed ' +
                   errLikeToLogString(e),
               );
             }
           } catch (e) {
+            console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
             if (isMeshcoreSetupAbortError(e)) throw e;
             rethrowMeshcoreSetupAbortFromTcpDead(e);
             // A previous radio's table size must not drive this radio's capacity checks.
             setMeshcoreRadioMaxContacts(null);
-            // catch-no-log-ok deviceQuery optional for firmware string
           }
 
           // MQTT private key export runs after other init RPCs to avoid meshcore.js listener races
@@ -3205,7 +3529,8 @@ export function useMeshcoreRuntime() {
             if (isMeshcoreSetupAbortError(e)) throw e;
             rethrowMeshcoreSetupAbortFromTcpDead(e);
             console.warn(
-              '[useMeshcoreRuntime] initConn MQTT identity export failed ' + errLikeToLogString(e),
+              'mcL1223 [useMeshcoreRuntime] initConn MQTT identity export failed ' +
+                errLikeToLogString(e),
             );
           }
           assertInitConnStillLive();
@@ -3224,7 +3549,8 @@ export function useMeshcoreRuntime() {
               try {
                 await processWaitingMessagesRef.current?.({ showSyncBanner: false });
               } catch (e: unknown) {
-                // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
+                console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+
                 logMeshcoreWaitingMessagesDrainError(
                   'initConn: post-init follow-up getWaitingMessages failed',
                   e,
@@ -3258,7 +3584,8 @@ export function useMeshcoreRuntime() {
                 try {
                   await processWaitingMessagesRef.current?.({ showSyncBanner: false });
                 } catch (e: unknown) {
-                  // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
+                  console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+
                   logMeshcoreWaitingMessagesDrainError(
                     'periodic getWaitingMessages failed',
                     e,
@@ -3313,11 +3640,26 @@ export function useMeshcoreRuntime() {
       // (BLE auto-connect vs manual TCP race — openMeshCoreTransport can leave a live
       // meshcore:tcp socket before attachRfSession sets driverConnected).
       meshcoreSetupGenerationRef.current += 1;
+      radioChatSyncInFlightRef.current = null;
       resetMeshcoreWaitingMessagesDrainSchedule();
       resetMeshcoreRepeaterRpcInFlightOnDisconnect();
       setMeshcoreRepeaterRpcPending(new Map());
       repeaterCommandServiceRef.current?.clear();
       resetMeshcoreRoomAutoLoginSingleFlight();
+      // Owner-info cache is connection-scoped; a new prepare replaces the session.
+      setMeshcoreOwnerInfo(new Map());
+      meshcoreOwnerInfoRef.current.clear();
+      meshcoreOwnerInfoInFlightRef.current.clear();
+      meshcoreOwnerInfoCacheGenRef.current = -1;
+      meshcoreOwnerInfoCacheIdentityRef.current = null;
+      setMeshcoreAnonBasic(new Map());
+      meshcoreAnonBasicRef.current.clear();
+      meshcoreAnonBasicInFlightRef.current.clear();
+      meshcoreAnonBasicCacheGenRef.current = -1;
+      meshcoreAnonBasicCacheIdentityRef.current = null;
+      // Drop prior radio's session GPS before opening a (possibly different) transport.
+      clearRadioSelfPosition('meshcore');
+      refreshOurPositionGenerationRef.current += 1;
       if (type === 'ble' && bleConnectInProgressRef.current) {
         console.debug('[useMeshcoreRuntime] prepareRfConnect BLE superseding in-flight connect');
         bleConnectInProgressRef.current = false;
@@ -3339,7 +3681,7 @@ export function useMeshcoreRuntime() {
       if (driverIdentity) {
         meshcoreDriverConnectedRef.current = false;
         meshcorePendingDriverIdentityRef.current = null;
-        teardownMeshcoreConnEventListeners({
+        void teardownMeshcoreConnEventListeners({
           driverDisconnect: false,
           driverIdentityId: driverIdentity,
         });
@@ -3349,7 +3691,7 @@ export function useMeshcoreRuntime() {
           );
         });
       } else if (staleConn) {
-        teardownMeshcoreConnEventListeners({ driverDisconnect: false });
+        void teardownMeshcoreConnEventListeners({ driverDisconnect: false });
         await staleConn.close().catch((e: unknown) => {
           console.debug('[useMeshcoreRuntime] prepareRfConnect close ' + errLikeToLogString(e));
         });
@@ -3398,13 +3740,16 @@ export function useMeshcoreRuntime() {
           serialNeedsReselect: false,
         }));
       } else {
-        setState({
+        // Keep pathHashMode so the adopt effect can compare prior vs radio mode and clear
+        // path history only when the companion width actually changes (not on every reconnect).
+        setState((s) => ({
           status: 'connecting',
           myNodeNum: 0,
           connectionType: type === 'tcp' ? 'http' : type,
           connectionLoss: false,
           serialNeedsReselect: false,
-        });
+          ...(isMeshcorePathHashMode(s.pathHashMode) ? { pathHashMode: s.pathHashMode } : {}),
+        }));
       }
       meshcoreDeviceConfiguredRef.current = false;
       if (type === 'ble') bleConnectInProgressRef.current = true;
@@ -3452,6 +3797,22 @@ export function useMeshcoreRuntime() {
           meshcoreConnectionParamsRef.current.serialPort = serialPort;
         }
         startMeshcoreSerialWatchdog(conn);
+        if (isSerialPostWakeUntrusted()) {
+          const probeConn = conn;
+          const probeSetupGen = setupGen;
+          void runSerialDeliveryProbe('meshcore', () => probeConn.getSelfInfo(5000), {
+            isCurrent: () =>
+              meshcoreSetupGenerationRef.current === probeSetupGen && connRef.current === probeConn,
+          }).then((result) => {
+            if (
+              result === 'failed' &&
+              meshcoreSetupGenerationRef.current === probeSetupGen &&
+              connRef.current === probeConn
+            ) {
+              handleMeshcoreConnectionLostRef.current();
+            }
+          });
+        }
         const portId = localStorage.getItem(LAST_SERIAL_PORT_KEY);
         const nodeName = selfInfoRef.current?.name?.trim() || null;
         if (portId && nodeName) {
@@ -3464,8 +3825,8 @@ export function useMeshcoreRuntime() {
               ) ?? {};
             cache[portId] = nodeName;
             localStorage.setItem(key, JSON.stringify(cache));
-          } catch {
-            // catch-no-log-ok localStorage write for serial port node name cache — non-critical
+          } catch (e: unknown) {
+            console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
           }
         }
       }
@@ -3498,7 +3859,7 @@ export function useMeshcoreRuntime() {
           '[useMeshcoreRuntime] OpenHop user-TX reopen failed — restore OpenHop-accepted configured',
         );
         clearMeshcoreOpenHopPendingUserTx(new Error('MeshCore OpenHop user-TX reopen failed'));
-        teardownMeshcoreConnEventListeners({
+        void teardownMeshcoreConnEventListeners({
           driverDisconnect: true,
           driverIdentityId,
         });
@@ -3512,13 +3873,16 @@ export function useMeshcoreRuntime() {
         type === 'ble',
         resolveLastBlePeripheralId('meshcore') ?? null,
       );
-      teardownMeshcoreConnEventListeners({
+      void teardownMeshcoreConnEventListeners({
         driverDisconnect: true,
         driverIdentityId,
       });
       connRef.current = null;
       if (type === 'ble') {
         bleConnectInProgressRef.current = false;
+      }
+      if (meshcoreConnectionParamsRef.current?.rfType === 'serial') {
+        meshcoreConnectionParamsRef.current.serialPort = null;
       }
       return Promise.resolve();
     },
@@ -3540,6 +3904,7 @@ export function useMeshcoreRuntime() {
       meshcoreReconnectGenerationRef.current += 1;
       meshcoreRfReconnectRef.current.cancel();
       meshcoreSetupGenerationRef.current += 1;
+      radioChatSyncInFlightRef.current = null;
       const ackEntries = new Set(pendingAcksRef.current.values());
       for (const e of ackEntries) {
         clearTimeout(e.timeoutId);
@@ -3564,13 +3929,13 @@ export function useMeshcoreRuntime() {
         roomAutoLoginRetryTimerRef.current = null;
       }
       resetMeshcoreRoomAutoLoginSingleFlight();
-      teardownMeshcoreConnEventListeners({ driverDisconnect: disconnectDriver });
+      await teardownMeshcoreConnEventListeners({ driverDisconnect: disconnectDriver });
       if (!usedDriverConnect) {
         try {
           await connRef.current?.close();
         } catch (e) {
           console.warn(
-            '[useMeshcoreRuntime] finalizeDriverDisconnect close ' + errLikeToLogString(e),
+            'mcL1224 [useMeshcoreRuntime] finalizeDriverDisconnect close ' + errLikeToLogString(e),
           );
         }
       }
@@ -3587,7 +3952,8 @@ export function useMeshcoreRuntime() {
         await reloadMeshcoreNodesFromDb({ hydrateMessages: false });
       } catch (e: unknown) {
         console.warn(
-          '[useMeshcoreRuntime] finalizeDriverDisconnect rehydrate failed ' + errLikeToLogString(e),
+          'mcL1225 [useMeshcoreRuntime] finalizeDriverDisconnect rehydrate failed ' +
+            errLikeToLogString(e),
         );
         setNodes(new Map());
       }
@@ -3608,6 +3974,16 @@ export function useMeshcoreRuntime() {
       setMeshcoreNodeTelemetry(new Map());
       setMeshcoreTelemetryErrors(new Map());
       setMeshcoreNeighbors(new Map());
+      setMeshcoreOwnerInfo(new Map());
+      meshcoreOwnerInfoRef.current.clear();
+      meshcoreOwnerInfoInFlightRef.current.clear();
+      meshcoreOwnerInfoCacheGenRef.current = -1;
+      meshcoreOwnerInfoCacheIdentityRef.current = null;
+      setMeshcoreAnonBasic(new Map());
+      meshcoreAnonBasicRef.current.clear();
+      meshcoreAnonBasicInFlightRef.current.clear();
+      meshcoreAnonBasicCacheGenRef.current = -1;
+      meshcoreAnonBasicCacheIdentityRef.current = null;
       setMeshcoreCliHistories(new Map());
       setMeshcoreCliErrors(new Map());
       meshcoreClearAllRoomSessions();
@@ -3841,6 +4217,7 @@ export function useMeshcoreRuntime() {
         // path — bumping only for BLE here left non-BLE stale setup RPCs free to keep running
         // and apply state after the attempt was already declared failed.
         meshcoreSetupGenerationRef.current += 1;
+        radioChatSyncInFlightRef.current = null;
         if (isMeshcoreSetupAbortError(err)) {
           // Setup abort means connection-lost (or a newer connect) bumped setup generation while
           // this attempt's initConn was still running. Do NOT clear isReconnecting — that flag is
@@ -3857,7 +4234,7 @@ export function useMeshcoreRuntime() {
         }
         await lateTransport.cleanup(openedDriverIdentityId);
         console.warn(
-          `[useMeshcoreRuntime] Reconnect attempt ${meshcoreReconnectAttemptRef.current} failed: ` +
+          `mcL1226 [useMeshcoreRuntime] Reconnect attempt ${meshcoreReconnectAttemptRef.current} failed: ` +
             errLikeToLogString(err),
         );
         // Retry only if this generation is still current. Deferred Noble drops are flushed in finally.
@@ -3926,11 +4303,23 @@ export function useMeshcoreRuntime() {
     // Abort in-flight initConn immediately (before async driver teardown). Neal TCP: peer FIN
     // after getContacts raced past a gen bump that used to live only inside the async IIFE.
     meshcoreSetupGenerationRef.current += 1;
+    radioChatSyncInFlightRef.current = null;
     resetMeshcoreWaitingMessagesDrainSchedule();
     resetMeshcoreRepeaterRpcInFlightOnDisconnect();
     setMeshcoreRepeaterRpcPending(new Map());
     repeaterCommandServiceRef.current?.clear();
     resetMeshcoreRoomAutoLoginSingleFlight();
+    // Connection-lost reconnect replaces the session — drop owner-info cache (not only finalize).
+    setMeshcoreOwnerInfo(new Map());
+    meshcoreOwnerInfoRef.current.clear();
+    meshcoreOwnerInfoInFlightRef.current.clear();
+    meshcoreOwnerInfoCacheGenRef.current = -1;
+    meshcoreOwnerInfoCacheIdentityRef.current = null;
+    setMeshcoreAnonBasic(new Map());
+    meshcoreAnonBasicRef.current.clear();
+    meshcoreAnonBasicInFlightRef.current.clear();
+    meshcoreAnonBasicCacheGenRef.current = -1;
+    meshcoreAnonBasicCacheIdentityRef.current = null;
     if (
       !meshcoreEverConfiguredRef.current &&
       meshcoreReconnectAttemptRef.current === 0 &&
@@ -3968,18 +4357,18 @@ export function useMeshcoreRuntime() {
     // Keep sticky BLE suppress while reconnecting so Meshtastic cannot revive the ghost.
     prearmMeshcoreBleMacSuppressionFromStorage(resolveLastBlePeripheralId('meshcore') ?? null);
     if (!wasReconnecting) {
-      console.warn('[useMeshcoreRuntime] Connection lost — initiating reconnect');
+      console.warn('mcL1227 [useMeshcoreRuntime] Connection lost — initiating reconnect');
       meshcoreIsReconnectingRef.current = true;
     } else {
       console.warn(
-        '[useMeshcoreRuntime] Connection lost during reconnect — restarting reconnect cycle',
+        'mcL1228 [useMeshcoreRuntime] Connection lost during reconnect — restarting reconnect cycle',
       );
     }
 
     void (async () => {
       const driverIdentity =
         meshcoreIdentityIdRef.current ?? meshcorePendingDriverIdentityRef.current;
-      teardownMeshcoreConnEventListeners({ driverDisconnect: true });
+      await teardownMeshcoreConnEventListeners({ driverDisconnect: true });
       connRef.current = null;
       meshcoreDriverConnectedRef.current = false;
       meshcorePendingDriverIdentityRef.current = null;
@@ -4006,7 +4395,7 @@ export function useMeshcoreRuntime() {
       scheduleMeshcoreReconnectAttemptRef.current();
     })().catch((e: unknown) => {
       console.warn(
-        '[useMeshcoreRuntime] handleMeshcoreConnectionLost async ' + errLikeToLogString(e),
+        'mcL1229 [useMeshcoreRuntime] handleMeshcoreConnectionLost async ' + errLikeToLogString(e),
       );
     });
     return true;
@@ -4020,7 +4409,7 @@ export function useMeshcoreRuntime() {
       serialRediscoveryStopRef.current?.();
       serialRediscoveryStopRef.current = null;
       resetMeshcoreRoomAutoLoginSingleFlight();
-      teardownMeshcoreConnEventListeners({ driverDisconnect: true });
+      void teardownMeshcoreConnEventListeners({ driverDisconnect: true });
       const conn = connRef.current;
       connRef.current = null;
       if (conn) {
@@ -4087,7 +4476,7 @@ export function useMeshcoreRuntime() {
       void connectFn('tcp', host)
         .catch((e: unknown) => {
           console.warn(
-            '[useMeshcoreRuntime] OpenHop user-TX reopen failed ' + errLikeToLogString(e),
+            'mcL1230 [useMeshcoreRuntime] OpenHop user-TX reopen failed ' + errLikeToLogString(e),
           );
           rejectMeshcoreTcpLiveForUserTx(
             e instanceof Error ? e : new Error(errLikeToLogString(e) || 'OpenHop reopen failed'),
@@ -4164,6 +4553,9 @@ export function useMeshcoreRuntime() {
       meshcoreConnectionParamsRef.current = rehydrated;
       console.debug('[useMeshcoreRuntime] power resume — rehydrated reconnect params from storage');
     }
+    if (meshcoreConnectionParamsRef.current?.rfType === 'serial') {
+      beginSerialPostWakeUntrustedWindow();
+    }
     console.debug('[useMeshcoreRuntime] power resume — resetting reconnect budget');
     meshcoreReconnectAttemptRef.current = 0;
     meshcoreReconnectGenerationRef.current += 1;
@@ -4186,7 +4578,9 @@ export function useMeshcoreRuntime() {
       console.debug('[useMeshcoreRuntime] power resume — triggering reconnect');
       handleMeshcoreConnectionLostRef.current();
     })().catch((e: unknown) => {
-      console.warn('[useMeshcoreRuntime] power resume settle/reconnect ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1231 [useMeshcoreRuntime] power resume settle/reconnect ' + errLikeToLogString(e),
+      );
     });
   }, []);
 
@@ -4315,7 +4709,7 @@ export function useMeshcoreRuntime() {
         );
         if (isBleConnectTimeout) {
           console.warn(
-            `[useMeshcoreRuntime] connect: BLE GATT timed out; advise retry, BLE power-cycle, or Serial/TCP fallback ${formatStructuredLogDetail(
+            `mcL1232 [useMeshcoreRuntime] connect: BLE GATT timed out; advise retry, BLE power-cycle, or Serial/TCP fallback ${formatStructuredLogDetail(
               { stage: bleTimeoutStage },
             )}`,
           );
@@ -4326,7 +4720,7 @@ export function useMeshcoreRuntime() {
           console.debug('[useMeshcoreRuntime] connect cancelled at the device chooser');
         } else {
           console.error(
-            `[useMeshcoreRuntime] connect error ${formatStructuredLogDetail({
+            `mcL1233 [useMeshcoreRuntime] connect error ${formatStructuredLogDetail({
               userMessage: normalizedErr.message,
               raw: errForLog,
               bleTimeoutStage: isBleConnectTimeout ? bleTimeoutStage : null,
@@ -4419,7 +4813,7 @@ export function useMeshcoreRuntime() {
             );
             const stage = opened ? 'attachRfSession' : 'openMeshCoreTransport';
             console.warn(
-              `[useMeshcoreRuntime] connectAutomatic serial error stage=${stage} ${errLikeToLogString(normalized)} raw=${errLikeToLogString(err)}`,
+              `mcL1234 [useMeshcoreRuntime] connectAutomatic serial error stage=${stage} ${errLikeToLogString(normalized)} raw=${errLikeToLogString(err)}`,
             );
             await handleRfConnectFailure('serial', opened?.driverIdentityId);
             throw normalized;
@@ -4450,9 +4844,7 @@ export function useMeshcoreRuntime() {
         }
         const pubKey = pubKeyMapRef.current.get(destNodeId);
         if (!pubKey) {
-          throw new Error(
-            'Cannot send DM: no encryption key for this contact. Wait for a full contact exchange, refresh contacts, or remove name-only stubs.',
-          );
+          throw new Error('chatPanel.sendErrors.missingDestinationKey');
         }
         const sentAt = Date.now();
         const openWireCompat = isMeshcoreOpenWireCompatEnabled();
@@ -4480,32 +4872,44 @@ export function useMeshcoreRuntime() {
           to: destNodeId,
           replyId: replyField,
         };
-        setMessages((prev) =>
-          trimChatMessagesToMax([...prev, tempMsg], MAX_IN_MEMORY_CHAT_MESSAGES),
-        );
+        setMessages((prev) => trimMeshcoreChatMessages([...prev, tempMsg]));
 
         // Calculate dynamic timeout based on hop count for multi-hop paths
         const destNode = getIdentityNode(meshcoreIdentityIdRef.current, destNodeId);
         const hopsAway = destNode?.hops_away ?? 0;
-        const hopBasedTimeoutMs =
-          MESHCORE_ROOM_LOGIN_HOP_BASE_MS + hopsAway * MESHCORE_ROOM_LOGIN_HOP_INCREMENT_MS;
 
         try {
-          const result = await connRef.current.sendTextMessage(pubKey, textToSend);
+          const liveConn = connRef.current;
+          const result = await meshcoreSendTextMessageWithNotFoundRestore(
+            liveConn as unknown as Connection,
+            pubKey,
+            textToSend,
+            async () => {
+              const nodeForRadio = destNode ?? {
+                node_id: destNodeId,
+                long_name: '',
+                hw_model: '',
+                last_heard: 0,
+                latitude: null,
+                longitude: null,
+              };
+              await addMeshcoreNodeContactToRadio(
+                liveConn,
+                pubKey,
+                nodeForRadio,
+                repeaterRemoteRpcRef.current,
+              );
+            },
+          );
           markMeshcoreCompanionTx();
           void fetchAndUpdateLocalStats().catch((e: unknown) => {
             console.warn(
-              '[useMeshcoreRuntime] fetchAndUpdateLocalStats (DM send) error ' +
+              'mcL1235 [useMeshcoreRuntime] fetchAndUpdateLocalStats (DM send) error ' +
                 errLikeToLogString(e),
             );
           });
           const ackCrc = result?.expectedAckCrc;
-          // Use max of: firmware estimate, hop-based calculation, minimum floor
-          const estTimeout = Math.max(
-            result?.estTimeout ?? 30_000,
-            hopBasedTimeoutMs,
-            MESHCORE_DM_ACK_TIMEOUT_MIN_MS,
-          );
+          const estTimeout = computeMeshcoreDmAckWaitMs(result?.estTimeout, hopsAway);
 
           if (ackCrc !== undefined) {
             const ackKey = meshcoreDmAckKeyU32(ackCrc);
@@ -4533,7 +4937,7 @@ export function useMeshcoreRuntime() {
               })
               .catch((e: unknown) => {
                 console.warn(
-                  '[useMeshcoreRuntime] saveMeshcoreMessage (outgoing) error ' +
+                  'mcL1236 [useMeshcoreRuntime] saveMeshcoreMessage (outgoing) error ' +
                     errLikeToLogString(e),
                 );
               });
@@ -4569,7 +4973,7 @@ export function useMeshcoreRuntime() {
                 .updateMeshcoreMessageStatus(ackKey, 'failed')
                 .catch((e: unknown) => {
                   console.warn(
-                    '[useMeshcoreRuntime] updateMeshcoreMessageStatus (timeout) error ' +
+                    'mcL1237 [useMeshcoreRuntime] updateMeshcoreMessageStatus (timeout) error ' +
                       errLikeToLogString(e),
                   );
                 });
@@ -4606,13 +5010,15 @@ export function useMeshcoreRuntime() {
               })
               .catch((e: unknown) => {
                 console.warn(
-                  '[useMeshcoreRuntime] saveMeshcoreMessage (outgoing-no-ack) error ' +
+                  'mcL1238 [useMeshcoreRuntime] saveMeshcoreMessage (outgoing-no-ack) error ' +
                     errLikeToLogString(e),
                 );
               });
           }
         } catch (e) {
-          console.warn('[useMeshcoreRuntime] sendTextMessage error ' + errLikeToLogString(e));
+          console.warn(
+            'mcL1239 [useMeshcoreRuntime] sendTextMessage error ' + errLikeToLogString(e),
+          );
           setMessages((prev) =>
             prev.map((m) =>
               m === tempMsg || (m.timestamp === sentAt && m.status === 'sending')
@@ -4684,7 +5090,7 @@ export function useMeshcoreRuntime() {
             markMeshcoreCompanionTx();
             void fetchAndUpdateLocalStats().catch((e: unknown) => {
               console.warn(
-                '[useMeshcoreRuntime] fetchAndUpdateLocalStats (channel send) error ' +
+                'mcL1240 [useMeshcoreRuntime] fetchAndUpdateLocalStats (channel send) error ' +
                   errLikeToLogString(e),
               );
             });
@@ -4713,7 +5119,7 @@ export function useMeshcoreRuntime() {
                 })
                 .catch((e: unknown) => {
                   console.warn(
-                    '[useMeshcoreRuntime] publishMeshcorePacketLog (sent via RF) error ' +
+                    'mcL1241 [useMeshcoreRuntime] publishMeshcorePacketLog (sent via RF) error ' +
                       errLikeToLogString(e),
                   );
                 });
@@ -4741,7 +5147,7 @@ export function useMeshcoreRuntime() {
           }
         } catch (e) {
           console.warn(
-            '[useMeshcoreRuntime] sendChannelTextMessage / publishMeshcore error ' +
+            'mcL1242 [useMeshcoreRuntime] sendChannelTextMessage / publishMeshcore error ' +
               errLikeToLogString(e),
           );
           throw e;
@@ -4757,52 +5163,164 @@ export function useMeshcoreRuntime() {
     ],
   );
 
+  const readChatContacts = useCallback(
+    async (conn: MeshCoreConnection, generation: number) => {
+      try {
+        return await fetchMeshcoreContactsForInit(conn, {
+          totalTimeoutMs: MESHCORE_INIT_TIMEOUT_MS,
+          isCancelled: () => meshcoreSetupGenerationRef.current !== generation,
+        });
+      } catch (error) {
+        // Only an incomplete dump can still own untagged replies after rejection.
+        if (
+          (error instanceof MeshcoreContactsStallError ||
+            error instanceof MeshcoreContactsTimeoutError) &&
+          connRef.current === conn &&
+          meshcoreSetupGenerationRef.current === generation
+        ) {
+          await disconnect().catch((closeError: unknown) => {
+            console.warn(
+              'mcL1243 [useMeshcoreRuntime] close after contact stall failed ' +
+                errLikeToLogString(closeError),
+            );
+          });
+        }
+        throw error;
+      }
+    },
+    [disconnect],
+  );
+
+  const radioChatSyncInFlightRef = useRef<Promise<void> | null>(null);
   const refreshContacts = useCallback(async () => {
-    if (!connRef.current) return;
+    const conn = connRef.current;
+    if (!conn) return;
+    const generation = meshcoreSetupGenerationRef.current;
+    const assertCurrent = () => {
+      if (connRef.current !== conn || meshcoreSetupGenerationRef.current !== generation)
+        throw new Error('Radio disconnected during contact refresh');
+    };
     try {
-      // Mark all existing contacts as not on radio before refreshing
-      await window.electronAPI.db.markAllMeshcoreContactsOffRadio();
-
-      const contactsRaw = await connRef.current.getContacts();
-      const contacts = await retryRadioRemoveDeletedContacts(
-        connRef.current,
-        contactsRaw.map(meshcoreContactRawFromDevice),
-      );
-      setMeshcoreContactsForTelemetry(contacts);
-      setMeshcoreRadioContactsLoaded(true);
-      setMeshcorePubKeyHexByNodeId(mergeMeshcorePubKeyHexFromContacts(contacts, selfInfo));
-      const previousNodesBaseline = meshcorePreviousNodesBaselineForBuild();
-      const newNodes = await buildNodesFromContacts(contacts, {
-        self: selfInfo,
-        myNodeId: myNodeNumRef.current,
-        previousNodes: previousNodesBaseline,
-        contactsFromRadio: true,
-        deferDbMerge: true,
-        deferPathHistory: true,
+      await radioChatSyncInFlightRef.current?.catch((e: unknown) => {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
       });
-      applyMeshcoreNodesToUi(newNodes, { fromRadio: true });
-      const identityId = meshcoreIdentityIdRef.current;
-      if (identityId) {
-        repairMeshcoreChannelSenderIdsInStore(identityId);
-      }
-      await deferMeshcoreDbContactMerge(newNodes, previousNodesBaseline);
+      assertCurrent();
+      await runRadioChatOperation(conn, async () => {
+        const radioSnapshotBefore = new Date().toISOString();
 
-      const radioMax = getMeshcoreRadioMaxContacts();
-      if (contacts.length > meshcoreContactThresholds(radioMax).warning) {
-        console.warn(
-          `[useMeshcoreRuntime] refreshContacts: radio contacts near limit (${contacts.length}/${radioMax})`,
+        const contactsRaw = await readChatContacts(conn, generation);
+        assertCurrent();
+        const contacts = await retryRadioRemoveDeletedContacts(
+          conn,
+          contactsRaw.map(meshcoreContactRawFromDevice),
         );
-      }
-      maybeRequestMeshcoreAutoOffloadForCount(contacts.length);
+        assertCurrent();
+        setMeshcoreContactsForTelemetry(contacts);
+        setMeshcoreRadioContactsLoaded(true);
+        setMeshcorePubKeyHexByNodeId(mergeMeshcorePubKeyHexFromContacts(contacts, selfInfo));
+        const previousNodesBaseline = meshcorePreviousNodesBaselineForBuild();
+        const newNodes = await buildNodesFromContacts(contacts, {
+          self: selfInfo,
+          myNodeId: myNodeNumRef.current,
+          previousNodes: previousNodesBaseline,
+          contactsFromRadio: true,
+          deferDbMerge: true,
+          deferPathHistory: true,
+          assertCurrent,
+          awaitPersistence: true,
+          radioSnapshotBefore,
+        });
+        applyMeshcoreNodesToUi(newNodes, { fromRadio: true });
+        const identityId = meshcoreIdentityIdRef.current;
+        if (identityId) {
+          repairMeshcoreChannelSenderIdsInStore(identityId);
+        }
+        await deferMeshcoreDbContactMerge(newNodes, previousNodesBaseline, assertCurrent);
+
+        const radioMax = getMeshcoreRadioMaxContacts();
+        if (
+          !meshcoreReportedMaxContactsIsProtocolCeiling(radioMax) &&
+          contacts.length > meshcoreContactThresholds(radioMax).warning
+        ) {
+          console.warn(
+            `mcL1244 [useMeshcoreRuntime] refreshContacts: radio contacts near limit (${contacts.length}/${radioMax})`,
+          );
+        }
+        maybeRequestMeshcoreAutoOffloadForCount(contacts.length);
+      });
     } catch (e) {
-      console.error('[useMeshcoreRuntime] refreshContacts error ' + errLikeToLogString(e));
+      console.error('mcL1245 [useMeshcoreRuntime] refreshContacts error ' + errLikeToLogString(e));
+      throw e;
     }
   }, [
     buildNodesFromContacts,
+    readChatContacts,
     meshcorePreviousNodesBaselineForBuild,
     selfInfo,
     applyMeshcoreNodesToUi,
     deferMeshcoreDbContactMerge,
+  ]);
+
+  const syncRadioChats = useCallback((): Promise<void> => {
+    const conn = connRef.current;
+    if (radioChatSyncInFlightRef.current) return radioChatSyncInFlightRef.current;
+    if (!conn || !meshcoreDeviceConfiguredRef.current)
+      return Promise.reject(new Error('Radio is not connected'));
+    const generation = meshcoreSetupGenerationRef.current;
+    const assertCurrent = () => {
+      if (connRef.current !== conn || meshcoreSetupGenerationRef.current !== generation) {
+        throw new Error('Radio disconnected during chat sync');
+      }
+    };
+    const work = (async () => {
+      await waitForRadioChatSetup(() => meshcoreInitConnInFlightRef.current, assertCurrent);
+      return runRadioChatOperation(conn, async () => {
+        const radioSnapshotBefore = new Date().toISOString();
+        const snapshot = await readRadioChats(
+          {
+            getContacts: () => readChatContacts(conn, generation),
+            getChannels: () => readRadioChannels(conn, assertCurrent),
+          },
+          assertCurrent,
+        );
+        const previousNodes = meshcorePreviousNodesBaselineForBuild();
+        const contacts = snapshot.contacts.map(meshcoreContactRawFromDevice);
+        const merged = await buildNodesFromContacts(contacts, {
+          self: selfInfo,
+          myNodeId: myNodeNumRef.current,
+          previousNodes,
+          contactsFromRadio: true,
+          deferDbMerge: true,
+          deferPathHistory: true,
+          assertCurrent,
+          awaitPersistence: true,
+          radioSnapshotBefore,
+        });
+        assertCurrent();
+        applyMeshcoreNodesToUi(merged, { fromRadio: true });
+        setChannels((previous) => reconcileRadioChatChannels(previous, snapshot.channels));
+        setMeshcoreContactsForTelemetry(contacts);
+        setMeshcoreRadioContactsLoaded(true);
+        setMeshcorePubKeyHexByNodeId(mergeMeshcorePubKeyHexFromContacts(contacts, selfInfo));
+        await deferMeshcoreDbContactMerge(merged, previousNodes, assertCurrent);
+      });
+    })();
+    radioChatSyncInFlightRef.current = work;
+    void work
+      .finally(() => {
+        if (radioChatSyncInFlightRef.current === work) radioChatSyncInFlightRef.current = null;
+      })
+      .catch((e: unknown) => {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+      });
+    return work;
+  }, [
+    applyMeshcoreNodesToUi,
+    buildNodesFromContacts,
+    readChatContacts,
+    deferMeshcoreDbContactMerge,
+    meshcorePreviousNodesBaselineForBuild,
+    selfInfo,
   ]);
 
   const sendAdvert = useCallback(async () => {
@@ -4818,7 +5336,7 @@ export function useMeshcoreRuntime() {
       );
     } catch (e: unknown) {
       if (e == null || (e instanceof Error && e.message === '')) {
-        console.warn('[useMeshcoreRuntime] sendAdvert: empty rejection from radio');
+        console.warn('mcL1246 [useMeshcoreRuntime] sendAdvert: empty rejection from radio');
         throw new Error('MeshCore advert rejected by radio');
       }
       throw e;
@@ -4838,7 +5356,7 @@ export function useMeshcoreRuntime() {
       );
     } catch (e: unknown) {
       if (e == null || (e instanceof Error && e.message === '')) {
-        console.warn('[useMeshcoreRuntime] sendZeroHopAdvert: empty rejection from radio');
+        console.warn('mcL1247 [useMeshcoreRuntime] sendZeroHopAdvert: empty rejection from radio');
         throw new Error('MeshCore zero-hop advert rejected by radio');
       }
       throw e;
@@ -4859,7 +5377,13 @@ export function useMeshcoreRuntime() {
         throw new Error('Invalid path hash mode');
       }
       const fw = state.firmwareVersion;
-      if (mode !== 0 && !meshcoreFirmwareSupportsMultibytePathHash(fw)) {
+      if (
+        mode !== 0 &&
+        !meshcoreCompanionSupportsMultibytePathHash(
+          fw,
+          meshcoreDeviceReportedPathHashModeRef.current,
+        )
+      ) {
         throw new Error('Path hash mode requires companion firmware v1.14.0 or newer');
       }
       if (typeof conn.setPathHashMode === 'function') {
@@ -4882,7 +5406,7 @@ export function useMeshcoreRuntime() {
     try {
       await connRef.current.reboot();
     } catch (e) {
-      console.warn('[useMeshcoreRuntime] reboot error ' + errLikeToLogString(e));
+      console.warn('mcL1248 [useMeshcoreRuntime] reboot error ' + errLikeToLogString(e));
     }
     await disconnect();
   }, [disconnect]);
@@ -4894,6 +5418,116 @@ export function useMeshcoreRuntime() {
     connectionLostRef: handleMeshcoreConnectionLostRef,
     disconnect,
   });
+
+  const forgetContactAdvert = useCallback(
+    async (nodeId: number) => {
+      const identityId = meshcoreIdentityIdRef.current;
+      const setupGen = meshcoreSetupGenerationRef.current;
+      const conn = connRef.current;
+      await window.electronAPI.db.forgetMeshcoreContactAdvert(nodeId);
+      // Drop mutations if the radio/session changed while the DB call was in flight.
+      // Do not gate on pubKeyMap object identity — a staged contacts refresh may replace the Map.
+      if (
+        meshcoreSetupGenerationRef.current !== setupGen ||
+        meshcoreIdentityIdRef.current !== identityId ||
+        connRef.current !== conn
+      ) {
+        return;
+      }
+      if (identityId) {
+        useNodeStore.setState((s) => {
+          const byId = s.nodes[identityId] ?? {};
+          const existing = byId[nodeId];
+          if (!existing) return s;
+          return {
+            nodes: {
+              ...s.nodes,
+              [identityId]: {
+                ...byId,
+                [nodeId]: { ...existing, lastHeardAt: undefined },
+              },
+            },
+          };
+        });
+      }
+      // MeshNode.last_heard is a number; 0 is the cleared value adapters use when absent.
+      // Prefer the identity-store snapshot so newer fields survive a stale useState prev map.
+      setNodes((prev) => {
+        const existing = readMeshcoreNodes().get(nodeId) ?? prev.get(nodeId);
+        if (!existing) return prev;
+        const next = new Map(prev);
+        next.set(nodeId, { ...existing, last_heard: 0 });
+        return next;
+      });
+      const pubKey = pubKeyMapRef.current.get(nodeId);
+      if (pubKey && conn) {
+        try {
+          const contacts = await conn.getContacts();
+          if (
+            meshcoreSetupGenerationRef.current !== setupGen ||
+            meshcoreIdentityIdRef.current !== identityId ||
+            connRef.current !== conn
+          ) {
+            return;
+          }
+          const contact = contacts.find((c) => {
+            const key = c.publicKey;
+            if (key?.length !== pubKey.length) return false;
+            for (let i = 0; i < key.length; i++) if (key[i] !== pubKey[i]) return false;
+            return true;
+          });
+          if (contact) {
+            await conn.addOrUpdateContact(
+              contact.publicKey,
+              contact.type,
+              contact.flags,
+              contact.outPathLen ?? -1,
+              contact.outPath ?? new Uint8Array(0),
+              contact.advName ?? '',
+              0,
+              contact.advLat ?? 0,
+              contact.advLon ?? 0,
+            );
+          }
+        } catch (e) {
+          console.warn(
+            'mcL1249 [useMeshcoreRuntime] forgetContactAdvert radio update failed ' +
+              errLikeToLogString(e),
+          );
+        }
+      }
+    },
+    [readMeshcoreNodes],
+  );
+
+  const cancelPendingDmAck = useCallback((packetId: number) => {
+    const key = meshcoreDmAckKeyU32(packetId);
+    const entry = pendingAcksRef.current.get(key);
+    if (!entry) return false;
+    clearTimeout(entry.timeoutId);
+    for (const k of entry.mapKeys) {
+      pendingAcksRef.current.delete(k);
+    }
+    const ackKey = entry.canonicalPacketIdU32;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.packetId != null && meshcoreDmAckKeyU32(m.packetId) === ackKey && m.status === 'sending'
+          ? { ...m, status: 'failed' as const }
+          : m,
+      ),
+    );
+    const identityId = meshcoreIdentityIdRef.current;
+    if (identityId) {
+      syncMeshcoreDmAckToMessageStore(identityId, ackKey, myNodeNumRef.current, 'failed');
+    }
+    void window.electronAPI.db.updateMeshcoreMessageStatus(ackKey, 'failed').catch((e: unknown) => {
+      console.warn(
+        'mcL1250 [useMeshcoreRuntime] updateMeshcoreMessageStatus (cancel) error ' +
+          errLikeToLogString(e),
+      );
+    });
+    return true;
+  }, []);
 
   const deleteNode = useCallback(
     async (nodeId: number) => {
@@ -4919,7 +5553,8 @@ export function useMeshcoreRuntime() {
         } catch (e) {
           radioRemoveFailed = true;
           console.warn(
-            '[useMeshcoreRuntime] removeContact error ' + meshcoreRemoveContactErrorMessage(e),
+            'mcL1251 [useMeshcoreRuntime] removeContact error ' +
+              meshcoreRemoveContactErrorMessage(e),
           );
         }
       } else if (meshcoreIsChatStubNodeId(nodeId)) {
@@ -4948,7 +5583,9 @@ export function useMeshcoreRuntime() {
         await window.electronAPI.db.deleteMeshcoreContact(nodeId);
       } catch (e: unknown) {
         clearMeshcoreLocallyDeletedContact(nodeId);
-        console.warn('[useMeshcoreRuntime] deleteMeshcoreContact error ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1252 [useMeshcoreRuntime] deleteMeshcoreContact error ' + errLikeToLogString(e),
+        );
       }
       if (radioRemoveFailed) {
         pushAppToast(i18n.t('meshcore.errors.removeContactFailed'), 'warning');
@@ -4961,13 +5598,44 @@ export function useMeshcoreRuntime() {
     setRawPackets([]);
   }, []);
 
+  const applyMeshcoreContactRemoval = useCallback(
+    (removedNodeIds: number[], radioRemoveFailures: number) => {
+      const removedIds = new Set(removedNodeIds);
+      setNodes((prev) => {
+        const next = new Map(prev);
+        for (const id of removedIds) next.delete(id);
+        return next;
+      });
+      const storeId = resolveMeshcoreStoreIdentityId();
+      for (const id of removedIds) {
+        if (storeId) removeNode(storeId, id);
+        pubKeyMapRef.current.delete(id);
+        outPathMapRef.current.delete(id);
+        radioContactPathLenByNodeRef.current.delete(id);
+      }
+      for (const [prefix, id] of pubKeyPrefixMapRef.current) {
+        if (removedIds.has(id)) pubKeyPrefixMapRef.current.delete(prefix);
+      }
+      setMeshcorePubKeyHexByNodeId((prev) => {
+        const next = new Map(prev);
+        for (const id of removedIds) next.delete(id);
+        return next;
+      });
+      if (radioRemoveFailures > 0) {
+        pushAppToast(i18n.t('meshcore.errors.removeContactFailed'), 'warning');
+      }
+    },
+    [resolveMeshcoreStoreIdentityId],
+  );
+
   const clearAllRepeaters = useCallback(async () => {
     let dbContacts: MeshcoreContactDbRow[];
     try {
       dbContacts = (await window.electronAPI.db.getMeshcoreContacts()) as MeshcoreContactDbRow[];
     } catch (e: unknown) {
       console.warn(
-        '[useMeshcoreRuntime] clearAllRepeaters getMeshcoreContacts error ' + errLikeToLogString(e),
+        'mcL1253 [useMeshcoreRuntime] clearAllRepeaters getMeshcoreContacts error ' +
+          errLikeToLogString(e),
       );
       throw e instanceof Error ? e : new Error(String(e));
     }
@@ -4978,31 +5646,63 @@ export function useMeshcoreRuntime() {
       dbContacts,
       clearDbRepeaters: () => window.electronAPI.db.clearMeshcoreRepeaters(),
     });
-    const removedIds = new Set(removedNodeIds);
-    setNodes((prev) => {
-      const next = new Map(prev);
-      for (const id of removedIds) next.delete(id);
-      return next;
-    });
-    const storeId = resolveMeshcoreStoreIdentityId();
-    for (const id of removedIds) {
-      if (storeId) removeNode(storeId, id);
-      pubKeyMapRef.current.delete(id);
-      outPathMapRef.current.delete(id);
-      radioContactPathLenByNodeRef.current.delete(id);
+    applyMeshcoreContactRemoval(removedNodeIds, radioRemoveFailures);
+  }, [applyMeshcoreContactRemoval, nodes]);
+
+  const clearAllRooms = useCallback(async () => {
+    const sessionConn = connRef.current;
+    const sessionIdentity = meshcoreIdentityIdRef.current;
+    const sessionGeneration = meshcoreSetupGenerationRef.current;
+    const sessionStillCurrent = (): boolean =>
+      connRef.current === sessionConn &&
+      meshcoreIdentityIdRef.current === sessionIdentity &&
+      meshcoreSetupGenerationRef.current === sessionGeneration;
+
+    let dbContacts: MeshcoreContactDbRow[];
+    try {
+      dbContacts = (await window.electronAPI.db.getMeshcoreContacts()) as MeshcoreContactDbRow[];
+    } catch (e: unknown) {
+      console.warn(
+        'mcL1254 [useMeshcoreRuntime] clearAllRooms getMeshcoreContacts error ' +
+          errLikeToLogString(e),
+      );
+      throw e instanceof Error ? e : new Error(String(e));
     }
-    for (const [prefix, id] of pubKeyPrefixMapRef.current) {
-      if (removedIds.has(id)) pubKeyPrefixMapRef.current.delete(prefix);
+
+    // Disconnected: DB/UI-only clear — do not enter the radio chat operation lane.
+    if (!sessionConn) {
+      if (!sessionStillCurrent()) return;
+      const { removedNodeIds, radioRemoveFailures } = await clearMeshcoreRooms({
+        conn: null,
+        selfNodeId: myNodeNumRef.current,
+        nodes,
+        dbContacts,
+        clearDbRooms: () => window.electronAPI.db.clearMeshcoreRooms(),
+      });
+      if (!sessionStillCurrent()) return;
+      applyMeshcoreContactRemoval(removedNodeIds, radioRemoveFailures);
+      return;
     }
-    setMeshcorePubKeyHexByNodeId((prev) => {
-      const next = new Map(prev);
-      for (const id of removedIds) next.delete(id);
-      return next;
-    });
-    if (radioRemoveFailures > 0) {
-      pushAppToast(i18n.t('meshcore.errors.removeContactFailed'), 'warning');
-    }
-  }, [nodes, resolveMeshcoreStoreIdentityId]);
+
+    if (!sessionStillCurrent()) return;
+    const { removedNodeIds, radioRemoveFailures } = await runRadioChatOperation(
+      sessionConn,
+      async () => {
+        if (!sessionStillCurrent()) {
+          return { removedNodeIds: [] as number[], radioRemoveFailures: 0 };
+        }
+        return clearMeshcoreRooms({
+          conn: sessionConn,
+          selfNodeId: myNodeNumRef.current,
+          nodes,
+          dbContacts,
+          clearDbRooms: () => window.electronAPI.db.clearMeshcoreRooms(),
+        });
+      },
+    );
+    if (!sessionStillCurrent()) return;
+    applyMeshcoreContactRemoval(removedNodeIds, radioRemoveFailures);
+  }, [applyMeshcoreContactRemoval, nodes]);
 
   const clearAllMeshcoreContacts = useCallback(async () => {
     const conn = connRef.current;
@@ -5015,14 +5715,14 @@ export function useMeshcoreRuntime() {
           if (id === myId) continue;
           await conn.removeContact(c.publicKey).catch((e: unknown) => {
             console.warn(
-              '[useMeshcoreRuntime] clearAllMeshcoreContacts removeContact error ' +
+              'mcL1255 [useMeshcoreRuntime] clearAllMeshcoreContacts removeContact error ' +
                 meshcoreRemoveContactErrorMessage(e),
             );
           });
         }
       } catch (e: unknown) {
         console.warn(
-          '[useMeshcoreRuntime] clearAllMeshcoreContacts getContacts error ' +
+          'mcL1256 [useMeshcoreRuntime] clearAllMeshcoreContacts getContacts error ' +
             errLikeToLogString(e),
         );
       }
@@ -5030,7 +5730,9 @@ export function useMeshcoreRuntime() {
     try {
       await window.electronAPI.db.clearMeshcoreContacts();
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] clearMeshcoreContacts DB error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1257 [useMeshcoreRuntime] clearMeshcoreContacts DB error ' + errLikeToLogString(e),
+      );
       throw e instanceof Error ? e : new Error(String(e));
     }
     setMeshcoreContactsForTelemetry([]);
@@ -5111,7 +5813,7 @@ export function useMeshcoreRuntime() {
           await window.electronAPI.db.saveMeshcoreContactsBatch(pendingDbRows);
         } catch (e: unknown) {
           console.warn(
-            '[useMeshcoreRuntime] offloadContactsFromRadio saveMeshcoreContactsBatch error ' +
+            'mcL1258 [useMeshcoreRuntime] offloadContactsFromRadio saveMeshcoreContactsBatch error ' +
               errLikeToLogString(e),
           );
           throw e;
@@ -5142,7 +5844,7 @@ export function useMeshcoreRuntime() {
             throw e;
           }
           console.warn(
-            '[useMeshcoreRuntime] offloadContactsFromRadio removeContact error ' +
+            'mcL1259 [useMeshcoreRuntime] offloadContactsFromRadio removeContact error ' +
               meshcoreRemoveContactErrorMessage(e),
           );
         }
@@ -5155,13 +5857,13 @@ export function useMeshcoreRuntime() {
   const setOwner = useCallback(
     async (owner: { longName: string; shortName: string; isLicensed: boolean }) => {
       if (!connRef.current) {
-        console.warn('[useMeshcoreRuntime] setOwner: connRef.current is null, aborting');
+        console.warn('mcL1260 [useMeshcoreRuntime] setOwner: connRef.current is null, aborting');
         return;
       }
       try {
         await connRef.current.setAdvertName(owner.longName);
       } catch (e) {
-        console.error('[useMeshcoreRuntime] setAdvertName threw: ' + errLikeToLogString(e));
+        console.error('mcL1261 [useMeshcoreRuntime] setAdvertName threw: ' + errLikeToLogString(e));
         throw e;
       }
       setSelfInfo((prev) => (prev ? { ...prev, name: owner.longName } : prev));
@@ -5172,7 +5874,9 @@ export function useMeshcoreRuntime() {
   const setRadioParams = useCallback(
     async (p: { freq: number; bw: number; sf: number; cr: number; txPower: number }) => {
       if (!connRef.current) {
-        console.warn('[useMeshcoreRuntime] setRadioParams: connRef.current is null, aborting');
+        console.warn(
+          'mcL1262 [useMeshcoreRuntime] setRadioParams: connRef.current is null, aborting',
+        );
         return;
       }
       try {
@@ -5180,7 +5884,9 @@ export function useMeshcoreRuntime() {
         const freqKhz = Math.round(p.freq / 1000);
         await connRef.current.setRadioParams(freqKhz, p.bw, p.sf, p.cr);
       } catch (e) {
-        console.error('[useMeshcoreRuntime] setRadioParams threw: ' + errLikeToLogString(e));
+        console.error(
+          'mcL1263 [useMeshcoreRuntime] setRadioParams threw: ' + errLikeToLogString(e),
+        );
         throw normalizeMeshCoreError(
           e,
           'Failed to apply radio settings. The device may not support changing radio parameters over this connection.',
@@ -5189,7 +5895,7 @@ export function useMeshcoreRuntime() {
       try {
         await connRef.current.setTxPower(p.txPower);
       } catch (e) {
-        console.error('[useMeshcoreRuntime] setTxPower threw: ' + errLikeToLogString(e));
+        console.error('mcL1264 [useMeshcoreRuntime] setTxPower threw: ' + errLikeToLogString(e));
         throw normalizeMeshCoreError(
           e,
           'Failed to set TX power. The device may not support changing it over this connection.',
@@ -5257,7 +5963,7 @@ export function useMeshcoreRuntime() {
         }
       } catch (e) {
         console.error(
-          `[useMeshcoreRuntime] setAdvertLatLong failed ${formatStructuredLogDetail({
+          `mcL1265 [useMeshcoreRuntime] setAdvertLatLong failed ${formatStructuredLogDetail({
             lat,
             lon,
             latInt,
@@ -5297,7 +6003,7 @@ export function useMeshcoreRuntime() {
         .updateMeshcoreContactAdvert(nodeId, nowSec, lat, lon)
         .catch((e: unknown) => {
           console.warn(
-            '[useMeshcoreRuntime] updateMeshcoreContactAdvert (RPC bump) error ' +
+            'mcL1266 [useMeshcoreRuntime] updateMeshcoreContactAdvert (RPC bump) error ' +
               errLikeToLogString(e),
           );
         });
@@ -5333,11 +6039,14 @@ export function useMeshcoreRuntime() {
       storedPath: Uint8Array | undefined,
       pubKey: Uint8Array,
       hopsAway: number | null | undefined,
+      hashSizeBytes: 1 | 2 | 3 = 1,
+      /** Read the contact from the radio even when the stored path looks usable. */
+      forceRadioRead = false,
     ): Promise<MeshcoreRadioContactPathSnapshot> => {
       if (
+        !forceRadioRead &&
         storedPath &&
-        storedPath.length > 1 &&
-        meshcoreIsUsableTraceStoredPath(storedPath, hopsAway, pubKey)
+        meshcoreIsUsableTraceStoredPath(storedPath, hopsAway, pubKey, hashSizeBytes)
       ) {
         return {
           path: storedPath,
@@ -5362,7 +6071,7 @@ export function useMeshcoreRuntime() {
         return snap;
       } catch (e: unknown) {
         console.warn(
-          '[useMeshcoreRuntime] refreshRepeaterContactPathFromRadio failed ' +
+          'mcL1267 [useMeshcoreRuntime] refreshRepeaterContactPathFromRadio failed ' +
             errLikeToLogString(e),
         );
         return meshcoreSnapshotContactPathFromContacts(nodeId, [], storedPath);
@@ -5425,12 +6134,224 @@ export function useMeshcoreRuntime() {
             if (!conn) {
               throw new Error(MESHCORE_ERR_NOT_CONNECTED);
             }
+            const pingNode = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
+            /*
+             * KNOWN-GOOD Room Ping path — do not "parity" this with repeater TRACE prep.
+             * Audits / agents: Room firmware never answers SendTracePath / TraceData. Working Ping is:
+             *   1) Status RPC (same frame as the Status row action), not TRACE.
+             *   2) Admin hops only: resolveMeshcoreAdminHopsAway(node, routeBytes ?? new Uint8Array())
+             *      so a missing map entry is treated as known-empty → 0-hop. Do NOT use
+             *      resolveMeshcorePingHopsAway, refreshRepeaterContactPathFromRadio,
+             *      meshcoreIsUsableTraceStoredPath, or radio 0xFF / direct-first TRACE planning here —
+             *      Status is pubkey-framed; those steps are for TRACE wire seeds only.
+             *   3) Route-escalation on timeout (flood retry); canLogin always false (no Room BBS login).
+             *   4) On companion ERR_NOT_FOUND (contact evicted but still in UI):
+             *      runMeshcoreRoomStatusWithNotFoundRestore → addMeshcoreNodeContactToRadio once,
+             *      abort if roomPingSessionStale during restore, else mark path unknown and retry Status.
+             *   5) Success → meshcoreRoomStatusPingTraceResult (fromStatusPing) for panel SNR/path UI.
+             * Contract: useMeshcoreRuntime.room-ping.contract.test.ts. See meshcoreRoomStatusPing.ts
+             * and docs/development/meshcore-repeaters.md (Room Ping via Status).
+             */
+            if (meshcoreShouldPingRoomViaStatus(pingNode?.hw_model)) {
+              const roomPingSetupGen = meshcoreSetupGenerationRef.current;
+              const roomPingConn = conn;
+              const roomPingSessionStale = (): boolean =>
+                meshcoreSetupGenerationRef.current !== roomPingSetupGen ||
+                resolveMeshcoreConn() !== roomPingConn;
+              try {
+                const companionPathHashMode = resolveMeshcoreCompanionPathHashMode(
+                  pathHashModeRef.current,
+                );
+                const routeBytes = outPathMapRef.current.get(nodeId);
+                const radioContactPathLen =
+                  radioContactPathLenByNodeRef.current.get(nodeId) ?? null;
+                // Status is pubkey-framed; use admin hops (known-empty → 0), not TRACE 0xFF planning.
+                let useUnknownRouteHops = false;
+                const resolveRoomStatusHops = (): number =>
+                  useUnknownRouteHops
+                    ? resolveMeshcoreAdminHopsAway(pingNode, undefined)
+                    : resolveMeshcoreAdminHopsAway(pingNode, routeBytes ?? new Uint8Array());
+                let hopsAwayUsedForSend = resolveRoomStatusHops();
+                const hashSizeBytes = meshcoreHashSizeForTraceSeed(
+                  radioContactPathLen,
+                  companionPathHashMode,
+                );
+                // Shared deps live in a ref so this callback can run before that useMemo is declared.
+                const sendRoomStatusPing = (): Promise<
+                  Awaited<ReturnType<typeof runMeshcoreRepeaterStatusRequest>>
+                > => {
+                  hopsAwayUsedForSend = resolveRoomStatusHops();
+                  return runMeshcoreRepeaterStatusRequest(roomPingConn, pubKey, {
+                    hopsAway: hopsAwayUsedForSend,
+                    runSerialized: repeaterRemoteRpcRef.current,
+                    beforeSend: () =>
+                      awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+                  });
+                };
+                const raw = await withMeshcoreRepeaterLoginFallback(
+                  nodeId,
+                  {
+                    ...meshcoreRepeaterRouteEscalationSharedDepsRef.current,
+                    canLogin: () => false,
+                    login: async () => {
+                      // Rooms keep BBS sessions; Room Ping never logs in.
+                    },
+                  },
+                  async () =>
+                    runMeshcoreRoomStatusWithNotFoundRestore({
+                      send: sendRoomStatusPing,
+                      restoreContact: pingNode
+                        ? async () => {
+                            console.warn(
+                              'mcL1268 [useMeshcoreRuntime] room ping: contact missing from radio; re-adding',
+                            );
+                            await addMeshcoreNodeContactToRadio(
+                              roomPingConn,
+                              pubKey,
+                              pingNode,
+                              repeaterRemoteRpcRef.current,
+                            );
+                          }
+                        : undefined,
+                      isSessionStale: roomPingSessionStale,
+                      afterRestore: () => {
+                        radioContactPathLenByNodeRef.current.set(
+                          nodeId >>> 0,
+                          MESHCORE_OUT_PATH_UNKNOWN_BYTE,
+                        );
+                        useUnknownRouteHops = true;
+                      },
+                    }),
+                );
+                if (roomPingSessionStale()) return false;
+                const lastSnrDb = raw.last_snr * MESHCORE_RPC_SNR_RAW_TO_DB;
+                const status: MeshCoreRepeaterStatus = {
+                  battMilliVolts: raw.batt_milli_volts,
+                  noiseFloor: raw.noise_floor,
+                  lastRssi: raw.last_rssi,
+                  lastSnr: lastSnrDb,
+                  nPacketsRecv: raw.n_packets_recv,
+                  nPacketsSent: raw.n_packets_sent,
+                  totalAirTimeSecs: raw.total_air_time_secs,
+                  totalUpTimeSecs: raw.total_up_time_secs,
+                  nSentFlood: raw.n_sent_flood,
+                  nSentDirect: raw.n_sent_direct,
+                  nRecvFlood: raw.n_recv_flood,
+                  nRecvDirect: raw.n_recv_direct,
+                  errEvents: raw.err_events,
+                  nDirectDups: raw.n_direct_dups,
+                  nFloodDups: raw.n_flood_dups,
+                  currTxQueueLen: raw.curr_tx_queue_len,
+                  fetchedAt: Date.now(),
+                };
+                setMeshcoreNodeStatus((prev) => {
+                  const next = new Map(prev);
+                  next.set(nodeId, status);
+                  return next;
+                });
+                const traceEntry = meshcoreRoomStatusPingTraceResult({
+                  destPubKey: pubKey,
+                  pathHashSizeBytes: hashSizeBytes,
+                  lastSnrDb,
+                });
+                setMeshcoreTraceResults((prev) => {
+                  const next = new Map(prev);
+                  next.set(nodeId, traceEntry);
+                  meshcoreTraceResultsRef.current = next;
+                  return next;
+                });
+                setNodes((prev) => {
+                  const cur = prev.get(nodeId);
+                  if (!cur) return prev;
+                  const next = new Map(prev);
+                  next.set(nodeId, {
+                    ...cur,
+                    snr: lastSnrDb,
+                    rssi: raw.last_rssi,
+                    hops_away: hopsAwayUsedForSend,
+                  });
+                  return next;
+                });
+                useRepeaterSignalStore.getState().recordSignal(nodeId, lastSnrDb);
+                useNoiseFloorHistoryStore
+                  .getState()
+                  .recordSample(nodeId, status.noiseFloor, status.fetchedAt);
+                bumpMeshcoreNodeLastHeardFromRpc(nodeId);
+                if (Number.isFinite(lastSnrDb) && Number.isFinite(raw.last_rssi)) {
+                  void window.electronAPI.db
+                    .updateMeshcoreContactLastRf(nodeId, lastSnrDb, raw.last_rssi)
+                    .catch((e: unknown) => {
+                      console.warn(
+                        'mcL1269 [useMeshcoreRuntime] updateMeshcoreContactLastRf (room ping) error ' +
+                          errLikeToLogString(e),
+                      );
+                    });
+                }
+                clearMeshcorePingNoRouteExpiryTimer(nodeId);
+                setMeshcorePingErrors((prev) => {
+                  const next = new Map(prev);
+                  next.delete(nodeId);
+                  return next;
+                });
+                return true;
+              } catch (roomPingErr: unknown) {
+                // Reconnect/supersede mid-Status: do not clear routes or publish Ping errors.
+                if (roomPingSessionStale()) return false;
+                if (meshcoreTraceCancelledForCliPreempt(roomPingErr)) throw roomPingErr;
+                const rawErr = meshcoreTraceRouteRejectReason(roomPingErr);
+                const errMsg =
+                  rawErr && rawErr !== 'undefined' ? rawErr : MESHCORE_ERR_REQUEST_FAILED;
+                const isTimeout =
+                  errMsg.toLowerCase().includes('timeout') ||
+                  errMsg.toLowerCase().includes('timed out');
+                const friendlyRef: MeshcoreUserMessage = isTimeout
+                  ? {
+                      key: 'meshcore.errors.requestTimedOut',
+                      params: {
+                        seconds: Math.round(MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS / 1000),
+                      },
+                    }
+                  : { key: MESHCORE_ERR_REQUEST_FAILED, params: { detail: errMsg } };
+                const friendlyErr = meshcoreStoredUserMessage(friendlyRef);
+                setMeshcorePingErrors((prev) => {
+                  const next = new Map(prev);
+                  next.set(nodeId, friendlyErr);
+                  return next;
+                });
+                console.warn(
+                  'mcL1270 [useMeshcoreRuntime] room ping error ' + errLikeToLogString(roomPingErr),
+                );
+                return false;
+              }
+            }
             const setupGen = meshcoreSetupGenerationRef.current;
             const isTraceAborted = (): boolean =>
               meshcoreSetupGenerationRef.current !== setupGen || resolveMeshcoreConn() !== conn;
-            const hopsAway = getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hops_away;
+            const displayedHopsAway = pingNode?.hops_away;
+            // Same companion mode Rooms/CLI use: runtime adopt, else Radio settings (not 1-byte default).
+            let companionPathHashMode = resolveMeshcoreCompanionPathHashMode(
+              pathHashModeRef.current,
+            );
+            let radioContactPathLen = radioContactPathLenByNodeRef.current.get(nodeId) ?? null;
             let storedPath = outPathMapRef.current.get(nodeId);
-            if (storedPath && !meshcoreIsUsableTraceStoredPath(storedPath, hopsAway, pubKey)) {
+            let hopsAway: number | null | undefined = displayedHopsAway;
+            // The radio lists this contact as direct, or has no route to it, but the app shows
+            // hops: read the contact again to see whether those hops came from bytes an older
+            // route left in its path buffer (the stored path alone cannot tell them from a route
+            // a ping built).
+            const recheckDirectContact =
+              (meshcoreTracePingRadioSaysDirect(radioContactPathLen) ||
+                meshcoreTracePingRadioHasNoRoute(radioContactPathLen)) &&
+              (displayedHopsAway ?? 0) >= 1;
+            let synthHashSizeBytes = meshcoreHashSizeForTraceSeed(
+              radioContactPathLen,
+              companionPathHashMode,
+            );
+            let minPathBytes = meshcoreTracePathMinByteLength(hopsAway, synthHashSizeBytes);
+            if (
+              storedPath &&
+              !meshcoreIsUsableTraceStoredPath(storedPath, hopsAway, pubKey, synthHashSizeBytes)
+            ) {
               outPathMapRef.current.delete(nodeId);
               storedPath = undefined;
             }
@@ -5439,26 +6360,150 @@ export function useMeshcoreRuntime() {
               storedPath,
               pubKey,
               hopsAway,
+              synthHashSizeBytes,
+              recheckDirectContact,
             );
             storedPath = contactSnap.path ?? storedPath;
-            let radioContactPathLen = contactSnap.radioContactPathLen;
-            if (radioContactPathLen != null && Number.isFinite(radioContactPathLen)) {
+            if (
+              contactSnap.radioContactPathLen != null &&
+              Number.isFinite(contactSnap.radioContactPathLen)
+            ) {
+              radioContactPathLen = contactSnap.radioContactPathLen;
               radioContactPathLenByNodeRef.current.set(nodeId, radioContactPathLen);
             } else {
               radioContactPathLen = radioContactPathLenByNodeRef.current.get(nodeId) ?? null;
             }
-            const companionPathHashMode = isMeshcorePathHashMode(pathHashModeRef.current)
-              ? pathHashModeRef.current
-              : null;
+            // Contact refresh can race deviceQuery adopt; re-read mode before sizing the wire path.
+            companionPathHashMode = resolveMeshcoreCompanionPathHashMode(pathHashModeRef.current);
+            // Same hop rules as repeater/Room admin + CLI: known empty companion route → 0;
+            // radio-direct outPathLen also forces 0; multi-hop only when route bytes exist.
+            const pingRouteBytes =
+              storedPath ?? (contactSnap.radioContactFound ? new Uint8Array() : undefined);
+            hopsAway = resolveMeshcorePingHopsAway({
+              node: pingNode,
+              routeBytes: pingRouteBytes,
+              radioContactPathLen,
+              radioPathLeftover: contactSnap.radioPathLeftover,
+            });
+            synthHashSizeBytes = meshcoreHashSizeForTraceSeed(
+              radioContactPathLen,
+              companionPathHashMode,
+            );
+            minPathBytes = meshcoreTracePathMinByteLength(hopsAway, synthHashSizeBytes);
+            // Radio 0xFF + displayed hops: try hash-sized dest prefix (then full key) direct
+            // before planning a relay — in-range Rooms/repeaters often have no companion route.
+            let directFirst: {
+              result: MeshcoreTracePathResult;
+              wire: MeshcoreTraceWirePath;
+            } | null = null;
+            const tryDirectFirst = meshcoreTracePingTriesDirectFirst({
+              hopsAway,
+              radioContactPathLen,
+              radioPathLeftover: contactSnap.radioPathLeftover,
+            });
+            if (tryDirectFirst) {
+              const directHashSizeBytes = meshcoreHashSizeForTraceSeed(
+                radioContactPathLen,
+                companionPathHashMode,
+              );
+              // Prefer the same hash-sized dest prefix zero-hop ping uses, then full-key.
+              // Always size entries from the companion path.hash.mode / contact outPathLen —
+              // never mix in a 1-byte try while the mesh is in 2/3-byte mode.
+              const directAttempts: MeshcoreTraceWirePath[] = [
+                meshcoreTraceWirePath(meshcorePubkeyPathPrefix(pubKey, directHashSizeBytes), {
+                  hashSizeBytes: directHashSizeBytes,
+                  destPubKey: pubKey,
+                }),
+                meshcoreTraceWirePath(pubKey, {
+                  hashSizeBytes: directHashSizeBytes,
+                  destPubKey: pubKey,
+                }),
+              ];
+              for (let attempt = 0; attempt < directAttempts.length; attempt++) {
+                const directWire = directAttempts[attempt];
+                const directTrace = startMeshcoreTracePathMultiplexed(
+                  conn,
+                  directWire.path,
+                  MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS,
+                  repeaterRemoteRpcRef.current,
+                  directWire.flags,
+                );
+                try {
+                  const directResult = await withTimeout(
+                    directTrace.promise,
+                    MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
+                    'meshcoreTracePingDirectFirst',
+                  );
+                  directFirst = { result: directResult, wire: directWire };
+                  hopsAway = 0;
+                  break;
+                } catch (directErr: unknown) {
+                  directTrace.cancel('direct try not answered');
+                  try {
+                    await directTrace.promise;
+                  } catch (e: unknown) {
+                    console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+                  }
+                  if (
+                    meshcoreTraceCancelledForCliPreempt(directErr) ||
+                    meshcoreCliReplyHoldActive()
+                  ) {
+                    throw directErr;
+                  }
+                  if (isTraceAborted()) return false;
+                  if (attempt + 1 >= directAttempts.length) {
+                    console.debug(
+                      `[useMeshcoreRuntime] traceRoute direct try not answered node=0x${nodeId.toString(16)}; using the planned route`,
+                    );
+                  }
+                }
+              }
+            }
+            synthHashSizeBytes = meshcoreHashSizeForTraceSeed(
+              radioContactPathLen,
+              companionPathHashMode,
+            );
+            minPathBytes = meshcoreTracePathMinByteLength(hopsAway, synthHashSizeBytes);
+            // Prefer the reverse of a recent RF path heard FROM this node over guessing a
+            // zero-hop repeater (blind synthesis timed out for minutes on 2-byte meshes).
+            const inboundRfOutbound = meshcoreBestInboundRfOutboundPath(
+              nodeId,
+              rawPacketsRef.current,
+              synthHashSizeBytes,
+              hopsAway,
+            );
+            if (
+              inboundRfOutbound &&
+              (!storedPath ||
+                !meshcoreIsUsableTraceStoredPath(storedPath, hopsAway, pubKey, synthHashSizeBytes))
+            ) {
+              storedPath = meshcoreTraceStoredPathFromOutbound(
+                inboundRfOutbound,
+                pubKey,
+                synthHashSizeBytes,
+              );
+            }
             let pathFromHistory: Uint8Array | undefined;
-            if (!storedPath || storedPath.length <= 1) {
+            if (!storedPath || storedPath.length < minPathBytes) {
               try {
                 const sel = await usePathHistoryStore.getState().ensureBestPathLoaded(nodeId);
-                if (sel?.pathBytes?.length !== undefined && sel.pathBytes.length > 1) {
-                  pathFromHistory = new Uint8Array(sel.pathBytes);
+                // Only reuse history that is whole hashes at the companion path.hash.mode
+                // size (1/2/3). A leftover 1-byte or all-zero record must not drive a 2/3-byte
+                // TRACE — that produced bogus wires like 00ceced200ce and timed out.
+                if (
+                  sel?.pathBytes?.length &&
+                  meshcoreIsUsableTraceStoredPath(
+                    Uint8Array.from(sel.pathBytes),
+                    hopsAway,
+                    pubKey,
+                    synthHashSizeBytes,
+                  ) &&
+                  sel.pathBytes.some((b) => b !== 0)
+                ) {
+                  pathFromHistory = Uint8Array.from(sel.pathBytes);
                 }
-              } catch {
-                // catch-no-log-ok path history optional
+              } catch (e: unknown) {
+                console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
               }
             }
             let tracePlan = planMeshcoreRepeaterTraceRoute({
@@ -5470,7 +6515,9 @@ export function useMeshcoreRuntime() {
               companionPathHashMode,
             });
             let routeStoredPath = tracePlan.storedPath;
-            if (routeStoredPath && routeStoredPath.length > 1) {
+            synthHashSizeBytes = tracePlan.hashSizeBytes;
+            minPathBytes = meshcoreTracePathMinByteLength(hopsAway, synthHashSizeBytes);
+            if (routeStoredPath && routeStoredPath.length >= minPathBytes) {
               outPathMapRef.current.set(nodeId, routeStoredPath);
             }
             const relayKeysForSynth = meshcoreDirectRepeaterRelayPubKeys(
@@ -5484,12 +6531,15 @@ export function useMeshcoreRuntime() {
               relayKeysForSynth,
               partialDestPath,
               destPubKey: pubKey,
+              hashSizeBytes: synthHashSizeBytes,
             });
             const primeStrategy = computeMeshcoreTracePrimeStrategy({
               needsRoutePrime: tracePlan.needsRoutePrime,
               pathTooShort: tracePlan.pathTooShort,
               hopsAway,
-              hasUsableStoredPath: Boolean(routeStoredPath && routeStoredPath.length > 1),
+              hasUsableStoredPath: Boolean(
+                routeStoredPath && routeStoredPath.length >= minPathBytes,
+              ),
               canSynthesizePath,
             });
             let routePrimeRan = false;
@@ -5505,6 +6555,7 @@ export function useMeshcoreRuntime() {
                 existingPath: routeStoredPath,
                 initialStrategy: primeStrategy,
                 isAborted: isTraceAborted,
+                hashSizeBytes: synthHashSizeBytes,
                 floodWhen: (metrics, hops) =>
                   meshcoreTracePrimeFloodWhenForPing(
                     metrics,
@@ -5523,26 +6574,39 @@ export function useMeshcoreRuntime() {
               }
               if (primed.radioContactPathLen != null) {
                 radioContactPathLen = primed.radioContactPathLen;
+                synthHashSizeBytes = meshcoreHashSizeForTraceSeed(
+                  radioContactPathLen,
+                  companionPathHashMode,
+                );
+                minPathBytes = meshcoreTracePathMinByteLength(hopsAway, synthHashSizeBytes);
               }
               if (primed.path && primed.path.length > 0) {
                 routeStoredPath = primed.path;
               }
               if (
-                (!routeStoredPath || routeStoredPath.length <= 1) &&
-                radioContactPathLen != null &&
-                radioContactPathLen >= 0
+                (!routeStoredPath || routeStoredPath.length < minPathBytes) &&
+                meshcoreRadioContactRoute(radioContactPathLen) != null
               ) {
                 try {
                   const selPrime = await usePathHistoryStore
                     .getState()
                     .ensureBestPathLoaded(nodeId);
-                  if (selPrime?.pathBytes?.length !== undefined && selPrime.pathBytes.length > 1) {
+                  if (
+                    selPrime?.pathBytes?.length &&
+                    selPrime.pathBytes.some((b) => b !== 0) &&
+                    meshcoreIsUsableTraceStoredPath(
+                      Uint8Array.from(selPrime.pathBytes),
+                      hopsAway,
+                      pubKey,
+                      synthHashSizeBytes,
+                    )
+                  ) {
                     const fromHistPrime = new Uint8Array(selPrime.pathBytes);
                     outPathMapRef.current.set(nodeId, fromHistPrime);
                     routeStoredPath = fromHistPrime;
                   }
-                } catch {
-                  // catch-no-log-ok path history optional
+                } catch (e: unknown) {
+                  console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
                 }
               }
             }
@@ -5556,6 +6620,7 @@ export function useMeshcoreRuntime() {
             });
             const uiSaysMultiHop = tracePlan.uiSaysMultiHop;
             const radioSaysMultiHop = tracePlan.radioSaysMultiHop;
+            synthHashSizeBytes = tracePlan.hashSizeBytes;
             const pathResolved = resolveMeshcoreTraceOutPathSeed({
               tracePlan,
               pubKey,
@@ -5564,10 +6629,12 @@ export function useMeshcoreRuntime() {
               nodes: readMeshcoreNodes(),
               pubKeyByNodeId: pubKeyMapRef.current,
               pathByNodeId: outPathMapRef.current,
+              hashSizeBytes: synthHashSizeBytes,
+              inboundRfOutbound,
             });
             const outPath = pathResolved.outPath;
             console.debug(
-              `[useMeshcoreRuntime] traceRoute pathSeed node=0x${nodeId.toString(16)} hops=${String(hopsAway ?? 'n/a')} radioLen=${String(radioContactPathLen)} outPathLen=${outPath.length}`,
+              `[useMeshcoreRuntime] traceRoute pathSeed node=0x${nodeId.toString(16)} hops=${String(hopsAway ?? 'n/a')} radioLen=${String(radioContactPathLen)} outPathLen=${outPath.length} autoReturn=${pathResolved.autoReturn ? 1 : 0}`,
             );
             const floodPrimeExhausted =
               routePrimeRan &&
@@ -5575,10 +6642,24 @@ export function useMeshcoreRuntime() {
               !routePrimeMetrics.usableAfterPrime &&
               !routePrimeMetrics.path129Received;
             const hasResolvedPath =
-              meshcoreIsUsableTraceStoredPath(outPath, hopsAway, pubKey) &&
+              meshcoreIsUsableTraceStoredPath(
+                pathResolved.storedPath,
+                hopsAway,
+                pubKey,
+                synthHashSizeBytes,
+              ) &&
               (pathResolved.composed ||
                 Boolean(tracePlan.storedPath) ||
                 (routePrimeRan && !floodPrimeExhausted));
+            const hasKnownDirectRelay = relayKeysForSynth.length > 0;
+            const blindSynthLacksEvidence = meshcoreBlindSynthLacksRouteEvidence({
+              pathResolvedComposed: pathResolved.composed,
+              radioContactPathLen,
+              radioPathLeftover: contactSnap.radioPathLeftover,
+              hasInboundRfOutbound: Boolean(inboundRfOutbound),
+              hasPathFromHistory: Boolean(pathFromHistory),
+              hasKnownDirectRelay,
+            });
             const shouldAbortPing = evaluateMeshcorePingRouteAbort({
               floodPrimeExhausted,
               pathResolvedComposed: pathResolved.composed,
@@ -5587,11 +6668,14 @@ export function useMeshcoreRuntime() {
               uiSaysMultiHop,
               radioSaysMultiHop,
               hasResolvedPath,
+              blindSynthLacksEvidence,
             });
-            if (pathResolved.composed) {
-              outPathMapRef.current.set(nodeId, outPath);
+            // The shared route map keeps the stored shape (1-byte hashes: relays plus one
+            // trailing byte) that room login and repeater admin count hops from.
+            if (pathResolved.composed && pathResolved.storedPath && !blindSynthLacksEvidence) {
+              outPathMapRef.current.set(nodeId, pathResolved.storedPath);
               console.debug(
-                `[useMeshcoreRuntime] traceRoute: using synthesized multi-hop path for node ${nodeId} (${outPath.length} bytes)`,
+                `[useMeshcoreRuntime] traceRoute: using synthesized multi-hop path for node ${nodeId} (outbound=${pathResolved.outboundPath.length} wire=${outPath.length} autoReturn=${pathResolved.autoReturn ? 1 : 0})`,
               );
             }
             if (shouldAbortPing) {
@@ -5601,6 +6685,7 @@ export function useMeshcoreRuntime() {
                     nodeId,
                     hopsAway: hopsAway ?? null,
                     radioContactPathLen,
+                    blindSynthLacksEvidence,
                     pathLen: outPath.length,
                     primeStrategy,
                   }),
@@ -5613,91 +6698,148 @@ export function useMeshcoreRuntime() {
               });
               return false;
             }
-            const attemptPathBytes = Array.from(outPath);
+            const attemptPathBytes = Array.from(pathResolved.storedPath ?? []);
             tracePathHash =
               attemptPathBytes.length > 0 ? computePathHash(attemptPathBytes) : undefined;
             let tracePathInUse = outPath;
+            const traceAutoReturn = pathResolved.autoReturn;
             let result;
             // 0-hop hash-prefix attempts must fail fast so full-pubkey direct retry can run.
-            // Multi-hop / full-key attempts keep the flat admin RPC budget.
+            // Blind synthesized routes (radio still 0xFF) also fail fast — a wrong relay used to
+            // burn the full TraceData budget with no TraceData.
             const firstTraceExtraTimeoutMs =
               (hopsAway ?? 0) === 0 && outPath.length > 0 && outPath.length < 32
                 ? 8_000
-                : MESHCORE_TRACE_TIMEOUT_MS;
-            const firstTrace = startMeshcoreTracePathMultiplexed(
-              conn,
-              tracePathInUse,
-              firstTraceExtraTimeoutMs,
-              repeaterRemoteRpcRef.current,
-            );
-            try {
-              result = await withTimeout(
-                firstTrace.promise,
-                MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
-                'meshcoreTracePing',
+                : pathResolved.composed && meshcoreTracePingRadioHasNoRoute(radioContactPathLen)
+                  ? MESHCORE_TRACE_PING_DIRECT_FIRST_EXTRA_MS
+                  : MESHCORE_TRACE_TIMEOUT_MS;
+            // Firmware reads trace hops as 1, 2, 4 or 8 bytes by the flags byte; size the
+            // entries to match or a multi-byte hash is read as several 1-byte hops.
+            const traceWireOpts = {
+              hashSizeBytes: meshcoreHashSizeForTraceSeed(
+                radioContactPathLen,
+                companionPathHashMode,
+              ),
+              destPubKey: pubKey,
+              roundTrip: traceAutoReturn,
+            };
+            let traceWire: MeshcoreTraceWirePath;
+            if (directFirst) {
+              // The direct try already answered; send nothing more. Planning since then may have
+              // awaited path history: a reply from before a reconnect belongs to the old session.
+              if (isTraceAborted()) return false;
+              result = directFirst.result;
+              traceWire = directFirst.wire;
+            } else {
+              traceWire = meshcoreTraceWirePath(tracePathInUse, traceWireOpts);
+              console.debug(
+                `[useMeshcoreRuntime] traceRoute wire node=0x${nodeId.toString(16)} flags=${traceWire.flags} path=${Array.from(traceWire.path, (b) => b.toString(16).padStart(2, '0')).join('')}`,
               );
-            } catch (firstTraceError: unknown) {
-              firstTrace.cancel('superseded or timed out');
-              try {
-                await firstTrace.promise;
-              } catch {
-                // catch-no-log-ok first trace rejected after cancel; direct retry may proceed
-              }
-              // CLI preempt / active CLI reply hold clears TraceData so waiting-message drain
-              // can deliver CLI replies. Do not escalate to a full-pubkey retry — that
-              // immediately re-blocks the radio.
-              if (
-                meshcoreTraceCancelledForCliPreempt(firstTraceError) ||
-                meshcoreCliReplyHoldActive()
-              ) {
-                throw firstTraceError;
-              }
-              const directRetryEligible = meshcoreTraceDirectRetryEligible(
-                hopsAway,
-                tracePathInUse.length,
-              );
-              if (!directRetryEligible) throw firstTraceError;
-              tracePathInUse = new Uint8Array(pubKey);
-              const retryTrace = startMeshcoreTracePathMultiplexed(
+              const firstTrace = startMeshcoreTracePathMultiplexed(
                 conn,
-                tracePathInUse,
-                MESHCORE_TRACE_TIMEOUT_MS,
+                traceWire.path,
+                firstTraceExtraTimeoutMs,
                 repeaterRemoteRpcRef.current,
+                traceWire.flags,
               );
               try {
                 result = await withTimeout(
-                  retryTrace.promise,
+                  firstTrace.promise,
                   MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
-                  'meshcoreTracePingDirectRetry',
+                  'meshcoreTracePing',
                 );
-              } catch (retryErr: unknown) {
-                retryTrace.cancel('direct retry timed out');
-                throw retryErr;
+              } catch (firstTraceError: unknown) {
+                firstTrace.cancel('superseded or timed out');
+                try {
+                  await firstTrace.promise;
+                } catch (e: unknown) {
+                  console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+                }
+                // CLI preempt / active CLI reply hold clears TraceData so waiting-message drain
+                // can deliver CLI replies. Do not escalate to a full-pubkey retry — that
+                // immediately re-blocks the radio.
+                if (
+                  meshcoreTraceCancelledForCliPreempt(firstTraceError) ||
+                  meshcoreCliReplyHoldActive()
+                ) {
+                  throw firstTraceError;
+                }
+                const directRetryEligible = meshcoreTraceDirectRetryEligible(
+                  hopsAway,
+                  tracePathInUse.length,
+                );
+                if (!directRetryEligible) throw firstTraceError;
+                tracePathInUse = new Uint8Array(pubKey);
+                // The full key goes out as one 8-byte entry, the longest firmware matches.
+                traceWire = meshcoreTraceWirePath(tracePathInUse, traceWireOpts);
+                const retryTrace = startMeshcoreTracePathMultiplexed(
+                  conn,
+                  traceWire.path,
+                  MESHCORE_TRACE_TIMEOUT_MS,
+                  repeaterRemoteRpcRef.current,
+                  traceWire.flags,
+                );
+                try {
+                  result = await withTimeout(
+                    retryTrace.promise,
+                    MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
+                    'meshcoreTracePingDirectRetry',
+                  );
+                } catch (retryErr: unknown) {
+                  retryTrace.cancel('direct retry timed out');
+                  throw retryErr;
+                }
               }
             }
-            const traceHops = meshcoreTracePathLenToHops(result.pathLen);
-            const verifiedOutPath = meshcoreTraceResultToOutPathBytes(
-              result.pathLenByte,
-              result.pathHashes,
-              pubKey,
-              result.flags,
-            );
-            if (verifiedOutPath.length > 0) {
+            const traceHops = meshcoreTracePathLenToHops(result.pathLen, traceAutoReturn);
+            // An auto-return reply carries the round trip; keep the stored route as it was.
+            const replyOutPath = traceAutoReturn
+              ? (pathResolved.storedPath ?? new Uint8Array(0))
+              : meshcoreTraceResultToOutPathBytes(
+                  result.pathLenByte,
+                  result.pathHashes,
+                  pubKey,
+                  result.flags,
+                );
+            // A zero-hop reply to the 8-byte full-key entry keeps the repeater's own prefix:
+            // room login and admin would count the 8 bytes as seven hops.
+            const verifiedOutPath =
+              !traceAutoReturn && traceHops === 0
+                ? meshcoreTraceZeroHopStoredPath(replyOutPath, pubKey, synthHashSizeBytes)
+                : replyOutPath;
+            // A reply to shortened 3-byte hashes carries 2-byte hashes, which must not replace
+            // the stored path. An auto-return ping saves the stored route itself, so it is
+            // safe at every hash size.
+            if (verifiedOutPath.length > 0 && (traceAutoReturn || !traceWire.shortenedHops)) {
               outPathMapRef.current.set(nodeId, verifiedOutPath);
               const verifiedPathBytes = Array.from(verifiedOutPath);
               usePathHistoryStore
                 .getState()
                 .recordPathUpdated(nodeId, verifiedPathBytes, traceHops, false);
             }
-            const convertedSnrs = (result.pathSnrs ?? []).map(
-              (s) => s * MESHCORE_RPC_SNR_RAW_TO_DB,
-            );
-            const convertedLastSnr = result.lastSnr;
+            const replySnrs = (result.pathSnrs ?? []).map((s) => s * MESHCORE_RPC_SNR_RAW_TO_DB);
+            // An auto-return reply covers the round trip. Keep the outbound leg (relays, then
+            // this node, with the SNR this node heard the trace at) so the path row and the
+            // SNR column describe the route to the node, not the trip back.
+            const outboundLeg = traceAutoReturn
+              ? meshcoreTraceOutboundLegOfRoundTrip({
+                  pathHashes: result.pathHashes ?? [],
+                  pathSnrsDb: replySnrs,
+                  entryBytes: meshcorePathHashSizeFromTraceFlags(result.flags),
+                })
+              : null;
+            const convertedSnrs = outboundLeg ? outboundLeg.pathSnrsDb : replySnrs;
+            const convertedLastSnr = outboundLeg ? outboundLeg.destSnrDb : result.lastSnr;
+            const displayPathHashes = outboundLeg
+              ? outboundLeg.pathHashes
+              : (result.pathHashes ?? []);
+            // Store outbound segment count so UI hop math stays pathLen-1 without auto-return.
+            const displayPathLen = traceHops + 1;
             setMeshcoreTraceResults((prev) => {
               const next = new Map(prev);
               next.set(nodeId, {
-                pathLen: result.pathLen,
-                pathHashes: result.pathHashes ?? [],
+                pathLen: displayPathLen,
+                pathHashes: displayPathHashes,
                 hashSizeBytes: meshcorePathHashSizeFromTraceFlags(result.flags),
                 pathSnrs: convertedSnrs,
                 lastSnr: convertedLastSnr,
@@ -5710,7 +6852,7 @@ export function useMeshcoreRuntime() {
               .getState()
               .saveMeshcoreTraceHistory(
                 nodeId,
-                result.pathLen,
+                displayPathLen,
                 convertedSnrs,
                 convertedLastSnr,
                 result.tag,
@@ -5737,11 +6879,11 @@ export function useMeshcoreRuntime() {
               .updateMeshcoreContactLastRf(nodeId, lastSnrRf, lastRssiRf, hopsToSave, nowSecTrace)
               .catch((e: unknown) => {
                 console.warn(
-                  '[useMeshcoreRuntime] updateMeshcoreContactLastRf (traceRoute) error ' +
+                  'mcL1271 [useMeshcoreRuntime] updateMeshcoreContactLastRf (traceRoute) error ' +
                     errLikeToLogString(e),
                 );
               });
-            useRepeaterSignalStore.getState().recordSignal(nodeId, result.lastSnr);
+            useRepeaterSignalStore.getState().recordSignal(nodeId, convertedLastSnr);
             bumpMeshcoreNodeLastHeardFromRpc(nodeId);
             if (tracePathHash) {
               usePathHistoryStore.getState().recordOutcome(nodeId, tracePathHash, true);
@@ -5780,7 +6922,7 @@ export function useMeshcoreRuntime() {
               next.set(nodeId, friendlyErr);
               return next;
             });
-            console.warn('[useMeshcoreRuntime] traceRoute error ' + errLikeToLogString(e));
+            console.warn('mcL1272 [useMeshcoreRuntime] traceRoute error ' + errLikeToLogString(e));
             return false;
           }
         });
@@ -5798,6 +6940,104 @@ export function useMeshcoreRuntime() {
       refreshRepeaterContactPathFromRadio,
       resolveMeshcoreConn,
     ],
+  );
+
+  const resolveAdminHopsForNode = useCallback((nodeId: number): number => {
+    return resolveMeshcoreAdminHopsAway(
+      getIdentityNode(meshcoreIdentityIdRef.current, nodeId),
+      outPathMapRef.current.get(nodeId),
+    );
+  }, []);
+
+  const resolveAdminRouteKindForNode = useCallback((nodeId: number): MeshcoreRepeaterRouteKind => {
+    const id = nodeId >>> 0;
+    return meshcoreRepeaterRouteKind(
+      outPathMapRef.current.get(id),
+      radioContactPathLenByNodeRef.current.get(id),
+    );
+  }, []);
+
+  const resetContactPathForEscalation = useCallback(
+    async (nodeId: number): Promise<boolean> => {
+      const conn = resolveMeshcoreConn();
+      if (!conn) return false;
+      let pubKey = pubKeyMapRef.current.get(nodeId);
+      pubKey ??= (await ensureNodePubKey(nodeId)) ?? undefined;
+      if (!pubKey) {
+        console.warn(
+          'mcL1273 [useMeshcoreRuntime] resetContactPathForEscalation: no public key for node',
+          nodeId,
+        );
+        return false;
+      }
+      try {
+        await conn.resetPath(pubKey);
+        outPathMapRef.current.delete(nodeId >>> 0);
+        // The radio now floods to this contact; keep the cached length in step.
+        radioContactPathLenByNodeRef.current.set(nodeId >>> 0, MESHCORE_OUT_PATH_UNKNOWN_BYTE);
+        return true;
+      } catch (e: unknown) {
+        console.warn(
+          'mcL1274 [useMeshcoreRuntime] resetContactPathForEscalation error ' +
+            errLikeToLogString(e),
+        );
+        return false;
+      }
+    },
+    [ensureNodePubKey, resolveMeshcoreConn],
+  );
+
+  const meshcoreRepeaterRouteEscalationScope = useCallback(
+    () => meshcoreIdentityIdRef.current ?? meshcorePendingDriverIdentityRef.current ?? null,
+    [],
+  );
+
+  const meshcoreRepeaterRouteEscalationSharedDeps = useMemo(
+    (): Pick<
+      MeshcoreRepeaterRouteEscalationDeps,
+      | 'resetContactPath'
+      | 'resolveRouteKind'
+      | 'escalationScope'
+      | 'captureEscalationContext'
+      | 'isEscalationContextCurrent'
+    > => ({
+      resetContactPath: resetContactPathForEscalation,
+      resolveRouteKind: resolveAdminRouteKindForNode,
+      escalationScope: meshcoreRepeaterRouteEscalationScope,
+      captureEscalationContext: () => ({
+        identity: meshcoreIdentityIdRef.current ?? meshcorePendingDriverIdentityRef.current ?? null,
+        connection: connRef.current,
+      }),
+      // Only the live connection gates the flood retry. Identity can be rewritten after
+      // configure (driver slot → pubkey id) while the same TCP/BLE handle stays up; treating
+      // that as stale left the radio at 0xFF with no flood resend (macOS E2E flake).
+      isEscalationContextCurrent: (ctx) => ctx.connection === connRef.current,
+    }),
+    [
+      resetContactPathForEscalation,
+      resolveAdminRouteKindForNode,
+      meshcoreRepeaterRouteEscalationScope,
+    ],
+  );
+  meshcoreRepeaterRouteEscalationSharedDepsRef.current = meshcoreRepeaterRouteEscalationSharedDeps;
+
+  const makeRepeaterLoginOpts = useCallback(
+    (conn: MeshCoreConnection, nodeId: number, pubKey: Uint8Array) => {
+      const node = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
+      if (!node) return undefined;
+      return {
+        hopsAway: resolveAdminHopsForNode(nodeId),
+        restoreRadioContact: async () => {
+          try {
+            await addMeshcoreNodeContactToRadio(conn, pubKey, node, repeaterRemoteRpcRef.current);
+          } catch (e: unknown) {
+            maybeRequestMeshcoreAutoOffloadForError(e instanceof Error ? e.cause : e);
+            throw e;
+          }
+        },
+      };
+    },
+    [resolveAdminHopsForNode],
   );
 
   const requestRepeaterStatus = useCallback(
@@ -5825,25 +7065,139 @@ export function useMeshcoreRuntime() {
             });
             throw new Error(MESHCORE_ERR_NOT_CONNECTED);
           }
+          const hopsAway = resolveAdminHopsForNode(nodeId);
           const timeoutMs = MESHCORE_STATUS_TIMEOUT_MS;
+          const timing = beginMeshcoreRepeaterTiming({
+            op: 'status',
+            nodeId,
+            hops: hopsAway,
+            pathSource: resolveAdminRouteKindForNode(nodeId),
+          });
           setMeshcoreStatusErrors((prev) => {
             const next = new Map(prev);
             next.delete(nodeId);
             return next;
           });
+          let roomStatusSessionStale: (() => boolean) | undefined;
           try {
             const conn = resolveMeshcoreConn();
             if (!conn) {
               throw new Error(MESHCORE_ERR_NOT_CONNECTED);
             }
-            await awaitMeshcoreRepeaterPingSettleForNode(nodeId);
-            const raw = await runMeshcoreRepeaterStatusRequest(
-              conn,
-              pubKey,
-              timeoutMs,
-              repeaterRemoteRpcRef.current,
-              awaitMeshcoreRepeaterAdminRfIdle,
+            const settle = await awaitMeshcoreRepeaterPingSettleForNode(
+              nodeId,
+              MESHCORE_REPEATER_PING_SETTLE_SOFT_MS,
             );
+            markMeshcoreRepeaterTimingPhase(timing, 'settle');
+            if (settle.proceededBusy) {
+              console.warn(
+                `mcL1275 [useMeshcoreRuntime] status proceeding while ping busy node=${nodeId} waitedMs=${settle.waitedMs}`,
+              );
+            }
+            const statusNode = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
+            const statusHwModel = statusNode?.hw_model;
+            const raw = await (async () => {
+              if (meshcoreShouldPingRoomViaStatus(statusHwModel)) {
+                const statusSetupGen = meshcoreSetupGenerationRef.current;
+                const statusConn = conn;
+                const statusSessionStale = (): boolean =>
+                  meshcoreSetupGenerationRef.current !== statusSetupGen ||
+                  resolveMeshcoreConn() !== statusConn;
+                roomStatusSessionStale = statusSessionStale;
+                const routeBytes = outPathMapRef.current.get(nodeId);
+                let useUnknownRouteHops = false;
+                const resolveRoomStatusHops = (): number =>
+                  useUnknownRouteHops
+                    ? resolveMeshcoreAdminHopsAway(statusNode, undefined)
+                    : resolveMeshcoreAdminHopsAway(statusNode, routeBytes ?? new Uint8Array());
+                const sendRoomStatus = (): Promise<
+                  Awaited<ReturnType<typeof runMeshcoreRepeaterStatusRequest>>
+                > =>
+                  runMeshcoreRepeaterStatusRequest(statusConn, pubKey, {
+                    hopsAway: resolveRoomStatusHops(),
+                    runSerialized: repeaterRemoteRpcRef.current,
+                    beforeSend: () =>
+                      awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+                  });
+                const roomRaw = await withMeshcoreRepeaterLoginFallback(
+                  nodeId,
+                  {
+                    ...meshcoreRepeaterRouteEscalationSharedDeps,
+                    canLogin: () => false,
+                    login: async () => {
+                      // Rooms keep BBS sessions; Room Status never logs in.
+                    },
+                  },
+                  async () =>
+                    runMeshcoreRoomStatusWithNotFoundRestore({
+                      send: sendRoomStatus,
+                      restoreContact: statusNode
+                        ? async () => {
+                            console.warn(
+                              'mcL1276 [useMeshcoreRuntime] room status: contact missing from radio; re-adding',
+                            );
+                            try {
+                              await addMeshcoreNodeContactToRadio(
+                                statusConn,
+                                pubKey,
+                                statusNode,
+                                repeaterRemoteRpcRef.current,
+                              );
+                            } catch (e: unknown) {
+                              if (!statusSessionStale()) {
+                                maybeRequestMeshcoreAutoOffloadForError(
+                                  e instanceof Error ? e.cause : e,
+                                );
+                              }
+                              throw e;
+                            }
+                          }
+                        : undefined,
+                      isSessionStale: statusSessionStale,
+                      afterRestore: () => {
+                        radioContactPathLenByNodeRef.current.set(
+                          nodeId >>> 0,
+                          MESHCORE_OUT_PATH_UNKNOWN_BYTE,
+                        );
+                        useUnknownRouteHops = true;
+                      },
+                    }),
+                );
+                if (statusSessionStale()) {
+                  throw new Error(MESHCORE_ERR_NOT_CONNECTED);
+                }
+                return roomRaw;
+              }
+              return withMeshcoreRepeaterLoginFallback(
+                nodeId,
+                {
+                  ...meshcoreRepeaterRouteEscalationSharedDeps,
+                  // Rooms keep their own BBS session; only repeater passwords are used here.
+                  canLogin: (id) =>
+                    statusHwModel !== 'Room' && meshcoreRepeaterHasResolvablePassword(id),
+                  login: () =>
+                    meshcoreTryRemoteServerLogin(
+                      conn,
+                      nodeId,
+                      pubKey,
+                      statusHwModel,
+                      repeaterRemoteRpcRef.current,
+                      makeRepeaterLoginOpts(conn, nodeId, pubKey),
+                    ),
+                },
+                async ({ escalated }) => {
+                  if (escalated) markMeshcoreRepeaterTimingPhase(timing, 'escalated');
+                  // Bounded idle returns promptly when no TraceData is in flight.
+                  return runMeshcoreRepeaterStatusRequest(conn, pubKey, {
+                    hopsAway,
+                    runSerialized: repeaterRemoteRpcRef.current,
+                    beforeSend: () =>
+                      awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+                  });
+                },
+              );
+            })();
+            logMeshcoreRepeaterTimingSuccess(timing);
             const lastSnrDb = raw.last_snr * MESHCORE_RPC_SNR_RAW_TO_DB;
             const status: MeshCoreRepeaterStatus = {
               battMilliVolts: raw.batt_milli_volts,
@@ -5877,20 +7231,36 @@ export function useMeshcoreRuntime() {
               return next;
             });
             useRepeaterSignalStore.getState().recordSignal(nodeId, status.lastSnr);
+            useNoiseFloorHistoryStore
+              .getState()
+              .recordSample(nodeId, status.noiseFloor, status.fetchedAt);
             bumpMeshcoreNodeLastHeardFromRpc(nodeId);
             if (Number.isFinite(lastSnrDb) && Number.isFinite(raw.last_rssi)) {
               void window.electronAPI.db
                 .updateMeshcoreContactLastRf(nodeId, lastSnrDb, raw.last_rssi)
                 .catch((e: unknown) => {
                   console.warn(
-                    '[useMeshcoreRuntime] updateMeshcoreContactLastRf error ' +
+                    'mcL1277 [useMeshcoreRuntime] updateMeshcoreContactLastRf error ' +
                       errLikeToLogString(e),
                   );
                 });
             }
           } catch (e: unknown) {
+            if (roomStatusSessionStale?.()) {
+              console.warn(
+                'mcL1278 [useMeshcoreRuntime] requestRepeaterStatus abandoned (session stale) ' +
+                  errLikeToLogString(e),
+              );
+              throw e instanceof Error ? e : new Error(String(e));
+            }
             const rawErr = e instanceof Error ? e.message : String(e);
             const errMsg = rawErr && rawErr !== 'undefined' ? rawErr : MESHCORE_ERR_REQUEST_FAILED;
+            if (
+              errMsg.toLowerCase().includes('timeout') ||
+              errMsg.toLowerCase().includes('timed out')
+            ) {
+              logMeshcoreRepeaterTimingTimeout(timing);
+            }
             const friendlyErr = meshcoreStoredUserMessage(
               meshcoreRepeaterRpcErrorMessage(
                 errMsg,
@@ -5903,7 +7273,7 @@ export function useMeshcoreRuntime() {
               return next;
             });
             console.warn(
-              '[useMeshcoreRuntime] requestRepeaterStatus error ' + errLikeToLogString(e),
+              'mcL1279 [useMeshcoreRuntime] requestRepeaterStatus error ' + errLikeToLogString(e),
             );
             throw new Error(friendlyErr);
           }
@@ -5914,7 +7284,15 @@ export function useMeshcoreRuntime() {
         );
       }
     },
-    [bumpMeshcoreNodeLastHeardFromRpc, ensureNodePubKey, resolveMeshcoreConn],
+    [
+      bumpMeshcoreNodeLastHeardFromRpc,
+      ensureNodePubKey,
+      makeRepeaterLoginOpts,
+      meshcoreRepeaterRouteEscalationSharedDeps,
+      resolveAdminHopsForNode,
+      resolveAdminRouteKindForNode,
+      resolveMeshcoreConn,
+    ],
   );
   requestRepeaterStatusRef.current = requestRepeaterStatus;
 
@@ -5945,33 +7323,7 @@ export function useMeshcoreRuntime() {
     );
   }, []);
 
-  const resolveAdminHopsForNode = useCallback((nodeId: number): number => {
-    return resolveMeshcoreAdminHopsAway(
-      getIdentityNode(meshcoreIdentityIdRef.current, nodeId),
-      outPathMapRef.current.get(nodeId),
-    );
-  }, []);
-
-  /** Repeater login options: 0-hop wait policy and re-add on SendLogin ERR_CODE_NOT_FOUND. */
-  const makeRepeaterLoginOpts = useCallback(
-    (conn: MeshCoreConnection, nodeId: number, pubKey: Uint8Array) => {
-      const node = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
-      if (!node) return undefined;
-      return {
-        hopsAway: resolveAdminHopsForNode(nodeId),
-        restoreRadioContact: async () => {
-          try {
-            await addMeshcoreNodeContactToRadio(conn, pubKey, node, repeaterRemoteRpcRef.current);
-          } catch (e: unknown) {
-            maybeRequestMeshcoreAutoOffloadForError(e instanceof Error ? e.cause : e);
-            throw e;
-          }
-        },
-      };
-    },
-    [resolveAdminHopsForNode],
-  );
-
+  /** Repeater login options: hop-aware receipt waits and re-add on SendLogin ERR_CODE_NOT_FOUND. */
   /** Decode Cayenne LPP from a telemetry reply or push and update the per-node telemetry stores. */
   const applyMeshcoreTelemetryLpp = useCallback(
     (nodeId: number, lppSensorData: Uint8Array | undefined, source: 'rpc' | 'push') => {
@@ -5981,7 +7333,8 @@ export function useMeshcoreRuntime() {
           entries = CayenneLpp.parse(lppSensorData) as CayenneLppEntry[];
         } catch (parseErr: unknown) {
           console.warn(
-            '[useMeshcoreRuntime] telemetry CayenneLpp.parse error ' + errLikeToLogString(parseErr),
+            'mcL1280 [useMeshcoreRuntime] telemetry CayenneLpp.parse error ' +
+              errLikeToLogString(parseErr),
           );
         }
       }
@@ -6022,7 +7375,9 @@ export function useMeshcoreRuntime() {
         next.delete(nodeId);
         return next;
       });
+      const fromWire = cayenneWireEntriesToEnvironmentReading(entries);
       const hasEnv =
+        fromWire != null ||
         result.temperature != null ||
         result.mcuTemperature != null ||
         result.relativeHumidity != null ||
@@ -6031,22 +7386,30 @@ export function useMeshcoreRuntime() {
         const pt: EnvironmentTelemetryPoint = {
           timestamp: result.fetchedAt,
           nodeNum: nodeId,
-          temperature: result.temperature,
-          mcuTemperature: result.mcuTemperature,
-          relativeHumidity: result.relativeHumidity,
-          barometricPressure: result.barometricPressure,
+          temperature: fromWire?.temperature ?? result.temperature,
+          mcuTemperature: fromWire?.mcuTemperature ?? result.mcuTemperature,
+          relativeHumidity: fromWire?.relativeHumidity ?? result.relativeHumidity,
+          barometricPressure: fromWire?.barometricPressure ?? result.barometricPressure,
+          lux: fromWire?.lux,
+          windDirection: fromWire?.windDirection,
+          co2: fromWire?.co2,
         };
         setEnvironmentTelemetry((prev) => [...prev, pt].slice(-MAX_ENV_TELEMETRY_POINTS));
-        recordEnvironmentReading(
-          'meshcore',
-          nodeId,
-          {
-            temperature: result.temperature,
-            relativeHumidity: result.relativeHumidity,
-            barometricPressure: result.barometricPressure,
-          },
-          source,
-        );
+        const identityId = meshcoreIdentityIdRef.current;
+        if (identityId) {
+          recordEnvironmentReading(
+            'meshcore',
+            identityId,
+            nodeId,
+            fromWire ?? {
+              temperature: result.temperature,
+              mcuTemperature: result.mcuTemperature,
+              relativeHumidity: result.relativeHumidity,
+              barometricPressure: result.barometricPressure,
+            },
+            source,
+          );
+        }
       }
       const altM = meshcoreTelemetryGpsAltitudeMeters(result.gps);
       if (altM !== undefined) {
@@ -6057,6 +7420,21 @@ export function useMeshcoreRuntime() {
           next.set(nodeId, { ...cur, altitude: altM });
           return next;
         });
+      }
+      // Companion self LPP GPS is the only MeshCore radio fix that counts as device GPS
+      // (advert lat/lon can be user- or app-set via setAdvertLatLong).
+      if (nodeId === myNodeNumRef.current && result.gps) {
+        const gpsLat = result.gps.latitude;
+        const gpsLon = result.gps.longitude;
+        if (typeof gpsLat === 'number' && typeof gpsLon === 'number') {
+          recordRadioSelfPosition('meshcore', gpsLat, gpsLon, result.gps.altitude);
+          void refreshOurPositionMeshCoreRef.current().catch((e: unknown) => {
+            console.debug(
+              '[useMeshcoreRuntime] refreshOurPosition after self telemetry GPS ' +
+                errLikeToLogString(e),
+            );
+          });
+        }
       }
       meshcoreTelemetryChannelsRef.current.set(
         nodeId,
@@ -6097,32 +7475,63 @@ export function useMeshcoreRuntime() {
             });
             throw new Error(MESHCORE_ERR_NOT_CONNECTED);
           }
+          const hopsAway = resolveAdminHopsForNode(nodeId);
           const timeoutMs = opts?.timeoutMs ?? MESHCORE_TELEMETRY_TIMEOUT_MS;
+          const timing = beginMeshcoreRepeaterTiming({
+            op: 'telemetry',
+            nodeId,
+            hops: hopsAway,
+            pathSource: resolveAdminRouteKindForNode(nodeId),
+          });
           try {
             const conn = resolveMeshcoreConn();
             if (!conn) {
               throw new Error(MESHCORE_ERR_NOT_CONNECTED);
             }
-            await awaitMeshcoreRepeaterPingSettleForNode(nodeId);
-            await meshcoreTryRemoteServerLogin(
-              conn,
+            const settle = await awaitMeshcoreRepeaterPingSettleForNode(
               nodeId,
-              pubKey,
-              getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hw_model,
-              repeaterRemoteRpcRef.current,
-              makeRepeaterLoginOpts(conn, nodeId, pubKey),
+              MESHCORE_REPEATER_PING_SETTLE_SOFT_MS,
             );
-            const raw = await runMeshcoreRepeaterTelemetryRequest(
-              conn,
-              pubKey,
-              timeoutMs,
-              repeaterRemoteRpcRef.current,
-              awaitMeshcoreRepeaterAdminRfIdle,
+            markMeshcoreRepeaterTimingPhase(timing, 'settle');
+            if (settle.proceededBusy) {
+              console.warn(
+                `mcL1281 [useMeshcoreRuntime] telemetry proceeding while ping busy node=${nodeId} waitedMs=${settle.waitedMs}`,
+              );
+            }
+            await withMeshcoreRepeaterRouteEscalation(
+              nodeId,
+              meshcoreRepeaterRouteEscalationSharedDeps,
+              async ({ escalated }) => {
+                if (escalated) markMeshcoreRepeaterTimingPhase(timing, 'escalated');
+                await meshcoreTryRemoteServerLogin(
+                  conn,
+                  nodeId,
+                  pubKey,
+                  getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hw_model,
+                  repeaterRemoteRpcRef.current,
+                  makeRepeaterLoginOpts(conn, nodeId, pubKey),
+                );
+                // Bounded idle returns promptly when no TraceData is in flight.
+                const raw = await runMeshcoreRepeaterTelemetryRequest(conn, pubKey, {
+                  hopsAway,
+                  ...(opts?.timeoutMs != null ? { replyWaitCapMs: opts.timeoutMs } : {}),
+                  runSerialized: repeaterRemoteRpcRef.current,
+                  beforeSend: () =>
+                    awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+                });
+                applyMeshcoreTelemetryLpp(nodeId, raw.lppSensorData, 'rpc');
+              },
             );
-            applyMeshcoreTelemetryLpp(nodeId, raw.lppSensorData, 'rpc');
+            logMeshcoreRepeaterTimingSuccess(timing);
           } catch (e: unknown) {
             const rawErr = e instanceof Error ? e.message : String(e);
             const errMsg = rawErr && rawErr !== 'undefined' ? rawErr : MESHCORE_ERR_REQUEST_FAILED;
+            if (
+              errMsg.toLowerCase().includes('timeout') ||
+              errMsg.toLowerCase().includes('timed out')
+            ) {
+              logMeshcoreRepeaterTimingTimeout(timing);
+            }
             const friendlyErr = meshcoreStoredUserMessage(
               meshcoreRepeaterRpcErrorMessage(
                 errMsg,
@@ -6134,7 +7543,9 @@ export function useMeshcoreRuntime() {
               next.set(nodeId, friendlyErr);
               return next;
             });
-            console.warn('[useMeshcoreRuntime] requestTelemetry error ' + errLikeToLogString(e));
+            console.warn(
+              'mcL1282 [useMeshcoreRuntime] requestTelemetry error ' + errLikeToLogString(e),
+            );
             throw new Error(friendlyErr);
           }
         });
@@ -6144,10 +7555,45 @@ export function useMeshcoreRuntime() {
         );
       }
     },
-    [applyMeshcoreTelemetryLpp, ensureNodePubKey, makeRepeaterLoginOpts, resolveMeshcoreConn],
+    [
+      applyMeshcoreTelemetryLpp,
+      ensureNodePubKey,
+      makeRepeaterLoginOpts,
+      meshcoreRepeaterRouteEscalationSharedDeps,
+      resolveAdminHopsForNode,
+      resolveAdminRouteKindForNode,
+      resolveMeshcoreConn,
+    ],
   );
 
-  requestTelemetryMeshCoreRef.current = requestTelemetry;
+  const requestSelfTelemetry = useCallback(
+    async (opts?: { timeoutMs?: number }) => {
+      const conn = resolveMeshcoreConn();
+      if (!conn) {
+        throw new Error(MESHCORE_ERR_NOT_CONNECTED);
+      }
+      const selfKey = selfInfoRef.current?.publicKey;
+      if (!(selfKey instanceof Uint8Array) || selfKey.length < 6) {
+        throw new Error(MESHCORE_ERR_NODE_NOT_FOUND);
+      }
+      const myNodeId = myNodeNumRef.current;
+      if (myNodeId <= 0) {
+        throw new Error(MESHCORE_ERR_NODE_NOT_FOUND);
+      }
+      const setupGen = meshcoreSetupGenerationRef.current;
+      const raw = await runMeshcoreSelfTelemetryRequest(conn, selfKey, {
+        timeoutMs: opts?.timeoutMs,
+      });
+      // prepareRfConnect bumps setup generation; do not apply a superseded radio's LPP/GPS.
+      if (meshcoreSetupGenerationRef.current !== setupGen || connRef.current !== conn) {
+        return;
+      }
+      applyMeshcoreTelemetryLpp(myNodeId, raw.lppSensorData, 'rpc');
+    },
+    [applyMeshcoreTelemetryLpp, resolveMeshcoreConn],
+  );
+
+  requestSelfTelemetryMeshCoreRef.current = requestSelfTelemetry;
 
   /** Binary request to a sensor after the same login path as Sensor telemetry. */
   const sendMeshcoreSensorRequest = useCallback(
@@ -6156,25 +7602,38 @@ export function useMeshcoreRuntime() {
       if (!pubKey) throw new Error(MESHCORE_ERR_NODE_NOT_FOUND);
       const conn = resolveMeshcoreConn();
       if (!conn) throw new Error(MESHCORE_ERR_NOT_CONNECTED);
-      await awaitMeshcoreRepeaterPingSettleForNode(nodeId);
-      await meshcoreTryRemoteServerLogin(
-        conn,
+      const hopsAway = resolveAdminHopsForNode(nodeId);
+      await awaitMeshcoreRepeaterPingSettleForNode(nodeId, MESHCORE_REPEATER_PING_SETTLE_SOFT_MS);
+      return withMeshcoreRepeaterRouteEscalation(
         nodeId,
-        pubKey,
-        getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hw_model,
-        repeaterRemoteRpcRef.current,
-        makeRepeaterLoginOpts(conn, nodeId, pubKey),
-      );
-      return runMeshcoreRepeaterBinaryRequest(
-        conn,
-        pubKey,
-        payload,
-        MESHCORE_TELEMETRY_TIMEOUT_MS,
-        repeaterRemoteRpcRef.current,
-        awaitMeshcoreRepeaterAdminRfIdle,
+        meshcoreRepeaterRouteEscalationSharedDeps,
+        async () => {
+          await meshcoreTryRemoteServerLogin(
+            conn,
+            nodeId,
+            pubKey,
+            getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hw_model,
+            repeaterRemoteRpcRef.current,
+            makeRepeaterLoginOpts(conn, nodeId, pubKey),
+          );
+          return runMeshcoreRepeaterBinaryRequest(
+            conn,
+            pubKey,
+            payload,
+            { hopsAway },
+            repeaterRemoteRpcRef.current,
+            () => awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+          );
+        },
       );
     },
-    [ensureNodePubKey, makeRepeaterLoginOpts, resolveMeshcoreConn],
+    [
+      ensureNodePubKey,
+      makeRepeaterLoginOpts,
+      meshcoreRepeaterRouteEscalationSharedDeps,
+      resolveAdminHopsForNode,
+      resolveMeshcoreConn,
+    ],
   );
 
   const getMeshcoreTelemetryChannels = useCallback(
@@ -6235,7 +7694,14 @@ export function useMeshcoreRuntime() {
               });
               throw new Error(MESHCORE_ERR_NOT_CONNECTED);
             }
+            const hopsAway = resolveAdminHopsForNode(nodeId);
             const timeoutMs = MESHCORE_NEIGHBORS_TIMEOUT_MS;
+            const timing = beginMeshcoreRepeaterTiming({
+              op: 'neighbors',
+              nodeId,
+              hops: hopsAway,
+              pathSource: resolveAdminRouteKindForNode(nodeId),
+            });
             setMeshcoreNeighborErrors((prev) => {
               const next = new Map(prev);
               next.delete(nodeId);
@@ -6246,7 +7712,16 @@ export function useMeshcoreRuntime() {
               if (!conn) {
                 throw new Error(MESHCORE_ERR_NOT_CONNECTED);
               }
-              await awaitMeshcoreRepeaterPingSettleForNode(nodeId);
+              const settle = await awaitMeshcoreRepeaterPingSettleForNode(
+                nodeId,
+                MESHCORE_REPEATER_PING_SETTLE_SOFT_MS,
+              );
+              markMeshcoreRepeaterTimingPhase(timing, 'settle');
+              if (settle.proceededBusy) {
+                console.warn(
+                  `mcL1283 [useMeshcoreRuntime] neighbors proceeding while ping busy node=${nodeId} waitedMs=${settle.waitedMs}`,
+                );
+              }
               const neighbourPrefixLen = 6;
               const reqBytes = buildMeshcoreGetNeighboursRequest({
                 count: MESHCORE_NEIGHBORS_PAGE_SIZE,
@@ -6254,14 +7729,41 @@ export function useMeshcoreRuntime() {
                 orderBy: 0,
                 pubKeyPrefixLength: neighbourPrefixLen,
               });
-              const responseData = await runMeshcoreRepeaterBinaryRequest(
-                conn,
-                pubKey,
-                reqBytes,
-                timeoutMs,
-                repeaterRemoteRpcRef.current,
-                awaitMeshcoreRepeaterAdminRfIdle,
+              const neighborsHwModel = getIdentityNode(
+                meshcoreIdentityIdRef.current,
+                nodeId,
+              )?.hw_model;
+              const responseData = await withMeshcoreRepeaterLoginFallback(
+                nodeId,
+                {
+                  ...meshcoreRepeaterRouteEscalationSharedDeps,
+                  // Rooms keep their own BBS session; only repeater passwords are used here.
+                  canLogin: (id) =>
+                    neighborsHwModel !== 'Room' && meshcoreRepeaterHasResolvablePassword(id),
+                  login: () =>
+                    meshcoreTryRemoteServerLogin(
+                      conn,
+                      nodeId,
+                      pubKey,
+                      neighborsHwModel,
+                      repeaterRemoteRpcRef.current,
+                      makeRepeaterLoginOpts(conn, nodeId, pubKey),
+                    ),
+                },
+                async ({ escalated }) => {
+                  if (escalated) markMeshcoreRepeaterTimingPhase(timing, 'escalated');
+                  // Bounded idle returns promptly when no TraceData is in flight.
+                  return runMeshcoreRepeaterBinaryRequest(
+                    conn,
+                    pubKey,
+                    reqBytes,
+                    { hopsAway },
+                    repeaterRemoteRpcRef.current,
+                    () => awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS),
+                  );
+                },
               );
+              logMeshcoreRepeaterTimingSuccess(timing);
               const raw = parseMeshcoreGetNeighboursResponse(responseData, neighbourPrefixLen);
               const neighbours: MeshCoreNeighborEntry[] = raw.neighbours.map((nb) => {
                 const prefixHex = Array.from(nb.publicKeyPrefix)
@@ -6310,6 +7812,12 @@ export function useMeshcoreRuntime() {
               const rawErr = e instanceof Error ? e.message : String(e);
               const errMsg =
                 rawErr && rawErr !== 'undefined' ? rawErr : MESHCORE_ERR_REQUEST_FAILED;
+              if (
+                errMsg.toLowerCase().includes('timeout') ||
+                errMsg.toLowerCase().includes('timed out')
+              ) {
+                logMeshcoreRepeaterTimingTimeout(timing);
+              }
               const friendlyErr = meshcoreStoredUserMessage(
                 meshcoreRepeaterRpcErrorMessage(
                   errMsg,
@@ -6321,7 +7829,9 @@ export function useMeshcoreRuntime() {
                 next.set(nodeId, friendlyErr);
                 return next;
               });
-              console.warn('[useMeshcoreRuntime] requestNeighbors error ' + errLikeToLogString(e));
+              console.warn(
+                'mcL1284 [useMeshcoreRuntime] requestNeighbors error ' + errLikeToLogString(e),
+              );
               throw new Error(friendlyErr);
             }
           },
@@ -6333,7 +7843,14 @@ export function useMeshcoreRuntime() {
         );
       }
     },
-    [ensureNodePubKey, resolveMeshcoreConn],
+    [
+      ensureNodePubKey,
+      makeRepeaterLoginOpts,
+      meshcoreRepeaterRouteEscalationSharedDeps,
+      resolveAdminHopsForNode,
+      resolveAdminRouteKindForNode,
+      resolveMeshcoreConn,
+    ],
   );
 
   const sendRepeaterCliCommand = useCallback(
@@ -6397,8 +7914,10 @@ export function useMeshcoreRuntime() {
 
           let cliTimeoutMs = calculateRepeaterCliTimeout(0, trimmed.length);
           try {
-            // Return the reply promise from the once slot so coalesced callers share it
-            // (and do not throw MESHCORE_ERR_REQUEST_FAILED / end the hold early).
+            // CLI is non-idempotent: never coalesce exchanges. Admin per-node queue still
+            // serializes. Return the reply promise from the once slot so the slot frees at
+            // SENT (reply wait continues outside) without ending the CLI reply hold early.
+            const cliCoalesceKey = `${identityAtRequest ?? 'none'}:${++repeaterCliCoalesceSeqRef.current}`;
             const onceResult = await runMeshcoreRepeaterRpcOnce(
               'cli',
               nodeId,
@@ -6425,7 +7944,7 @@ export function useMeshcoreRuntime() {
                   if (hopsAwayCli > 0) {
                     await awaitMeshcoreRepeaterPingSettleForNode(
                       nodeId,
-                      MESHCORE_REPEATER_PING_SETTLE_MAX_MS,
+                      MESHCORE_REPEATER_PING_SETTLE_SOFT_MS,
                     );
                   } else {
                     // 0-hop CLI is a pubkey DM. Clear any in-flight TraceData so waiting-message
@@ -6454,25 +7973,43 @@ export function useMeshcoreRuntime() {
                       serializeMeshcoreUserMessage('repeatersPanel.roomCliNeedsAdminPassword'),
                     );
                   }
-                  const aclLogin = await meshcoreRepeaterTryLoginWithPassword(
-                    conn,
-                    pubKey,
-                    adminPw,
-                    {
-                      runSerialized: repeaterRemoteRpcRef.current,
-                      restoreRadioContact: loginOpts?.restoreRadioContact,
-                      ...meshcoreRepeaterLoginTimeoutPolicy(loginOpts?.hopsAway),
+                  await withMeshcoreRepeaterRouteEscalation(
+                    nodeId,
+                    meshcoreRepeaterRouteEscalationSharedDeps,
+                    async () => {
+                      const aclLogin = await meshcoreRepeaterTryLoginWithPassword(
+                        conn,
+                        pubKey,
+                        adminPw,
+                        {
+                          runSerialized: repeaterRemoteRpcRef.current,
+                          restoreRadioContact: loginOpts?.restoreRadioContact,
+                          ...meshcoreRepeaterLoginTimeoutPolicy(loginOpts?.hopsAway),
+                        },
+                      );
+                      assertMeshcoreRepeaterLoginOk(aclLogin);
                     },
                   );
-                  assertMeshcoreRepeaterLoginOk(aclLogin);
                 } else {
-                  await meshcoreTryRemoteServerLogin(
-                    conn,
+                  // Repeater CLI requires admin ACL; skip/no-password must not send a frame.
+                  if (!meshcoreRepeaterHasResolvablePassword(nodeId)) {
+                    throw new Error(
+                      serializeMeshcoreUserMessage('repeatersPanel.repeaterCliNeedsAdminPassword'),
+                    );
+                  }
+                  await withMeshcoreRepeaterRouteEscalation(
                     nodeId,
-                    pubKey,
-                    hwModelForCli,
-                    repeaterRemoteRpcRef.current,
-                    loginOpts,
+                    meshcoreRepeaterRouteEscalationSharedDeps,
+                    async () => {
+                      await meshcoreTryRemoteServerLogin(
+                        conn,
+                        nodeId,
+                        pubKey,
+                        hwModelForCli,
+                        repeaterRemoteRpcRef.current,
+                        loginOpts,
+                      );
+                    },
                   );
                 }
 
@@ -6489,16 +8026,21 @@ export function useMeshcoreRuntime() {
                   drainBusyAtStart || drainBusyNow || !drainIdle,
                   MESHCORE_WAITING_MESSAGES_SILENT_TIMEOUT_MS,
                 );
-                const { token, promise } = service.registerPendingCommand(trimmed, [], {
-                  timeoutMs,
-                  senderNodeId: nodeId,
-                });
+                const { token, promise, wireTimestampSec } = service.registerPendingCommand(
+                  trimmed,
+                  [],
+                  {
+                    timeoutMs,
+                    senderNodeId: nodeId,
+                  },
+                );
                 // A queued send can be cancelled before its reply promise reaches the caller.
-                void promise.catch(() => {
-                  // catch-no-log-ok observe early rejection; the original promise still reports it to the caller
+                void promise.catch((e: unknown) => {
+                  console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
                 });
                 cliPendingToken = token;
-                const commandWithToken = service.formatCommandWithToken(trimmed, token);
+                const commandWithToken = service.formatCommandWithToken(trimmed, token, nodeId);
+                const cliWireTimestampSec = wireTimestampSec;
 
                 addCliHistoryEntry(nodeId, {
                   type: 'sent',
@@ -6527,24 +8069,28 @@ export function useMeshcoreRuntime() {
                     {
                       const hopsAwayCli = resolveAdminHopsForNode(nodeId);
                       if (hopsAwayCli > 0) {
-                        await awaitMeshcoreRepeaterAdminRfIdle(
-                          MESHCORE_TRACE_PING_TOTAL_TIMEOUT_MS,
-                        );
+                        await awaitMeshcoreRepeaterAdminRfIdle(MESHCORE_REPEATER_ADMIN_RF_IDLE_MS);
                       }
                     }
                     await waitForMeshcoreRadioSentAck(
                       conn,
                       async () => {
                         assertRequestCurrent();
-                        await conn.sendTextMessage(
-                          pubKey,
-                          commandWithToken,
+                        const frame = buildSendTxtMsgFrame(
                           isCompanionTarget
                             ? MESHCORE_TXT_TYPE_CLI_COMMAND
                             : MESHCORE_TXT_TYPE_CLI_DATA,
+                          0,
+                          cliWireTimestampSec,
+                          pubKey,
+                          new TextEncoder().encode(commandWithToken),
                         );
+                        await conn.sendToRadioFrame(frame);
                       },
-                      { rejectErrMsg: 'radio rejected repeater CLI command' },
+                      {
+                        timeoutMs: MESHCORE_REPEATER_ADMIN_SENT_WAIT_MS,
+                        rejectErrMsg: 'radio rejected repeater CLI command',
+                      },
                     );
                     markMeshcoreCompanionTx();
                   });
@@ -6554,7 +8100,7 @@ export function useMeshcoreRuntime() {
                       sendErr instanceof Error
                         ? sendErr
                         : new Error(errLikeToLogString(sendErr) || 'CLI send failed');
-                    service.rejectPending(cliPendingToken, err);
+                    service.rejectPending(cliPendingToken, err, nodeId);
                     cliPendingToken = undefined;
                   }
                   throw sendErr;
@@ -6575,10 +8121,11 @@ export function useMeshcoreRuntime() {
                   MESHCORE_WAITING_MESSAGES_SILENT_TIMEOUT_MS,
                 );
                 if (cliPendingToken) {
-                  service.restartPendingTimeoutFromNow(cliPendingToken, replyTimeoutMs);
+                  service.restartPendingTimeoutFromNow(cliPendingToken, replyTimeoutMs, nodeId);
                 }
                 return { responsePromise: promise, timeoutMs: replyTimeoutMs };
               },
+              { coalesceKey: cliCoalesceKey },
             );
             cliTimeoutMs = onceResult.timeoutMs;
             const kickCliReplyDrain = () => {
@@ -6596,18 +8143,14 @@ export function useMeshcoreRuntime() {
             cliReplyDrainKickTimer = setInterval(kickCliReplyDrain, 1_000);
             const response = await onceResult.responsePromise;
             assertRequestCurrent();
-            addCliHistoryEntry(nodeId, {
-              type: 'received',
-              text: redactMeshcoreCliSecrets(trimmed, response),
-              timestamp: Date.now(),
-            });
+            // Wire-originated `<` lines are appended only in handleCliResponse (single writer).
             bumpMeshcoreNodeLastHeardFromRpc(nodeId);
             return response;
           } catch (e: unknown) {
-            if (cliPendingToken && service.hasPendingCommand(cliPendingToken)) {
+            if (cliPendingToken && service.hasPendingCommand(cliPendingToken, nodeId)) {
               const err =
                 e instanceof Error ? e : new Error(errLikeToLogString(e) || 'CLI command failed');
-              service.rejectPending(cliPendingToken, err);
+              service.rejectPending(cliPendingToken, err, nodeId);
               cliPendingToken = undefined;
             }
             assertRequestCurrent();
@@ -6622,12 +8165,12 @@ export function useMeshcoreRuntime() {
               return next;
             });
             addCliHistoryEntry(nodeId, {
-              type: 'received',
+              type: 'received', // source-policy-ok meshcore-cli-received-single-writer local error path only
               text: `[Error: ${friendlyErr}]`,
               timestamp: Date.now(),
             });
             console.warn(
-              '[useMeshcoreRuntime] sendRepeaterCliCommand error ' + errLikeToLogString(e),
+              'mcL1285 [useMeshcoreRuntime] sendRepeaterCliCommand error ' + errLikeToLogString(e),
             );
             throw new Error(friendlyErr);
           }
@@ -6654,14 +8197,261 @@ export function useMeshcoreRuntime() {
       bumpMeshcoreNodeLastHeardFromRpc,
       ensureNodePubKey,
       makeRepeaterLoginOpts,
-      resolveAdminHopsForNode,
+      meshcoreRepeaterRouteEscalationSharedDeps,
       meshcoreTraceResults,
+      resolveAdminHopsForNode,
       resolveMeshcoreConn,
       scheduleRepeaterPostRebootStatus,
     ],
   );
 
   const companionRemote = useMeshcoreCompanionRemote({ connRef, sendRepeaterCliCommand });
+
+  const setOwnerInfoEntry = useCallback((nodeId: number, entry: MeshcoreOwnerInfoEntry) => {
+    meshcoreOwnerInfoCacheGenRef.current = meshcoreSetupGenerationRef.current;
+    meshcoreOwnerInfoCacheIdentityRef.current = meshcoreIdentityIdRef.current;
+    meshcoreOwnerInfoRef.current.set(nodeId, entry);
+    setMeshcoreOwnerInfo((prev) => {
+      const next = new Map(prev);
+      next.set(nodeId, entry);
+      return next;
+    });
+  }, []);
+
+  const requestNodeOwnerInfo = useCallback(
+    async (nodeId: number, opts?: { force?: boolean }): Promise<MeshcoreOwnerInfoEntry | null> => {
+      if (!connRef.current) return null;
+      if (!meshcoreRadioContactsLoadedRef.current) return null;
+      const node = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
+      const hwModel = node?.hw_model;
+      if (!meshcoreOwnerInfoSupported(hwModel)) return null;
+
+      if (!opts?.force) {
+        const cacheMatchesSession =
+          meshcoreOwnerInfoCacheGenRef.current === meshcoreSetupGenerationRef.current &&
+          meshcoreOwnerInfoCacheIdentityRef.current === meshcoreIdentityIdRef.current;
+        if (!cacheMatchesSession) {
+          meshcoreOwnerInfoRef.current.clear();
+          meshcoreOwnerInfoInFlightRef.current.clear();
+          meshcoreOwnerInfoCacheGenRef.current = meshcoreSetupGenerationRef.current;
+          meshcoreOwnerInfoCacheIdentityRef.current = meshcoreIdentityIdRef.current;
+        } else {
+          const cached = meshcoreOwnerInfoRef.current.get(nodeId);
+          if (cached) return cached;
+          const inFlight = meshcoreOwnerInfoInFlightRef.current.get(nodeId);
+          if (inFlight) return inFlight;
+        }
+      }
+
+      // CLI cancels an in-flight Room BBS login. Do not hijack that: skip and let Refresh try later.
+      if (hwModel === 'Room' && meshcoreIsRoomLoginQueued(nodeId)) return null;
+
+      const identityAtRequest = meshcoreIdentityIdRef.current;
+      const generationAtRequest = meshcoreSetupGenerationRef.current;
+      const useAnon = !hasResolvableAdminPassword(nodeId, hwModel);
+
+      const ownerFlight: { promise?: Promise<MeshcoreOwnerInfoEntry> } = {};
+      ownerFlight.promise = (async (): Promise<MeshcoreOwnerInfoEntry> => {
+        try {
+          let entry: MeshcoreOwnerInfoEntry;
+          if (useAnon) {
+            const conn = resolveMeshcoreConn();
+            const pubKey = await ensureNodePubKey(nodeId);
+            if (!conn || !pubKey) {
+              entry = {
+                status: 'error',
+                fetchedAt: Date.now(),
+                reason: 'no-pubkey',
+              };
+            } else {
+              try {
+                const hopsAway = resolveAdminHopsForNode(nodeId);
+                const parsed = await runMeshcoreAnonOwnerRequest(
+                  conn,
+                  pubKey,
+                  {
+                    hopsAway,
+                    radioContactPathLen: radioContactPathLenByNodeRef.current.get(nodeId) ?? null,
+                  },
+                  repeaterRemoteRpcRef.current,
+                );
+                entry = meshcoreOwnerInfoFromAnon(parsed.ownerInfo, Date.now(), parsed.clock);
+              } catch (e) {
+                const message = e instanceof Error ? e.message : String(e);
+                const reason = /timeout|timed out/i.test(message)
+                  ? 'timeout'
+                  : /flood/i.test(message)
+                    ? 'unreachable'
+                    : 'failed';
+                console.debug('[useMeshcoreRuntime] anon owner failed ' + message);
+                entry = { status: 'error', fetchedAt: Date.now(), reason };
+              }
+            }
+          } else {
+            entry = await readMeshcoreOwnerInfo({
+              hwModel,
+              hasAdminPassword: true,
+              send: (command) => sendRepeaterCliCommand(nodeId, command),
+            });
+          }
+          if (
+            meshcoreIdentityIdRef.current === identityAtRequest &&
+            meshcoreSetupGenerationRef.current === generationAtRequest
+          ) {
+            setOwnerInfoEntry(nodeId, entry);
+          }
+          return entry;
+        } finally {
+          if (meshcoreOwnerInfoInFlightRef.current.get(nodeId) === ownerFlight.promise) {
+            meshcoreOwnerInfoInFlightRef.current.delete(nodeId);
+          }
+        }
+      })();
+      meshcoreOwnerInfoInFlightRef.current.set(nodeId, ownerFlight.promise);
+      return ownerFlight.promise;
+    },
+    [
+      ensureNodePubKey,
+      resolveMeshcoreConn,
+      resolveAdminHopsForNode,
+      sendRepeaterCliCommand,
+      setOwnerInfoEntry,
+    ],
+  );
+
+  const setAnonBasicEntry = useCallback((nodeId: number, entry: MeshcoreAnonBasicEntry) => {
+    meshcoreAnonBasicCacheGenRef.current = meshcoreSetupGenerationRef.current;
+    meshcoreAnonBasicCacheIdentityRef.current = meshcoreIdentityIdRef.current;
+    meshcoreAnonBasicRef.current.set(nodeId, entry);
+    setMeshcoreAnonBasic((prev) => {
+      const next = new Map(prev);
+      next.set(nodeId, entry);
+      return next;
+    });
+  }, []);
+
+  const requestNodeAnonBasic = useCallback(
+    async (nodeId: number, opts?: { force?: boolean }): Promise<MeshcoreAnonBasicEntry | null> => {
+      if (!connRef.current) return null;
+      if (!meshcoreRadioContactsLoadedRef.current) return null;
+      const node = getIdentityNode(meshcoreIdentityIdRef.current, nodeId);
+      const hwModel = node?.hw_model;
+      if (!meshcoreOwnerInfoSupported(hwModel)) return null;
+
+      if (!opts?.force) {
+        const cacheMatchesSession =
+          meshcoreAnonBasicCacheGenRef.current === meshcoreSetupGenerationRef.current &&
+          meshcoreAnonBasicCacheIdentityRef.current === meshcoreIdentityIdRef.current;
+        if (!cacheMatchesSession) {
+          meshcoreAnonBasicRef.current.clear();
+          meshcoreAnonBasicInFlightRef.current.clear();
+          // Establish session gen before in-flight reuse so concurrent non-forced calls share one request.
+          meshcoreAnonBasicCacheGenRef.current = meshcoreSetupGenerationRef.current;
+          meshcoreAnonBasicCacheIdentityRef.current = meshcoreIdentityIdRef.current;
+        } else {
+          const cached = meshcoreAnonBasicRef.current.get(nodeId);
+          if (cached) return cached;
+          const inFlight = meshcoreAnonBasicInFlightRef.current.get(nodeId);
+          if (inFlight) return inFlight;
+        }
+      }
+
+      // Prefer clock already obtained from ANON OWNER (saves rate-limit slots).
+      // Clock-only: leave feature flags unknown until a BASIC reply arrives.
+      if (!opts?.force) {
+        const owner = meshcoreOwnerInfoRef.current.get(nodeId);
+        if (owner?.clock != null && Number.isFinite(owner.clock)) {
+          const reused: MeshcoreAnonBasicEntry = {
+            status: 'ok',
+            fetchedAt: owner.fetchedAt,
+            clock: owner.clock,
+          };
+          setAnonBasicEntry(nodeId, reused);
+          return reused;
+        }
+      }
+
+      const identityAtRequest = meshcoreIdentityIdRef.current;
+      const generationAtRequest = meshcoreSetupGenerationRef.current;
+      const basicFlight: { promise?: Promise<MeshcoreAnonBasicEntry> } = {};
+      basicFlight.promise = (async (): Promise<MeshcoreAnonBasicEntry> => {
+        try {
+          const conn = resolveMeshcoreConn();
+          const pubKey = await ensureNodePubKey(nodeId);
+          let entry: MeshcoreAnonBasicEntry;
+          if (!conn || !pubKey) {
+            entry = { status: 'error', fetchedAt: Date.now(), reason: 'unreachable' };
+          } else {
+            try {
+              const hopsAway = resolveAdminHopsForNode(nodeId);
+              const parsed = await runMeshcoreAnonBasicRequest(
+                conn,
+                pubKey,
+                {
+                  hopsAway,
+                  radioContactPathLen: radioContactPathLenByNodeRef.current.get(nodeId) ?? null,
+                },
+                repeaterRemoteRpcRef.current,
+              );
+              entry = meshcoreAnonBasicFromParsed(parsed);
+            } catch (e) {
+              const message = e instanceof Error ? e.message : String(e);
+              const reason = /timeout|timed out/i.test(message)
+                ? 'timeout'
+                : /flood/i.test(message)
+                  ? 'unreachable'
+                  : 'failed';
+              console.debug('[useMeshcoreRuntime] anon basic failed ' + message);
+              entry = { status: 'error', fetchedAt: Date.now(), reason };
+            }
+          }
+          if (
+            meshcoreIdentityIdRef.current === identityAtRequest &&
+            meshcoreSetupGenerationRef.current === generationAtRequest
+          ) {
+            setAnonBasicEntry(nodeId, entry);
+          }
+          return entry;
+        } finally {
+          if (meshcoreAnonBasicInFlightRef.current.get(nodeId) === basicFlight.promise) {
+            meshcoreAnonBasicInFlightRef.current.delete(nodeId);
+          }
+        }
+      })();
+      meshcoreAnonBasicInFlightRef.current.set(nodeId, basicFlight.promise);
+      return basicFlight.promise;
+    },
+    [ensureNodePubKey, resolveAdminHopsForNode, resolveMeshcoreConn, setAnonBasicEntry],
+  );
+
+  const queryAnonRegions = useCallback(
+    async (
+      candidate: MeshcoreRegionDiscoveryCandidate,
+      opts?: { isCurrent?: () => boolean },
+    ): Promise<readonly string[]> => {
+      if (opts?.isCurrent && !opts.isCurrent()) {
+        throw new Error('session changed');
+      }
+      const conn = resolveMeshcoreConn();
+      if (!conn) throw new Error('Not connected');
+      if (candidate.publicKey.length !== 32) throw new Error('contact not found');
+      const hopsAway = resolveAdminHopsForNode(candidate.nodeId);
+      const parsed = await runMeshcoreAnonRegionsRequest(
+        conn,
+        candidate.publicKey,
+        {
+          hopsAway,
+          radioContactPathLen: radioContactPathLenByNodeRef.current.get(candidate.nodeId) ?? null,
+        },
+        repeaterRemoteRpcRef.current,
+      );
+      if (opts?.isCurrent && !opts.isCurrent()) {
+        throw new Error('session changed');
+      }
+      return parsed.names;
+    },
+    [resolveAdminHopsForNode, resolveMeshcoreConn],
+  );
 
   const resolveRoomLoginHopsForNode = useCallback((nodeId: number): number => {
     return resolveMeshcoreRoomLoginHopsAway(
@@ -6867,7 +8657,14 @@ export function useMeshcoreRuntime() {
               loginAbortSignal,
             );
             if (opts?.rememberPassword) {
-              await setMeshcoreRoomCredential(nodeId, { guestPassword, adminPassword });
+              await setMeshcoreRoomCredential(
+                nodeId,
+                meshcoreRoomRememberedCredential(
+                  guestPassword,
+                  adminPassword,
+                  getMeshcoreRoomCredential(nodeId)?.adminPassword,
+                ),
+              );
               const syncCfg = getMeshcoreRoomSyncConfig(nodeId);
               await setMeshcoreRoomSyncConfig(nodeId, {
                 enabled: syncCfg.enabled,
@@ -6885,7 +8682,8 @@ export function useMeshcoreRuntime() {
                     try {
                       await processWaitingMessagesRef.current?.({ showSyncBanner: false });
                     } catch (e: unknown) {
-                      // catch-no-log-ok logMeshcoreWaitingMessagesDrainError handles logging
+                      console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
+
                       logMeshcoreWaitingMessagesDrainError(
                         'post-login room history drain failed',
                         e,
@@ -6949,7 +8747,7 @@ export function useMeshcoreRuntime() {
         });
       });
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] leaveRoom failed ' + errLikeToLogString(e));
+      console.warn('mcL1286 [useMeshcoreRuntime] leaveRoom failed ' + errLikeToLogString(e));
       throw new Error(serializeMeshcoreUserMessage(meshcoreRoomLogoutFailureMessage(e)));
     }
   }, []);
@@ -6957,8 +8755,8 @@ export function useMeshcoreRuntime() {
   const loginRoomWithSaved = useCallback(
     async (nodeId: number, loginOpts?: { abortIfStale?: () => boolean }): Promise<void> => {
       const cred = getMeshcoreRoomCredential(nodeId);
-      if (!cred) {
-        throw new Error('No saved room credential');
+      if (!cred || !meshcoreRoomHasSavedGuestCredential(nodeId)) {
+        throw new Error('No saved room guest credential');
       }
       const password = meshcoreRoomEffectiveGuestPassword(cred.guestPassword ?? '');
       await loginRoom(nodeId, password, {
@@ -6987,7 +8785,7 @@ export function useMeshcoreRuntime() {
       const nodeIds = candidateIds.filter((id) => !meshcoreIsRoomLoggedIn(id));
       for (const nodeId of nodeIds) {
         const cred = getMeshcoreRoomCredential(nodeId);
-        if (!cred) continue;
+        if (!cred || !meshcoreRoomHasSavedGuestCredential(nodeId)) continue;
         const guestPassword = meshcoreRoomEffectiveGuestPassword(cred.guestPassword ?? '');
         try {
           await loginRoom(nodeId, guestPassword, {
@@ -7000,7 +8798,7 @@ export function useMeshcoreRuntime() {
             await applyMeshcoreRoomLoginFailure(nodeId, e, 'useMeshcoreRuntime loginAllSavedRooms');
           }
           console.warn(
-            '[useMeshcoreRuntime] loginAllSavedRooms failed ' +
+            'mcL1287 [useMeshcoreRuntime] loginAllSavedRooms failed ' +
               `node=0x${nodeId.toString(16)} ` +
               errLikeToLogString(e),
           );
@@ -7022,6 +8820,12 @@ export function useMeshcoreRuntime() {
 
     const roomNodes: RoomSyncSchedulerNode[] = listMeshcoreRoomSyncEnabledNodeIds()
       .filter((id) => getIdentityNode(meshcoreIdentityIdRef.current, id)?.hw_model === 'Room')
+      .filter((id) =>
+        isMeshcoreRoomSyncSelectable({
+          hasSavedGuestCredential: meshcoreRoomHasSavedGuestCredential(id),
+          hasActiveSession: meshcoreIsRoomLoggedIn(id),
+        }),
+      )
       .map((id) => {
         const cfg = getMeshcoreRoomSyncConfig(id);
         return {
@@ -7035,18 +8839,18 @@ export function useMeshcoreRuntime() {
     const target = pickMostOverdueRoom(roomNodes, now);
     if (!target) return;
 
-    const cred = getMeshcoreRoomCredential(target.nodeId);
-    if (!cred) return;
-
-    const pubKey = pubKeyMapRef.current.get(target.nodeId);
-    if (!pubKey) return;
-
     if (meshcoreIsRoomLoggedIn(target.nodeId)) {
       lastMeshcoreRoomSyncTxAtRef.current = Date.now();
       await touchMeshcoreRoomLastSyncAt(target.nodeId, Date.now());
       roomSyncSchedulerWarnedNodesRef.current.delete(target.nodeId);
       return;
     }
+
+    const cred = getMeshcoreRoomCredential(target.nodeId);
+    if (!cred || !meshcoreRoomHasSavedGuestCredential(target.nodeId)) return;
+
+    const pubKey = pubKeyMapRef.current.get(target.nodeId);
+    if (!pubKey) return;
 
     if (meshcoreIsRoomLoginQueued(target.nodeId)) {
       return;
@@ -7081,7 +8885,7 @@ export function useMeshcoreRuntime() {
         console.debug(logLine);
       } else {
         roomSyncSchedulerWarnedNodesRef.current.add(target.nodeId);
-        console.warn(logLine);
+        console.warn(`mcL1288 ${logLine}`);
       }
     }
   }, [loginRoom]);
@@ -7116,7 +8920,7 @@ export function useMeshcoreRuntime() {
       const configuredIds = listMeshcoreRoomAutoLoginOnConnectNodeIds();
       const targets = selectMeshcoreRoomAutoLoginTargets(configuredIds, (nodeId) => ({
         isRoom: getIdentityNode(meshcoreIdentityIdRef.current, nodeId)?.hw_model === 'Room',
-        hasCredential: Boolean(getMeshcoreRoomCredential(nodeId)),
+        hasCredential: meshcoreRoomHasSavedGuestCredential(nodeId),
         hasPubKey: Boolean(pubKeyMapRef.current.get(nodeId)),
         loggedIn: meshcoreIsRoomLoggedIn(nodeId),
         queued: meshcoreIsRoomLoginQueued(nodeId),
@@ -7138,7 +8942,8 @@ export function useMeshcoreRuntime() {
               'useMeshcoreRuntime room auto-login on connect',
             );
             console.warn(
-              '[useMeshcoreRuntime] room auto-login on connect failed ' + errLikeToLogString(e),
+              'mcL1289 [useMeshcoreRuntime] room auto-login on connect failed ' +
+                errLikeToLogString(e),
             );
           }
         }),
@@ -7155,6 +8960,12 @@ export function useMeshcoreRuntime() {
     const now = Date.now();
     const roomNodes: RoomSyncSchedulerNode[] = listMeshcoreRoomSyncEnabledNodeIds()
       .filter((id) => getIdentityNode(meshcoreIdentityIdRef.current, id)?.hw_model === 'Room')
+      .filter((id) =>
+        isMeshcoreRoomSyncSelectable({
+          hasSavedGuestCredential: meshcoreRoomHasSavedGuestCredential(id),
+          hasActiveSession: meshcoreIsRoomLoggedIn(id),
+        }),
+      )
       .map((id) => {
         const cfg = getMeshcoreRoomSyncConfig(id);
         return {
@@ -7166,8 +8977,13 @@ export function useMeshcoreRuntime() {
       });
     const target = pickMostOverdueRoom(roomNodes, now);
     if (!target) return;
+    if (meshcoreIsRoomLoggedIn(target.nodeId)) {
+      lastMeshcoreRoomSyncTxAtRef.current = Date.now();
+      await touchMeshcoreRoomLastSyncAt(target.nodeId, Date.now());
+      return;
+    }
     const cred = getMeshcoreRoomCredential(target.nodeId);
-    if (!cred) return;
+    if (!cred || !meshcoreRoomHasSavedGuestCredential(target.nodeId)) return;
     const pubKey = pubKeyMapRef.current.get(target.nodeId);
     if (!pubKey) return;
     if (meshcoreIsRoomLoginQueued(target.nodeId)) {
@@ -7194,7 +9010,9 @@ export function useMeshcoreRuntime() {
 
   triggerRoomAutoLoginRef.current = () => {
     void runRoomAutoLoginOnConnect().catch((e: unknown) => {
-      console.warn('[useMeshcoreRuntime] room auto-login on connect ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1290 [useMeshcoreRuntime] room auto-login on connect ' + errLikeToLogString(e),
+      );
     });
   };
 
@@ -7270,11 +9088,11 @@ export function useMeshcoreRuntime() {
         meshcoreCancelRoomLogin(nodeId);
       }
       if (!meshcoreRoomCanPost(nodeId)) {
-        const relogged = await meshcoreRoomTryRelogin(conn, nodeId, pubKey, 'post', {
+        const ensured = await meshcoreRoomTryEnsureCanPost(conn, nodeId, pubKey, {
           hopsAway: resolveRoomLoginHopsForNode(nodeId),
           companionTransport: meshcoreConnectTypeRef.current,
         });
-        if (!relogged || !meshcoreRoomCanPost(nodeId)) {
+        if (!ensured || !meshcoreRoomCanPost(nodeId)) {
           throw new Error('Room session expired — log in again to post');
         }
       }
@@ -7347,7 +9165,7 @@ export function useMeshcoreRuntime() {
         }
         void fetchAndUpdateLocalStats().catch((e: unknown) => {
           console.warn(
-            '[useMeshcoreRuntime] fetchAndUpdateLocalStats (room post) error ' +
+            'mcL1291 [useMeshcoreRuntime] fetchAndUpdateLocalStats (room post) error ' +
               errLikeToLogString(e),
           );
         });
@@ -7371,7 +9189,8 @@ export function useMeshcoreRuntime() {
           .saveMeshcoreMessage(messageToDbRow(acked, myNodeNumRef.current))
           .catch((e: unknown) => {
             console.warn(
-              '[useMeshcoreRuntime] saveMeshcoreMessage (room post) error ' + errLikeToLogString(e),
+              'mcL1292 [useMeshcoreRuntime] saveMeshcoreMessage (room post) error ' +
+                errLikeToLogString(e),
             );
           });
         if (acked.packetId == null) {
@@ -7385,14 +9204,15 @@ export function useMeshcoreRuntime() {
             )
             .catch((e: unknown) => {
               console.warn(
-                '[useMeshcoreRuntime] updateMeshcoreMessageStatusByKey (room post) error ' +
+                'mcL1293 [useMeshcoreRuntime] updateMeshcoreMessageStatusByKey (room post) error ' +
                   errLikeToLogString(e),
               );
             });
         }
         void setMeshcoreRoomLastPostAt(nodeId, sentAt).catch((e: unknown) => {
           console.warn(
-            '[useMeshcoreRuntime] setMeshcoreRoomLastPostAt failed ' + errLikeToLogString(e),
+            'mcL1294 [useMeshcoreRuntime] setMeshcoreRoomLastPostAt failed ' +
+              errLikeToLogString(e),
           );
         });
       } catch (e: unknown) {
@@ -7484,8 +9304,8 @@ export function useMeshcoreRuntime() {
       }
       try {
         localStorage.setItem(MANUAL_CONTACTS_KEY, String(!params.autoAddAll));
-      } catch {
-        // catch-no-log-ok localStorage quota or private mode — non-critical setting
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
       }
       setSelfInfo((prev) => (prev ? { ...prev, manualAddContacts: !params.autoAddAll } : prev));
 
@@ -7520,11 +9340,13 @@ export function useMeshcoreRuntime() {
       setSelfInfo((prev) => (prev ? { ...prev, manualAddContacts: manual } : prev));
       try {
         localStorage.setItem(MANUAL_CONTACTS_KEY, String(manual));
-      } catch {
-        // catch-no-log-ok localStorage quota or private mode — non-critical setting
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
       }
     } catch (e) {
-      console.warn('[useMeshcoreRuntime] toggleManualAddContacts error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1295 [useMeshcoreRuntime] toggleManualAddContacts error ' + errLikeToLogString(e),
+      );
     }
   }, []);
 
@@ -7532,23 +9354,23 @@ export function useMeshcoreRuntime() {
     async (idx: number, name: string, secret: Uint8Array) => {
       // Validate parameters before OpenHop reopen (avoid pointless TCP churn).
       if (!Number.isInteger(idx) || idx < 0 || idx > 39) {
-        console.warn('[useMeshcoreRuntime] setMeshcoreChannel: invalid channel index', idx);
+        console.warn('mcL1296 [useMeshcoreRuntime] setMeshcoreChannel: invalid channel index', idx);
         throw new Error(`Invalid channel index: ${idx}. Must be 0-39.`);
       }
 
       if (typeof name !== 'string' || name.length === 0) {
-        console.warn('[useMeshcoreRuntime] setMeshcoreChannel: invalid name', name);
+        console.warn('mcL1297 [useMeshcoreRuntime] setMeshcoreChannel: invalid name', name);
         throw new Error('Channel name must be a non-empty string');
       }
 
       if (name.length > MESHCORE_CHANNEL_NAME_MAX_LEN) {
-        console.warn('[useMeshcoreRuntime] setMeshcoreChannel: name too long', name.length);
+        console.warn('mcL1298 [useMeshcoreRuntime] setMeshcoreChannel: name too long', name.length);
         throw new Error(`Channel name must be at most ${MESHCORE_CHANNEL_NAME_MAX_LEN} characters`);
       }
 
       if (!(secret instanceof Uint8Array) || secret.length === 0) {
         console.warn(
-          `[useMeshcoreRuntime] setMeshcoreChannel: invalid secret length=${
+          `mcL1299 [useMeshcoreRuntime] setMeshcoreChannel: invalid secret length=${
             secret instanceof Uint8Array ? secret.length : 'n/a'
           }`,
         );
@@ -7559,10 +9381,12 @@ export function useMeshcoreRuntime() {
         await runMeshcoreUserTxWithLiveTcp(async () => {
           const liveConn = connRef.current;
           if (!liveConn) {
-            console.warn('[useMeshcoreRuntime] setMeshcoreChannel: no connection');
+            console.warn('mcL1300 [useMeshcoreRuntime] setMeshcoreChannel: no connection');
             throw new Error('Not connected to radio');
           }
-          const work = withTimeout(liveConn.setChannel(idx, name, secret), 10_000, 'setChannel');
+          const work = runRadioChatOperation(liveConn, () =>
+            withTimeout(liveConn.setChannel(idx, name, secret), 10_000, 'setChannel'),
+          );
           if (
             isMeshcoreTcpOpenHopDeadAccepted() ||
             meshcoreOpenHopUserTxReopenInFlightRef.current
@@ -7578,7 +9402,7 @@ export function useMeshcoreRuntime() {
       } catch (e) {
         const error = normalizeMeshCoreError(e, 'Failed to save channel to device');
         console.warn(
-          `[useMeshcoreRuntime] setMeshcoreChannel error ${formatStructuredLogDetail({
+          `mcL1301 [useMeshcoreRuntime] setMeshcoreChannel error ${formatStructuredLogDetail({
             errorMessage: error.message,
             errorType: typeof e,
             idx,
@@ -7600,7 +9424,7 @@ export function useMeshcoreRuntime() {
           if (!liveConn) {
             throw new Error('Not connected to radio');
           }
-          const work = liveConn.deleteChannel(idx);
+          const work = runRadioChatOperation(liveConn, () => liveConn.deleteChannel(idx));
           if (
             isMeshcoreTcpOpenHopDeadAccepted() ||
             meshcoreOpenHopUserTxReopenInFlightRef.current
@@ -7611,7 +9435,9 @@ export function useMeshcoreRuntime() {
         });
         setChannels((prev) => prev.filter((c) => c.index !== idx));
       } catch (e) {
-        console.warn('[useMeshcoreRuntime] deleteMeshcoreChannel error ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1302 [useMeshcoreRuntime] deleteMeshcoreChannel error ' + errLikeToLogString(e),
+        );
         // Callers say so on screen; a swallowed failure looked like a removed channel.
         throw e;
       }
@@ -7643,7 +9469,9 @@ export function useMeshcoreRuntime() {
         throw new Error('JSON root must be an array or an object containing an array');
       }
     } catch (e) {
-      console.warn('[useMeshcoreRuntime] importContacts: parse error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1303 [useMeshcoreRuntime] importContacts: parse error ' + errLikeToLogString(e),
+      );
       return { imported: 0, skipped: 0, errors: [e instanceof Error ? e.message : String(e)] };
     }
 
@@ -7657,8 +9485,8 @@ export function useMeshcoreRuntime() {
       try {
         const decoded = atob(s);
         if (decoded.length === 32) return Uint8Array.from(decoded, (c) => c.charCodeAt(0));
-      } catch {
-        // catch-no-log-ok atob decode attempt failed — falls through to return null
+      } catch (e: unknown) {
+        console.debug('[renderer/runtime/useMeshcoreRuntime] catch:', e);
       }
       return null;
     }
@@ -7693,7 +9521,11 @@ export function useMeshcoreRuntime() {
       }
       const pubKey = parsePublicKey(rawKey);
       if (!pubKey) {
-        console.warn('[useMeshcoreRuntime] importContacts: invalid public key for', name, rawKey);
+        console.warn(
+          'mcL1304 [useMeshcoreRuntime] importContacts: invalid public key for',
+          name,
+          rawKey,
+        );
         errors.push(`Skipped "${name}": invalid public key`);
         skipped++;
         continue;
@@ -7725,7 +9557,7 @@ export function useMeshcoreRuntime() {
         }[];
       } catch (e: unknown) {
         console.warn(
-          '[useMeshcoreRuntime] importContacts: getMeshcoreContacts for last_advert merge ' +
+          'mcL1305 [useMeshcoreRuntime] importContacts: getMeshcoreContacts for last_advert merge ' +
             errLikeToLogString(e),
         );
       }
@@ -7808,7 +9640,7 @@ export function useMeshcoreRuntime() {
           })
           .catch((e: unknown) => {
             console.warn(
-              '[useMeshcoreRuntime] saveMeshcoreContact (import contacts) error ' +
+              'mcL1306 [useMeshcoreRuntime] saveMeshcoreContact (import contacts) error ' +
                 errLikeToLogString(e),
             );
           });
@@ -7817,6 +9649,41 @@ export function useMeshcoreRuntime() {
 
     return { imported: validEntries.length, skipped, errors };
   }, []);
+
+  /** Scan MeshCore contact QR: DB + identity store immediately (works offline). */
+  const importContactFromQr = useCallback(
+    async (text: string): Promise<MeshcoreQrImportResult> => {
+      const identityId =
+        meshcoreIdentityIdRef.current ??
+        getIdentityIdForProtocol('meshcore') ??
+        getOfflineIdentityIdForProtocol('meshcore');
+      const result = await importMeshcoreQr(text, {
+        identityId,
+        skipMountDbHydrationCommit: () => {
+          skipMountDbHydrationCommitRef.current = true;
+        },
+      });
+      if (result.ok && result.kind === 'contact' && result.nodeId != null && result.node) {
+        const nodeId = result.nodeId;
+        const node = result.node;
+        // Explicit re-import clears a local delete tombstone so the contact can reappear.
+        clearMeshcoreLocallyDeletedContact(nodeId);
+        if (result.publicKey) {
+          pubKeyMapRef.current.set(nodeId, result.publicKey);
+          nicknameMapRef.current.set(nodeId, node.long_name);
+          const prefix = Array.from(result.publicKey.slice(0, 6))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+          pubKeyPrefixMapRef.current.set(prefix, nodeId);
+        }
+        // Seed from readMeshcoreNodes() so RF updates during the pending save are not dropped.
+        const liveNodes = readMeshcoreNodes();
+        setNodes((prev) => applyMeshcoreQrImportToNodesMap(prev, nodeId, node, liveNodes));
+      }
+      return result;
+    },
+    [readMeshcoreNodes],
+  );
 
   const setNodeFavorited = useCallback(
     async (nodeId: number, favorited: boolean) => {
@@ -7851,7 +9718,8 @@ export function useMeshcoreRuntime() {
         await window.electronAPI.db.updateMeshcoreContactFavorited(nodeId, favorited, hex);
       } catch (e) {
         console.warn(
-          '[useMeshcoreRuntime] updateMeshcoreContactFavorited error ' + errLikeToLogString(e),
+          'mcL1307 [useMeshcoreRuntime] updateMeshcoreContactFavorited error ' +
+            errLikeToLogString(e),
         );
         if (storeId) {
           patchNodeFavorited(storeId, nodeId, prevFav);
@@ -7914,7 +9782,28 @@ export function useMeshcoreRuntime() {
         await runMeshcoreUserTxWithLiveTcp(async () => {
           const liveConn = connRef.current;
           if (!liveConn) throw new Error('Not connected to radio');
-          const work = liveConn.sendTextMessage(pubKey, tapbackText);
+          const peerNode = getIdentityNode(meshcoreIdentityIdRef.current, peerNodeId);
+          const work = meshcoreSendTextMessageWithNotFoundRestore(
+            liveConn as unknown as Connection,
+            pubKey,
+            tapbackText,
+            async () => {
+              const nodeForRadio = peerNode ?? {
+                node_id: peerNodeId,
+                long_name: '',
+                hw_model: '',
+                last_heard: 0,
+                latitude: null,
+                longitude: null,
+              };
+              await addMeshcoreNodeContactToRadio(
+                liveConn,
+                pubKey,
+                nodeForRadio,
+                repeaterRemoteRpcRef.current,
+              );
+            },
+          );
           if (
             isMeshcoreTcpOpenHopDeadAccepted() ||
             meshcoreOpenHopUserTxReopenInFlightRef.current
@@ -7980,7 +9869,7 @@ export function useMeshcoreRuntime() {
       const result = await conn.getDeviceTime();
       return result?.time ?? null;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] getDeviceTime error ' + errLikeToLogString(e));
+      console.warn('mcL1308 [useMeshcoreRuntime] getDeviceTime error ' + errLikeToLogString(e));
       return null;
     }
   }, []);
@@ -7991,7 +9880,7 @@ export function useMeshcoreRuntime() {
     try {
       await conn.setDeviceTime(Math.floor(Date.now() / 1000));
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] syncDeviceTime error ' + errLikeToLogString(e));
+      console.warn('mcL1309 [useMeshcoreRuntime] syncDeviceTime error ' + errLikeToLogString(e));
       throw e;
     }
   }, []);
@@ -8009,7 +9898,7 @@ export function useMeshcoreRuntime() {
         }
         return result;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] getDeviceInfo error ' + errLikeToLogString(e));
+        console.warn('mcL1310 [useMeshcoreRuntime] getDeviceInfo error ' + errLikeToLogString(e));
         return null;
       }
     },
@@ -8026,7 +9915,7 @@ export function useMeshcoreRuntime() {
         await refreshContacts();
         return true;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] importContact error ' + errLikeToLogString(e));
+        console.warn('mcL1311 [useMeshcoreRuntime] importContact error ' + errLikeToLogString(e));
         maybeRequestMeshcoreAutoOffloadForError(e);
         return false;
       }
@@ -8040,14 +9929,14 @@ export function useMeshcoreRuntime() {
       if (!conn) return null;
       const pubKey = await ensureNodePubKey(nodeId);
       if (!pubKey) {
-        console.warn('[useMeshcoreRuntime] exportContact: no public key for node', nodeId);
+        console.warn('mcL1312 [useMeshcoreRuntime] exportContact: no public key for node', nodeId);
         return null;
       }
       try {
         const result = await conn.exportContact(pubKey);
         return result;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] exportContact error ' + errLikeToLogString(e));
+        console.warn('mcL1313 [useMeshcoreRuntime] exportContact error ' + errLikeToLogString(e));
         return null;
       }
     },
@@ -8060,14 +9949,14 @@ export function useMeshcoreRuntime() {
       if (!conn) return false;
       const pubKey = await ensureNodePubKey(nodeId);
       if (!pubKey) {
-        console.warn('[useMeshcoreRuntime] shareContact: no public key for node', nodeId);
+        console.warn('mcL1314 [useMeshcoreRuntime] shareContact: no public key for node', nodeId);
         return false;
       }
       try {
         await conn.shareContact(pubKey);
         return true;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] shareContact error ' + errLikeToLogString(e));
+        console.warn('mcL1315 [useMeshcoreRuntime] shareContact error ' + errLikeToLogString(e));
         return false;
       }
     },
@@ -8082,7 +9971,7 @@ export function useMeshcoreRuntime() {
     if (!conn || path.length === 0) return false;
     const pubKey = pubKeyMapRef.current.get(nodeId);
     if (!pubKey) {
-      console.warn('[useMeshcoreRuntime] setContactPath: no public key for node', nodeId);
+      console.warn('mcL1316 [useMeshcoreRuntime] setContactPath: no public key for node', nodeId);
       return false;
     }
     try {
@@ -8103,7 +9992,7 @@ export function useMeshcoreRuntime() {
       }
       return result.synced;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] setContactPath error ' + errLikeToLogString(e));
+      console.warn('mcL1317 [useMeshcoreRuntime] setContactPath error ' + errLikeToLogString(e));
       return false;
     }
   }, []);
@@ -8113,14 +10002,14 @@ export function useMeshcoreRuntime() {
     if (!conn) return false;
     const pubKey = pubKeyMapRef.current.get(nodeId);
     if (!pubKey) {
-      console.warn('[useMeshcoreRuntime] resetContactPath: no public key for node', nodeId);
+      console.warn('mcL1318 [useMeshcoreRuntime] resetContactPath: no public key for node', nodeId);
       return false;
     }
     try {
       await conn.resetPath(pubKey);
       return true;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] resetContactPath error ' + errLikeToLogString(e));
+      console.warn('mcL1319 [useMeshcoreRuntime] resetContactPath error ' + errLikeToLogString(e));
       return false;
     }
   }, []);
@@ -8134,7 +10023,7 @@ export function useMeshcoreRuntime() {
         const result = await conn.getStatsRadio();
         return result;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] getRadioStats error ' + errLikeToLogString(e));
+        console.warn('mcL1320 [useMeshcoreRuntime] getRadioStats error ' + errLikeToLogString(e));
         return null;
       }
     }, []);
@@ -8147,7 +10036,7 @@ export function useMeshcoreRuntime() {
         const result = await conn.getStatsPackets();
         return result;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] getPacketStats error ' + errLikeToLogString(e));
+        console.warn('mcL1321 [useMeshcoreRuntime] getPacketStats error ' + errLikeToLogString(e));
         return null;
       }
     }, []);
@@ -8168,7 +10057,7 @@ export function useMeshcoreRuntime() {
         markMeshcoreCompanionTx();
         return true;
       } catch (e: unknown) {
-        console.warn('[useMeshcoreRuntime] sendChannelData error ' + errLikeToLogString(e));
+        console.warn('mcL1322 [useMeshcoreRuntime] sendChannelData error ' + errLikeToLogString(e));
         return false;
       }
     },
@@ -8183,7 +10072,7 @@ export function useMeshcoreRuntime() {
       const signature = await conn.sign(data);
       return signature;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] signData error ' + errLikeToLogString(e));
+      console.warn('mcL1323 [useMeshcoreRuntime] signData error ' + errLikeToLogString(e));
       return null;
     }
   }, []);
@@ -8195,7 +10084,7 @@ export function useMeshcoreRuntime() {
       const raw = await conn.exportPrivateKey();
       return coerceMeshcoreExportPrivateKeyResult(raw);
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] exportPrivateKey error ' + errLikeToLogString(e));
+      console.warn('mcL1324 [useMeshcoreRuntime] exportPrivateKey error ' + errLikeToLogString(e));
       return null;
     }
   }, []);
@@ -8207,7 +10096,7 @@ export function useMeshcoreRuntime() {
       await conn.importPrivateKey(privateKey);
       return true;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] importPrivateKey error ' + errLikeToLogString(e));
+      console.warn('mcL1325 [useMeshcoreRuntime] importPrivateKey error ' + errLikeToLogString(e));
       return false;
     }
   }, []);
@@ -8242,7 +10131,9 @@ export function useMeshcoreRuntime() {
       const messages = await conn.getWaitingMessages();
       return messages;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] getWaitingMessages error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1326 [useMeshcoreRuntime] getWaitingMessages error ' + errLikeToLogString(e),
+      );
       return null;
     }
   }, []);
@@ -8258,7 +10149,7 @@ export function useMeshcoreRuntime() {
       const msg = await conn.syncNextMessage();
       return msg;
     } catch (e: unknown) {
-      console.warn('[useMeshcoreRuntime] syncNextMessage error ' + errLikeToLogString(e));
+      console.warn('mcL1327 [useMeshcoreRuntime] syncNextMessage error ' + errLikeToLogString(e));
       return null;
     }
   }, []);
@@ -8277,10 +10168,23 @@ export function useMeshcoreRuntime() {
     if (getStoredMeshProtocol() !== 'meshcore') {
       return null;
     }
+    const generation = ++refreshOurPositionGenerationRef.current;
     const storedStatic = readStoredStaticGps();
     const staticLat = storedStatic?.lat;
     const staticLon = storedStatic?.lon;
-    const pos = await resolveOurPosition(undefined, undefined, staticLat, staticLon);
+    // Only a fix the radio reported this session (self LPP GPS) counts as device GPS; advert
+    // lat/lon and the self node row may be user- or app-set. Static still wins over radio.
+    const radioSelf = storedStatic != null ? null : readRadioSelfPosition('meshcore');
+    const pos = await resolveOurPosition(
+      radioSelf?.lat,
+      radioSelf?.lon,
+      staticLat,
+      staticLon,
+      radioSelf?.altitudeMeters,
+    );
+    if (generation !== refreshOurPositionGenerationRef.current) {
+      return null;
+    }
     setOurPosition(pos);
     if (getStoredMeshProtocol() === 'meshcore') {
       publishOurPositionReference(pos);
@@ -8433,16 +10337,15 @@ export function useMeshcoreRuntime() {
         syncNodesMapToIdentityStore(storeId, nextMap);
       }
     } catch (e) {
-      console.warn('[useMeshcoreRuntime] refreshNodesFromDb error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL1328 [useMeshcoreRuntime] refreshNodesFromDb error ' + errLikeToLogString(e),
+      );
     }
   }, [resolveMeshcoreStoreIdentityId]);
   const refreshMessagesFromDb = useCallback(
     async (opts?: { replaceFromDb?: boolean }) => {
       try {
-        const dbMsgs = (await window.electronAPI.db.getMeshcoreMessages(
-          undefined,
-          500,
-        )) as MeshcoreMessageDbRow[];
+        const dbMsgs = await loadMeshcoreMessagesForHydration();
         const mapped = repairMeshcoreHydratedMessages(
           mapMeshcoreDbRowsToChatMessages(dbMsgs),
           meshcoreRoomServerIdsFromNodes(readMeshcoreNodes().values()),
@@ -8452,7 +10355,9 @@ export function useMeshcoreRuntime() {
         setNodes((prev) => mergeStubNodesFromMeshcoreMessages(prev, mapped));
         setMessages((prev) => mergeMeshcoreDbHydrationWithLive(prev, mapped, opts));
       } catch (e) {
-        console.warn('[useMeshcoreRuntime] refreshMessagesFromDb error ' + errLikeToLogString(e));
+        console.warn(
+          'mcL1329 [useMeshcoreRuntime] refreshMessagesFromDb error ' + errLikeToLogString(e),
+        );
       }
     },
     [readMeshcoreNodes],
@@ -8468,11 +10373,13 @@ export function useMeshcoreRuntime() {
   const resolvedMessages = useMemo(() => {
     if (!meshcoreIdentityId) return messages;
     if (!meshcoreMessagesFromStore) return messages;
+    const repairOpts = { selfNodeId: state.myNodeNum };
     const fromStore = meshcoreChatMessagesForDisplay(
       messageRecordsToChatMessages(Object.values(meshcoreMessagesFromStore)),
+      repairOpts,
     );
-    return fromStore.length > 0 ? fromStore : meshcoreChatMessagesForDisplay(messages);
-  }, [meshcoreIdentityId, messages, meshcoreMessagesFromStore]);
+    return fromStore.length > 0 ? fromStore : meshcoreChatMessagesForDisplay(messages, repairOpts);
+  }, [meshcoreIdentityId, messages, meshcoreMessagesFromStore, state.myNodeNum]);
   const resolvedNodes = useMemo(() => {
     if (!meshcoreIdentityId) return nodes;
     if (!meshcoreNodesFromStore) return nodes;
@@ -8502,10 +10409,18 @@ export function useMeshcoreRuntime() {
 
   useEffect(() => {
     const active = ['connected', 'configured', 'stale', 'reconnecting'].includes(state.status);
-    if (active) window.electronAPI.notifyDeviceConnected('meshcore');
+    if (active) window.electronAPI.notifyDeviceConnected('meshcore', state.connectionType);
     else if (state.status === 'disconnected')
       window.electronAPI.notifyDeviceDisconnected('meshcore');
-  }, [state.status]);
+  }, [state.status, state.connectionType]);
+
+  // Clear main's connection flag if this runtime unmounts while still "live"
+  // (e.g. protocol disabled); status-driven notifyDeviceDisconnected alone would not run.
+  useEffect(() => {
+    return () => {
+      window.electronAPI.notifyDeviceDisconnected('meshcore');
+    };
+  }, []);
 
   const scheduleMeshcoreDmAckPendingImpl = useCallback(
     (params: {
@@ -8520,12 +10435,19 @@ export function useMeshcoreRuntime() {
         destNodeId != null
           ? (getIdentityNode(meshcoreIdentityIdRef.current, destNodeId)?.hops_away ?? 0)
           : 0;
-      armMeshcoreDmAckPending(params, {
-        pendingAcks: pendingAcksRef.current,
-        getSelfNodeId: () => myNodeNumRef.current,
-        outPath: outPathRaw,
-        hopsAway,
-      });
+      const effectiveWaitMs = computeMeshcoreDmAckWaitMs(params.estTimeoutMs, hopsAway);
+      console.debug(
+        `[meshcoreDmAck] wait firmware=${params.estTimeoutMs} hops=${hopsAway} effective=${effectiveWaitMs}`,
+      );
+      armMeshcoreDmAckPending(
+        { ...params, estTimeoutMs: effectiveWaitMs },
+        {
+          pendingAcks: pendingAcksRef.current,
+          getSelfNodeId: () => myNodeNumRef.current,
+          outPath: outPathRaw,
+          hopsAway,
+        },
+      );
     },
     [],
   );
@@ -8540,14 +10462,6 @@ export function useMeshcoreRuntime() {
       copyMeshcorePubKeyRegistryToRefs(pubKeyMapRef.current, pubKeyPrefixMapRef.current);
     });
     return () => setMeshcorePubKeyRegistryRefSync(null);
-  }, []);
-
-  useEffect(() => {
-    registerMeshcoreSerialDisconnectTarget({
-      isSerialConnected: () => meshcoreConnectionParamsRef.current?.rfType === 'serial',
-      onDisconnected: () => handleMeshcoreConnectionLostRef.current(),
-    });
-    return () => registerMeshcoreSerialDisconnectTarget(null);
   }, []);
 
   // Main reports the raw TCP socket's own 'close'/'error' event within milliseconds of the
@@ -8644,6 +10558,27 @@ export function useMeshcoreRuntime() {
     meshcoreExplicitDisconnectRef.current = false;
   }, []);
 
+  const releaseSerialHoldRef = useRef<() => Promise<void>>(async () => {});
+  releaseSerialHoldRef.current = async () => {
+    latchExplicitDisconnect();
+    await finalizeDriverDisconnect({ disconnectDriver: true });
+  };
+
+  useEffect(() => {
+    registerMeshcoreSerialDisconnectTarget({
+      isSerialConnected: () =>
+        meshcoreConnectionParamsRef.current?.rfType === 'serial' && connRef.current != null,
+      getOpenSerialPort: () => {
+        const fromParams = meshcoreConnectionParamsRef.current?.serialPort ?? null;
+        if (fromParams) return fromParams;
+        return getSerialPortFromMeshcoreConnection(connRef.current);
+      },
+      onDisconnected: () => handleMeshcoreConnectionLostRef.current(),
+      releaseHold: () => releaseSerialHoldRef.current(),
+    });
+    return () => registerMeshcoreSerialDisconnectTarget(null);
+  }, []);
+
   useEffect(() => {
     registerMeshcoreSession({
       connect,
@@ -8686,12 +10621,13 @@ export function useMeshcoreRuntime() {
         await refreshContacts();
       } catch (e) {
         console.warn(
-          '[useMeshcoreRuntime] refreshContacts after contacts-full offload failed ' +
+          'mcL1330 [useMeshcoreRuntime] refreshContacts after contacts-full offload failed ' +
             errLikeToLogString(e),
         );
         pushAppToast(i18n.t('radioPanel.offloadReconcileRefreshFailed'), 'error');
+        // Latch/debounce ownership stays with runContactsFullOffload (zero removals keep latch).
+        return removedFromRadio;
       }
-      clearMeshcoreFirmwareContactsFullLatch();
       pushAppToast(
         i18n.t('radioPanel.offloadedContacts', {
           count: Math.max(offloadedCount, removedFromRadio),
@@ -8728,12 +10664,16 @@ export function useMeshcoreRuntime() {
       applyMeshcorePathHashMode,
       syncClock,
       refreshContacts,
+      syncRadioChats,
       reboot,
       companionCli,
       companionRemote,
       telemetryPush,
       deleteNode,
+      forgetContactAdvert,
+      cancelPendingDmAck,
       clearAllRepeaters,
+      clearAllRooms,
       clearAllMeshcoreContacts,
       offloadContactsFromRadio,
       setOwner,
@@ -8745,6 +10685,7 @@ export function useMeshcoreRuntime() {
       requestTelemetry,
       requestNeighbors,
       importContacts,
+      importContactFromQr,
       toggleManualAddContacts,
       setMeshcoreChannel,
       deleteMeshcoreChannel,
@@ -8760,6 +10701,11 @@ export function useMeshcoreRuntime() {
       meshcoreRepeaterRpcPending,
       meshcoreNeighbors,
       meshcoreNeighborErrors,
+      meshcoreOwnerInfo,
+      requestNodeOwnerInfo,
+      meshcoreAnonBasic,
+      requestNodeAnonBasic,
+      queryAnonRegions,
       meshcoreCliHistories,
       meshcoreCliErrors,
       sendRepeaterCliCommand,
@@ -8884,12 +10830,16 @@ export function useMeshcoreRuntime() {
       applyMeshcorePathHashMode,
       syncClock,
       refreshContacts,
+      syncRadioChats,
       reboot,
       companionCli,
       companionRemote,
       telemetryPush,
       deleteNode,
+      forgetContactAdvert,
+      cancelPendingDmAck,
       clearAllRepeaters,
+      clearAllRooms,
       clearAllMeshcoreContacts,
       offloadContactsFromRadio,
       setOwner,
@@ -8901,6 +10851,7 @@ export function useMeshcoreRuntime() {
       requestTelemetry,
       requestNeighbors,
       importContacts,
+      importContactFromQr,
       toggleManualAddContacts,
       setMeshcoreChannel,
       deleteMeshcoreChannel,
@@ -8916,6 +10867,11 @@ export function useMeshcoreRuntime() {
       meshcoreRepeaterRpcPending,
       meshcoreNeighbors,
       meshcoreNeighborErrors,
+      meshcoreOwnerInfo,
+      requestNodeOwnerInfo,
+      meshcoreAnonBasic,
+      requestNodeAnonBasic,
+      queryAnonRegions,
       meshcoreCliHistories,
       meshcoreCliErrors,
       sendRepeaterCliCommand,

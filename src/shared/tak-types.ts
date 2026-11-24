@@ -253,6 +253,11 @@ export interface TakChatChannel {
   send: boolean;
   /** Also stream the channel to the remote TAK server, read only. */
   remote: boolean;
+  /**
+   * The channel's protocol. On a MeshCore channel, a TAK client's `@name …` becomes MeshCore's
+   * `@[Name] …` reply form; unset is taken as a channel with no reply form.
+   */
+  protocol?: 'meshcore' | 'meshtastic';
 }
 
 /** A message heard on a served mesh channel, for TAK clients. */
@@ -269,7 +274,7 @@ export interface TAKChannelChatMessage {
 }
 
 /** Radios whose companions (on Reticulum, LXMF peers) TAK clients may message directly. */
-export const TAK_DM_PROTOCOLS = ['meshcore', 'meshtastic', 'reticulum'] as const;
+export const TAK_DM_PROTOCOLS = ['meshcore', 'meshtastic', 'reticulum', 'meshcom'] as const;
 export type TakDmProtocol = (typeof TAK_DM_PROTOCOLS)[number];
 
 export function isTakDmProtocol(value: unknown): value is TakDmProtocol {
@@ -344,6 +349,38 @@ export interface TAKDirectMessage {
 export const TAK_CHAT_ROOM_UID_PREFIX = 'MESHROOM-';
 /** Most channels the renderer may serve to TAK clients. */
 export const TAK_CHAT_CHANNELS_MAX = 64;
+
+/**
+ * An open MECP emergency with a position, for TAK clients' maps: a spot marker coloured by its
+ * severity (grey for a drill), from the Incident tab's open incidents.
+ */
+export interface TakIncidentMarker {
+  /** The incident's id (`mecp-…`); the marker's uid comes from it. */
+  id: string;
+  /** Marker name, e.g. `🆘 MAYDAY Alice`. */
+  callsign: string;
+  /** The report in words, its code line, and how things stand. */
+  remarks: string;
+  lat: number;
+  lon: number;
+  severity: 0 | 1 | 2 | 3;
+  drill: boolean;
+  /**
+   * Set to sound ATAK's emergency alarm for this incident, once: the name the alarm shows (the
+   * sender's). Only for a MAYDAY that is not a drill, and only when the user has turned the alarm
+   * on. Leaving it off later cancels the alarm.
+   */
+  alarm?: string;
+}
+
+/** Incident ids main takes for a marker's uid: what `incidentFingerprint` makes (`mecp-…`). */
+export const TAK_INCIDENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/** Most incident markers main takes; the renderer sends the most severe first. */
+export const TAK_INCIDENT_MARKERS_MAX = 50;
+/** Longest incident marker name and remarks main takes. */
+export const TAK_INCIDENT_CALLSIGN_MAX_LEN = 80;
+export const TAK_INCIDENT_REMARKS_MAX_LEN = 1024;
 /** Heard channel messages held while no TAK client is connected. */
 export const TAK_CHAT_HELD_MAX = 50;
 

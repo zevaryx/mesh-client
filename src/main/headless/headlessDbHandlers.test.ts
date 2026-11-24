@@ -20,6 +20,7 @@ const { registerMeshcoreDbIpcHandlers } = await import('../ipc/db-meshcore-handl
 const { registerChatOutboxIpcHandlers } = await import('../ipc/chat-outbox-handlers');
 const { registerReticulumDbIpcHandlers } = await import('../ipc/reticulum-db-handlers');
 const { registerRrcDbIpcHandlers } = await import('../ipc/rrc-db-handlers');
+const { assertIpcSender } = await import('../validate-ipc-sender');
 const { registerEnvironmentTelemetryIpcHandlers } =
   await import('../ipc/environment-telemetry-handlers');
 
@@ -36,19 +37,22 @@ const invoke = (channel: string, ...args: unknown[]): Promise<unknown> =>
 describe('headless db:* handlers', () => {
   let dataDir = '';
 
-  beforeAll(() => {
+  beforeAll(async () => {
     vi.spyOn(console, 'debug').mockImplementation(() => {});
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-headless-db-'));
     configureHeadlessApp({ dataDir, version: '0.0.0-test' });
     initDatabase();
     registerMeshtasticDbIpcHandlers();
-    registerMeshcoreDbIpcHandlers();
+    await registerMeshcoreDbIpcHandlers();
     registerChatOutboxIpcHandlers();
     // The pre-existing modules take ipcMain injected; the shim's ipcMain is the registry.
     const injected = { ipcMain } as unknown as Parameters<typeof registerRrcDbIpcHandlers>[0];
     registerReticulumDbIpcHandlers(injected);
     registerRrcDbIpcHandlers(injected);
-    registerEnvironmentTelemetryIpcHandlers(injected);
+    registerEnvironmentTelemetryIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+    } as unknown as Parameters<typeof registerEnvironmentTelemetryIpcHandlers>[0]);
   });
 
   afterAll(() => {

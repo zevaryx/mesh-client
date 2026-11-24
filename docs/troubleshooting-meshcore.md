@@ -20,13 +20,27 @@ MeshCore-specific problems. For general connection, Bluetooth, USB serial, MQTT,
 
 **Symptoms**: After TCP connect to pyMC/OpenHop, the header shows **Fetching queued messages…** or **Message sync paused while the radio is busy…** for one to two minutes; Chat backlog arrives slowly; developer bundle may show `ui.waitingMessagesDrainDeferred: true` and log lines like `requestTelemetry error timeout` ~120s after connect.
 
-**Cause**: Post-connect self telemetry (optional altitude fetch) used to run before proactive MsgWaiting drain and could hold the companion RF lane for up to **120s**. Silent bulk `getWaitingMessages` on TCP also used a **45s** timeout before falling back to one-at-a-time `syncNextMessage`. On busy meshes the companion queue can keep growing during init RPCs (contacts/channels dump, autoadd, MQTT export) before drain starts.
+**Cause**: Post-connect companion self telemetry (Cayenne LPP for GPS/altitude) used to run before proactive MsgWaiting drain and could hold the companion RF lane for up to **120s**. Silent bulk `getWaitingMessages` on TCP also used a **45s** timeout before falling back to one-at-a-time `syncNextMessage`. On busy meshes the companion queue can keep growing during init RPCs (contacts/channels dump, autoadd, MQTT export) before drain starts.
 
 **Fix**:
 
 1. Upgrade to a build that starts MsgWaiting drain right after the contacts/channels dump (not after all post-init side effects), runs post-connect telemetry only after drain, and uses **syncNextMessage-only** silent drain on TCP (pyMC/OpenHop often never answers bulk `getWaitingMessages`).
 2. On MeshCore tab, use **Sync now** if the header still shows a backlog after connect.
 3. In support bundles, check `ui.meshcoreDrain` for `meshcoreCompanionRepeaterRfBusy`, `meshcoreAdminRpcInFlightCount`, and `meshcoreSilentBulkTimeoutStreak` when triaging repeat reports.
+
+## MeshCore: DM fails with radio contact table full
+
+**Symptoms**: Sending a DM fails; Log (or DevTools console) shows `[useSendMessage] send failed meshcore.errors.radioContactTableFull`. You may also see a toast that the radio contact list is full.
+
+**Cause**: The companion rejected a command with `RESP_ERR` **errCode 3** (`TABLE_FULL`). DMs need the peer in the radio contact table; if the contact is missing, mesh-client tries to add it once. That add (or the send itself) fails when the radio table is full (~350 slots).
+
+**Fix**:
+
+1. On **Device → Radio**, use contact management / **offload** to free unused radio slots (rows stay in the app database). See [MeshCore — Contacts](meshcore.md#contacts).
+2. Enable **auto-offload when full** if you want the app to free slots automatically when the companion reports contacts-full.
+3. Retry the DM after the radio has free slots.
+
+DevTools can show the same console line as the Log panel, but not companion TCP frames — see [Electron DevTools](troubleshooting.md#electron-devtools-packaged-app).
 
 ## MeshCore contact delete and sticky Rooms badge
 
@@ -40,7 +54,9 @@ Startup maintenance can delete stale MeshCore contacts by age. Important details
 
 - **`last_advert` is Unix seconds**, not milliseconds. Invalid retention day counts are ignored (they previously caused mass deletes).
 - **Favorited contacts are exempt** from age-based deletion.
-- Contacts with **`NULL last_advert`** are never age-pruned (only count-based limits apply).
+- **Room contacts that hold posts are exempt** from every automatic prune (age, never advertised, contact cap). Pruning a Room contact deletes its posts, so a room whose adverts look old (for example, a room server with a wrong clock) used to lose its history at the next prune. Deleting the contact yourself still removes them. Posts that older builds stored as DMs with the room count too: they show under Rooms only while the Room contact exists.
+- **Retention & limits > Cap stored messages, keep newest** (on by default, 4,000) keeps that many channel and DM messages and, separately, that many room posts, so a busy channel no longer pushes room posts out. Posts that older builds stored as DMs count with the channel and DM messages. These prunes run at launch and every 6 hours. **Clear all contacts** leaves room posts without a room; the next prune deletes them unless the room has been seen again.
+- Contacts with **`NULL last_advert`** are never age-pruned. The separate **never advertised** prune (on by default) removes them, along with the contact cap.
 - If favorite stars stopped working after a store migration, update to a build with identity-scoped favorite toggles (`patchNodeFavorited` on the active connection identity).
 
 ## MeshCore: UI slow or frozen with large repeater lists (USB serial)
@@ -51,7 +67,7 @@ Startup maintenance can delete stale MeshCore contacts by age. Important details
 
 - **Large contact/repeater lists (1,000+)** — list tabs virtualize rows, but USB serial still serializes companion RPCs; prefer **Nodes → search** for one repeater instead of scrolling the full Repeaters table.
 - **Queued public messages (Sync now)** — MsgWaiting backlog is drained in the background after connect and when the radio pushes event 131 (including after you send). Auto-drain prefers a bulk `getWaitingMessages` pull (header shows **Syncing X / Y…**); if that times out it falls back to one-at-a-time `syncNextMessage` without disconnecting (header shows **Fetched N…**). The **header status indicator** (queued backlog and active sync on any protocol tab; **paused/deferred** state only on the MeshCore tab) shows silent auto-drain or deferred drain behind repeater admin/trace work. Manual **Sync now** still uses bulk with determinate progress. Wait for the indicator to finish before switching tabs during heavy sync.
-- **Multi-hop repeater RPCs** (Neighbors, Status, telemetry) share one serialized USB serial queue. Retrying rapidly or querying distant repeaters (8+ hops) can block the link for up to **120 seconds** per request; queued pings up to **180s** each. **Load more** on a neighbor list is another full Neighbors RPC (~120s) — prefer it over re-clicking **Neighbors** (which replaces the first page). Page request size is 50, but firmware reply buffers often return fewer rows.
+- **Multi-hop repeater RPCs** (Neighbors, Status, telemetry) share one serialized USB serial queue. Retrying rapidly or querying distant repeaters (8+ hops) can block the link for up to **60 seconds** per request; queued pings up to **56s** each (2×8s direct try + 30s TraceData + slack). **Load more** on a neighbor list is another full Neighbors RPC — prefer it over re-clicking **Neighbors** (which replaces the first page). Page request size is 50, but firmware reply buffers often return fewer rows.
 - **Concurrent Ping + Status** — MeshCore allows only **one traceroute at a time** on the RF link; multiple pings are queued serially. Status/Neighbors/Sensors wait for an in-progress ping to finish before using the companion queue (see [Serialized traceroutes](meshcore-meshtastic-parity.md#serialized-traceroutes-protocol-requirement)).
 
 **Fix**:
@@ -105,7 +121,8 @@ The client deduplicates overlapping RF and MQTT hears within **5 minutes** (cros
   4. Select the radio in mesh-client and enter the **PIN shown on the radio's screen** when asked. If the connect fails again, press **Remove & Re-pair Device** in the connection panel: mesh-client removes the stale Windows bond, asks for the PIN, pairs, and connects.
   5. A wrong PIN keeps the PIN prompt open so you can retry.
   6. If pairing still fails, clear the radio's stored pairings from the MeshCore app or CLI, or connect over USB serial (Companion USB firmware) to confirm the radio works.
-- **Try in the official MeshCore app first**: if the device connects there, it will work in Mesh-Client.
+- **Windows: PIN pairing succeeds, then connect times out** (`Bluetooth connection timed out while opening MeshCore over sidecar GATT` / logs show `gatt connect stage` stuck at `discover_services`, or `Uncached characteristic discovery timed out, falling back to cached mode` → `write characteristic missing`): this is a WinRT GATT discovery failure after a good bond ([btleplug#325](https://github.com/deviceplug/btleplug/issues/325)), not a wrong PIN. mesh-client recovers with an early GATT keep-alive, one disconnect/rediscover, and a UUID-targeted WinRT cache warm-up (see [BLE and serial](development/ble-serial.md#sidecar-gatt-btleplug)). Still try **Remove & Re-pair Device**, toggle Windows Bluetooth, and power-cycle the radio; MeshCore desktop (Chrome Web Bluetooth) working on the same PC does not rule this out.
+- **Try in the official MeshCore app first**: success there confirms the radio and companion firmware are healthy, but it does **not** guarantee Mesh Client will connect (Windows GATT discovery can still fail after a good bond — see the PIN-then-timeout bullet above).
 - If Bluetooth fails, try serial (USB) or HTTP as alternatives.
 
 **USB (Serial):**
@@ -203,7 +220,7 @@ The client deduplicates overlapping RF and MQTT hears within **5 minutes** (cros
 
 **Cause**: Nodes you only **hear** on the mesh; but that do **not** have **your** node in **their** contact list; are sometimes called foreign or one-way contacts. MeshCore firmware may not answer **Trace Route** (node detail) or **Ping trace** (Repeaters panel) for those peers, so the app waits until the trace/ping timeout with no TraceData response. You may see **Trace route timed out** in the node detail modal or an error toast from **Ping trace**.
 
-**Parallel pings**: MeshCore does **not** allow parallel traceroutes on one radio. mesh-client queues them, but two back-to-back pings can take up to **180s** each (including 0-hop direct-retry). **Status/Neighbors/Telemetry** use **120s** timeouts and wait for the active trace (TraceData) and same-node ping wrapper to finish first. Prefer **one ping at a time** when troubleshooting. See [meshcore-meshtastic-parity.md — Serialized traceroutes](meshcore-meshtastic-parity.md#serialized-traceroutes-protocol-requirement).
+**Parallel pings**: MeshCore does **not** allow parallel traceroutes on one radio. mesh-client queues them, but two back-to-back pings can take up to **56s** each (including 0-hop direct-retry). **Status/Neighbors/Telemetry** use receipt-derived waits (capped at 60s) and wait for the active trace (TraceData) and same-node ping wrapper to finish first. Prefer **one ping at a time** when troubleshooting. See [meshcore-meshtastic-parity.md — Serialized traceroutes](meshcore-meshtastic-parity.md#serialized-traceroutes-protocol-requirement).
 
 **Multi-hop route priming / no route**: When outbound path bytes are missing but the UI shows multi-hop, ping/trace first waits passively for PathUpdated (129) and contact refresh (**15s + 5s × hops**, capped at **45s**). For **2+ hops**, if that still yields no usable hash-segment path, mesh-client may run up to **two** flood-advert priming rounds before `SendTracePath` (listener registered **before** each advert). **1-hop** targets may use a synthesized `[relayPrefix, destPrefix]` path when a direct 0-hop repeater is known. If priming and synthesis still fail, ping may fail fast with **No route from radio yet** instead of waiting the full trace timeout. One-way contacts may still time out with no TraceData after priming.
 

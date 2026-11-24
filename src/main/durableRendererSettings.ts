@@ -1,3 +1,4 @@
+import { PREVENT_SLEEP_SETTING_KEY } from '../shared/powerSavePolicy';
 import {
   DURABLE_RENDERER_SETTING_MAX_LENGTH,
   DURABLE_RENDERER_STORAGE_KEYS,
@@ -11,6 +12,7 @@ import {
   mergeRendererPreferenceEnvelopes,
 } from '../shared/rendererPreferences';
 import type { NodeSqliteDB } from './db-compat';
+import { sanitizeLogMessage } from './sanitize-log-message';
 import { withFullSqliteSync } from './sqliteDurability';
 
 function parseLastRead(raw: string | undefined): Record<string, unknown> | null {
@@ -20,8 +22,12 @@ function parseLastRead(raw: string | undefined): Record<string, unknown> | null 
     return value !== null && typeof value === 'object' && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : null;
-  } catch {
-    // catch-no-log-ok malformed legacy data stays in the untouched origin export for recovery
+  } catch (e: unknown) {
+    console.debug(
+      '[main/durableRendererSettings] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+
     return null;
   }
 }
@@ -69,6 +75,10 @@ export function seedDurableRendererSettings(
       if (typeof appPreferences?.[key] === 'boolean')
         insert.run(key, appPreferences[key] ? '1' : '0');
     }
+    const legacyPreventSleep = appPreferences?.preventSleepWhileConnected;
+    if (typeof legacyPreventSleep === 'string') {
+      insert.run(PREVENT_SLEEP_SETTING_KEY, legacyPreventSleep);
+    }
     for (const [legacyKey, databaseKey] of DURABLE_RENDERER_STORAGE_MIGRATIONS) {
       const value =
         databaseKey === DURABLE_RENDERER_STORAGE_KEYS.chatLastRead.meshtastic
@@ -110,11 +120,9 @@ export function seedDurableRendererSettings(
  */
 export function resetDurableRendererData(db: NodeSqliteDB): void {
   const keys = DURABLE_RENDERER_STORAGE_KEYS;
-  const emptySettings = [
+  const emptySettings: [string, string][] = [
     [keys.preferences, explicitResetPreferenceBaselineJson()],
-    [keys.chatLastRead.meshtastic, '{}'],
-    [keys.chatLastRead.meshcore, '{}'],
-    [keys.chatLastRead.reticulum, '{}'],
+    ...Object.values(keys.chatLastRead).map((key): [string, string] => [key, '{}']),
     [keys.roomsLastRead, '{}'],
     [keys.rrcLastRead, '{}'],
     [keys.mecpBlockedSenders, JSON.stringify({ state: { blocked: {} }, version: 1 })],

@@ -26,11 +26,14 @@ export function meshcorePathHashModeFromSize(hashSizeBytes: number): MeshcorePat
   return null;
 }
 
-export function meshcorePathHashSizeFromTraceFlags(flags: number): 1 | 2 | 3 {
-  const code = flags & 0x03;
-  if (code === 1) return 2;
-  if (code === 2) return 3;
-  return 1;
+/**
+ * Bytes per hop in a trace path. Firmware (`Mesh::onRecvPacket`, TRACE) uses
+ * `1 << (flags & 3)`, which is not the 1/2/3-byte path hash size.
+ */
+export type MeshcoreTraceEntrySize = 1 | 2 | 4 | 8;
+
+export function meshcorePathHashSizeFromTraceFlags(flags: number): MeshcoreTraceEntrySize {
+  return (1 << (flags & 0x03)) as MeshcoreTraceEntrySize;
 }
 
 export interface MeshcoreUnpackedPathLen {
@@ -61,6 +64,34 @@ export function meshcorePackPathLenByte(hopCount: number, hashSizeBytes: 1 | 2 |
   return hops | ((hashSizeCode & 0x03) << 6);
 }
 
+export interface MeshcoreRadioContactRoute {
+  /** Relays between the companion and the contact; 0 is a direct (zero-hop) route. */
+  hopCount: number;
+  /** Bytes per relay hash in the contact's `out_path`. */
+  hashSizeBytes: 1 | 2 | 3;
+}
+
+/**
+ * Read a contact's `out_path_len` byte the way firmware packs it (`Packet::getPathHashCount` /
+ * `getPathHashSize`): hop count in the low 6 bits, hash size code in the high 2. Plain values
+ * 0..63 are therefore hop counts with 1-byte hashes.
+ *
+ * meshcore.js reads the byte as int8, so 3-byte lengths (0x80 and up) arrive negative; both
+ * forms are accepted. `null` means no known route: 0xFF (`OUT_PATH_UNKNOWN`, also -1), the
+ * reserved size code 3, or a missing value.
+ */
+export function meshcoreRadioContactRoute(
+  outPathLen: number | null | undefined,
+): MeshcoreRadioContactRoute | null {
+  if (outPathLen == null || !Number.isFinite(outPathLen)) return null;
+  const value = Math.trunc(outPathLen);
+  if (value < -128 || value > 0xff) return null;
+  const byte = value & 0xff;
+  const hashSizeCode = byte >> 6;
+  if (hashSizeCode === 3) return null;
+  return { hopCount: byte & 0x3f, hashSizeBytes: (hashSizeCode + 1) as 1 | 2 | 3 };
+}
+
 /** First N bytes of a 32-byte MeshCore pubkey used as on-air path hash. */
 export function meshcorePubkeyPathPrefix(pubKey: Uint8Array, hashSizeBytes: 1 | 2 | 3): Uint8Array {
   if (pubKey.length < hashSizeBytes) {
@@ -78,7 +109,7 @@ export function meshcorePubkeyPathPrefixHex(pubKey: Uint8Array, hashSizeBytes: 1
 /** Split flat path hash bytes into per-hop segments. */
 export function meshcoreSplitPathHashSegments(
   pathBytes: readonly number[] | Uint8Array,
-  hashSizeBytes: 1 | 2 | 3,
+  hashSizeBytes: 1 | 2 | 3 | MeshcoreTraceEntrySize,
 ): Uint8Array[] {
   const bytes =
     pathBytes instanceof Uint8Array ? pathBytes : Uint8Array.from(pathBytes.map((b) => b & 0xff));
@@ -163,12 +194,17 @@ export function meshcoreResolvePathSenderFromBytes(
 export function meshcoreTraceDataHashLayout(
   pathLenByte: number,
   flags: number,
-): { hopCount: number; hashSizeBytes: 1 | 2 | 3; hashByteLength: number; snrByteLength: number } {
+): {
+  hopCount: number;
+  hashSizeBytes: MeshcoreTraceEntrySize;
+  hashByteLength: number;
+  snrByteLength: number;
+} {
   const path_sz = flags & 0x03;
-  const hashSizeBytes = (path_sz + 1) as 1 | 2 | 3;
+  const hashSizeBytes = meshcorePathHashSizeFromTraceFlags(flags);
   const hashByteLength = pathLenByte & 0xff;
   const snrCount = hashByteLength >> path_sz;
-  const hopCount = hashSizeBytes > 0 ? Math.floor(hashByteLength / hashSizeBytes) : hashByteLength;
+  const hopCount = Math.floor(hashByteLength / hashSizeBytes);
   return {
     hopCount,
     hashSizeBytes,
@@ -192,4 +228,18 @@ export function meshcoreFirmwareSupportsMultibytePathHash(
   if (maj > 1) return true;
   if (maj < 1) return false;
   return min >= 14;
+}
+
+/**
+ * Whether the connected companion can use multibyte path hashes.
+ * A DeviceInfo frame that carries the path hash mode byte only comes from v1.14+ firmware,
+ * so it decides first: forks report their own version text (e.g. "PowerSaving17.1.6"),
+ * which the version parser cannot read. Without that byte, fall back to the version text.
+ */
+export function meshcoreCompanionSupportsMultibytePathHash(
+  firmwareVersion: string | undefined,
+  deviceReportedPathHashMode: boolean,
+): boolean {
+  if (deviceReportedPathHashMode) return true;
+  return meshcoreFirmwareSupportsMultibytePathHash(firmwareVersion);
 }

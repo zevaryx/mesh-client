@@ -205,6 +205,7 @@ export function decodeMeshtasticTelemetry(raw: unknown): DomainEvent[] {
         numRxDupe: num('numRxDupe'),
         numPacketsRx: num('numPacketsRx'),
         numPacketsTx: num('numPacketsTx'),
+        noiseFloor: num('noiseFloor'),
       },
     },
   ];

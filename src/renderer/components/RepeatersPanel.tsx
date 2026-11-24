@@ -35,6 +35,7 @@ import {
 } from '../lib/meshcore/meshcoreMessageI18n';
 import {
   forgetAdminPassword,
+  hasResolvableAdminPassword,
   listSavedAdminPasswords,
   type MeshcoreInfraAdminPasswordEntry,
 } from '../lib/meshcoreInfraAdminSecrets';
@@ -74,6 +75,7 @@ import {
   resolveRepeaterSnr,
   sortPreparedRepeaterRows,
 } from '../lib/repeaterListSort';
+import { formatMeshcoreTraceRoute } from '../lib/traceRouteCopyText';
 import type { MeshNode } from '../lib/types';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { usePathHistoryStore } from '../stores/pathHistoryStore';
@@ -88,6 +90,7 @@ import { formatSecondsAgo } from './NodeInfoBody';
 import SnrIndicator from './SnrIndicator';
 import { useToast } from './Toast';
 import { Button, buttonClassName } from './ui/Button';
+import { CopyButton } from './ui/CopyButton';
 import { INPUT_CLASS } from './ui/formClasses';
 import { MenuButton } from './ui/Menu';
 import { SegmentedControl } from './ui/SegmentedControl';
@@ -294,7 +297,7 @@ async function runRepeaterAdminAction(
   try {
     await action();
   } catch (e) {
-    console.warn(`[RepeatersPanel] ${logTag} ` + errLikeToLogString(e));
+    console.warn(`mcL0535 [RepeatersPanel] ${logTag} ` + errLikeToLogString(e));
     addToast(t(toastKey, { message: meshcoreRepeaterAdminErrorMessage(t, e) }), 'error');
   }
 }
@@ -533,8 +536,8 @@ export default function RepeatersPanel({
         }
         setMeshcoreContactsDb(m);
       })
-      .catch(() => {
-        // catch-no-log-ok database error - contacts will show as unavailable
+      .catch((e: unknown) => {
+        console.debug('[renderer/components/RepeatersPanel] catch:', e);
       });
   }, []);
 
@@ -679,7 +682,9 @@ export default function RepeatersPanel({
       refreshStoredSecrets();
       addToast(t('repeatersPanel.passwordForgotten'), 'success');
     } catch (e) {
-      console.warn('[RepeatersPanel] forget saved password failed ' + errLikeToLogString(e));
+      console.warn(
+        'mcL0536 [RepeatersPanel] forget saved password failed ' + errLikeToLogString(e),
+      );
     }
   };
 
@@ -709,7 +714,7 @@ export default function RepeatersPanel({
         addToast(t('repeatersPanel.pingFailedToast', { message }), 'error');
       }
     } catch (e) {
-      console.warn('[RepeatersPanel] ping error ' + errLikeToLogString(e));
+      console.warn('mcL0537 [RepeatersPanel] ping error ' + errLikeToLogString(e));
       addToast(
         t('repeatersPanel.pingFailedToast', {
           message: meshcoreRepeaterAdminErrorMessage(t, e),
@@ -729,7 +734,10 @@ export default function RepeatersPanel({
     try {
       await onDeleteRepeater(nodeId);
     } catch (e) {
-      console.warn('[RepeatersPanel] deleteRepeater failed:', e instanceof Error ? e.message : e);
+      console.warn(
+        'mcL0538 [RepeatersPanel] deleteRepeater failed:',
+        e instanceof Error ? e.message : e,
+      );
       addToast(
         t('repeatersPanel.removeFailedToast', {
           message: meshcoreRepeaterAdminErrorMessage(t, e),
@@ -838,38 +846,40 @@ export default function RepeatersPanel({
     });
   };
 
-  /** Returns null when CLI may proceed, else the i18n key describing why it cannot. */
-  const ensureCliRoutePrimed = async (nodeId: number): Promise<string | null> => {
-    if (meshcoreTraceResultsRef.current.get(nodeId) != null) return null;
+  /**
+   * Best-effort multi-hop route prime via Ping. Advisory only — CLI still proceeds when ping
+   * fails (firmware may still have a usable path; a hard gate caused false timeouts).
+   */
+  const ensureCliRoutePrimed = async (nodeId: number): Promise<void> => {
+    if (meshcoreTraceResultsRef.current.get(nodeId) != null) return;
     const hops = resolveCliHopsAway?.(nodeId) ?? nodes.get(nodeId)?.hops_away ?? 0;
-    if (hops <= 0) return null;
-    const fail = (key: string): string => {
-      addToast(t(key), 'error');
-      return key;
-    };
-    // Traces fail fast while another node's CLI holds the reply path; wait it out here
-    // (this node's own CLI has not started yet, so there is no deadlock).
+    if (hops <= 0) return;
+    // Traces fail fast while another node's CLI holds the reply path; wait briefly then continue.
     if (meshcoreCliReplyHoldActive()) {
       addToast(t('repeatersPanel.cliAutoPingWaitingForCli'), 'info');
       try {
         await awaitMeshcoreCliReplyHoldClear();
       } catch (e) {
-        console.warn('[RepeatersPanel] CLI auto-ping wait failed ' + errLikeToLogString(e));
-        return fail('repeatersPanel.cliAutoPingBusy');
+        console.warn('mcL0539 [RepeatersPanel] CLI auto-ping wait failed ' + errLikeToLogString(e));
+        addToast(t('repeatersPanel.cliAutoPingAdvisory'), 'info');
+        return;
       }
     }
     addToast(t('repeatersPanel.cliAutoPingToast'), 'info');
     try {
       const pingOk = await onPing(nodeId);
-      if (pingOk === false) return fail('repeatersPanel.cliAutoPingFailed');
-      if (meshcoreTraceResultsRef.current.get(nodeId) != null || pingOk === true) return null;
-      return fail('repeatersPanel.cliAutoPingFailed');
+      if (pingOk === false || meshcoreTraceResultsRef.current.get(nodeId) == null) {
+        addToast(t('repeatersPanel.cliAutoPingAdvisory'), 'info');
+      }
     } catch (e) {
-      console.warn('[RepeatersPanel] CLI auto-ping failed ' + errLikeToLogString(e));
-      return fail(
-        meshcoreTraceCancelledForCliPreempt(e)
-          ? 'repeatersPanel.cliAutoPingBusy'
-          : 'repeatersPanel.cliAutoPingFailed',
+      console.warn('mcL0540 [RepeatersPanel] CLI auto-ping failed ' + errLikeToLogString(e));
+      addToast(
+        t(
+          meshcoreTraceCancelledForCliPreempt(e)
+            ? 'repeatersPanel.cliAutoPingBusy'
+            : 'repeatersPanel.cliAutoPingAdvisory',
+        ),
+        'info',
       );
     }
   };
@@ -897,8 +907,17 @@ export default function RepeatersPanel({
     if (opts?.isCurrent && !opts.isCurrent()) throw new Error(t('infraConfig.sessionChanged'));
     if (!auth.ok) throw new Error(t('infraConfig.authCancelled'));
     if (auth.saved) refreshStoredSecrets();
-    const primeFailureKey = await ensureCliRoutePrimed(nodeId);
-    if (primeFailureKey != null) throw new Error(t(primeFailureKey));
+    // Firmware drops CLI unless the sender is ACL admin — skip / no password must not send.
+    if (opts?.target !== 'companion' && !hasResolvableAdminPassword(nodeId, node?.hw_model)) {
+      throw new Error(
+        t(
+          node?.hw_model === 'Room'
+            ? 'repeatersPanel.roomCliNeedsAdminPassword'
+            : 'repeatersPanel.repeaterCliNeedsAdminPassword',
+        ),
+      );
+    }
+    await ensureCliRoutePrimed(nodeId);
     if (opts?.isCurrent && !opts.isCurrent()) throw new Error(t('infraConfig.sessionChanged'));
     return onSendCliCommand(nodeId, normalizeMeshcoreCliCommand(command), opts);
   };
@@ -917,7 +936,7 @@ export default function RepeatersPanel({
         );
       }
     } catch (e) {
-      console.warn('[RepeatersPanel] CLI command error ' + errLikeToLogString(e));
+      console.warn('mcL0541 [RepeatersPanel] CLI command error ' + errLikeToLogString(e));
       addToast(meshcoreRepeaterAdminErrorMessage(t, e), 'error');
     }
   };
@@ -963,21 +982,23 @@ export default function RepeatersPanel({
   if (configNode && onSendCliCommand) {
     return (
       <>
-        <MeshcoreInfraConfigPanel
-          key={configNode.node_id}
-          node={configNode}
-          isConnected={isConnected}
-          onSend={(command, isCurrent) =>
-            sendAuthenticatedCliCommand(configNode.node_id, command, { isCurrent })
-          }
-          onBack={() => {
-            setConfigNodeId(null);
-          }}
-          onOpenCli={() => {
-            setExpandedCli((previous) => new Set([...previous, configNode.node_id]));
-            setConfigNodeId(null);
-          }}
-        />
+        <div data-panel-anchor="Modules" className="h-full">
+          <MeshcoreInfraConfigPanel
+            key={configNode.node_id}
+            node={configNode}
+            isConnected={isConnected}
+            onSend={(command, isCurrent) =>
+              sendAuthenticatedCliCommand(configNode.node_id, command, { isCurrent })
+            }
+            onBack={() => {
+              setConfigNodeId(null);
+            }}
+            onOpenCli={() => {
+              setExpandedCli((previous) => new Set([...previous, configNode.node_id]));
+              setConfigNodeId(null);
+            }}
+          />
+        </div>
         {RemoteAuthModal}
       </>
     );
@@ -985,7 +1006,7 @@ export default function RepeatersPanel({
 
   return (
     <>
-      <div className="flex h-full min-h-0 flex-col gap-4">
+      <div data-panel-anchor="Modules" className="flex h-full min-h-0 flex-col gap-4">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h2 className="text-ink-200 text-base font-semibold">{t('repeatersPanel.title')}</h2>
           <SegmentedControl
@@ -1699,6 +1720,18 @@ export default function RepeatersPanel({
                                     {traceResult.lastSnr.toFixed(2)} dB
                                   </span>
                                   <span className="text-white">▣ {node.long_name}</span>
+                                  <CopyButton
+                                    size="sm"
+                                    className="ml-1"
+                                    label={t('common.copyRoute')}
+                                    text={() =>
+                                      formatMeshcoreTraceRoute({
+                                        hops: traceHopRows,
+                                        destLabel: node.long_name,
+                                        lastSnr: traceResult.lastSnr,
+                                      })
+                                    }
+                                  />
                                 </div>
                               ) : null}
                               {currentRoute && !traceMatchesCurrentRoute ? (

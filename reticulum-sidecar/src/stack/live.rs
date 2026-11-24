@@ -16,7 +16,7 @@ use lxmf_core::constants::{
     AM_OPUS_OGG, DeliveryMethod, FIELD_ICON_APPEARANCE, FIELD_REACTION, REACTION_CONTENT,
     REACTION_TO,
 };
-use lxmf_core::message::LxMessage;
+use lxmf_core::message::{LxMessage, LxMessageDraft};
 
 /// Upstream LXMF 1.0.0 reply-to (`LXMF.py`); not yet named in rsLXMF constants.
 const FIELD_REPLY_TO: u8 = 0x30;
@@ -34,7 +34,7 @@ use rns_identity::identity::Identity;
 use rns_runtime::lifecycle::ShutdownSignal;
 use rns_runtime::link_session::{
     LinkSession, LinkSessionConfig, LinkSessionError, LinkSessionEvent, LinkSessionHandle,
-    discover_destination,
+    RequestOptions, discover_destination,
 };
 use rns_runtime::reticulum;
 use rns_transport::messages::{
@@ -43,6 +43,7 @@ use rns_transport::messages::{
 };
 use tokio::sync::{RwLock, broadcast};
 
+use super::RrcReactionRequest;
 use super::StackHandle;
 use super::announce_ws_coalesce::{
     AnnounceWsCoalescer, AnnounceWsRow, build_announce_received_frame, resolve_announce_aspect,
@@ -51,11 +52,16 @@ use super::config;
 use super::games_session::GamesSessionManager;
 use super::live_tasks::LiveTasks;
 use super::local_rnode_primary;
+use super::lxmf_attachments::{
+    OutboundMedia, decode_outbound_attachments, sanitize_attachment_file_name,
+};
+use super::lxmf_compose;
 use super::lxmf_delivery::{
     LXMF_APP, PROPAGATION_SYNC_ANNOUNCE_SETTLE, send_lxmf_delivery_announce,
     spawn_lxmf_announce_loop, spawn_lxmf_inbound_receiver, spawn_lxmf_outbound_backchannel,
 };
 use super::lxmf_reception::{LxmfReception, refresh_ble_peer_reception_interfaces};
+use super::lxmf_resumable_store::LxmfResumableStore;
 use super::nomad_file::{nomad_file_name_from_metadata_or_path, nomad_file_name_from_path};
 use super::nomad_link_errors::{
     NomadLinkSessionKind, map_nomad_link_session_kind, nomad_link_session_kind_from_timeout_what,
@@ -68,7 +74,9 @@ use super::nomad_link_schedule::{
     nomad_link_schedule_cancels_prior, nomad_link_schedule_holds_request_queue,
     nomad_media_queue_lock_wait,
 };
-use super::nomad_request_payload::{nomad_media_request_payload, nomad_page_request_payload};
+use super::nomad_request_payload::{
+    nomad_link_request_data_value, nomad_media_request_payload, nomad_page_request_payload,
+};
 use super::nomad_server::NomadServerHandle;
 use super::nomad_timeouts;
 use super::packet_log::{
@@ -131,6 +139,27 @@ pub(crate) fn live_interface_tx_queue_fields(
         (None, None)
     } else {
         (Some(tx_queue_used), Some(tx_queue_max))
+    }
+}
+
+/// Forward LXMF 1.4 destination retains so identity outlives the path (lxmd parity).
+async fn apply_destination_retains(handle: &reticulum::ReticulumHandle, retains: Vec<[u8; 16]>) {
+    for dest in retains {
+        let retained = match tokio::time::timeout(
+            TRANSPORT_QUERY_TIMEOUT,
+            handle.query_control(TransportQuery::RetainDestination { dest }),
+        )
+        .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) | Err(_) => false,
+        };
+        if !retained {
+            tracing::debug!(
+                dest = %hex::encode(dest),
+                "Reticulum did not retain a delivered destination"
+            );
+        }
     }
 }
 
@@ -225,6 +254,8 @@ pub struct LiveBridge {
     rncp_transfer: Arc<RncpTransferManager>,
     voice_session: Arc<VoiceSessionManager>,
     games_session: Arc<GamesSessionManager>,
+    /// Signed-but-not-yet-terminal LXMF outbound (`ResumableLxMessage` bytes).
+    resumable_store: Option<Arc<LxmfResumableStore>>,
     /// Local Nomad page/file host (rsNomad / nomad-core).
     nomad_server: Arc<NomadServerHandle>,
     /// Shared persisted stack state (Nomad node list, prefs).
@@ -412,11 +443,11 @@ impl LiveBridge {
         let share_instance = config::get_stack_settings(&config_dir)
             .map(|s| s.share_instance)
             .unwrap_or(false);
-        let startup = super::instance_policy::init_owned_or_standalone(
+        let startup = Box::pin(super::instance_policy::init_owned_or_standalone(
             &config_str,
             share_instance,
             is_foreground,
-        )
+        ))
         .await?;
         let shutdown = startup.shutdown;
         let shutdown_guard = LiveRuntimeShutdown(shutdown.clone());
@@ -509,12 +540,16 @@ impl LiveBridge {
         let games_session_cb = games_session.clone();
         let reception_cb = reception.clone();
         router.register_delivery_callback(move |msg| {
-            let radio_reception = reception_cb.take(msg.hash);
+            let radio_reception = reception_cb.take(Some(msg.message_id()));
             if !msg.incoming {
                 return;
             }
-            let sender_hex = hex::encode(msg.source_hash);
-            if games_session_cb.handle_inbound_lxmf(&msg.fields, &sender_hex, &msg.content) {
+            let sender_hex = hex::encode(msg.source_hash());
+            if games_session_cb.handle_inbound_lxmf(
+                &lxmf_compose::standard_fields_map(msg),
+                &sender_hex,
+                &msg.content_text(),
+            ) {
                 return;
             }
             // Match path-table iface name to local config (same as outbound) so
@@ -561,17 +596,11 @@ impl LiveBridge {
                 .get("message_hash")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let transient_id_hex = msg
-                .transient_id
-                .as_ref()
-                .map(hex::encode)
-                .unwrap_or_default();
             if msg.method == DeliveryMethod::Propagated {
                 let from_prefix = sender_hex.get(..12).unwrap_or(&sender_hex);
                 tracing::debug!(
                     target: "propagation-retrieve",
                     message_hash = %message_hash,
-                    transient_id = %transient_id_hex,
                     from_prefix = %from_prefix,
                     "inbound LXMF delivered via propagation"
                 );
@@ -621,6 +650,14 @@ impl LiveBridge {
         // Outbound Direct reusable links ACK peer replies via LinkProof even when the
         // plaintext is not forwarded — wire set_inbound_packet_sender so backchannel
         // DATA reaches the same unpack path as peer-initiated lxmf.delivery links.
+        let resumable_store = match LxmfResumableStore::open(storage_dir.join("lxmf_resumable.db"))
+        {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to open lxmf_resumable.db; crash resume disabled");
+                None
+            }
+        };
         let mut outbound_driver =
             LxmfOutboundDriver::new(handle.transport_tx.clone(), &identity, &lxmf_hash_hex);
         outbound_driver.set_inbound_packet_sender(spawn_lxmf_outbound_backchannel(
@@ -631,6 +668,9 @@ impl LiveBridge {
         outbound_driver.set_propagation_max_message_size(
             pn_hosting_policy.propagation_limit_kb.saturating_mul(1024),
         );
+        if let Some(ref store) = resumable_store {
+            outbound_driver.set_resumable_store(Arc::clone(store));
+        }
         let outbound = Arc::new(Mutex::new(outbound_driver));
 
         let bridge = Self {
@@ -692,11 +732,12 @@ impl LiveBridge {
                 config_dir.clone(),
             )),
             voice_session: Arc::new(VoiceSessionManager::spawn(
-                handle.transport_tx.clone(),
+                &handle.transport_tx,
                 &identity,
                 event_tx.clone(),
             )),
             games_session,
+            resumable_store,
             nomad_server: Arc::new(NomadServerHandle::new()),
             persisted: inner.clone(),
             #[cfg(feature = "rns-ble")]
@@ -725,6 +766,7 @@ impl LiveBridge {
             }
         };
 
+        bridge.restore_resumable_outbound().await;
         bridge.spawn_maintenance(event_tx);
         bridge.spawn_background(super::discovery_persistence::run(
             inner.clone(),
@@ -767,7 +809,7 @@ impl LiveBridge {
             state.lxmf_ready = true;
         }
 
-        let (nomad_enabled, nomad_name, nomad_content_source) = {
+        let (nomad_enabled, nomad_name, nomad_content_source, nomad_allow_executable) = {
             let state = inner.read().await;
             let name = state
                 .nomad_serving_display_name
@@ -785,11 +827,18 @@ impl LiveBridge {
                 state.nomad_serving_enabled,
                 name,
                 state.nomad_serving_content_source.clone(),
+                super::restored_nomad_allow_executable_pages(
+                    state.nomad_serving_allow_executable_pages,
+                ),
             )
         };
         // Accepted local-state trust: resume the folders selected in an earlier
         // session. Requiring a picker on every restart breaks unattended hosting.
         // Fresh renderer path changes retain their picker/capability checks.
+        bridge
+            .nomad_server
+            .set_allow_executable_pages(nomad_allow_executable)
+            .await;
         match &nomad_content_source {
             Some(path) => {
                 bridge
@@ -809,11 +858,12 @@ impl LiveBridge {
             None => {}
         }
 
-        if nomad_enabled && nomad_content_source.is_some() {
-            if let Err(error) = bridge.start_nomad_serving(nomad_name).await {
-                tracing::warn!("[nomad-serving] failed to restore Nomad serving: {error}");
-                bridge.nomad_server.set_last_error(Some(error)).await;
-            }
+        if nomad_enabled
+            && nomad_content_source.is_some()
+            && let Err(error) = bridge.start_nomad_serving(nomad_name).await
+        {
+            tracing::warn!("[nomad-serving] failed to restore Nomad serving: {error}");
+            bridge.nomad_server.set_last_error(Some(error)).await;
         }
 
         // Restore the inbound rncp listener the user enabled in a previous
@@ -889,13 +939,13 @@ impl LiveBridge {
             let state = inner.read().await;
             (state.path_medium_preference, state.peer_medium_pins.clone())
         };
-        if path_preference != PathMediumPreferenceSetting::default() {
-            if let Err(e) = bridge.apply_path_medium_preference(path_preference).await {
-                tracing::warn!(
-                    "[path-medium] failed to restore preference {}: {e}",
-                    path_preference.as_str()
-                );
-            }
+        if path_preference != PathMediumPreferenceSetting::default()
+            && let Err(e) = bridge.apply_path_medium_preference(path_preference).await
+        {
+            tracing::warn!(
+                "[path-medium] failed to restore preference {}: {e}",
+                path_preference.as_str()
+            );
         }
         if !peer_pins.is_empty() {
             for (hash, pin) in peer_pins.iter() {
@@ -1026,7 +1076,160 @@ impl LiveBridge {
         if let Ok(mut slot) = self.last_lxmf_announce_at.lock() {
             *slot = Some(Instant::now());
         }
+        // Best-effort: LXMF announce must not fail closed if telephony is unavailable.
+        if let Err(e) = self.voice_announce_now().await {
+            tracing::debug!(target: "voice", "telephony announce after LXMF announce: {e}");
+        }
         Ok(())
+    }
+
+    /// Emit an lxst.telephony destination announce on the live transport.
+    pub async fn voice_announce_now(&self) -> Result<(), String> {
+        let resp = self.voice_session.announce_now().await;
+        if resp.get("ok") == Some(&serde_json::Value::Bool(true)) {
+            Ok(())
+        } else {
+            Err(resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("voice announce failed")
+                .to_string())
+        }
+    }
+
+    /// Signed `lxst.telephony` announce bytes for this identity (inter-stack handoff / tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn voice_telephony_announce_wire_bytes(&self) -> Result<Vec<u8>, String> {
+        self.voice_session.telephony_announce_wire_bytes()
+    }
+
+    /// Learn a wire Reticulum packet as inbound on a temporary owned interface.
+    ///
+    /// Ratspeak 1.5+ refuses bare `TransportMessage::Inbound` ("unowned interface
+    /// event"). Register a producer, admit via `InterfaceEvent`, and keep the
+    /// interface up with a TX forwarder onto a live peer interface — otherwise
+    /// deregister drops paths learned from the announce and calls cannot egress.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn ingest_inbound_wire_packet(&self, raw: &[u8]) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
+        use bytes::Bytes;
+        use rns_transport::InterfaceTransportSender;
+        use rns_transport::constants::{InterfaceDirection, InterfaceMode};
+        use rns_transport::messages::{
+            InboundPacket, InterfaceEntry, OutboundRequest, TransportMessage,
+        };
+        use rns_wire::header::PacketHeader;
+
+        let forward_ids = self.online_interface_ids_for_ingest().await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+        let entry = InterfaceEntry::new(
+            "voice-ingest".into(),
+            InterfaceMode::Full,
+            InterfaceDirection::bidirectional(),
+            1_000_000,
+            500,
+            tx,
+        );
+        let owner = entry.owner.clone();
+        let interface_id = self.handle.id_gen.fetch_add(1, Ordering::Relaxed);
+        let producer =
+            InterfaceTransportSender::bind(interface_id, owner, self.handle.transport_tx.clone());
+        // Queue RegisterInterface before any owned event so FIFO installs the
+        // entry; producer.ready() waits for the actor's mark_registered.
+        self.handle
+            .transport_tx
+            .send(TransportMessage::RegisterInterface {
+                id: interface_id,
+                entry,
+            })
+            .await
+            .map_err(|e| format!("transport closed: {e}"))?;
+        if !producer.ready().await {
+            return Err("voice-ingest interface registration failed".into());
+        }
+
+        // Keep the ingest iface registered: path stays valid, and egress that
+        // targets it is relayed onto a real TCP (or other) interface.
+        let transport_tx = self.handle.transport_tx.clone();
+        let relay_targets = forward_ids;
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let Ok((header, _)) = PacketHeader::unpack(&frame) else {
+                    continue;
+                };
+                let request = OutboundRequest {
+                    raw: frame,
+                    destination_hash: header.destination_hash,
+                };
+                for &target in &relay_targets {
+                    let _ = transport_tx
+                        .send(TransportMessage::OutboundAttached {
+                            request: OutboundRequest {
+                                raw: request.raw.clone(),
+                                destination_hash: request.destination_hash,
+                            },
+                            interface_id: target,
+                        })
+                        .await;
+                }
+            }
+        });
+
+        producer
+            .send(TransportMessage::Inbound(InboundPacket {
+                raw: Bytes::copy_from_slice(raw),
+                interface_id,
+                rssi: None,
+                snr: None,
+                q: None,
+            }))
+            .await
+            .map_err(|_| "owned inbound send failed".to_string())?;
+        // Allow the transport actor to cache the announce before RecallDestination.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    async fn online_interface_ids_for_ingest(
+        &self,
+    ) -> Result<Vec<rns_transport::messages::InterfaceId>, String> {
+        let resp = self
+            .query_control_timed(TransportQuery::GetInterfaceStats)
+            .await;
+        let Some(TransportQueryResponse::InterfaceStats(stats)) = resp else {
+            return Err("interface stats unavailable".into());
+        };
+        let mut ids: Vec<_> = stats.iter().filter(|s| s.online).map(|s| s.id).collect();
+        if ids.is_empty() {
+            ids = stats.iter().map(|s| s.id).collect();
+        }
+        if ids.is_empty() {
+            return Err("no interfaces for inbound ingest relay".into());
+        }
+        Ok(ids)
+    }
+
+    /// Poll until `lxst.telephony` for `remote_identity_hex` is in the transport recall cache.
+    pub async fn voice_peer_discoverable(
+        &self,
+        remote_identity_hex: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        use lxst_telephony::telephony_destination_hash;
+
+        let identity_hash = parse_hash16(remote_identity_hex)?;
+        let telephony_dest = telephony_destination_hash(&identity_hash);
+        let telephony_hex = hex::encode(telephony_dest);
+        // Prefer a normal path request — DropPath (force) races other dual-TCP fixtures.
+        if let Err(e) = self.request_path(&telephony_hex).await {
+            tracing::debug!(target: "voice", dest = %telephony_hex, "telephony path request: {e}");
+        }
+        discover_destination(&self.handle.transport_tx, telephony_dest, timeout)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Always send an LXMF delivery announce so remote PNs have a reverse path for LRPROOF.
@@ -1175,11 +1378,11 @@ impl LiveBridge {
         let read_path_cache = || -> (Option<u8>, Option<String>) {
             let mut hops = None;
             let mut iface = None;
-            if let Ok(cache) = self.path_peer_cache.lock() {
-                if let Some(peer) = cache.iter().find(|p| p.destination_hash == key) {
-                    hops = peer.hops;
-                    iface = peer.interface.clone().filter(|n| !n.is_empty());
-                }
+            if let Ok(cache) = self.path_peer_cache.lock()
+                && let Some(peer) = cache.iter().find(|p| p.destination_hash == key)
+            {
+                hops = peer.hops;
+                iface = peer.interface.clone().filter(|n| !n.is_empty());
             }
             if iface.is_none() {
                 iface = self.path_interface_for_hash(&key);
@@ -1786,15 +1989,15 @@ impl LiveBridge {
     ) -> Result<(LinkSessionHandle, bool), LinkSessionError> {
         {
             let slot = self.nomad_link_session.lock().await;
-            if let Some(cached) = slot.as_ref() {
-                if nomad_link_cache_should_reuse(
+            if let Some(cached) = slot.as_ref()
+                && nomad_link_cache_should_reuse(
                     &cached.dest,
                     cached.identify,
                     &dest_hash,
                     identify,
-                ) {
-                    return Ok((cached.handle.clone(), true));
-                }
+                )
+            {
+                return Ok((cached.handle.clone(), true));
             }
         }
         self.close_nomad_link_session().await;
@@ -1818,6 +2021,11 @@ impl LiveBridge {
             client_label: "nomad.link".into(),
             identify,
             track_phy_stats: false,
+            proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
+            resource_dir: None,
+            // None = no inbound reassembly cap (same as leaving Default's Some(limit)
+            // when rns-protocol is not a direct crate dep).
+            inbound_reassembly_limit: None,
         };
         let session = LinkSession::connect(
             self.handle.transport_tx.clone(),
@@ -1852,7 +2060,14 @@ impl LiveBridge {
             self.close_nomad_link_session().await;
             return Err(LinkSessionError::Timeout("overall query"));
         }
-        let result = handle.request(path, &payload, Some(remaining)).await;
+        let request_data = nomad_link_request_data_value(&payload);
+        let request_options = RequestOptions {
+            timeout: Some(remaining),
+            ..RequestOptions::default()
+        };
+        let result = handle
+            .request_with_options(path, request_data, request_options)
+            .await;
         match result {
             Ok(resp) => {
                 debug_assert!(!nomad_fresh_request_must_drop_cache(
@@ -1872,7 +2087,15 @@ impl LiveBridge {
                     }
                     return Err(LinkSessionError::Timeout("overall query"));
                 }
-                match handle.request(path, &payload, Some(remaining)).await {
+                let request_data = nomad_link_request_data_value(&payload);
+                let request_options = RequestOptions {
+                    timeout: Some(remaining),
+                    ..RequestOptions::default()
+                };
+                match handle
+                    .request_with_options(path, request_data, request_options)
+                    .await
+                {
                     Ok(resp) => Ok((resp.data, resp.metadata)),
                     Err(e) => {
                         if nomad_fresh_request_must_drop_cache(
@@ -1942,19 +2165,18 @@ impl LiveBridge {
         // Drop every known-bad next hop (not only the currently active slot —
         // after a timeout the table may flip to another iface sharing an older via).
         for via_hex in &failover_ops.vias_to_drop {
-            if let Ok(next_hop) = parse_hash16(via_hex) {
-                if self
+            if let Ok(next_hop) = parse_hash16(via_hex)
+                && self
                     .query_control_timed(TransportQuery::DropAllVia { next_hop })
                     .await
                     .is_none()
-                {
-                    tracing::debug!(
-                        target: "nomad",
-                        dest = %hash_hex,
-                        via = %via_hex,
-                        "path failover: DropAllVia timed out or failed"
-                    );
-                }
+            {
+                tracing::debug!(
+                    target: "nomad",
+                    dest = %hash_hex,
+                    via = %via_hex,
+                    "path failover: DropAllVia timed out or failed"
+                );
             }
         }
         if let Ok(mut driver) = self.outbound.lock() {
@@ -2600,7 +2822,8 @@ impl LiveBridge {
                     let changed = previous.is_none_or(|prev| {
                         prev.node_state != row.node_state
                             || prev.hops != row.hops
-                            || prev.peering_cost != row.peering_cost
+                            // Exact wire value (not epsilon): cascade rebuilds on announce bit flips.
+                            || prev.peering_cost.to_bits() != row.peering_cost.to_bits()
                             || prev.medium != row.medium
                     });
                     while cache.len() > MAX_DISCOVERED_PROPAGATION {
@@ -2646,8 +2869,8 @@ impl LiveBridge {
                         let peered = router.autopeer(lxmf_core::router::AutopeerCandidate {
                             destination_hash: evt.destination_hash,
                             timebase: parsed.timebase as f64,
-                            transfer_limit: Some(parsed.transfer_limit as f64),
-                            sync_limit: Some(parsed.sync_limit as f64),
+                            transfer_limit: Some(parsed.transfer_limit.as_f64()),
+                            sync_limit: Some(parsed.sync_limit.as_f64()),
                             stamp_cost: Some(parsed.stamp_cost),
                             stamp_flexibility: Some(parsed.stamp_flex),
                             peering_cost: Some(parsed.peering_cost),
@@ -2791,14 +3014,22 @@ impl LiveBridge {
         body: &str,
         kind: &str,
         dst_hash: Option<&str>,
+        reaction: Option<&RrcReactionRequest>,
     ) -> serde_json::Value {
         let room = room.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
         match self
             .rrc_session
-            .send_chat(hub_dest_hash, room, body.to_string(), kind, dst_hash)
+            .send_chat(
+                hub_dest_hash,
+                room,
+                body.to_string(),
+                kind,
+                dst_hash,
+                reaction,
+            )
             .await
         {
-            Ok(()) => serde_json::json!({ "ok": true }),
+            Ok(id) => serde_json::json!({ "ok": true, "id": id }),
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
         }
     }
@@ -3289,6 +3520,10 @@ impl LiveBridge {
                                     bootstrap_only: None,
                                     tx_queue_used,
                                     tx_queue_max,
+                                    protocol_violations: if s.online { Some(s.protocol_violations) } else { None },
+                                    ifac_violations: if s.online { Some(s.ifac_violations) } else { None },
+                                    packet_filter_hits: if s.online { Some(s.packet_filter_hits) } else { None },
+                                    tx_dropped_bytes: if s.online { Some(s.tx_dropped_bytes) } else { None },
                                     host_rssi: None,
                                     extra_config: std::collections::HashMap::new(),
                                 }
@@ -3465,6 +3700,7 @@ impl LiveBridge {
                 };
                 let need_inbox_drain = propagation.take_inbox_drain_request();
                 let mut start_silent_get: Option<([u8; 16], &'static str)> = None;
+                let mut pending_destination_retains: Vec<[u8; 16]> = Vec::new();
                 {
                     let mut router = router.lock().await;
                     if let Ok(mut driver) = outbound.lock() {
@@ -3472,6 +3708,8 @@ impl LiveBridge {
                             driver.update_path_table(entries);
                         }
                         driver.process_tick(&mut router, &event_tx);
+                        pending_destination_retains =
+                            lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router);
                         let known_identities = driver.known_identities_for_propagation();
                         let terminal = propagation.tick(&known_identities, &mut router);
                         if let Some((ok, peer_hash)) = terminal {
@@ -3540,6 +3778,9 @@ impl LiveBridge {
                         }
                     }
                 }
+                if !pending_destination_retains.is_empty() {
+                    apply_destination_retains(&handle, pending_destination_retains).await;
+                }
                 // Peer Resource accept → drain our lxmf.delivery mail into Chat.
                 if need_inbox_drain && propagation.is_local_serving() {
                     let bridge = Arc::clone(&propagation);
@@ -3588,12 +3829,11 @@ impl LiveBridge {
                     // Only clear the sync latch when we still own this peer — a newer
                     // user Sync may have claimed the target after cancel_client_download.
                     let on_terminal: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                        if let Ok(mut driver) = outbound_for_clear.lock() {
-                            if driver.propagation_sync_target() == Some(peer_hash) {
+                        if let Ok(mut driver) = outbound_for_clear.lock()
+                            && driver.propagation_sync_target() == Some(peer_hash) {
                                 driver.clear_propagation_identity_pins();
                                 driver.set_propagation_sync_target(None);
                             }
-                        }
                     });
                     // Dedicated cancel; user Sync cancel_propagation_sync still
                     // cancel_client_download()s so this poll loop exits on Idle/Failed.
@@ -3674,19 +3914,17 @@ impl LiveBridge {
                     evt = callback_rx.recv() => {
                         let Some(evt) = evt else { break; };
                         let dest_hex = hex::encode(evt.destination_hash);
-                        if let Some(pub_key) = evt.public_key {
-                            if let Ok(mut driver) = outbound.lock() {
+                        if let Some(pub_key) = evt.public_key
+                            && let Ok(mut driver) = outbound.lock() {
                                 driver.register_identity_key(&dest_hex, pub_key);
                             }
-                        }
                         // Named announces update the display-name cache for peer labels only —
                         // do not upsert LXMF contacts (contacts are messaged / explicitly saved).
                         let display_name = parse_announce_display_name(evt.app_data.as_deref());
-                        if let Some(ref name) = display_name {
-                            if let Ok(mut cache) = display_name_cache.lock() {
+                        if let Some(ref name) = display_name
+                            && let Ok(mut cache) = display_name_cache.lock() {
                                 insert_display_name_bounded(&mut cache, dest_hex.clone(), name.clone());
                             }
-                        }
                         if coalescer.is_empty() {
                             window_start = Some(tokio::time::Instant::now());
                         }
@@ -4060,21 +4298,22 @@ impl LiveBridge {
         reply_to: Option<[u8; 32]>,
         reply_quote: Option<&str>,
     ) -> Result<(LxMessage, String), String> {
-        self.prepare_signed_outbound_lxmf_with_audio(
+        self.prepare_signed_outbound_lxmf_with_media(
             dest,
             title,
             content,
             method,
             reply_to,
             reply_quote,
-            None,
+            &OutboundMedia::default(),
         )
     }
 
-    /// Like [`prepare_signed_outbound_lxmf`], optionally stamping native
-    /// `FIELD_AUDIO` (voice memo) before `sign()` so it is covered by the hash.
-    #[allow(clippy::too_many_arguments)] // mirrors prepare_signed_outbound_lxmf + optional audio bytes
-    fn prepare_signed_outbound_lxmf_with_audio(
+    /// Like [`prepare_signed_outbound_lxmf`], optionally stamping native media fields
+    /// (`FIELD_AUDIO` voice memo, `FIELD_IMAGE`, `FIELD_FILE_ATTACHMENTS`) before `sign()`
+    /// so they are covered by the message hash.
+    #[allow(clippy::too_many_arguments)] // mirrors prepare_signed_outbound_lxmf + media bundle
+    fn prepare_signed_outbound_lxmf_with_media(
         &self,
         dest: [u8; 16],
         title: &str,
@@ -4082,17 +4321,17 @@ impl LiveBridge {
         method: DeliveryMethod,
         reply_to: Option<[u8; 32]>,
         reply_quote: Option<&str>,
-        audio: Option<&[u8]>,
+        media: &OutboundMedia,
     ) -> Result<(LxMessage, String), String> {
-        let mut msg = LxMessage::new(
+        let mut msg = lxmf_compose::new_draft(
             dest,
             parse_hash16(&self.lxmf_hash_hex)?,
             title,
             content,
             method,
-        );
-        apply_reply_fields(&mut msg, reply_to, reply_quote);
-        if let Some(bytes) = audio {
+        )?;
+        apply_reply_fields(&mut msg, reply_to, reply_quote)?;
+        if let Some(bytes) = media.audio.as_deref() {
             if bytes.len() > MAX_LXMF_AUDIO_FIELD_BYTES {
                 return Err(format!(
                     "audio_too_large: {} > {}",
@@ -4103,17 +4342,24 @@ impl LiveBridge {
             msg.set_audio_field(AM_OPUS_OGG, bytes)
                 .map_err(|e| format!("lxmf set_audio_field: {e:?}"))?;
         }
+        if let Some((format, bytes)) = media.image.as_ref() {
+            msg.set_image_field(format, bytes)
+                .map_err(|e| format!("lxmf set_image_field: {e:?}"))?;
+        }
+        if !media.files.is_empty() {
+            let refs: Vec<(&str, &[u8])> = media
+                .files
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            msg.set_file_attachments_field(&refs)
+                .map_err(|e| format!("lxmf set_file_attachments_field: {e:?}"))?;
+        }
         let signing_key = self
             .identity
             .get_signing_key()
             .ok_or_else(|| "lxmf sign: identity has no signing key".to_string())?;
-        msg.sign(&signing_key)
-            .map_err(|e| format!("lxmf sign: {e:?}"))?;
-        let hash_hex = msg
-            .hash
-            .map(hex::encode)
-            .ok_or_else(|| "lxmf hash missing after sign".to_string())?;
-        Ok((msg, hash_hex))
+        self.sign_persist_finalize(msg, &signing_key, method)
     }
 
     /// Like [`prepare_signed_outbound_lxmf`](Self::prepare_signed_outbound_lxmf), but
@@ -4127,13 +4373,13 @@ impl LiveBridge {
         method: DeliveryMethod,
         fields: &HashMap<u8, Vec<u8>>,
     ) -> Result<(LxMessage, String), String> {
-        let mut msg = LxMessage::new(
+        let mut msg = lxmf_compose::new_draft(
             dest,
             parse_hash16(&self.lxmf_hash_hex)?,
             title,
             content,
             method,
-        );
+        )?;
         for (&field_id, bytes) in fields {
             // LRGP packs native MessagePack field values (0xFB string / 0xFD map).
             // `set_field` would wrap those in BIN and break Python/Ratspeak peers.
@@ -4144,13 +4390,132 @@ impl LiveBridge {
             .identity
             .get_signing_key()
             .ok_or_else(|| "lxmf sign: identity has no signing key".to_string())?;
-        msg.sign(&signing_key)
-            .map_err(|e| format!("lxmf sign: {e:?}"))?;
-        let hash_hex = msg
-            .hash
-            .map(hex::encode)
-            .ok_or_else(|| "lxmf hash missing after sign".to_string())?;
-        Ok((msg, hash_hex))
+        self.sign_persist_finalize(msg, &signing_key, method)
+    }
+
+    fn delivery_method_label(method: DeliveryMethod) -> &'static str {
+        match method {
+            DeliveryMethod::Direct => "direct",
+            DeliveryMethod::Propagated => "propagated",
+            DeliveryMethod::Opportunistic => "opportunistic",
+            DeliveryMethod::Paper => "paper",
+        }
+    }
+
+    fn parse_delivery_method_label(label: &str) -> DeliveryMethod {
+        match label {
+            "propagated" => DeliveryMethod::Propagated,
+            "opportunistic" => DeliveryMethod::Opportunistic,
+            "paper" => DeliveryMethod::Paper,
+            _ => DeliveryMethod::Direct,
+        }
+    }
+
+    /// Sign, persist `ResumableLxMessage` for crash resume, then finalize for `try_send`.
+    fn sign_persist_finalize(
+        &self,
+        draft: lxmf_core::message::LxMessageDraft,
+        signing_key: &rns_crypto::ed25519::Ed25519PrivateKey,
+        method: DeliveryMethod,
+    ) -> Result<(LxMessage, String), String> {
+        let signed = lxmf_compose::sign_draft(draft, signing_key)?;
+        // Paper messages are operator-exported offline artifacts — do not resume them
+        // across sidecar restarts (they are not in-flight RF/PN deliveries).
+        if method != DeliveryMethod::Paper
+            && let Some(store) = &self.resumable_store
+        {
+            let hash_hex = hex::encode(signed.message_id());
+            let method_label = Self::delivery_method_label(method);
+            if let Err(e) = store.upsert(&hash_hex, method_label, signed.to_resumable().as_bytes())
+            {
+                tracing::warn!(
+                    target: "lxmf-outbound",
+                    message_hash = %hash_hex,
+                    error = %e,
+                    "failed to persist resumable signed outbound"
+                );
+            }
+        }
+        lxmf_compose::finalize_signed(signed)
+    }
+
+    /// Re-queue signed outbound that survived a sidecar restart (LXMF 1.4).
+    async fn restore_resumable_outbound(&self) {
+        let Some(store) = &self.resumable_store else {
+            return;
+        };
+        let rows = match store.list_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to list resumable outbound");
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let pubkey = self.identity.get_public_key();
+        let mut router = self.router.lock().await;
+        for row in rows {
+            if row.method == "paper" {
+                tracing::debug!(
+                    message_hash = %row.message_hash,
+                    "dropping paper resumable outbound on restore"
+                );
+                let _ = store.delete(&row.message_hash);
+                continue;
+            }
+            let stored = match lxmf_core::message::ResumableLxMessage::from_bytes(row.bytes.clone())
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        message_hash = %row.message_hash,
+                        error = ?e,
+                        "dropping corrupt resumable outbound"
+                    );
+                    let _ = store.delete(&row.message_hash);
+                    continue;
+                }
+            };
+            let method = Self::parse_delivery_method_label(&row.method);
+            let signed = match router.restore_signed(&stored, &pubkey, method) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        message_hash = %row.message_hash,
+                        error = ?e,
+                        "restore_signed failed; dropping resumable row"
+                    );
+                    let _ = store.delete(&row.message_hash);
+                    continue;
+                }
+            };
+            match router.submit_signed(signed) {
+                Ok(()) => {
+                    tracing::info!(
+                        target: "lxmf-outbound",
+                        message_hash = %row.message_hash,
+                        "restored resumable signed outbound"
+                    );
+                }
+                Err(lxmf_core::message::MessageError::AlreadyQueued) => {
+                    tracing::debug!(
+                        target: "lxmf-outbound",
+                        message_hash = %row.message_hash,
+                        "resumable outbound already queued"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "lxmf-outbound",
+                        message_hash = %row.message_hash,
+                        error = ?e,
+                        "submit_signed after restore failed"
+                    );
+                }
+            }
+        }
     }
 
     /// Resolve a Direct-vs-Propagated delivery method for an LRGP action, mirroring
@@ -4245,16 +4610,21 @@ impl LiveBridge {
             }
         };
 
-        let send_result = {
+        let (send_result, game_retains) = {
             let mut router = self.router.lock().await;
             let res = router.try_send(msg);
-            if res.is_ok() {
-                if let Ok(mut driver) = self.outbound.lock() {
-                    driver.process_tick(&mut router, &self.event_tx);
-                }
+            let mut retains = Vec::new();
+            if res.is_ok()
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.process_tick(&mut router, &self.event_tx);
+                retains = lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router);
             }
-            res
+            (res, retains)
         };
+        if !game_retains.is_empty() {
+            apply_destination_retains(&self.handle, game_retains).await;
+        }
         if let Err(e) = send_result {
             self.games_session
                 .rollback_action(action, Some("send_failed"));
@@ -4300,14 +4670,20 @@ impl LiveBridge {
             &resend.fields,
         )?;
 
-        {
+        let resend_retains = {
             let mut router = self.router.lock().await;
             router
                 .try_send(msg)
                 .map_err(|e| format!("lxmf game resend: {e:?}"))?;
             if let Ok(mut driver) = self.outbound.lock() {
                 driver.process_tick(&mut router, &self.event_tx);
+                lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router)
+            } else {
+                Vec::new()
             }
+        };
+        if !resend_retains.is_empty() {
+            apply_destination_retains(&self.handle, resend_retains).await;
         }
 
         self.games_session
@@ -4355,17 +4731,17 @@ impl LiveBridge {
 
         // Stamp the standard LXMF FIELD_REACTION (0x40) so Ratspeak / Sideband peers
         // render a structured tapback. The emoji is always kept as message content so
-        // clients that ignore 0x40 still show something. An unparsable target_hash is
-        // treated as absent (send content-only) rather than poisoning the message.
-        let reaction_target = parse_optional_reply_to_hash(Some(&req.target_hash));
-        // Only surface structured reaction metadata to the renderer when the target hash parsed
-        // cleanly. The content-only fallback below must omit `reaction_target` so downstream
-        // consumers do not treat a plain-emoji send as a structured tapback.
-        let reaction_target_out: Option<String> =
-            reaction_target.as_ref().map(|_| req.target_hash.clone());
-        let (msg, message_hash_hex) = if let Some(target) = reaction_target {
+        // clients that ignore 0x40 still show something. Empty/overlong emoji and an
+        // unparsable target_hash are rejected before signing (no content-only DM).
+        super::types::validate_lxmf_reaction_request(req)?;
+        let reaction_target = parse_hash32(req.target_hash.trim())?;
+        let reaction_target_out = Some(req.target_hash.clone());
+        let (msg, message_hash_hex) = {
             let mut fields = HashMap::new();
-            fields.insert(FIELD_REACTION, encode_reaction_field(&target, &req.emoji));
+            fields.insert(
+                FIELD_REACTION,
+                encode_reaction_field(&reaction_target, &req.emoji),
+            );
             self.prepare_signed_outbound_lxmf_with_fields(
                 dest,
                 "",
@@ -4373,12 +4749,6 @@ impl LiveBridge {
                 delivery_method,
                 &fields,
             )?
-        } else {
-            tracing::warn!(
-                target: "lxmf",
-                "send_reaction: target_hash is not a 32-byte hex, sending content-only",
-            );
-            self.prepare_signed_outbound_lxmf(dest, "", &req.emoji, delivery_method, None, None)?
         };
         let mut router = self.router.lock().await;
         router
@@ -4564,17 +4934,18 @@ impl LiveBridge {
                 self.cancel_propagation_sync().await;
                 return Ok(());
             }
-            if !self.propagation.sync_active() && progress <= 0.0 {
-                if let Some(ok) = self.propagation.last_finished_ok() {
-                    self.cancel_propagation_sync().await;
-                    return if ok {
-                        Ok(())
-                    } else if self.propagation.last_offer_error() == Some("Unknown") {
-                        Err("PROPAGATION_OFFER_UNSUPPORTED".into())
-                    } else {
-                        Err("PROPAGATION_OFFER_PROBE_FAILED".into())
-                    };
-                }
+            if !self.propagation.sync_active()
+                && progress <= 0.0
+                && let Some(ok) = self.propagation.last_finished_ok()
+            {
+                self.cancel_propagation_sync().await;
+                return if ok {
+                    Ok(())
+                } else if self.propagation.last_offer_error() == Some("Unknown") {
+                    Err("PROPAGATION_OFFER_UNSUPPORTED".into())
+                } else {
+                    Err("PROPAGATION_OFFER_PROBE_FAILED".into())
+                };
             }
         }
     }
@@ -4902,7 +5273,7 @@ impl LiveBridge {
     async fn resolve_propagation_peering(
         &self,
         destination_hex: &str,
-    ) -> Result<([u8; 16], [u8; 16], u8, Option<Vec<u8>>), String> {
+    ) -> Result<([u8; 16], [u8; 16], f64, Option<Vec<u8>>), String> {
         let pub_key = self
             .outbound
             .lock()
@@ -4922,23 +5293,27 @@ impl LiveBridge {
             .pn_hosting_policy
             .lock()
             .ok()
-            .map(|p| p.max_peering_cost)
+            .map(|p| f64::from(p.max_peering_cost))
             .unwrap_or(lxmf_core::constants::MAX_PEERING_COST);
         if peering_cost > max_cost {
             return Err("PROPAGATION_PEER_COST_EXCEEDS_MAX".into());
         }
-        let precomputed = if peering_cost == 0 {
+        let precomputed = if peering_cost <= 0.0 {
             Some(Vec::new())
         } else {
             let stamp = tokio::task::spawn_blocking(move || {
                 let mut peering_id = Vec::with_capacity(32);
                 peering_id.extend_from_slice(&peer_id);
                 peering_id.extend_from_slice(&local_id);
+                let ctl = rns_identity::stamps::StampControl::default();
                 lxmf_core::stamper::generate_stamp(
                     &peering_id,
                     peering_cost,
                     lxmf_core::constants::STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING,
+                    &ctl,
                 )
+                .ok()
+                .flatten()
                 .map(|(stamp, _)| stamp.to_vec())
             })
             .await
@@ -4951,7 +5326,7 @@ impl LiveBridge {
 
     /// Learn PN stamp/peering costs from a recent `lxmf.propagation` announce (lxmd parity).
     /// Returns `(stamp_cost, peering_cost)` when found.
-    async fn refresh_pn_announce_costs(&self, destination_hex: &str) -> Option<(u8, u8)> {
+    async fn refresh_pn_announce_costs(&self, destination_hex: &str) -> Option<(f64, f64)> {
         let resp = self
             .query_control_timed(TransportQuery::GetRecentAnnounces)
             .await;
@@ -4998,17 +5373,25 @@ impl LiveBridge {
     pub async fn cancel_propagation_sync(&self) {
         // Invalidate in-flight emitters before flipping cancel / clearing pins.
         // Hold lifecycle so emitter check+effect cannot race this generation bump.
-        let _lifecycle = self.propagation.lock_sync_lifecycle().ok();
-        self.sync_run_id.fetch_add(1, Ordering::SeqCst);
-        if let Ok(slot) = self.sync_cancel.lock() {
-            slot.store(true, Ordering::SeqCst);
-        }
-        self.propagation.cancel_sync();
-        self.propagation.cancel_client_download();
-        self.propagation.clear_pending_post_peer_get();
-        if let Ok(mut driver) = self.outbound.lock() {
-            driver.clear_propagation_identity_pins();
-            driver.set_propagation_sync_target(None);
+        // Drop the std MutexGuard before awaiting the router (axum Handler requires Send).
+        let pending = {
+            let _lifecycle = self.propagation.lock_sync_lifecycle().ok();
+            self.sync_run_id.fetch_add(1, Ordering::SeqCst);
+            if let Ok(slot) = self.sync_cancel.lock() {
+                slot.store(true, Ordering::SeqCst);
+            }
+            self.propagation.cancel_sync();
+            let pending = self.propagation.cancel_client_download();
+            self.propagation.clear_pending_post_peer_get();
+            if let Ok(mut driver) = self.outbound.lock() {
+                driver.clear_propagation_identity_pins();
+                driver.set_propagation_sync_target(None);
+            }
+            pending
+        };
+        if !pending.is_empty() {
+            let router = self.router.lock().await;
+            deliver_client_download_messages(&router, &pending);
         }
     }
 
@@ -5095,6 +5478,26 @@ impl LiveBridge {
                     bootstrap_only: None,
                     tx_queue_used,
                     tx_queue_max,
+                    protocol_violations: if s.online {
+                        Some(s.protocol_violations)
+                    } else {
+                        None
+                    },
+                    ifac_violations: if s.online {
+                        Some(s.ifac_violations)
+                    } else {
+                        None
+                    },
+                    packet_filter_hits: if s.online {
+                        Some(s.packet_filter_hits)
+                    } else {
+                        None
+                    },
+                    tx_dropped_bytes: if s.online {
+                        Some(s.tx_dropped_bytes)
+                    } else {
+                        None
+                    },
                     host_rssi: None,
                     extra_config: std::collections::HashMap::new(),
                 }
@@ -5136,17 +5539,16 @@ impl LiveBridge {
     /// fresher than [`PATH_PEER_CACHE_TTL`], return that snapshot (avoids a second
     /// GetPathTable on every automatic poll).
     pub async fn fetch_peers(&self, force: bool) -> Result<Vec<PeerRow>, String> {
-        if !force {
-            if let (Ok(cache), Ok(at)) = (
+        if !force
+            && let (Ok(cache), Ok(at)) = (
                 self.path_peer_cache.lock(),
                 self.path_peer_cache_fetched_at.lock(),
-            ) {
-                if let Some(fetched_at) = *at {
-                    if fetched_at.elapsed() < PATH_PEER_CACHE_TTL && !cache.is_empty() {
-                        return Ok(cache.clone());
-                    }
-                }
-            }
+            )
+            && let Some(fetched_at) = *at
+            && fetched_at.elapsed() < PATH_PEER_CACHE_TTL
+            && !cache.is_empty()
+        {
+            return Ok(cache.clone());
         }
         let resp = self.query_control_timed(TransportQuery::GetPathTable).await;
         let Some(TransportQueryResponse::PathTable(entries)) = resp else {
@@ -5497,21 +5899,30 @@ impl LiveBridge {
             .as_deref()
             .map(str::trim)
             .filter(|q| !q.is_empty());
-        let audio_bytes = decode_lxmf_audio_request(req.audio.as_ref())?;
-        let content = if req.text.trim().is_empty() && audio_bytes.is_some() {
+        let mut media = decode_outbound_attachments(req)?;
+        media.audio = decode_lxmf_audio_request(req.audio.as_ref())?;
+        let content = if req.text.trim().is_empty() && media.audio.is_some() {
             "[voice:0]".to_string()
+        } else if req.text.trim().is_empty() {
+            outbound_attachment_marker_text(&media).unwrap_or_else(|| req.text.clone())
         } else {
             req.text.clone()
         };
-        let (msg, message_hash_hex) = self.prepare_signed_outbound_lxmf_with_audio(
+        let (msg, message_hash_hex) = self.prepare_signed_outbound_lxmf_with_media(
             dest,
             "",
             &content,
             delivery_method,
             reply_to,
             reply_quote,
-            audio_bytes.as_deref(),
+            &media,
         )?;
+        // Echo metadata only (no bytes): the renderer already holds the outbound file.
+        let attachment_echo = if media.has_files_or_image() {
+            attachment_json_from_message(&msg).map(strip_attachment_echo_bytes)
+        } else {
+            None
+        };
         let mut router = self.router.lock().await;
         router
             .try_send(msg)
@@ -5540,22 +5951,34 @@ impl LiveBridge {
             "delivery_status": "sending",
             "message_hash": message_hash_hex.clone(),
         });
-        if let Some(quote) = reply_quote {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "reply_preview_text".into(),
-                    serde_json::Value::String(quote.to_string()),
-                );
-            }
+        if let Some(quote) = reply_quote
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "reply_preview_text".into(),
+                serde_json::Value::String(quote.to_string()),
+            );
         }
-        if let Some(ref bytes) = audio_bytes {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("audio".into(), audio_json_from_bytes(AM_OPUS_OGG, bytes));
-            }
+        if let Some(ref bytes) = media.audio
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("audio".into(), audio_json_from_bytes(AM_OPUS_OGG, bytes));
+        }
+        if let Some(attachment) = attachment_echo
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("attachment".into(), attachment);
         }
 
-        if let Ok(mut driver) = self.outbound.lock() {
+        let send_retains = if let Ok(mut driver) = self.outbound.lock() {
             driver.process_tick(&mut router, &self.event_tx);
+            lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router)
+        } else {
+            Vec::new()
+        };
+        drop(router);
+        if !send_retains.is_empty() {
+            apply_destination_retains(&self.handle, send_retains).await;
         }
 
         self.schedule_egress_tap_upgrade(
@@ -5575,6 +5998,53 @@ impl LiveBridge {
             "sent_via": egress_via,
             "delivery_status": "queued",
             "message": payload
+        }))
+    }
+
+    /// Cancel a pending outbound LXMF message (router queue and/or Direct link session) and
+    /// emit terminal `lxmf_outbound_status` `failed` / `error: "cancelled"`.
+    ///
+    /// Returns `{ ok: true, cancelled: false }` when the message already left the router
+    /// (delivered / failed) so the renderer can reconcile without a false error.
+    pub async fn cancel_outbound_message(
+        &self,
+        message_hash_hex: &str,
+    ) -> Result<serde_json::Value, String> {
+        let hash = parse_hash32(message_hash_hex)?;
+        let router_cancelled = {
+            let mut router = self.router.lock().await;
+            router.cancel_outbound(&hash)
+        };
+        let link_cancelled = self
+            .outbound
+            .lock()
+            .map(|mut d| d.cancel_message(&hash))
+            .unwrap_or(false);
+        let cancelled = router_cancelled || link_cancelled;
+        if cancelled {
+            lxmf_outbound::emit_outbound_cancelled(&self.event_tx, &hex::encode(hash));
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "cancelled": cancelled,
+            "message_hash": hex::encode(hash),
+        }))
+    }
+
+    /// Router outbound progress for `message_hash_hex` (`progress: null` when not pending).
+    pub async fn outbound_message_progress(
+        &self,
+        message_hash_hex: &str,
+    ) -> Result<serde_json::Value, String> {
+        let hash = parse_hash32(message_hash_hex)?;
+        let progress = {
+            let router = self.router.lock().await;
+            router.get_outbound_progress(&hash)
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "message_hash": hex::encode(hash),
+            "progress": progress,
         }))
     }
 
@@ -5681,13 +6151,13 @@ impl LiveBridge {
             "delivery_status": "delivered",
             "message_hash": message_hash_hex.clone(),
         });
-        if let Some(quote) = reply_quote {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "reply_preview_text".into(),
-                    serde_json::Value::String(quote.to_string()),
-                );
-            }
+        if let Some(quote) = reply_quote
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "reply_preview_text".into(),
+                serde_json::Value::String(quote.to_string()),
+            );
         }
 
         Ok(serde_json::json!({
@@ -5719,12 +6189,12 @@ impl LiveBridge {
 
         let identity = self.identity.clone();
         let mut router = self.router.lock().await;
-        let message = match router.ingest_lxm_uri(trimmed, |ciphertext| {
+        let ingest = match router.ingest_lxm_uri(trimmed, false, |ciphertext| {
             identity
                 .decrypt(ciphertext, None, false)
                 .map_err(|_| lxmf_core::message::MessageError::PackFailed("decrypt".into()))
         }) {
-            Ok(message) => message,
+            Ok(ingest) => ingest,
             Err(
                 lxmf_core::message::MessageError::InvalidUri(_)
                 | lxmf_core::message::MessageError::TooShort(_),
@@ -5747,8 +6217,14 @@ impl LiveBridge {
                 }));
             }
         };
+        let lxmf_core::router::PaperIngest::Delivered(message) = ingest else {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "error": "duplicate",
+            }));
+        };
 
-        let sender_hex = hex::encode(message.source_hash);
+        let sender_hex = hex::encode(message.source_hash());
         let inbound_sender_name = self
             .display_name_cache
             .lock()
@@ -5915,8 +6391,8 @@ pub(super) fn lxmf_payload_from_message(
     direction: &str,
     inbound_sender_name: Option<&str>,
 ) -> serde_json::Value {
-    let sender_hex = hex::encode(msg.source_hash);
-    let to_hex = hex::encode(msg.destination_hash);
+    let sender_hex = hex::encode(msg.source_hash());
+    let to_hex = hex::encode(msg.destination_hash());
     let is_outbound = direction == "outbound";
     let sender_hash = if is_outbound {
         self_lxmf_hash
@@ -5932,16 +6408,12 @@ pub(super) fn lxmf_payload_from_message(
             .map(str::to_string)
             .unwrap_or_else(|| sender_hex.get(..12).unwrap_or(&sender_hex).to_string())
     };
-    let message_hash = msg
-        .hash
-        .map(hex::encode)
-        .or_else(|| msg.message_id.map(hex::encode))
-        .unwrap_or_default();
-    let ts_ms = (msg.timestamp * 1000.0) as i64;
+    let message_hash = hex::encode(msg.message_id());
+    let ts_ms = (msg.timestamp() * 1000.0) as i64;
     let mut payload = serde_json::json!({
         "sender_hash": sender_hash,
         "sender_name": sender_name,
-        "text": msg.content,
+        "text": msg.content_text(),
         "timestamp": ts_ms,
         "to_hash": to_hex,
         "direction": direction,
@@ -5953,47 +6425,47 @@ pub(super) fn lxmf_payload_from_message(
             DeliveryMethod::Paper => "paper",
         },
     });
-    if let Some(via) = received_via {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("received_via".into(), serde_json::Value::String(via.into()));
-        }
+    if let Some(via) = received_via
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("received_via".into(), serde_json::Value::String(via.into()));
     }
-    if let Some(via) = sent_via {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("sent_via".into(), serde_json::Value::String(via.into()));
-        }
+    if let Some(via) = sent_via
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("sent_via".into(), serde_json::Value::String(via.into()));
     }
-    if let Some(attachment) = attachment_json_from_message(msg) {
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(text) = attachment
-                .get("file_name")
-                .and_then(|n| n.as_str())
-                .zip(attachment.get("mime_type").and_then(|m| m.as_str()))
-            {
-                obj.insert(
-                    "text".into(),
-                    serde_json::Value::String(format!("[file:{}:{}]", text.0, text.1)),
-                );
-            }
-            obj.insert("attachment".into(), attachment);
+    if let Some(attachment) = attachment_json_from_message(msg)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        if let Some(text) = attachment
+            .get("file_name")
+            .and_then(|n| n.as_str())
+            .zip(attachment.get("mime_type").and_then(|m| m.as_str()))
+        {
+            obj.insert(
+                "text".into(),
+                serde_json::Value::String(format!("[file:{}:{}]", text.0, text.1)),
+            );
         }
+        obj.insert("attachment".into(), attachment);
     }
-    if let Some(audio) = audio_json_from_message(msg) {
-        if let Some(obj) = payload.as_object_mut() {
-            let text_empty = obj
-                .get("text")
-                .and_then(|t| t.as_str())
-                .is_none_or(|t| t.trim().is_empty());
-            if text_empty {
-                obj.insert("text".into(), serde_json::Value::String("[voice:0]".into()));
-            }
-            obj.insert("audio".into(), audio);
+    if let Some(audio) = audio_json_from_message(msg)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        let text_empty = obj
+            .get("text")
+            .and_then(|t| t.as_str())
+            .is_none_or(|t| t.trim().is_empty());
+        if text_empty {
+            obj.insert("text".into(), serde_json::Value::String("[voice:0]".into()));
         }
+        obj.insert("audio".into(), audio);
     }
-    if let Some(icon) = icon_appearance_json_from_message(msg) {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("icon_appearance".into(), icon);
-        }
+    if let Some(icon) = icon_appearance_json_from_message(msg)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("icon_appearance".into(), icon);
     }
     // A structured reaction (0x40) wins over a reply (0x30) for tapback classification:
     // renderer ingest keys off `reaction_target`, so we must not also emit `reply_to_hash`
@@ -6012,24 +6484,22 @@ pub(super) fn lxmf_payload_from_message(
                 .and_then(|t| t.as_str())
                 .map(|t| t.trim().is_empty())
                 .unwrap_or(true);
-            if text_empty {
-                if let Some(emoji) = reaction.emoji {
-                    obj.insert("text".into(), serde_json::Value::String(emoji));
-                }
+            if text_empty && let Some(emoji) = reaction.emoji {
+                obj.insert("text".into(), serde_json::Value::String(emoji));
             }
         }
-    } else if let Some(reply) = reply_fields_from_message(msg) {
-        if let Some(obj) = payload.as_object_mut() {
+    } else if let Some(reply) = reply_fields_from_message(msg)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "reply_to_hash".into(),
+            serde_json::Value::String(reply.reply_to_hash),
+        );
+        if let Some(quote) = reply.reply_preview_text {
             obj.insert(
-                "reply_to_hash".into(),
-                serde_json::Value::String(reply.reply_to_hash),
+                "reply_preview_text".into(),
+                serde_json::Value::String(quote),
             );
-            if let Some(quote) = reply.reply_preview_text {
-                obj.insert(
-                    "reply_preview_text".into(),
-                    serde_json::Value::String(quote),
-                );
-            }
         }
     }
     payload
@@ -6055,27 +6525,35 @@ fn truncate_reply_quote(quote: &str) -> Option<String> {
 }
 
 /// Stamp reply fields before `sign()` so they are covered by the message hash.
-fn apply_reply_fields(msg: &mut LxMessage, reply_to: Option<[u8; 32]>, reply_quote: Option<&str>) {
+fn apply_reply_fields(
+    msg: &mut LxMessageDraft,
+    reply_to: Option<[u8; 32]>,
+    reply_quote: Option<&str>,
+) -> Result<(), String> {
     let Some(parent_id) = reply_to else {
-        return;
+        return Ok(());
     };
-    msg.set_field(FIELD_REPLY_TO, parent_id.to_vec());
+    msg.set_field(FIELD_REPLY_TO, parent_id.to_vec())
+        .map_err(|e| format!("lxmf set_field reply_to: {e:?}"))?;
     if let Some(quote) = reply_quote.and_then(truncate_reply_quote) {
-        msg.set_field(FIELD_REPLY_QUOTE, quote.as_bytes().to_vec());
+        msg.set_field(FIELD_REPLY_QUOTE, quote.as_bytes().to_vec())
+            .map_err(|e| format!("lxmf set_field reply_quote: {e:?}"))?;
     }
+    Ok(())
 }
 
 /// Decode LXMF 1.0 `FIELD_REPLY_TO` (0x30) and optional `FIELD_REPLY_QUOTE` (0x31).
 fn reply_fields_from_message(msg: &LxMessage) -> Option<LxmfReplyFields> {
-    let raw = msg.get_field(FIELD_REPLY_TO)?;
+    let raw = lxmf_compose::message_field_bytes(msg, FIELD_REPLY_TO)?;
     if raw.len() != 32 {
         return None;
     }
     let reply_to_hash = hex::encode(raw);
-    let reply_preview_text = msg.get_field(FIELD_REPLY_QUOTE).and_then(|bytes| {
-        let s = std::str::from_utf8(bytes).ok()?;
-        truncate_reply_quote(s)
-    });
+    let reply_preview_text =
+        lxmf_compose::message_field_bytes(msg, FIELD_REPLY_QUOTE).and_then(|bytes| {
+            let s = std::str::from_utf8(bytes).ok()?;
+            truncate_reply_quote(s)
+        });
     Some(LxmfReplyFields {
         reply_to_hash,
         reply_preview_text,
@@ -6147,8 +6625,8 @@ fn reaction_content_text(value: &rmpv::Value) -> Option<String> {
 /// field (not a msgpack map, missing/invalid `REACTION_TO`, wrong types) returns
 /// `None` so the message ingests as normal text/reply.
 fn reaction_fields_from_message(msg: &LxMessage) -> Option<LxmfReactionFields> {
-    let raw = msg.get_field(FIELD_REACTION)?;
-    let mut cursor = Cursor::new(raw.as_slice());
+    let raw = lxmf_compose::message_field_bytes(msg, FIELD_REACTION)?;
+    let mut cursor = Cursor::new(raw);
     let value = rmpv::decode::read_value(&mut cursor).ok()?;
     // A conformant FIELD_REACTION is exactly one msgpack map. Trailing bytes after the map mean
     // the field is malformed, so fail open (ingest as normal text/reply) rather than trust it.
@@ -6213,8 +6691,8 @@ fn rgb_triplet_from_msgpack(value: &rmpv::Value) -> Option<[u8; 3]> {
 }
 
 fn icon_appearance_json_from_message(msg: &LxMessage) -> Option<serde_json::Value> {
-    let field = msg.get_field(FIELD_ICON_APPEARANCE)?;
-    let value = rmpv::decode::read_value(&mut Cursor::new(field.as_slice())).ok()?;
+    let field = lxmf_compose::message_field_bytes(msg, FIELD_ICON_APPEARANCE)?;
+    let value = rmpv::decode::read_value(&mut Cursor::new(field)).ok()?;
     let arr = value.as_array()?;
     let icon_name = arr.first()?.as_str()?.to_string();
     if icon_name.trim().is_empty() {
@@ -6235,7 +6713,9 @@ fn attachment_json_from_message(msg: &LxMessage) -> Option<serde_json::Value> {
     let mut attachments: Vec<serde_json::Value> = Vec::new();
 
     if let Ok(files) = msg.file_attachments() {
-        for (file_name, bytes) in files {
+        for (raw_name, bytes) in files {
+            // Safe-receive: wire names are peer-controlled (paths, `[file:…]` delimiters, bidi).
+            let file_name = sanitize_attachment_file_name(&raw_name);
             let mime_type = mime_from_file_name(&file_name);
             attachments.push(serde_json::json!({
                 "file_name": file_name,
@@ -6246,22 +6726,30 @@ fn attachment_json_from_message(msg: &LxMessage) -> Option<serde_json::Value> {
         }
     }
 
-    if attachments.is_empty() {
-        if let Ok(Some((format, bytes))) = msg.image_attachment() {
-            let ext = format.trim().trim_start_matches('.').to_lowercase();
-            let file_name = if ext.is_empty() {
-                "image.bin".to_string()
-            } else {
-                format!("image.{ext}")
-            };
-            let mime_type = mime_from_file_name(&file_name);
-            attachments.push(serde_json::json!({
-                "file_name": file_name,
-                "mime_type": mime_type,
-                "size_bytes": bytes.len(),
-                "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
-            }));
-        }
+    if attachments.is_empty()
+        && let Ok(Some((format, bytes))) = msg.image_attachment()
+    {
+        // Peer-controlled format string — keep only ASCII alnum and cap the extension length.
+        let ext: String = format
+            .trim()
+            .trim_start_matches('.')
+            .to_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let file_name = if ext.is_empty() {
+            "image.bin".to_string()
+        } else {
+            format!("image.{ext}")
+        };
+        let mime_type = mime_from_file_name(&file_name);
+        attachments.push(serde_json::json!({
+            "file_name": file_name,
+            "mime_type": mime_type,
+            "size_bytes": bytes.len(),
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
     }
 
     let first = attachments.first()?.clone();
@@ -6270,6 +6758,37 @@ fn attachment_json_from_message(msg: &LxMessage) -> Option<serde_json::Value> {
         obj.insert("attachments".into(), serde_json::Value::Array(attachments));
     }
     Some(out)
+}
+
+/// Drop `data_base64` from an attachment echo (top-level + `attachments[]`).
+fn strip_attachment_echo_bytes(mut attachment: serde_json::Value) -> serde_json::Value {
+    fn strip(obj: &mut serde_json::Map<String, serde_json::Value>) {
+        obj.remove("data_base64");
+    }
+    if let Some(obj) = attachment.as_object_mut() {
+        strip(obj);
+        if let Some(list) = obj.get_mut("attachments").and_then(|v| v.as_array_mut()) {
+            for item in list {
+                if let Some(o) = item.as_object_mut() {
+                    strip(o);
+                }
+            }
+        }
+    }
+    attachment
+}
+
+/// `[file:name:mime]` marker for an attachment-only outbound message (same shape the
+/// inbound path synthesises, so chat renders both through `ReticulumAttachmentLine`).
+fn outbound_attachment_marker_text(media: &OutboundMedia) -> Option<String> {
+    let name = if let Some((name, _)) = media.files.first() {
+        name.clone()
+    } else {
+        let (format, _) = media.image.as_ref()?;
+        format!("image.{format}")
+    };
+    let mime = mime_from_file_name(&name);
+    Some(format!("[file:{name}:{mime}]"))
 }
 
 fn audio_json_from_bytes(mode: u8, bytes: &[u8]) -> serde_json::Value {
@@ -6332,10 +6851,10 @@ fn parse_rrc_hub_announce_name(app_data: Option<&[u8]>) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    if let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(std::io::Cursor::new(bytes)) {
-        if let Some(name) = rrc_hub_name_from_cbor(&value) {
-            return sanitize_rrc_hub_display_name(&name);
-        }
+    if let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(std::io::Cursor::new(bytes))
+        && let Some(name) = rrc_hub_name_from_cbor(&value)
+    {
+        return sanitize_rrc_hub_display_name(&name);
     }
     // Fallback for non-rrcd hubs that use LXMF/Nomad-style announce payloads.
     parse_announce_display_name(app_data).and_then(|n| sanitize_rrc_hub_display_name(&n))
@@ -6442,10 +6961,10 @@ fn display_name_from_json_value(value: &serde_json::Value) -> Option<String> {
 fn display_name_from_msgpack_map(map: &[(rmpv::Value, rmpv::Value)]) -> Option<String> {
     for key in ["server_name", "name", "display_name", "title"] {
         for (k, v) in map {
-            if k.as_str() == Some(key) {
-                if let Some(name) = nomad_name_from_msgpack_value(v) {
-                    return Some(name);
-                }
+            if k.as_str() == Some(key)
+                && let Some(name) = nomad_name_from_msgpack_value(v)
+            {
+                return Some(name);
             }
         }
     }
@@ -6856,10 +7375,11 @@ const PATH_PEER_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Insert or refresh a destination label; evict an arbitrary oldest-ish entry when full.
 fn insert_display_name_bounded(cache: &mut HashMap<String, String>, hash: String, name: String) {
-    if cache.len() >= MAX_DISPLAY_NAME_CACHE && !cache.contains_key(&hash) {
-        if let Some(evict) = cache.keys().next().cloned() {
-            cache.remove(&evict);
-        }
+    if cache.len() >= MAX_DISPLAY_NAME_CACHE
+        && !cache.contains_key(&hash)
+        && let Some(evict) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict);
     }
     cache.insert(hash, name);
 }
@@ -7121,11 +7641,28 @@ fn resolve_propagation_link_hops(iface: Option<&str>, path_hops: u8) -> (u8, &'s
     (link_hops, egress, proof_budget_secs)
 }
 
+/// Deliver LXMF already admitted by a client `/get` (have-id persisted) so cancel /
+/// failover cannot drop mail that will not be re-offered.
+fn deliver_client_download_messages(
+    router: &LxmRouter,
+    messages: &[lxmf_core::message::LxMessage],
+) {
+    if messages.is_empty() {
+        return;
+    }
+    if let Some(ref cb) = router.delivery_callback {
+        for msg in messages {
+            cb(msg);
+        }
+    }
+}
+
 /// After establish failure, suppress dead iface/via and retry client `/get` on another hub.
 #[allow(clippy::too_many_arguments)] // mirrors Nomad path failover state threaded through driver loop
 async fn propagation_download_attempt_failover(
     live: Option<&Arc<LiveBridge>>,
     bridge: &PropagationBridge,
+    router: &Arc<tokio::sync::Mutex<LxmRouter>>,
     pn_hash: [u8; 16],
     pn_hex: &str,
     failover_round: &mut u8,
@@ -7141,7 +7678,11 @@ async fn propagation_download_attempt_failover(
     if live.is_none() || !should_attempt_propagation_via_failover(*failover_round) {
         return false;
     }
-    bridge.cancel_client_download();
+    let pending = bridge.cancel_client_download();
+    if !pending.is_empty() {
+        let router = router.lock().await;
+        deliver_client_download_messages(&router, &pending);
+    }
     *failover_round = failover_round.saturating_add(1);
     record_path_failover_attempt(
         tried_interfaces,
@@ -7374,9 +7915,11 @@ fn spawn_client_download_driver_task(
                     break 'attempt;
                 }
                 if cancel.load(Ordering::SeqCst) {
-                    run_guarded(&|| {
-                        bridge.cancel_client_download();
-                    });
+                    let pending = bridge.cancel_client_download();
+                    if !pending.is_empty() {
+                        let router = router.lock().await;
+                        deliver_client_download_messages(&router, &pending);
+                    }
                     break 'attempt;
                 }
                 let progress = bridge.client_download_progress();
@@ -7396,6 +7939,7 @@ fn spawn_client_download_driver_task(
                     if propagation_download_attempt_failover(
                         live.as_ref(),
                         &bridge,
+                        &router,
                         pn_hash,
                         &pn_hex,
                         &mut failover_round,
@@ -7436,6 +7980,7 @@ fn spawn_client_download_driver_task(
                     if propagation_download_attempt_failover(
                         live.as_ref(),
                         &bridge,
+                        &router,
                         pn_hash,
                         &pn_hex,
                         &mut failover_round,
@@ -7496,6 +8041,7 @@ fn spawn_client_download_driver_task(
                             && propagation_download_attempt_failover(
                                 live.as_ref(),
                                 &bridge,
+                                &router,
                                 pn_hash,
                                 &pn_hex,
                                 &mut failover_round,
@@ -7525,8 +8071,12 @@ fn spawn_client_download_driver_task(
                             failover_round,
                             &tried_interfaces,
                         );
+                        let pending = bridge.cancel_client_download();
+                        if !pending.is_empty() {
+                            let router = router.lock().await;
+                            deliver_client_download_messages(&router, &pending);
+                        }
                         run_guarded(&|| {
-                            bridge.cancel_client_download();
                             emit_progress(false, 0.0, Some(&message));
                         });
                         break 'attempt;
@@ -7576,12 +8126,12 @@ fn next_host_periodic_get_target(
     rr: &mut usize,
 ) -> Option<[u8; 16]> {
     let identity_known = |hash: &[u8; 16]| driver.identity_known_for(&hex::encode(hash));
-    if let Some(pref) = preferred {
-        if let Some(peer) = router.peers.get(&pref) {
-            if peer.alive && identity_known(&pref) {
-                return Some(pref);
-            }
-        }
+    if let Some(pref) = preferred
+        && let Some(peer) = router.peers.get(&pref)
+        && peer.alive
+        && identity_known(&pref)
+    {
+        return Some(pref);
     }
     let mut candidates: Vec<[u8; 16]> = router
         .peers
@@ -7617,62 +8167,71 @@ fn drive_local_host_peer_sync(
         Err(_) => return,
     };
 
-    let policies = router.sync_peer_policies_for_store(offer_generation);
-    for policy in policies {
-        let peer_hash = policy.peer_hash;
-        let Some(peer) = router.peers.get(&peer_hash) else {
-            continue;
-        };
-        if !peer.stamp_costs_known() {
-            continue;
-        }
-        if peer.peering_cost > 0 && !peer.peering_key_ready() {
-            if propagation.peering_key_job_inflight(&peer_hash) {
-                continue;
-            }
-            let peer_hex = hex::encode(peer_hash);
-            let Some(pub_key) = driver.public_key_for(&peer_hex) else {
-                tracing::debug!(
-                    target: "propagation-sync",
-                    peer = %peer_hex,
-                    "host peer sync postponed until identity is known"
-                );
-                continue;
-            };
-            let Ok(peer_identity) = Identity::from_public_key(&pub_key) else {
-                continue;
-            };
-            let peering_cost = peer.peering_cost;
-            propagation.spawn_peering_key_job(
-                peer_hash,
-                peering_cost,
-                peer_identity.hash,
-                local_identity_hash,
-            );
-            continue;
-        }
-
-        if driver.has_inflight_delivery_to(&peer_hash) {
-            continue;
-        }
-
-        let ready_policy = OutboundOfferPolicy::from(peer);
-        if peer.peering_cost > 0 && ready_policy.peering_key.is_empty() {
-            continue;
-        }
-
-        if propagation.start_sync_with_policy(ready_policy) {
-            if let Some(peer) = router.peers.get_mut(&peer_hash) {
-                peer.begin_sync();
-            }
-            driver.set_propagation_sync_target(Some(peer_hash));
-            tracing::info!(
-                target: "propagation-sync",
-                peer = %hex::encode(peer_hash),
-                "local host queued outbound peer inventory sync"
-            );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let pass = router.sync_peers(now, offer_generation);
+    if !pass.culled.is_empty() {
+        tracing::debug!(
+            target: "propagation-sync",
+            culled = pass.culled.len(),
+            "culled unreachable host propagation peers"
+        );
+    }
+    let Some(peer_hash) = pass.selected else {
+        return;
+    };
+    let Some(peer) = router.peers.get(&peer_hash) else {
+        return;
+    };
+    if !peer.stamp_costs_known() {
+        return;
+    }
+    if peer.peering_cost > 0.0 && !peer.peering_key_ready() {
+        if propagation.peering_key_job_inflight(&peer_hash) {
             return;
         }
+        let peer_hex = hex::encode(peer_hash);
+        let Some(pub_key) = driver.public_key_for(&peer_hex) else {
+            tracing::debug!(
+                target: "propagation-sync",
+                peer = %peer_hex,
+                "host peer sync postponed until identity is known"
+            );
+            return;
+        };
+        let Ok(peer_identity) = Identity::from_public_key(&pub_key) else {
+            return;
+        };
+        propagation.spawn_peering_key_job(
+            peer_hash,
+            peer.peering_cost,
+            peer_identity.hash,
+            local_identity_hash,
+        );
+        return;
+    }
+
+    if driver.has_inflight_delivery_to(&peer_hash) {
+        return;
+    }
+
+    let ready_policy = OutboundOfferPolicy::from(peer);
+    if peer.peering_cost > 0.0 && ready_policy.peering_key.is_empty() {
+        return;
+    }
+
+    if propagation.start_sync_with_policy(ready_policy) {
+        if let Some(peer) = router.peers.get_mut(&peer_hash) {
+            peer.begin_sync();
+        }
+        driver.set_propagation_sync_target(Some(peer_hash));
+        tracing::info!(
+            target: "propagation-sync",
+            peer = %hex::encode(peer_hash),
+            "local host queued outbound peer inventory sync"
+        );
     }
 }
 
@@ -8474,6 +9033,10 @@ mod nomad_private_first_failover_tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::default(),
         }
@@ -8521,7 +9084,6 @@ mod nomad_private_first_failover_tests {
 mod icon_appearance_tests {
     use super::*;
     use lxmf_core::constants::FIELD_ICON_APPEARANCE;
-    use lxmf_core::message::LxMessage;
 
     #[test]
     fn icon_appearance_json_from_message_parses_msgpack_field() {
@@ -8536,8 +9098,16 @@ mod icon_appearance_tests {
         )
         .expect("encode icon appearance");
 
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "hello", DeliveryMethod::Direct);
-        msg.set_field(FIELD_ICON_APPEARANCE, buf);
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "hello",
+            DeliveryMethod::Direct,
+        );
+        msg.set_field(FIELD_ICON_APPEARANCE, buf)
+            .expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let json = icon_appearance_json_from_message(&msg).expect("icon json");
         assert_eq!(json["icon_name"], "hiking");
         assert_eq!(json["foreground_rgb"], serde_json::json!([255, 255, 0]));
@@ -8555,8 +9125,10 @@ mod audio_field_tests {
     #[test]
     fn audio_json_from_message_round_trips_opus_ogg() {
         let ogg = b"OggS\0fake-opus-bytes";
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
+        let mut msg =
+            lxmf_compose::test_support::draft([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
         msg.set_audio_field(AM_OPUS_OGG, ogg).expect("set audio");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let json = audio_json_from_message(&msg).expect("audio json");
         assert_eq!(json["mode"], AM_OPUS_OGG);
         assert_eq!(json["size_bytes"], ogg.len());
@@ -8568,13 +9140,20 @@ mod audio_field_tests {
 
     #[test]
     fn audio_json_from_message_malformed_fail_open() {
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "hi", DeliveryMethod::Direct);
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "hi",
+            DeliveryMethod::Direct,
+        );
         // Intentionally malformed: array of 3 elements instead of [mode, bytes].
         msg.set_msgpack_field(
             lxmf_core::constants::FIELD_AUDIO,
             vec![0x93, AM_OPUS_OGG, 0xc4, 0x00, 0xc0],
         )
         .expect("set malformed");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         assert!(audio_json_from_message(&msg).is_none());
         let payload = lxmf_payload_from_message(
             &msg,
@@ -8592,8 +9171,10 @@ mod audio_field_tests {
     #[test]
     fn lxmf_payload_sets_voice_marker_when_text_empty() {
         let ogg = b"OggS\0memo";
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
+        let mut msg =
+            lxmf_compose::test_support::draft([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
         msg.set_audio_field(AM_OPUS_OGG, ogg).expect("set audio");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let payload = lxmf_payload_from_message(
             &msg,
             "aa".repeat(16).as_str(),
@@ -8620,22 +9201,133 @@ mod audio_field_tests {
     }
 
     #[test]
+    fn outbound_attachment_marker_text_uses_first_file_or_image() {
+        let mut media = OutboundMedia::default();
+        assert!(outbound_attachment_marker_text(&media).is_none());
+        media.image = Some(("jpeg".into(), vec![0xff, 0xd8, 0xff]));
+        assert_eq!(
+            outbound_attachment_marker_text(&media).as_deref(),
+            Some("[file:image.jpeg:image/jpeg]")
+        );
+        media.files.push(("notes.txt".into(), b"hi".to_vec()));
+        assert_eq!(
+            outbound_attachment_marker_text(&media).as_deref(),
+            Some("[file:notes.txt:application/octet-stream]")
+        );
+    }
+
+    #[test]
+    fn file_attachments_round_trip_through_attachment_json_and_strip_bytes() {
+        use rns_identity::identity::Identity;
+        let identity = Identity::new();
+        let signing = identity.get_signing_key().expect("signing key");
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            identity.hash,
+            "",
+            "[file:a.png:image/png]",
+            DeliveryMethod::Direct,
+        );
+        msg.set_file_attachments_field(&[("a.png", b"\x89PNG-one".as_slice()), ("b.txt", b"two")])
+            .expect("set files");
+        let msg = lxmf_compose::test_support::finalize(msg, &signing);
+        let packed = msg.pack().expect("pack");
+        let inbound = LxMessage::unpack(&packed).expect("unpack");
+        let json = attachment_json_from_message(&inbound).expect("attachment json");
+        assert_eq!(json["file_name"], "a.png");
+        assert_eq!(json["mime_type"], "image/png");
+        assert_eq!(json["attachments"].as_array().map(Vec::len), Some(2));
+        assert!(json["data_base64"].is_string());
+        let stripped = strip_attachment_echo_bytes(json);
+        assert!(stripped.get("data_base64").is_none());
+        assert!(stripped["attachments"][1].get("data_base64").is_none());
+        assert_eq!(stripped["attachments"][1]["file_name"], "b.txt");
+    }
+
+    #[test]
+    fn inbound_attachment_json_sanitizes_hostile_file_names() {
+        let mut msg =
+            lxmf_compose::test_support::draft([0u8; 16], [0u8; 16], "", "", DeliveryMethod::Direct);
+        msg.set_file_attachments_field(&[("../../x[1]:evil.exe", b"MZ".as_slice())])
+            .expect("set");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
+        let json = attachment_json_from_message(&msg).expect("json");
+        assert_eq!(json["file_name"], "x_1__evil.exe");
+    }
+
+    #[test]
+    fn inbound_image_json_sanitizes_hostile_format_extension() {
+        let mut msg =
+            lxmf_compose::test_support::draft([0u8; 16], [0u8; 16], "", "", DeliveryMethod::Direct);
+        msg.set_image_field("../evil.exe!!!!", b"\x89PNG".as_slice())
+            .expect("set image");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
+        let json = attachment_json_from_message(&msg).expect("json");
+        assert_eq!(json["file_name"], "image.evilexe");
+        let mut empty =
+            lxmf_compose::test_support::draft([0u8; 16], [0u8; 16], "", "", DeliveryMethod::Direct);
+        empty
+            .set_image_field("!!!", b"\x89PNG".as_slice())
+            .expect("set image");
+        let empty = lxmf_compose::test_support::finalize_default(empty);
+        let empty_json = attachment_json_from_message(&empty).expect("json");
+        assert_eq!(empty_json["file_name"], "image.bin");
+    }
+
+    #[test]
+    fn attachment_field_changes_message_hash_after_sign() {
+        use rns_identity::identity::Identity;
+        let identity = Identity::new();
+        let signing = identity.get_signing_key().expect("signing key");
+        let without = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            identity.hash,
+            "",
+            "x",
+            DeliveryMethod::Direct,
+        );
+        let without = lxmf_compose::test_support::finalize(without, &signing);
+        let mut with = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            identity.hash,
+            "",
+            "x",
+            DeliveryMethod::Direct,
+        );
+        with.set_file_attachments_field(&[("a.txt", b"hi".as_slice())])
+            .expect("set");
+        let with = lxmf_compose::test_support::finalize(with, &signing);
+        assert_ne!(without.message_id(), with.message_id());
+    }
+
+    #[test]
     fn set_audio_field_changes_message_hash_after_sign() {
         use rns_identity::identity::Identity;
         let identity = Identity::new();
         let signing = identity.get_signing_key().expect("signing key");
         let source = identity.hash;
 
-        let mut without =
-            LxMessage::new([0u8; 16], source, "", "[voice:0]", DeliveryMethod::Direct);
-        without.sign(&signing).expect("sign");
-        let hash_without = without.hash.expect("hash");
+        let without = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            source,
+            "",
+            "[voice:0]",
+            DeliveryMethod::Direct,
+        );
+        let without = lxmf_compose::test_support::finalize(without, &signing);
+        let hash_without = without.message_id();
 
-        let mut with = LxMessage::new([0u8; 16], source, "", "[voice:0]", DeliveryMethod::Direct);
+        let mut with = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            source,
+            "",
+            "[voice:0]",
+            DeliveryMethod::Direct,
+        );
         with.set_audio_field(AM_OPUS_OGG, b"OggS\0x")
             .expect("set audio");
-        with.sign(&signing).expect("sign");
-        let hash_with = with.hash.expect("hash");
+        let with = lxmf_compose::test_support::finalize(with, &signing);
+        let hash_with = with.message_id();
         assert_ne!(hash_without, hash_with);
     }
 }
@@ -8643,7 +9335,6 @@ mod audio_field_tests {
 #[cfg(test)]
 mod reply_field_tests {
     use super::*;
-    use lxmf_core::message::LxMessage;
 
     #[test]
     fn parse_hash32_requires_exact_64_hex() {
@@ -8662,15 +9353,18 @@ mod reply_field_tests {
     #[test]
     fn reply_fields_round_trip_on_lxmf_message() {
         let parent_id = [0x11u8; 32];
-        let mut msg = LxMessage::new(
+        let mut msg = lxmf_compose::test_support::draft(
             [0u8; 16],
             [1u8; 16],
             "",
             "reply body",
             DeliveryMethod::Direct,
         );
-        msg.set_field(FIELD_REPLY_TO, parent_id.to_vec());
-        msg.set_field(FIELD_REPLY_QUOTE, b"original snippet".to_vec());
+        msg.set_field(FIELD_REPLY_TO, parent_id.to_vec())
+            .expect("set field");
+        msg.set_field(FIELD_REPLY_QUOTE, b"original snippet".to_vec())
+            .expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
 
         let fields = reply_fields_from_message(&msg).expect("reply fields");
         assert_eq!(fields.reply_to_hash, hex::encode(parent_id));
@@ -8695,8 +9389,16 @@ mod reply_field_tests {
 
     #[test]
     fn reply_fields_omit_invalid_length_reply_to() {
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "hi", DeliveryMethod::Direct);
-        msg.set_field(FIELD_REPLY_TO, vec![0u8; 16]);
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "hi",
+            DeliveryMethod::Direct,
+        );
+        msg.set_field(FIELD_REPLY_TO, vec![0u8; 16])
+            .expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         assert!(reply_fields_from_message(&msg).is_none());
     }
 
@@ -8704,8 +9406,15 @@ mod reply_field_tests {
     fn apply_reply_fields_caps_quote_length() {
         let parent_id = [0x22u8; 32];
         let long = "x".repeat(REPLY_QUOTE_MAX_CHARS + 40);
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "reply", DeliveryMethod::Direct);
-        apply_reply_fields(&mut msg, Some(parent_id), Some(&long));
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "reply",
+            DeliveryMethod::Direct,
+        );
+        apply_reply_fields(&mut msg, Some(parent_id), Some(&long)).expect("reply fields");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let fields = reply_fields_from_message(&msg).expect("reply fields");
         assert_eq!(
             fields
@@ -8718,13 +9427,14 @@ mod reply_field_tests {
 
     #[test]
     fn lxmf_payload_sets_paper_delivery_method_and_received_via() {
-        let msg = LxMessage::new(
+        let msg = lxmf_compose::test_support::draft(
             [0u8; 16],
             [1u8; 16],
             "",
             "paper body",
             DeliveryMethod::Paper,
         );
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         let payload = lxmf_payload_from_message(
             &msg,
             "aabbccddeeff00112233445566778899",
@@ -8749,9 +9459,16 @@ mod reply_field_tests {
     #[test]
     fn encode_reaction_field_round_trips_target_and_emoji() {
         let target = [0x11u8; 32];
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "👍", DeliveryMethod::Direct);
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "👍",
+            DeliveryMethod::Direct,
+        );
         msg.set_msgpack_field(FIELD_REACTION, encode_reaction_field(&target, "👍"))
             .expect("set reaction field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
 
         let decoded = reaction_fields_from_message(&msg).expect("reaction fields");
         assert_eq!(decoded.reaction_target, hex::encode(target));
@@ -8774,7 +9491,14 @@ mod reply_field_tests {
 
     #[test]
     fn reaction_missing_field_leaves_payload_untouched() {
-        let msg = LxMessage::new([0u8; 16], [1u8; 16], "", "hello", DeliveryMethod::Direct);
+        let msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "hello",
+            DeliveryMethod::Direct,
+        );
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         assert!(reaction_fields_from_message(&msg).is_none());
 
         let payload = lxmf_payload_from_message(
@@ -8803,9 +9527,11 @@ mod reply_field_tests {
                 rmpv::Value::String("🎉".into()),
             ),
         ]);
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
+        let mut msg =
+            lxmf_compose::test_support::draft([0u8; 16], [1u8; 16], "", "", DeliveryMethod::Direct);
         msg.set_msgpack_field(FIELD_REACTION, map)
             .expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
 
         let decoded = reaction_fields_from_message(&msg).expect("reaction fields");
         assert_eq!(decoded.reaction_target, target_hex.to_ascii_lowercase());
@@ -8830,7 +9556,7 @@ mod reply_field_tests {
         let mut buf = Vec::new();
         rmpv::encode::write_value(&mut buf, &rmpv::Value::String("garbage".into()))
             .expect("encode garbage");
-        let mut msg = LxMessage::new(
+        let mut msg = lxmf_compose::test_support::draft(
             [0u8; 16],
             [1u8; 16],
             "",
@@ -8839,6 +9565,7 @@ mod reply_field_tests {
         );
         msg.set_msgpack_field(FIELD_REACTION, buf)
             .expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         assert!(reaction_fields_from_message(&msg).is_none());
 
         // Map present but REACTION_TO has a bad length → treated as absent.
@@ -8846,7 +9573,7 @@ mod reply_field_tests {
             rmpv::Value::Integer(rmpv::Integer::from(REACTION_TO)),
             rmpv::Value::Binary(vec![0u8; 16]),
         )]);
-        let mut msg2 = LxMessage::new(
+        let mut msg2 = lxmf_compose::test_support::draft(
             [0u8; 16],
             [1u8; 16],
             "",
@@ -8855,6 +9582,7 @@ mod reply_field_tests {
         );
         msg2.set_msgpack_field(FIELD_REACTION, bad_len)
             .expect("set field");
+        let msg2 = lxmf_compose::test_support::finalize_default(msg2);
         assert!(reaction_fields_from_message(&msg2).is_none());
 
         let payload = lxmf_payload_from_message(
@@ -8874,14 +9602,23 @@ mod reply_field_tests {
     fn reaction_wins_over_reply_when_both_present() {
         let reaction_target = [0x22u8; 32];
         let reply_parent = [0x33u8; 32];
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "😀", DeliveryMethod::Direct);
-        msg.set_field(FIELD_REPLY_TO, reply_parent.to_vec());
-        msg.set_field(FIELD_REPLY_QUOTE, b"quoted".to_vec());
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "😀",
+            DeliveryMethod::Direct,
+        );
+        msg.set_field(FIELD_REPLY_TO, reply_parent.to_vec())
+            .expect("set field");
+        msg.set_field(FIELD_REPLY_QUOTE, b"quoted".to_vec())
+            .expect("set field");
         msg.set_msgpack_field(
             FIELD_REACTION,
             encode_reaction_field(&reaction_target, "😀"),
         )
         .expect("set reaction field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
 
         let payload = lxmf_payload_from_message(
             &msg,
@@ -8907,15 +9644,29 @@ mod reply_field_tests {
         buf.push(0x00); // trailing byte after the complete msgpack map
         // Use the raw field setter: set_msgpack_field itself rejects trailing bytes, but a hostile
         // or buggy peer can still place raw bytes in the field, which decode must reject.
-        let mut msg = LxMessage::new([0u8; 16], [1u8; 16], "", "🔥", DeliveryMethod::Direct);
-        msg.set_field(FIELD_REACTION, buf);
+        let mut msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "🔥",
+            DeliveryMethod::Direct,
+        );
+        msg.set_field(FIELD_REACTION, buf).expect("set field");
+        let msg = lxmf_compose::test_support::finalize_default(msg);
         assert!(reaction_fields_from_message(&msg).is_none());
 
         // Sanity: the same map without trailing bytes still decodes.
-        let mut ok_msg = LxMessage::new([0u8; 16], [1u8; 16], "", "🔥", DeliveryMethod::Direct);
+        let mut ok_msg = lxmf_compose::test_support::draft(
+            [0u8; 16],
+            [1u8; 16],
+            "",
+            "🔥",
+            DeliveryMethod::Direct,
+        );
         ok_msg
             .set_msgpack_field(FIELD_REACTION, encode_reaction_field(&target, "🔥"))
             .expect("set field");
+        let ok_msg = lxmf_compose::test_support::finalize_default(ok_msg);
         let decoded = reaction_fields_from_message(&ok_msg).expect("reaction fields");
         assert_eq!(decoded.reaction_target, hex::encode(target));
     }
@@ -8937,7 +9688,7 @@ mod discovered_medium_reconcile_tests {
             hops: Some(2),
             last_seen: Some(1_700_000_000),
             node_state: true,
-            peering_cost: 0,
+            peering_cost: 0.0,
             medium,
         }
     }

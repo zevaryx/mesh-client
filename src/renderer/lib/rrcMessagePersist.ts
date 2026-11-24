@@ -25,8 +25,10 @@ export function persistRrcMessage(hubHash: string, msg: RrcChatMessage): void {
       kind: msg.kind,
       body: msg.body,
       timestamp: msg.timestamp,
+      received_at: msg.receivedAt ?? null,
+      ...(msg.react_to ? { react_to: msg.react_to, react_op: msg.react_op ?? null } : {}),
     })
     .catch((e: unknown) => {
-      console.warn('[rrcMessagePersist] insert failed ' + errLikeToLogString(e));
+      console.warn('mcL1104 [rrcMessagePersist] insert failed ' + errLikeToLogString(e));
     });
 }

@@ -10,7 +10,7 @@ import { mergeAppSetting } from '../lib/appSettingsStorage';
 import { errLikeToLogString } from '../lib/errLikeToLogString';
 import i18n from '../lib/i18n';
 import { ensureLocaleLoaded } from '../lib/localeResources';
-import { SUPPORTED_LANGUAGES } from '../locales/languages';
+import { isSupportedLocale, SUPPORTED_LANGUAGES } from '../locales/languages';
 
 interface MenuPosition {
   top: number;
@@ -45,12 +45,12 @@ export default function LanguageSelector() {
       try {
         const settings = await window.electronAPI.appSettings.getAll();
         const dbLocale = settings.locale;
-        if (dbLocale && dbLocale !== i18n.language) {
+        if (isSupportedLocale(dbLocale) && dbLocale !== i18n.language) {
           const ok = await ensureLocaleLoaded(i18n, dbLocale);
           if (ok) await i18n.changeLanguage(dbLocale);
         }
       } catch (e: unknown) {
-        console.warn('[LanguageSelector] locale reconcile failed ' + errLikeToLogString(e));
+        console.warn('mcL0429 [LanguageSelector] locale reconcile failed ' + errLikeToLogString(e));
       }
     })();
   }, []);
@@ -103,7 +103,7 @@ export default function LanguageSelector() {
       await i18n.changeLanguage(code);
       mergeAppSetting('locale', code, 'LanguageSelector');
       void window.electronAPI.appSettings.set('locale', code).catch((e: unknown) => {
-        console.warn('[LanguageSelector] persist locale failed ' + errLikeToLogString(e));
+        console.warn('mcL0430 [LanguageSelector] persist locale failed ' + errLikeToLogString(e));
       });
       closeMenu();
     })();
@@ -130,7 +130,7 @@ export default function LanguageSelector() {
                   onClick={() => {
                     handleSelect(code);
                   }}
-                  className={`w-full px-3 py-1.5 text-left text-xs transition-colors ${
+                  className={`w-full px-3 py-1.5 text-start text-xs transition-colors ${
                     i18n.language === code
                       ? 'text-brand-green bg-ink-800'
                       : 'text-ink-300 hover:bg-ink-800 hover:text-ink-100'

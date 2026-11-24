@@ -2,12 +2,18 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { axe, configureAxe } from 'vitest-axe';
 
 import App from './App';
 import { getProtocolUnreadBadgeLabel, hydrateAxeThemeColors } from './lib/a11yTestHelpers';
 import { getAppSettingsRaw } from './lib/appSettingsStorage';
+import {
+  loadPersistedRoomsLastRead,
+  savePersistedRoomsLastRead,
+} from './lib/chatPanelProtocolStorage';
+import { errLikeToLogString } from './lib/errLikeToLogString';
 import {
   ensureOfflineProtocolIdentities,
   OFFLINE_MESHCORE_IDENTITY_ID,
@@ -16,6 +22,11 @@ import {
 } from './lib/offlineProtocolIdentities';
 import { writeLauncherPins } from './lib/panelLauncher';
 import { meshtasticProtocol } from './lib/protocols/MeshtasticProtocol';
+import * as protocolSwitchUiStore from './lib/protocolSwitchUiStore';
+import {
+  getPendingProtocolSelection,
+  resetProtocolSwitchUiForTests,
+} from './lib/protocolSwitchUiStore';
 import {
   MESHCORE_CAPABILITIES,
   MESHTASTIC_CAPABILITIES,
@@ -37,6 +48,7 @@ import {
 import { chatMessageToMessageRecord } from './lib/storeRecordAdapters';
 import { TAB_SLOT_IDS } from './lib/tabSlotIds';
 import type { ChatMessage } from './lib/types';
+import { resetVisibleMeshProtocolForTests } from './lib/visibleMeshProtocolStore';
 import { mockConsoleWarn } from './lib/vitestConsoleMock';
 import { setConnection, useConnectionStore } from './stores/connectionStore';
 import { useIdentityStore } from './stores/identityStore';
@@ -96,6 +108,9 @@ function ensureMeshcoreRoomNode(roomServerId: number): void {
     longName: `Room ${roomServerId.toString(16)}`,
     hwModel: 'Room',
   });
+  // Last-read watermark marks the room joined (messages alone do not) so tray/Chat
+  // unread still counts after startup hydrate replaces the in-memory node map.
+  savePersistedRoomsLastRead({ ...loadPersistedRoomsLastRead(), [roomServerId]: 1 });
 }
 
 const {
@@ -226,6 +241,11 @@ const {
     meshcorePingErrors: new Map(),
     meshcoreNeighbors: new Map(),
     meshcoreNeighborErrors: new Map(),
+    meshcoreOwnerInfo: new Map(),
+    requestNodeOwnerInfo: vi.fn(),
+    meshcoreAnonBasic: new Map(),
+    requestNodeAnonBasic: vi.fn(),
+    queryAnonRegions: vi.fn(),
     meshcoreNodeTelemetry: new Map(),
     meshcoreTelemetryErrors: new Map(),
     meshcoreCliHistories: new Map(),
@@ -271,6 +291,7 @@ const {
     refreshMeshcoreAutoaddFromDevice: vi.fn().mockResolvedValue(undefined),
     clearAllMeshcoreContacts: vi.fn().mockResolvedValue(undefined),
     clearAllRepeaters: vi.fn().mockResolvedValue(undefined),
+    clearAllRooms: vi.fn().mockResolvedValue(undefined),
     requestRepeaterStatus: vi.fn().mockResolvedValue(undefined),
     requestTelemetry: vi.fn().mockResolvedValue(undefined),
     requestNeighbors: vi.fn().mockResolvedValue(undefined),
@@ -323,6 +344,8 @@ const {
 beforeEach(() => {
   resetStartupDbPruneForTests();
   resetReticulumVacuumScheduleForTests();
+  resetProtocolSwitchUiForTests();
+  resetVisibleMeshProtocolForTests();
   localStorage.clear();
   Object.defineProperty(document, 'hidden', { value: false, configurable: true });
   getStoredMeshProtocolMock.mockReset();
@@ -451,7 +474,7 @@ vi.mock('./components/ReticulumStackAutostartCoordinator', () => ({
 }));
 
 vi.mock('./lazyAppPanels', () => ({
-  ChatPanel: (props: Record<string, unknown>) => {
+  ChatSurface: (props: Record<string, unknown>) => {
     lastChatPanelProps.current = props;
     const channels = Array.isArray(props.channels)
       ? (props.channels as { name: string }[]).map((ch) => ch.name).join(',')
@@ -571,19 +594,41 @@ vi.mock('./lazyModals', () => ({
     lastNodeDetailModalProps.current = props;
     return null;
   },
+  ReticulumPeerDetailModal: () => null,
 }));
+
+vi.mock('./lazyShellOverlays', async () => {
+  const { AppAboutSection } = await import('./components/AppAboutSection');
+  const ConfigureNodeSelector = (await import('./components/ConfigureNodeSelector')).default;
+  const { PanelLauncher } = await import('./components/shell/PanelLauncher');
+  const StartupLocationPrompt = (await import('./components/StartupLocationPrompt')).default;
+  const noop = () => null;
+  return {
+    loadAppAboutSection: () => Promise.resolve({ default: AppAboutSection }),
+    loadConfigureNodeSelector: () => Promise.resolve({ default: ConfigureNodeSelector }),
+    loadGlobalMessageSearchDialog: () => Promise.resolve({ default: noop }),
+    loadKeyVerificationDialog: () => Promise.resolve({ default: noop }),
+    loadPanelLauncher: () => Promise.resolve({ default: PanelLauncher }),
+    loadRncpEnableRequestModal: () => Promise.resolve({ default: noop }),
+    loadReticulumVoiceOverlay: () => Promise.resolve({ default: noop }),
+    loadStartupLocationPrompt: () => Promise.resolve({ default: StartupLocationPrompt }),
+    loadUnifiedInboxDialog: () => Promise.resolve({ default: noop }),
+  };
+});
 
 vi.mock('./lib/appSettingsStorage', () => ({
   getAppSettingsRaw: vi.fn().mockReturnValue(null),
   mergeAppSetting: vi.fn(),
   mergeAppSettingsPartial: vi.fn(),
   isShareMyLocationEnabled: vi.fn().mockReturnValue(true),
+  getWordFilterSettings: vi.fn().mockReturnValue({ enabled: false, words: [] }),
   getWeatherFilterSettings: vi.fn().mockReturnValue({ hideInChannels: false, pattern: '' }),
   isWeatherOnlinePlaceLookupEnabled: vi.fn().mockReturnValue(false),
   getOperationalAlertSettings: vi.fn().mockReturnValue({
     nodeSilenceAlertMinutes: null,
     nodeBatteryLowThreshold: 20,
     notifyOnLinkDown: true,
+    notifyOnDiagnosticErrors: false,
     mecpStandingAlertEnabled: false,
     mecpRepeatAlertMinutes: null,
   }),
@@ -592,8 +637,12 @@ vi.mock('./lib/appSettingsStorage', () => ({
 vi.mock('./lib/firmwareCheck', () => ({
   fetchLatestMeshtasticRelease: vi.fn().mockResolvedValue(null),
   fetchLatestMeshCoreRelease: vi.fn().mockResolvedValue(null),
+  fetchLatestMeshComRelease: vi.fn().mockResolvedValue(null),
   parseMeshCoreBuildDate: vi.fn(),
   semverGt: vi.fn().mockReturnValue(false),
+  MESHCOM_FIRMWARE_RELEASES_URL: 'https://github.com/icssw-org/MeshCom-Firmware/releases',
+  MESHCORE_FIRMWARE_RELEASES_URL: 'https://github.com/meshcore-dev/MeshCore/releases',
+  MESHTASTIC_FIRMWARE_RELEASES_URL: 'https://github.com/meshtastic/firmware/releases',
 }));
 
 vi.mock('./lib/storedMeshProtocol', () => ({
@@ -662,6 +711,13 @@ vi.mock('../preload', () => ({
       db: {
         getMeshcoreContacts: vi.fn().mockResolvedValue([]),
         getMeshcoreMessages: vi.fn().mockResolvedValue([]),
+        getMeshcoreMessagesForHydration: vi.fn().mockResolvedValue([]),
+        getMeshcoreIdentityHydration: vi.fn().mockResolvedValue({
+          contacts: [],
+          nodes: [],
+          hopHistory: [],
+          messages: [],
+        }),
         saveMeshcoreMessage: vi.fn(),
         saveMeshcoreContact: vi.fn(),
         clearMeshcoreContacts: vi.fn(),
@@ -782,6 +838,65 @@ describe('map navigation sessions', () => {
     expect(meshtasticMap).not.toBeInTheDocument();
     expect(meshcoreMap).not.toBeInTheDocument();
   });
+
+  it('opens a node clicked in a live map window, switching to that protocol when needed', async () => {
+    // The shared setup does not reset the node store; leave it as this test found it.
+    const nodesBefore = useNodeStore.getState();
+    onTestFinished(() => {
+      useNodeStore.setState(nodesBefore, true);
+    });
+    // A MeshCore contact the main window already knows, which resolves from either protocol.
+    ensureOfflineProtocolIdentities();
+    upsertNode(OFFLINE_MESHCORE_IDENTITY_ID, { nodeId: 0x33, longName: 'Peak Relay' });
+    renderApp();
+    openPanel(/^Map/);
+    await screen.findByTestId('map-panel-meshtastic');
+    fireEvent.click(screen.getByRole('radio', { name: 'Switch to MeshCore' }));
+    openPanel(/^Map/);
+    await screen.findByTestId('map-panel-meshcore');
+    const windowNodeClick = (protocol: string) =>
+      mapPanelPropsByProtocol.get(protocol)?.onLiveWindowNodeClick as (nodeId: number) => void;
+
+    act(() => {
+      windowNodeClick('meshcore')(0x22);
+    });
+    await waitFor(() => {
+      expect(lastNodeDetailModalProps.current).toMatchObject({
+        protocol: 'meshcore',
+        node: expect.objectContaining({ node_id: 0x22 }),
+      });
+    });
+
+    act(() => {
+      windowNodeClick('meshtastic')(0x1234);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: 'Switch to Meshtastic' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      expect(lastNodeDetailModalProps.current).toMatchObject({
+        protocol: 'meshtastic',
+        node: expect.objectContaining({ node_id: 0x1234 }),
+      });
+    });
+
+    // And back: a MeshCore window click while Meshtastic is active switches to MeshCore, so the
+    // details and their Message action belong to the same protocol.
+    act(() => {
+      windowNodeClick('meshcore')(0x33);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: 'Switch to MeshCore' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      expect(lastNodeDetailModalProps.current).toMatchObject({
+        protocol: 'meshcore',
+        node: expect.objectContaining({ node_id: 0x33, long_name: 'Peak Relay' }),
+      });
+    });
+  });
 });
 
 describe('App shell layout', () => {
@@ -814,6 +929,21 @@ describe('App shell layout', () => {
     expect(within(statusBar).getByText(/messages/)).toBeInTheDocument();
   });
 
+  it('sets pending selection when switching protocols so the rail can follow the store', async () => {
+    const setPending = vi.spyOn(protocolSwitchUiStore, 'setPendingProtocolSelection');
+    renderApp();
+    fireEvent.click(screen.getByRole('radio', { name: 'Switch to Reticulum' }));
+    expect(setPending).toHaveBeenCalledWith('reticulum');
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: 'Switch to Reticulum' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+    });
+    expect(getPendingProtocolSelection()).toBeNull();
+    setPending.mockRestore();
+  });
+
   it('drops disabled protocols from the switcher and hides it with one left (#1124)', async () => {
     renderApp();
     openPanel('App');
@@ -825,7 +955,8 @@ describe('App shell layout', () => {
     ) => void;
 
     act(() => {
-      setHidden(['meshcore']);
+      // Keep MeshCom hidden (default) so this case stays a three→two protocol drop.
+      setHidden(['meshcore', 'meshcom']);
     });
     const group = within(appRail()).getByRole('radiogroup', { name: 'Protocol switcher' });
     expect(
@@ -835,7 +966,7 @@ describe('App shell layout', () => {
     ).toEqual(['MT', 'RN']);
 
     act(() => {
-      setHidden(['meshtastic', 'meshcore']);
+      setHidden(['meshtastic', 'meshcore', 'meshcom']);
     });
     expect(within(appRail()).queryByRole('radiogroup', { name: 'Protocol switcher' })).toBeNull();
     // The active protocol was disabled, so the app moved to the one still enabled.
@@ -906,6 +1037,11 @@ describe('App shell layout', () => {
     await waitFor(() => {
       expect(window.electronAPI.mqtt.disconnect).toHaveBeenCalledWith('meshtastic');
     });
+  });
+
+  it('wires meshcom into hide-protocol MQTT disconnect (parity with meshcore)', () => {
+    const appSource = readFileSync(join(import.meta.dirname, 'App.tsx'), 'utf8');
+    expect(appSource).toMatch(/hidden === 'meshcom'[\s\S]{0,220}mqtt\.disconnect\('meshcom'\)/);
   });
 
   it('disconnects an already-connected MeshCore MQTT session when MeshCore is hidden', async () => {
@@ -1039,36 +1175,43 @@ describe('App shell layout', () => {
     expect(screen.getByRole('tab', { name: 'Sniffer' })).toHaveAttribute('aria-selected', 'true');
   });
 
+  async function findLauncherDialog(): Promise<HTMLElement> {
+    return screen.findByRole('dialog', { name: 'All panels' });
+  }
+
   it.each([
     ['linux', { ctrlKey: true }],
     ['win32', { ctrlKey: true }],
     ['darwin', { metaKey: true }],
-  ] as const)('opens the launcher and pinned panels from the keyboard on %s', (platform, mod) => {
-    vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
-    onTestFinished(() => {
-      vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
-    });
-    writeLauncherPins(['Chat', 'Nodes', 'Map', 'Connection']);
-    renderApp();
+  ] as const)(
+    'opens the launcher and pinned panels from the keyboard on %s',
+    async (platform, mod) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+      onTestFinished(() => {
+        vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
+      });
+      writeLauncherPins(['Chat', 'Nodes', 'Map', 'Connection']);
+      renderApp();
 
-    fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ...mod });
-    const dialog = screen.getByRole('dialog', { name: 'All panels' });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Diagnostics' }));
-    expect(screen.queryByRole('dialog', { name: 'All panels' })).toBeNull();
-    expect(screen.getByRole('tab', { name: 'Diagnostics' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+      fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ...mod });
+      const dialog = await findLauncherDialog();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Diagnostics' }));
+      expect(screen.queryByRole('dialog', { name: 'All panels' })).toBeNull();
+      expect(screen.getByRole('tab', { name: 'Diagnostics' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
 
-    // Fourth pin: Connection.
-    fireEvent.keyDown(window, { key: '4', code: 'Digit4', ...mod });
-    expect(screen.getByRole('tab', { name: 'Connection' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-  });
+      // Fourth pin: Connection.
+      fireEvent.keyDown(window, { key: '4', code: 'Digit4', ...mod });
+      expect(screen.getByRole('tab', { name: 'Connection' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+    },
+  );
 
-  it('searches the contacts that were there when the launcher opened', () => {
+  it('searches the contacts that were there when the launcher opened', async () => {
     // The shared setup does not reset the node store; leave it as this test found it.
     const nodesBefore = useNodeStore.getState();
     onTestFinished(() => {
@@ -1077,9 +1220,9 @@ describe('App shell layout', () => {
     ensureOfflineProtocolIdentities();
     upsertNode(OFFLINE_MESHTASTIC_IDENTITY_ID, { nodeId: 0x1111, longName: 'Ridge Fox' });
     renderApp();
-    const openLauncher = () => {
+    const openLauncher = async () => {
       fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-      const dialog = screen.getByRole('dialog', { name: 'All panels' });
+      const dialog = await findLauncherDialog();
       fireEvent.change(
         within(dialog).getByRole('textbox', {
           name: 'Search panels, contacts, channels and settings',
@@ -1089,7 +1232,7 @@ describe('App shell layout', () => {
       return dialog;
     };
 
-    let dialog = openLauncher();
+    let dialog = await openLauncher();
     expect(within(dialog).getByRole('button', { name: /Ridge Fox/ })).toBeInTheDocument();
     // A node heard while the launcher is open does not reshuffle the list under the cursor.
     act(() => {
@@ -1098,13 +1241,13 @@ describe('App shell layout', () => {
     expect(within(dialog).queryByRole('button', { name: /Ridge Owl/ })).toBeNull();
 
     fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-    dialog = openLauncher();
+    dialog = await openLauncher();
     expect(within(dialog).getByRole('button', { name: /Ridge Owl/ })).toBeInTheDocument();
   });
 
   async function openSettingFromLauncher(query: string, rowName: string): Promise<void> {
     fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-    const dialog = screen.getByRole('dialog', { name: 'All panels' });
+    const dialog = await findLauncherDialog();
     fireEvent.change(
       within(dialog).getByRole('textbox', {
         name: 'Search panels, contacts, channels and settings',
@@ -1141,10 +1284,10 @@ describe('App shell layout', () => {
     onTestFinished(warn.restore);
     loadSettingSearchEntriesMock.mockRejectedValueOnce(new Error('chunk load failed'));
     renderApp();
+    const chunkErr = new Error('chunk load failed');
     await waitFor(() => {
       expect(warn.spy).toHaveBeenCalledWith(
-        '[App] settings search registry failed to load',
-        expect.any(Error),
+        `mcL0335 [App] settings search registry failed to load ${errLikeToLogString(chunkErr)}`,
       );
     });
     await openSettingFromLauncher('reduce motion', 'Reduce motion, Appearance');
@@ -1397,6 +1540,42 @@ describe('App accessibility', () => {
     });
     expect(screen.queryByRole('heading', { name: 'Channel Utilization' })).not.toBeInTheDocument();
   });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'places radio sync beside the flood advert only when supported on %s',
+    async (protocol) => {
+      getStoredMeshProtocolMock.mockReturnValue(protocol);
+      const syncRadioChats = vi.fn().mockResolvedValue(undefined);
+      useMeshCoreMock.mockReturnValue({
+        ...createMeshCoreMock(),
+        syncRadioChats,
+        state: { status: 'configured', myNodeNum: 0x12345678, connectionType: 'serial' },
+      });
+      if (protocol === 'meshcore') {
+        setConnection(OFFLINE_MESHCORE_IDENTITY_ID, {
+          status: 'configured',
+          myNodeNum: 0x12345678,
+          connectionType: 'serial',
+          mqttStatus: 'disconnected',
+        });
+      }
+      renderApp();
+      if (protocol !== 'meshcore') {
+        expect(
+          screen.queryByRole('button', { name: 'Sync chats from radio' }),
+        ).not.toBeInTheDocument();
+        return;
+      }
+      const sync = await screen.findByRole('button', { name: 'Sync chats from radio' });
+      const advert = screen.getByRole('button', { name: 'Send flood advert' });
+      expect(sync.closest('header')).toBe(advert.closest('header'));
+      expect((advert.closest('[role="group"]') ?? advert).nextElementSibling).toContainElement(
+        sync,
+      );
+      await userEvent.setup().click(sync);
+      expect(syncRadioChats).toHaveBeenCalledOnce();
+    },
+  );
 
   it('passes only configured MeshCore channels through to ChatPanel', async () => {
     getStoredMeshProtocolMock.mockReturnValue('meshcore');
@@ -2544,14 +2723,14 @@ describe('App phone layout (bottom bar)', () => {
     );
   });
 
-  it('opens the launcher as a sheet with the protocol switcher from More', () => {
+  it('opens the launcher as a sheet with the protocol switcher from More', async () => {
     stubPhoneWindow();
     useDeviceMock.mockReturnValue(createDeviceMock());
     renderApp();
     const more = within(appRail()).getByRole('button', { name: 'More' });
     expect(more).toHaveAttribute('aria-haspopup', 'dialog');
     fireEvent.click(more);
-    const sheet = screen.getByRole('dialog', { name: 'All panels' });
+    const sheet = await screen.findByRole('dialog', { name: 'All panels' });
     expect(more).toHaveAttribute('aria-expanded', 'true');
     expect(
       within(sheet).getByRole('radiogroup', { name: 'Protocol switcher' }),
@@ -2566,7 +2745,7 @@ describe('App phone layout (bottom bar)', () => {
     );
   });
 
-  it('rebuilds sheet contacts when the protocol changes inside it', () => {
+  it('rebuilds sheet contacts when the protocol changes inside it', async () => {
     const nodesBefore = useNodeStore.getState();
     onTestFinished(() => {
       useNodeStore.setState(nodesBefore, true);
@@ -2578,7 +2757,7 @@ describe('App phone layout (bottom bar)', () => {
     upsertNode(OFFLINE_MESHCORE_IDENTITY_ID, { nodeId: 0x2222, longName: 'Ridge Relay' });
     renderApp();
     fireEvent.click(within(appRail()).getByRole('button', { name: 'More' }));
-    const sheet = screen.getByRole('dialog', { name: 'All panels' });
+    const sheet = await screen.findByRole('dialog', { name: 'All panels' });
     const search = () =>
       within(sheet).getByRole('textbox', {
         name: 'Search panels, contacts, channels and settings',

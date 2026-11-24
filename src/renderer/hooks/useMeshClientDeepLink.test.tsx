@@ -24,6 +24,7 @@ vi.mock('@/renderer/stores/reticulumPeerStore', () => ({
   refreshReticulumPeersFromSidecar: vi.fn().mockResolvedValue(undefined),
 }));
 
+import { resetQrChannelHandoffForTests } from '@/renderer/lib/qrChannelHandoff';
 import { registerReticulumKnownIdentity } from '@/renderer/lib/reticulum/reticulumSidecarReads';
 
 import { MeshClientDeepLinkHost } from './useMeshClientDeepLink';
@@ -35,6 +36,7 @@ const MC_SECRET = 'd'.repeat(32);
 
 describe('MeshClientDeepLinkHost', () => {
   beforeEach(() => {
+    resetQrChannelHandoffForTests();
     addToast.mockReset();
     onOpenUrl.mockReset();
     openUrlHandler = null;
@@ -166,8 +168,8 @@ describe('MeshClientDeepLinkHost', () => {
         expect((spy.mock.calls[0][0] as CustomEvent).detail.regionScope).toBe(
           scopeQuery.includes('unscoped') ? '' : scopeQuery ? '#metro' : undefined,
         );
-        // No MeshcoreChannelSection consumer → deferred / queued-for-review toast; pending kept.
-        expect(addToast).toHaveBeenCalledWith('qrIngest.meshcoreChannelImported', 'success');
+        // No MeshcoreChannelSection consumer → deferred pending toast; not marked imported yet.
+        expect(addToast).toHaveBeenCalledWith('qrIngest.meshcoreChannelPending', 'info');
         expect(
           screen.getByRole('button', { name: 'qrIngest.confirmMeshcoreChannelImportAction' }),
         ).toBeTruthy();

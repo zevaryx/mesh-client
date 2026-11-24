@@ -105,6 +105,50 @@ describe('humanizeSerialError', () => {
     mockPlatform('linux');
     expect(humanizeSerialError(new Error('unknown serial fault'), t)).toBe('unknown serial fault');
   });
+
+  it('uses in-app hold hint when another protocol still holds serial', () => {
+    mockPlatform('win32');
+    const result = humanizeSerialError(new Error('Failed to open serial port.'), t, {
+      inAppHolders: ['meshtastic'],
+    });
+    expect(result).toContain('connectionPanel.humanize.serial.inAppHoldHint');
+    expect(result).not.toContain('openFailedWindowsHint');
+  });
+
+  it('keeps external open-failed hint when no in-app holders', () => {
+    mockPlatform('win32');
+    const result = humanizeSerialError(new Error('Failed to open serial port.'), t, {
+      inAppHolders: [],
+    });
+    expect(result).toContain('openFailedWindowsHint');
+    expect(result).not.toContain('inAppHoldHint');
+  });
+
+  it('uses in-app hold hint for already-open when holders are present', () => {
+    mockPlatform('darwin');
+    const result = humanizeSerialError(new Error('The port is already open.'), t, {
+      inAppHolders: ['meshcore', 'meshcom'],
+    });
+    expect(result).toContain('connectionPanel.humanize.serial.inAppHoldHint');
+    expect(result).not.toContain('portStillOpenHint');
+  });
+
+  it('maps multiple matching serial devices to the ambiguous-match hint', () => {
+    mockPlatform('win32');
+    const result = humanizeSerialError(new Error('Multiple matching serial devices found'), t);
+    expect(result).toContain('Multiple matching serial devices found');
+    expect(result).toContain('connectionPanel.humanize.serial.ambiguousMatchHint');
+  });
+
+  it('maps no matching previously used serial device to the no-match hint', () => {
+    mockPlatform('win32');
+    const result = humanizeSerialError(
+      new Error('No matching previously used serial device found'),
+      t,
+    );
+    expect(result).toContain('No matching previously used serial device found');
+    expect(result).toContain('connectionPanel.humanize.serial.noMatchHint');
+  });
 });
 
 describe('humanizeHttpError', () => {
@@ -398,6 +442,16 @@ describe('humanizeBleError', () => {
   it('humanizes missing bluetoothctl with a non-empty hint', () => {
     mockPlatform('linux');
     const result = humanizeBleError(new Error('bluetoothctl not found'), t);
+    expect(result).not.toBe('');
+    expect(result).toContain('bluetoothctlMissingHint');
+  });
+
+  it('humanizes BlueZ D-Bus unavailable with the same hint', () => {
+    mockPlatform('linux');
+    const result = humanizeBleError(
+      new Error('BlueZ D-Bus unavailable — ensure bluetoothd is running'),
+      t,
+    );
     expect(result).not.toBe('');
     expect(result).toContain('bluetoothctlMissingHint');
   });

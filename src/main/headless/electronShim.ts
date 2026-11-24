@@ -235,7 +235,7 @@ export const dialog = {
     return Promise.resolve({ canceled: false, filePath: call.stageDownload(name) });
   },
   showErrorBox: (title: string, content: string): void => {
-    console.error(`[headless] ${title}: ${content}`); // log-injection-ok fixed app-authored startup error text
+    console.error(`mcL1508 [headless] ${title}: ${content}`); // log-injection-ok fixed app-authored startup error text
   },
 };
 

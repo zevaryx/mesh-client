@@ -18,6 +18,7 @@ import {
   RETICULUM_WS_MAX_MESSAGE_BYTES,
 } from '../shared/reticulumProxyLimits';
 import { MS_PER_SECOND } from '../shared/timeConstants';
+import { fetchErrorDetail } from './gatt-sidecar-proxy';
 import { sanitizeLogMessage } from './log-service';
 import { disableDecommissionedReticulumHubsInConfigDir } from './reticulum-decommissioned-hubs';
 import {
@@ -44,6 +45,8 @@ import { ReticulumStackSessionTracker } from './reticulumStackSessionTracker';
 
 const HEALTH_POLL_INTERVAL_MS = 250;
 const HEALTH_POLL_TIMEOUT_MS = 30 * MS_PER_SECOND;
+/** Keep recent sidecar stdout/stderr for exit diagnostics (loader / panic lines). */
+const SIDECAR_OUTPUT_RING_MAX = 20;
 /** Bound normal Stop's state flush and BLE detach before SIGTERM. */
 const PREPARE_STOP_TIMEOUT_MS = 1 * MS_PER_SECOND;
 /** Large state files need more time to serialize and synchronize during Quit. */
@@ -97,7 +100,32 @@ export function sidecarChildEnv(): NodeJS.ProcessEnv {
     env.USERPROFILE = process.env.USERPROFILE;
     env.LOCALAPPDATA = process.env.LOCALAPPDATA;
   }
+  // BlueZ / btleplug talk to the session bus; without these the HTTP shell may still
+  // start but GATT adapter discovery fails on Linux desktop sessions.
+  if (process.platform === 'linux') {
+    if (process.env.DBUS_SESSION_BUS_ADDRESS) {
+      env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS;
+    }
+    if (process.env.XDG_RUNTIME_DIR) {
+      env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+    }
+  }
   return env;
+}
+
+/** Prefer a prior child-exit reason over a bare undici "fetch failed" health-poll message. */
+export function preferSidecarExitErrorOverFetch(
+  exitLastError: string | undefined,
+  pollError: unknown,
+): string {
+  if (exitLastError && /^(exit |signal )/.test(exitLastError)) {
+    return exitLastError;
+  }
+  const pollMsg = pollError instanceof Error ? pollError.message : String(pollError);
+  if (pollMsg === 'fetch failed' || pollMsg.includes('fetch failed')) {
+    return fetchErrorDetail(pollError);
+  }
+  return pollMsg;
 }
 
 function assertProxyBodySize(body: unknown): void {
@@ -145,8 +173,11 @@ async function readResponseTextUpTo(res: Response, maxBytes: number): Promise<st
   } finally {
     try {
       await reader.cancel();
-    } catch {
-      // catch-no-log-ok: stream may already be closed/aborted by this point
+    } catch (e: unknown) {
+      console.debug(
+        '[main/reticulum-sidecar-manager] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
   }
   const merged = new Uint8Array(total);
@@ -176,12 +207,28 @@ async function findFreePort(host = '127.0.0.1'): Promise<number> {
 async function pollSidecarHealth(
   port: number,
   authToken: string,
+  opts?: {
+    isAlive?: () => boolean;
+    getExitError?: () => string | undefined;
+  },
 ): Promise<ReticulumStatusResponse> {
   const url = `http://127.0.0.1:${port}/api/v1/status`;
   const deadline = Date.now() + HEALTH_POLL_TIMEOUT_MS;
   let lastError = 'health poll timeout';
 
   while (Date.now() < deadline) {
+    const exitError = opts?.getExitError?.();
+    if (exitError && /^(exit |signal )/.test(exitError)) {
+      throw new Error(exitError);
+    }
+    if (opts?.isAlive && !opts.isAlive()) {
+      // Exit seen but drain may still be finalizing the child-local diagnostic — wait.
+      if (!exitError) {
+        await new Promise((r) => setTimeout(r, HEALTH_POLL_INTERVAL_MS));
+        continue;
+      }
+      throw new Error(exitError);
+    }
     try {
       const res = await fetch(url, {
         headers: sidecarAuthorizationHeaders(authToken),
@@ -197,8 +244,17 @@ async function pollSidecarHealth(
         lastError = `unexpected status field: ${body.status}`;
       }
     } catch (err) {
-      // catch-no-log-ok: health poll retries until deadline; lastError surfaces on timeout
-      lastError = err instanceof Error ? err.message : String(err);
+      console.debug(
+        '[main/reticulum-sidecar-manager] catch:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
+
+      lastError =
+        err instanceof Error && err.message === 'fetch failed'
+          ? fetchErrorDetail(err)
+          : err instanceof Error
+            ? err.message
+            : String(err);
     }
     await new Promise((r) => setTimeout(r, HEALTH_POLL_INTERVAL_MS));
   }
@@ -250,12 +306,40 @@ export class ReticulumSidecarManager extends EventEmitter {
   );
   private lastIssueStatusEmitAt = 0;
   private watchdogStop: (() => void) | null = null;
+  /** Recent normalized stdout/stderr lines from the current child (ring buffer). */
+  private recentSidecarOutput: string[] = [];
   private _status: ReticulumSidecarStatus = {
     running: false,
     port: 0,
     pid: null,
     healthy: true,
   };
+
+  private pushSidecarOutputLine(text: string): void {
+    this.recentSidecarOutput.push(text);
+    if (this.recentSidecarOutput.length > SIDECAR_OUTPUT_RING_MAX) {
+      this.recentSidecarOutput.shift();
+    }
+  }
+
+  private formatRecentSidecarOutput(): string {
+    return this.recentSidecarOutput.join(' | ');
+  }
+
+  private formatExitLastError(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): string | undefined {
+    if (signal) {
+      const tail = this.formatRecentSidecarOutput();
+      return tail ? `signal ${signal}: ${tail}` : `signal ${signal}`;
+    }
+    if (code != null && code !== 0) {
+      const tail = this.formatRecentSidecarOutput();
+      return tail ? `exit ${code}: ${tail}` : `exit ${code}`;
+    }
+    return undefined;
+  }
 
   resolveBinaryPath(): string {
     return resolveSidecarBinaryPath();
@@ -486,8 +570,11 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (this.startPromise && this.startAbortRequested) {
       try {
         await this.startPromise;
-      } catch {
-        // catch-no-log-ok: previous start aborted or failed; continue with a new start
+      } catch (e: unknown) {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       }
     }
     if (this.startPromise) {
@@ -527,8 +614,12 @@ export class ReticulumSidecarManager extends EventEmitter {
       try {
         await pollSidecarHealth(this._status.port, this.requireAuthToken());
         healthy = true;
-      } catch {
-        // catch-no-log-ok: reuseIfRunning health failed — stop stale process and start fresh
+      } catch (e: unknown) {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         await this.stopProc();
       }
       this.throwIfStartAborted(generation);
@@ -614,8 +705,11 @@ export class ReticulumSidecarManager extends EventEmitter {
       proc.kill('SIGKILL');
       throw new Error('Reticulum sidecar authentication pipe is unavailable');
     }
-    proc.stdin.on('error', () => {
-      // catch-no-log-ok: an early child exit may close stdin before end() flushes.
+    proc.stdin.on('error', (e: Error) => {
+      console.debug(
+        '[main/reticulum-sidecar-manager] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     });
     proc.stdin.end(
       `${JSON.stringify({ auth_token: authToken, capability_issuer_token: capabilityIssuerToken, capability_session_id: capabilitySessionId })}\n`,
@@ -623,12 +717,23 @@ export class ReticulumSidecarManager extends EventEmitter {
     this.proc = proc;
     this.bleOnly = bleOnly;
     this.tcpReadErrorDedupe.reset();
+    this.recentSidecarOutput = [];
+    // Child-local exit diagnostic — do not read this._status.lastError (prior spawn poison).
+    let childExitError: string | undefined;
+    let pendingExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    let stdoutEnded = proc.stdout == null;
+    let stderrEnded = proc.stderr == null;
+    let exitFinalized = false;
+    if (this._status.lastError) {
+      this._status = { ...this._status, lastError: undefined };
+    }
 
     // tracing-subscriber fmt() writes stderr (no with_writer). validate-config JSON
     // owns stdout, so both pipes share this line filter and the TCP read-error dedupe.
     const processOutputLine = (line: string): void => {
       const text = normalizeReticulumSidecarOutputLine(line);
       if (!text) return;
+      this.pushSidecarOutputLine(text);
       this.recordSidecarOutputLine(text);
       if (isReticulumSidecarAutoBeaconTxFailure(text)) {
         logReticulumSidecarStderrLine(
@@ -636,7 +741,7 @@ export class ReticulumSidecarManager extends EventEmitter {
           this.stderrDedupe,
           {
             warn: (message) => {
-              console.warn('[ReticulumSidecar]', message);
+              console.warn('mcL0279 [ReticulumSidecar]', message);
             },
             debug: (message) => {
               console.debug('[ReticulumSidecar]', message);
@@ -657,9 +762,34 @@ export class ReticulumSidecarManager extends EventEmitter {
         console.info('[ReticulumSidecar]', decision.message);
         return;
       }
-      console.warn('[ReticulumSidecar]', decision.message);
+      console.warn('mcL0280 [ReticulumSidecar]', decision.message);
     };
-    const bindOutputLines = (stream: typeof proc.stdout): void => {
+    const finalizeChildExit = (): void => {
+      if (exitFinalized || !pendingExit || !stdoutEnded || !stderrEnded) return;
+      exitFinalized = true;
+      const { code, signal } = pendingExit;
+      const lastError = this.formatExitLastError(code, signal);
+      childExitError = lastError;
+      const abnormal = lastError != null;
+      const exitSummary = `exited code=${code ?? 'null'} signal=${signal ?? 'null'}`;
+      if (abnormal) {
+        const tail = this.formatRecentSidecarOutput();
+        console.warn(
+          'mcL0281 [ReticulumSidecar]',
+          tail ? `${exitSummary}; last output: ${tail}` : exitSummary,
+        );
+      } else {
+        console.debug(`[ReticulumSidecar] ${exitSummary}`);
+      }
+      this._status = {
+        running: false,
+        port: this._status.port,
+        pid: null,
+        lastError,
+      };
+      this.emit('status', this.getStatus());
+    };
+    const bindOutputLines = (stream: typeof proc.stdout, which: 'stdout' | 'stderr'): void => {
       if (!stream) return;
       let buffer = '';
       stream.on('data', (chunk: Buffer) => {
@@ -671,12 +801,16 @@ export class ReticulumSidecarManager extends EventEmitter {
       stream.on('end', () => {
         if (buffer) processOutputLine(buffer);
         buffer = '';
+        if (which === 'stdout') stdoutEnded = true;
+        else stderrEnded = true;
+        finalizeChildExit();
       });
     };
-    bindOutputLines(proc.stdout);
-    bindOutputLines(proc.stderr);
+    bindOutputLines(proc.stdout, 'stdout');
+    bindOutputLines(proc.stderr, 'stderr');
     proc.on('exit', (code, signal) => {
-      console.debug(`[ReticulumSidecar] exited code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+      // Prompt detection: drop proc immediately so isAlive() fails; diagnostic waits for drain.
+      pendingExit = { code, signal };
       this.teardownWs();
       // The watchdog no-ops once proc is null, but leaving it armed leaks its interval
       // across the next spawn.
@@ -692,15 +826,25 @@ export class ReticulumSidecarManager extends EventEmitter {
         running: false,
         port: this._status.port,
         pid: null,
-        lastError: code != null && code !== 0 ? `exit ${code}` : undefined,
+        lastError: undefined,
       };
       this.emit('status', this.getStatus());
+      finalizeChildExit();
+    });
+    // Node emits close after stdio ends — finalize if end handlers already flushed.
+    proc.on('close', () => {
+      stdoutEnded = true;
+      stderrEnded = true;
+      finalizeChildExit();
     });
 
     try {
-      await pollSidecarHealth(port, authToken);
+      await pollSidecarHealth(port, authToken, {
+        isAlive: () => this.proc === proc,
+        getExitError: () => childExitError,
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = preferSidecarExitErrorOverFetch(childExitError, err);
       await this.stopProc();
       this._status = { running: false, port: 0, pid: null, lastError: msg };
       throw new Error(msg);
@@ -824,13 +968,19 @@ export class ReticulumSidecarManager extends EventEmitter {
     this.startLiveAbort?.abort();
     if (this.startPromise && !this.proc) {
       // Pre-spawn: do not await cargo — startOnce throws at next checkpoint.
-      void this.startPromise.catch(() => {
-        // catch-no-log-ok: aborted/failed start; stop continues without blocking UI
+      void this.startPromise.catch((e: unknown) => {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       });
     } else if (this.startPromise) {
       // Process already spawned (e.g. health poll): kill via stopProc; do not wait on health.
-      void this.startPromise.catch(() => {
-        // catch-no-log-ok: start fails when proc is killed mid-health-poll
+      void this.startPromise.catch((e: unknown) => {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
       });
     }
     if (this.stopPromise) {
@@ -869,8 +1019,11 @@ export class ReticulumSidecarManager extends EventEmitter {
       const forceKill = (): void => {
         try {
           proc.kill('SIGKILL');
-        } catch {
-          // catch-no-log-ok: process may already be gone during forced shutdown
+        } catch (e: unknown) {
+          console.debug(
+            '[main/reticulum-sidecar-manager] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
         }
         resolve();
       };
@@ -890,8 +1043,12 @@ export class ReticulumSidecarManager extends EventEmitter {
 
       try {
         proc.kill('SIGTERM');
-      } catch {
-        // catch-no-log-ok: process may already be gone when sending SIGTERM
+      } catch (e: unknown) {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         clearTimeout(killTimer);
         resolve();
       }
@@ -934,7 +1091,8 @@ export class ReticulumSidecarManager extends EventEmitter {
       }
     } catch (e: unknown) {
       console.debug(
-        `[ReticulumSidecar] ${operation} failed — continuing with SIGTERM:`,
+        '[ReticulumSidecar] %s failed — continuing with SIGTERM: %s',
+        operation,
         timedOut
           ? `Timed out after ${timeoutMs}ms`
           : sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
@@ -965,8 +1123,12 @@ export class ReticulumSidecarManager extends EventEmitter {
       if (!text) return { ok: true };
       try {
         return JSON.parse(text) as unknown;
-      } catch {
-        // catch-no-log-ok non-JSON GET body returned as plain text wrapper
+      } catch (e: unknown) {
+        console.debug(
+          '[main/reticulum-sidecar-manager] catch:',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+
         return { ok: true, body: text };
       }
     }
@@ -1139,8 +1301,12 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (!text) return { ok: true };
     try {
       return JSON.parse(text) as unknown;
-    } catch {
-      // catch-no-log-ok: empty or non-JSON DELETE body is treated as success
+    } catch (e: unknown) {
+      console.debug(
+        '[main/reticulum-sidecar-manager] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+
       return { ok: true };
     }
   }
@@ -1169,7 +1335,7 @@ export class ReticulumSidecarManager extends EventEmitter {
       socket.on('message', (data: Buffer) => {
         if (data.length > RETICULUM_WS_MAX_MESSAGE_BYTES) {
           console.warn(
-            `[ReticulumSidecar] ws message exceeded ${RETICULUM_WS_MAX_MESSAGE_BYTES} byte cap, dropping`,
+            `mcL0282 [ReticulumSidecar] ws message exceeded ${RETICULUM_WS_MAX_MESSAGE_BYTES} byte cap, dropping`,
           );
           return;
         }
@@ -1182,13 +1348,17 @@ export class ReticulumSidecarManager extends EventEmitter {
             type: parsed.type ?? 'message',
             payload: parsed.payload ?? parsed,
           });
-        } catch {
-          // catch-no-log-ok: non-JSON ws payloads are forwarded as raw text events
+        } catch (e: unknown) {
+          console.debug(
+            '[main/reticulum-sidecar-manager] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+
           this.emit('event', { type: 'message', payload: text });
         }
       });
       socket.on('error', (err: Error) => {
-        console.warn('[ReticulumSidecar] ws error:', sanitizeLogMessage(err.message));
+        console.warn('mcL0283 [ReticulumSidecar] ws error:', sanitizeLogMessage(err.message));
       });
       socket.on('close', () => {
         if (this.wsPort === port) {
@@ -1201,18 +1371,19 @@ export class ReticulumSidecarManager extends EventEmitter {
           try {
             socket.removeAllListeners();
             // ws abortHandshake emits 'error' on nextTick when closed while CONNECTING
-            socket.on('error', () => {
-              // catch-no-log-ok: intentional teardown; CONNECTING abort is expected
-            });
+            socket.on('error', () => {});
             socket.close();
-          } catch {
-            // catch-no-log-ok: socket may already be closed
+          } catch (e: unknown) {
+            console.debug(
+              '[main/reticulum-sidecar-manager] catch:',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+            );
           }
         },
       };
     } catch (err) {
       console.warn(
-        '[ReticulumSidecar] ws bridge unavailable:',
+        'mcL0284 [ReticulumSidecar] ws bridge unavailable:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       this.scheduleWsReconnect();
@@ -1237,7 +1408,7 @@ export class ReticulumSidecarManager extends EventEmitter {
       socket.on('message', (data: Buffer) => {
         if (data.length > RETICULUM_WS_MAX_MESSAGE_BYTES) {
           console.warn(
-            `[ReticulumSidecar] voice ws message exceeded ${RETICULUM_WS_MAX_MESSAGE_BYTES} byte cap, dropping`,
+            `mcL0285 [ReticulumSidecar] voice ws message exceeded ${RETICULUM_WS_MAX_MESSAGE_BYTES} byte cap, dropping`,
           );
           return;
         }
@@ -1249,12 +1420,15 @@ export class ReticulumSidecarManager extends EventEmitter {
             type: 'voice.audio',
             payload: parsed.payload ?? parsed,
           });
-        } catch {
-          // catch-no-log-ok: ignore non-JSON on the voice audio socket
+        } catch (e: unknown) {
+          console.debug(
+            '[main/reticulum-sidecar-manager] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
         }
       });
       socket.on('error', (err: Error) => {
-        console.warn('[ReticulumSidecar] voice ws error:', sanitizeLogMessage(err.message));
+        console.warn('mcL0286 [ReticulumSidecar] voice ws error:', sanitizeLogMessage(err.message));
       });
       socket.on('close', () => {
         if (this.wsPort === port) {
@@ -1266,18 +1440,19 @@ export class ReticulumSidecarManager extends EventEmitter {
         close: () => {
           try {
             socket.removeAllListeners();
-            socket.on('error', () => {
-              // catch-no-log-ok: intentional teardown; CONNECTING abort is expected
-            });
+            socket.on('error', () => {});
             socket.close();
-          } catch {
-            // catch-no-log-ok: socket may already be closed
+          } catch (e: unknown) {
+            console.debug(
+              '[main/reticulum-sidecar-manager] catch:',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+            );
           }
         },
       };
     } catch (err) {
       console.warn(
-        '[ReticulumSidecar] voice ws bridge unavailable:',
+        'mcL0287 [ReticulumSidecar] voice ws bridge unavailable:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       this.scheduleVoiceWsReconnect();

@@ -7,7 +7,7 @@
 import { app, ipcMain } from 'electron';
 
 import { isChannelIdentityKey } from '../../shared/channelIdentityKey';
-import { clampQueryLimit } from '../../shared/clampQueryLimit';
+import { chatReceivedAtForDb } from '../../shared/chatReceivedAt';
 import { NODES_LAST_HEARD_SEC_SQL, normalizeLastHeardToUnixSec } from '../../shared/lastHeardUnits';
 import { sanitizeUnicodeReactionScalar } from '../../shared/reactionEmoji';
 import {
@@ -16,33 +16,36 @@ import {
   clearMeshtasticMessagesByChannel,
 } from '../channelIdentityDb';
 import {
+  DB_SAVE_NODE_PATH_MAX_BYTES,
   deleteNodesBySource,
   deleteNodesWithoutLongname,
+  MAX_SAVE_NODES_BATCH,
   migrateRfStubNodes,
   prunePositionHistory,
   prunePositionHistoryPerNode,
   sanitizeExemptNodeIdsArg,
+  saveNodeRow,
+  saveNodesBatch,
   searchMessages,
+  toNodeUpsertParams,
   upsertNodePath,
 } from '../database';
 import type { NodeSqliteDB } from '../db-compat';
 import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from '../db-ipc-lifecycle';
 import { listMeshtasticDmPeersFromDb } from '../listDmPeers';
+import { saveNodeRowViaSibling, toNodeUpsertParamsViaSibling } from '../loadNodeUpsert';
 import { sanitizeLogMessage } from '../log-service';
 import { decodePathPayload, isPathPacket } from '../meshcore-path-decoder';
+import { persistMeshtasticMessage } from '../meshtasticMessageRow';
+import { migrateMeshtasticNodeNumInDb } from '../meshtasticNodeRenumber';
 import {
-  meshtasticNodePublicKeyHexOrNull,
-  migrateMeshtasticNodeNumInDb,
-} from '../meshtasticNodeRenumber';
-import {
+  exportRendererMemorySamples,
   insertRendererMemorySample,
-  summarizeRendererMemorySamples,
 } from '../renderer-memory-samples';
-import { errorMessageText } from '../sanitize-log-message';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 import {
   capStatusString,
-  DB_SAVE_NODE_PATH_MAX_BYTES,
+  optionalNonNegativeSafeInteger,
   safeMeshcoreRadioNodeId,
   safeNonNegativeInt,
   safeNonNegativeSafeInteger,
@@ -56,13 +59,9 @@ import {
  * Shared by `db:saveMessage` and the main-process background ingest; callers validate first.
  */
 export function insertMeshtasticMessageRow(db: NodeSqliteDB, message: SaveMessageInput) {
-  const stmt = db.prepareOnce(`
-      INSERT OR IGNORE INTO messages (sender_id, sender_name, payload, channel, timestamp, packet_id, status, error, emoji, reply_id, to_node, mqtt_status, received_via, reply_preview_text, reply_preview_sender, rx_hops, via_store_forward, radio_node_id, channel_key)
-      VALUES (@sender_id, @sender_name, @payload, @channel, @timestamp, @packet_id, @status, @error, @emoji, @reply_id, @to_node, @mqtt_status, @received_via, @reply_preview_text, @reply_preview_sender, @rx_hops, @via_store_forward, @radio_node_id, @channel_key)
-    `);
   const radioNodeId = message.radioNodeId != null ? Number(message.radioNodeId) >>> 0 : 0;
   const validReceivedVia = ['rf', 'mqtt', 'both'];
-  return stmt.run({
+  return persistMeshtasticMessage(db, {
     sender_id: safeNonNegativeInt(message.sender_id),
     sender_name: message.sender_name,
     payload: message.payload,
@@ -79,8 +78,10 @@ export function insertMeshtasticMessageRow(db: NodeSqliteDB, message: SaveMessag
       message.receivedVia != null && validReceivedVia.includes(message.receivedVia)
         ? message.receivedVia
         : null,
-    reply_preview_text: message.replyPreviewText ?? null,
-    reply_preview_sender: message.replyPreviewSender ?? null,
+    reply_preview_text:
+      typeof message.replyPreviewText === 'string' ? message.replyPreviewText : null,
+    reply_preview_sender:
+      typeof message.replyPreviewSender === 'string' ? message.replyPreviewSender : null,
     rx_hops:
       message.rxHops != null &&
       typeof message.rxHops === 'number' &&
@@ -90,6 +91,7 @@ export function insertMeshtasticMessageRow(db: NodeSqliteDB, message: SaveMessag
     via_store_forward: message.viaStoreForward ? 1 : 0,
     radio_node_id: radioNodeId > 0 ? radioNodeId : null,
     channel_key: isChannelIdentityKey(message.channelKey) ? message.channelKey : null,
+    received_at: chatReceivedAtForDb(message.receivedAt),
   });
 }
 
@@ -101,78 +103,21 @@ export function upsertMeshtasticNodeRow(
   db: NodeSqliteDB,
   node: Record<string, unknown> & { node_id: number },
 ) {
-  const stmt = db.prepareOnce(`
-      INSERT INTO nodes (node_id, long_name, short_name, hw_model, snr, rssi, battery, last_heard, latitude, longitude, role, hops_away, via_mqtt, voltage, channel_utilization, air_util_tx, altitude, favorited, source, num_packets_rx_bad, num_rx_dupe, num_packets_rx, num_packets_tx, hops, path, public_key)
-      VALUES (@node_id, @long_name, @short_name, @hw_model, @snr, @rssi, @battery, @last_heard, @latitude, @longitude, @role, @hops_away, @via_mqtt, @voltage, @channel_utilization, @air_util_tx, @altitude,
-        COALESCE((SELECT favorited FROM nodes WHERE node_id = @node_id), 0),
-        @source, @num_packets_rx_bad, @num_rx_dupe, @num_packets_rx, @num_packets_tx, @hops, @path, @public_key)
-      ON CONFLICT(node_id) DO UPDATE SET
-        long_name = COALESCE(NULLIF(excluded.long_name, ''), nodes.long_name),
-        short_name = COALESCE(NULLIF(excluded.short_name, ''), nodes.short_name),
-        hw_model = COALESCE(NULLIF(excluded.hw_model, ''), nodes.hw_model),
-        snr = COALESCE(excluded.snr, nodes.snr),
-        rssi = COALESCE(excluded.rssi, nodes.rssi),
-        battery = COALESCE(excluded.battery, nodes.battery),
-        last_heard = CASE WHEN excluded.last_heard IS NOT NULL AND excluded.last_heard > 0 THEN excluded.last_heard ELSE nodes.last_heard END,
-        latitude = CASE WHEN excluded.latitude IS NOT NULL AND excluded.latitude != 0 THEN excluded.latitude ELSE nodes.latitude END,
-        longitude = CASE WHEN excluded.longitude IS NOT NULL AND excluded.longitude != 0 THEN excluded.longitude ELSE nodes.longitude END,
-        role = COALESCE(excluded.role, nodes.role),
-        hops_away = CASE
-          WHEN excluded.hops_away IS NOT NULL AND (nodes.hops_away IS NULL OR excluded.hops_away < nodes.hops_away) THEN excluded.hops_away
-          ELSE nodes.hops_away
-        END,
-        via_mqtt = COALESCE(excluded.via_mqtt, nodes.via_mqtt),
-        voltage = COALESCE(excluded.voltage, nodes.voltage),
-        channel_utilization = COALESCE(excluded.channel_utilization, nodes.channel_utilization),
-        air_util_tx = COALESCE(excluded.air_util_tx, nodes.air_util_tx),
-        altitude = COALESCE(excluded.altitude, nodes.altitude),
-        source = CASE
-          WHEN nodes.source = 'mqtt' AND excluded.source = 'rf' AND COALESCE(excluded.via_mqtt, 0) = 1 THEN 'mqtt'
-          ELSE COALESCE(excluded.source, nodes.source, 'rf')
-        END,
-        num_packets_rx_bad = COALESCE(excluded.num_packets_rx_bad, num_packets_rx_bad),
-        num_rx_dupe = COALESCE(excluded.num_rx_dupe, num_rx_dupe),
-        num_packets_rx = COALESCE(excluded.num_packets_rx, num_packets_rx),
-        num_packets_tx = COALESCE(excluded.num_packets_tx, num_packets_tx),
-        hops = CASE
-          WHEN excluded.hops IS NOT NULL AND (nodes.hops IS NULL OR excluded.hops < nodes.hops) THEN excluded.hops
-          ELSE nodes.hops
-        END,
-        path = COALESCE(excluded.path, nodes.path),
-        public_key = COALESCE(excluded.public_key, nodes.public_key)
-    `);
-  return stmt.run({
-    // Every named parameter needs a value; the renderer sends full rows, background-ingest
-    // patches only what a packet carried (the upsert keeps stored values for nulls).
-    long_name: null,
-    short_name: null,
-    hw_model: null,
-    snr: null,
-    battery: null,
-    latitude: null,
-    longitude: null,
-    role: null,
-    hops_away: node.hops_away ?? null,
-    rssi: null,
-    voltage: null,
-    channel_utilization: null,
-    air_util_tx: null,
-    altitude: null,
-    source: 'rf',
-    num_packets_rx_bad: null,
-    num_rx_dupe: null,
-    num_packets_rx: null,
-    num_packets_tx: null,
-    ...node,
-    last_heard:
-      node.last_heard != null && Number(node.last_heard) > 0
-        ? normalizeLastHeardToUnixSec(Number(node.last_heard))
-        : (node.last_heard ?? null),
-    via_mqtt: node.via_mqtt != null ? (node.via_mqtt ? 1 : 0) : null,
-    hops: node.hops ?? node.hops_away ?? null,
-    path: node.path != null ? JSON.stringify(node.path) : null,
-    public_key: meshtasticNodePublicKeyHexOrNull(node.public_key_hex),
-  });
+  // The renderer sends full rows; background ingest patches only what a packet carried, so the
+  // identity fields it leaves out default to null (the shared upsert keeps stored values for nulls).
+  return saveNodeRowViaSibling(
+    db,
+    toNodeUpsertParamsViaSibling({
+      long_name: null,
+      short_name: null,
+      hw_model: null,
+      snr: null,
+      battery: null,
+      latitude: null,
+      longitude: null,
+      ...node,
+    }),
+  );
 }
 
 /** Append one `position_history` point (shared with the background ingest). */
@@ -204,49 +149,8 @@ export function registerMeshtasticDbIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('db:getMessages', (event, channel?: number, limit = 200) => {
-    if (!validateIpcSender(event)) throw new Error('db:getMessages: unauthorized sender');
-    try {
-      const safeLimit = clampQueryLimit(limit, { default: 1000, max: 10000 });
-      const db = getDbForIpc('db:getMessages');
-      if (!db) return [];
-      const columns = `id, sender_id, sender_name, payload, channel, timestamp,
-         packet_id AS packetId, status, error, emoji, reply_id AS replyId, to_node,
-         mqtt_status AS mqttStatus, received_via AS receivedVia,
-         reply_preview_text AS replyPreviewText, reply_preview_sender AS replyPreviewSender,
-         rx_hops AS rxHops, via_store_forward AS viaStoreForward,
-         radio_node_id AS radioNodeId, channel_key AS channelKey`;
-      let rows: Record<string, unknown>[];
-      if (channel != null) {
-        const ch = safeNonNegativeInt(channel);
-        rows = db
-          .prepareOnce(
-            `SELECT ${columns} FROM messages WHERE channel = ? ORDER BY timestamp DESC LIMIT ?`,
-          )
-          .all(ch, safeLimit) as Record<string, unknown>[];
-      } else {
-        rows = db
-          .prepareOnce(`SELECT ${columns} FROM messages ORDER BY timestamp DESC LIMIT ?`)
-          .all(safeLimit) as Record<string, unknown>[];
-      }
-
-      // Map to_node back to `to` for the renderer; drop invalid reaction scalars from legacy rows
-      return rows.map((r) => {
-        const { to_node, emoji: emojiRaw, viaStoreForward: viaSfRaw, ...rest } = r;
-        const emoji =
-          emojiRaw != null ? (sanitizeUnicodeReactionScalar(emojiRaw) ?? undefined) : undefined;
-        const viaStoreForward = viaSfRaw === 1 || viaSfRaw === true;
-        return {
-          ...rest,
-          emoji,
-          to: to_node ?? undefined,
-          ...(viaStoreForward ? { viaStoreForward: true } : {}),
-        };
-      });
-    } catch (err) {
-      finishDbIpcHandler('db:getMessages', err);
-    }
-  });
+  // `db:getMessages` lives in `identity-hydration.js` beside the Meshtastic cold-hydrate query
+  // it shares columns and load order with (out of the measured main bundle).
 
   ipcMain.handle('db:listMeshtasticDmPeers', (event, ownNodeId: unknown, limit?: unknown) => {
     try {
@@ -270,11 +174,50 @@ export function registerMeshtasticDbIpcHandlers(): void {
           throw new Error('db:saveNode: path too large');
         }
       }
-      const db = getDbForIpc('db:saveNode');
-      if (!db) return { changes: 0 };
-      return upsertMeshtasticNodeRow(db, node);
+      if (!getDbForIpc('db:saveNode')) return { changes: 0 };
+      return saveNodeRow(toNodeUpsertParams(node));
     } catch (err) {
       finishDbIpcHandler('db:saveNode', err);
+    }
+  });
+
+  ipcMain.handle('db:saveNodes', (event, nodes) => {
+    if (!validateIpcSender(event)) throw new Error('db:saveNodes: unauthorized sender');
+    try {
+      if (!Array.isArray(nodes)) throw new Error('db:saveNodes: nodes must be an array');
+      if (nodes.length > MAX_SAVE_NODES_BATCH) {
+        throw new Error(`db:saveNodes: array exceeds ${MAX_SAVE_NODES_BATCH} rows`);
+      }
+      if (!getDbForIpc('db:saveNodes')) {
+        if (nodes.length > 0) throw new Error('db:saveNodes: database unavailable');
+        return { saved: 0, dropped: 0 };
+      }
+      const params = [];
+      let dropped = 0;
+      for (const node of nodes) {
+        try {
+          validateSaveNode(node);
+          if (node.path != null) {
+            const pathJson = JSON.stringify(node.path);
+            if (pathJson.length > DB_SAVE_NODE_PATH_MAX_BYTES) {
+              dropped++;
+              continue;
+            }
+          }
+          params.push(toNodeUpsertParams(node));
+        } catch (e: unknown) {
+          console.debug(
+            '[main/index] catch:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+
+          dropped++;
+        }
+      }
+      const result = saveNodesBatch(params);
+      return { saved: result.saved, dropped: result.dropped + dropped };
+    } catch (err) {
+      finishDbIpcHandler('db:saveNodes', err);
     }
   });
 
@@ -361,6 +304,9 @@ export function registerMeshtasticDbIpcHandlers(): void {
         bytes?: unknown;
         source?: unknown;
         sessionId?: unknown;
+        jsHeapBytes?: unknown;
+        totalJsHeapBytes?: unknown;
+        domNodes?: unknown;
       },
     ) => {
       if (!validateIpcSender(event)) {
@@ -385,6 +331,9 @@ export function registerMeshtasticDbIpcHandlers(): void {
           source,
           app_version: app.getVersion(),
           session_id: sessionId,
+          js_heap_bytes: optionalNonNegativeSafeInteger(sample?.jsHeapBytes),
+          total_js_heap_bytes: optionalNonNegativeSafeInteger(sample?.totalJsHeapBytes),
+          dom_nodes: optionalNonNegativeSafeInteger(sample?.domNodes),
         });
       } catch (err) {
         finishDbIpcHandler('db:recordRendererMemorySample', err);
@@ -406,9 +355,10 @@ export function registerMeshtasticDbIpcHandlers(): void {
           minBytes: null,
           maxBytes: null,
           spanMs: null,
+          samples: [],
         };
       }
-      return summarizeRendererMemorySamples(db);
+      return exportRendererMemorySamples(db);
     } catch (err) {
       finishDbIpcHandler('db:getRendererMemorySampleSummary', err);
     }
@@ -872,7 +822,7 @@ export function registerMeshtasticDbIpcHandlers(): void {
         // RF echo may have inserted the real packet_id before this runs; drop orphan temp row.
         deleteByPacketId.run(oldPid);
       } catch (err) {
-        const msg = errorMessageText(err);
+        const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('UNIQUE constraint failed')) {
           deleteByPacketId.run(oldPid);
           return;

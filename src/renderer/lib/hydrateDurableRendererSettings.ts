@@ -2,6 +2,7 @@ import { hydrateMecpBlockedSenders } from '@/renderer/stores/mecpBlockStore';
 import { hydrateReticulumDismissedContacts } from '@/renderer/stores/reticulumPeerStore';
 import { hydrateTakRelayPrefs } from '@/renderer/stores/takRelayPrefsStore';
 import { hydrateWeatherFilterPreferences } from '@/renderer/stores/weatherFilterStore';
+import { hydrateWordFilterPreferences } from '@/renderer/stores/wordFilterStore';
 import { MS_PER_SECOND } from '@/shared/timeConstants';
 
 import { hydrateChatLastRead } from './chatPanelProtocolStorage';
@@ -24,7 +25,7 @@ async function hydrateFromDatabase(): Promise<void> {
       break;
     } catch (error) {
       console.warn(
-        '[hydrateDurableRendererSettings] SQLite read failed',
+        'mcL0841 [hydrateDurableRendererSettings] SQLite read failed',
         errLikeToLogString(error),
       );
     }
@@ -34,6 +35,7 @@ async function hydrateFromDatabase(): Promise<void> {
   if (settings === undefined) throw new Error('Saved settings database unavailable');
   await hydrateRendererPreferences(settings);
   hydrateWeatherFilterPreferences();
+  hydrateWordFilterPreferences();
   hydrateReticulumDismissedContacts();
   const results = await Promise.allSettled([
     hydrateChatLastRead(settings),
@@ -44,7 +46,7 @@ async function hydrateFromDatabase(): Promise<void> {
   for (const result of results) {
     if (result.status === 'rejected') {
       console.warn(
-        '[hydrateDurableRendererSettings] hydration failed',
+        'mcL0842 [hydrateDurableRendererSettings] hydration failed',
         errLikeToLogString(result.reason),
       );
     }

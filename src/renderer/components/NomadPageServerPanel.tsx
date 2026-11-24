@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { isValidMicronPageName } from '@/renderer/lib/nomad/micronPageName';
@@ -16,11 +16,13 @@ import {
   setServing as setServingApi,
   setServingContentSource,
 } from '@/renderer/lib/nomad/nomadServingApi';
+import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import type { NomadServingPageEntry, NomadServingStatus } from '@/shared/nomad-types';
 
 import MicronPageEditor from './MicronPageEditor';
 import NomadPageAccessDialog from './NomadPageAccessDialog';
 import { INPUT_BOX_CLASS } from './ui/formClasses';
+import { Switch } from './ui/Switch';
 
 /** Starter body for a brand-new page so the preview is not blank. */
 const NEW_PAGE_TEMPLATE = '>New page\n\nEdit this text.\n';
@@ -67,7 +69,7 @@ export default function NomadPageServerPanel({
       if (!code) return;
       if (lastLoggedHostingError !== code) {
         lastLoggedHostingError = code;
-        console.warn('[NomadHosting]', code);
+        console.warn('mcL0500 [NomadHosting]', code);
       }
       setError(humanizeNomadPageError(code, t));
     },
@@ -165,7 +167,8 @@ export default function NomadPageServerPanel({
         }
         if (!opts?.skipRefresh) await refresh();
       } catch (e) {
-        // catch-no-log-ok surfaced in the panel error state
+        console.debug('[renderer/components/NomadPageServerPanel] catch:', e);
+
         setError(humanizeNomadPageError(String(e), t) || t(failKey));
       } finally {
         setBusy(false);
@@ -176,7 +179,28 @@ export default function NomadPageServerPanel({
 
   const setServing = async (enabled: boolean) => {
     await runServingAction(async () => {
-      const body = await setServingApi({ enabled, displayName });
+      const body = await setServingApi({
+        enabled,
+        displayName,
+        allowExecutablePages: status?.allow_executable_pages ?? false,
+      });
+      if (body.ok) {
+        displayNameDirtyRef.current = false;
+        if (body.serving?.display_name != null) {
+          setDisplayName(body.serving.display_name);
+        }
+      }
+      return body;
+    }, 'nomadNetwork.serving.failed');
+  };
+
+  const setAllowExecutablePages = async (allow: boolean) => {
+    await runServingAction(async () => {
+      const body = await setServingApi({
+        enabled: status?.enabled ?? status?.running === true,
+        displayName,
+        allowExecutablePages: allow,
+      });
       if (body.ok) {
         displayNameDirtyRef.current = false;
         if (body.serving?.display_name != null) {
@@ -199,7 +223,7 @@ export default function NomadPageServerPanel({
       }
       const body = await setServingContentSource(picked.path);
       if (!body.ok) {
-        console.warn('[NomadHosting] content source set failed:', body.error);
+        console.warn('mcL0501 [NomadHosting] content source set failed:', body.error);
         setError(
           humanizeNomadPageError(body.error, t) || t('nomadNetwork.serving.contentSourceFailed'),
         );
@@ -231,7 +255,7 @@ export default function NomadPageServerPanel({
       // Pass the listed path through verbatim; it is what the read route expects.
       const res = await getServingPageRaw(entry.path);
       if (!res.ok) {
-        console.warn('[NomadHosting] page read failed:', res.error);
+        console.warn('mcL0502 [NomadHosting] page read failed:', res.error);
         // Do not open an empty editor over a page we failed to read.
         setError(humanizeNomadPageError(res.error, t) || t('nomadNetwork.serving.openError'));
         return;
@@ -248,7 +272,7 @@ export default function NomadPageServerPanel({
     try {
       const res = await deleteServingPage(path);
       if (!res.ok) {
-        console.warn('[NomadHosting] page delete failed:', res.error);
+        console.warn('mcL0503 [NomadHosting] page delete failed:', res.error);
         setError(humanizeNomadPageError(res.error, t) || t('nomadNetwork.serving.deleteError'));
         return;
       }
@@ -263,19 +287,21 @@ export default function NomadPageServerPanel({
     const hash = status?.destination_hash;
     if (!hash) return;
     try {
-      await navigator.clipboard.writeText(hash);
+      await writeClipboardText(hash);
       setCopied(true);
       window.setTimeout(() => {
         setCopied(false);
       }, 1500);
     } catch (e) {
-      // catch-no-log-ok surfaced in the panel error state
+      console.debug('[renderer/components/NomadPageServerPanel] catch:', e);
+
       setError(humanizeNomadPageError(String(e), t));
     }
   };
 
   const serving = status?.running === true;
   const stats = status?.stats;
+  const executablePagesSupported = useMemo(() => window.electronAPI.getPlatform() !== 'win32', []);
   const canPreview =
     serving && Boolean(status?.destination_hash) && typeof onPreviewHostedSite === 'function';
   const hasContentSource = Boolean(status?.content_source?.trim());
@@ -355,6 +381,22 @@ export default function NomadPageServerPanel({
         />
       </label>
 
+      <div data-setting-anchor="nomadNetwork.serving.allowExecutablePages">
+        <Switch
+          checked={Boolean(status?.allow_executable_pages)}
+          disabled={busy || !sidecarRunning || !executablePagesSupported}
+          onChange={(next) => {
+            void setAllowExecutablePages(next);
+          }}
+          label={t('nomadNetwork.serving.allowExecutablePages')}
+          description={
+            executablePagesSupported
+              ? t('nomadNetwork.serving.allowExecutablePagesHint')
+              : t('nomadNetwork.serving.allowExecutablePagesUnsupported')
+          }
+        />
+      </div>
+
       <div data-setting-anchor="nomadNetwork.serving.startStop" className="flex flex-wrap gap-2">
         <button
           type="button"
@@ -417,6 +459,7 @@ export default function NomadPageServerPanel({
             pages: status?.page_count ?? 0,
             files: status?.file_count ?? 0,
             requests: stats.request_count,
+            visitors: stats.visitors ?? 0,
           })}
         </p>
       ) : null}

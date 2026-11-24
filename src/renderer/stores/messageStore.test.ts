@@ -1,14 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { meshcoreNodeHash } from '@/shared/meshcoreNodeHash';
 
+import { MAX_IN_MEMORY_CHAT_MESSAGES } from '../lib/chatInMemoryBuffer';
 import {
   openHeardRepeatWindow,
   recordMeshcoreRfRx,
   resetHeardRepeatWindowsForTests,
 } from '../lib/meshcore/heardRepeatTracker';
+import * as meshtasticMessageLoadLimit from '../lib/meshtasticMessageLoadLimit';
+import type { Protocol } from '../lib/protocols/Protocol';
 import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import { mockConsoleWarn } from '../lib/vitestConsoleMock';
+import { addIdentity, removeIdentity } from './identityStore';
 import {
   addMessage,
   mergeMessageRecordsFromDbForIdentity,
@@ -397,5 +401,294 @@ describe('messageStore events', () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe('messageStore live trim', () => {
+  const TRIM_ID = 'identity-trim-mt';
+
+  beforeEach(() => {
+    useMessageStore.setState({ messages: {} });
+    useRelayCoverageStore.setState({ coverage: {} });
+    resetHeardRepeatWindowsForTests();
+    vi.spyOn(meshtasticMessageLoadLimit, 'getMeshtasticMessageLoadLimit').mockReturnValue(3);
+    addIdentity({
+      id: TRIM_ID,
+      protocol: { type: 'meshtastic' } as unknown as Protocol,
+      signature: '',
+      transports: [],
+      createdAt: 0,
+      lastSeenAt: 0,
+    });
+  });
+
+  afterEach(() => {
+    removeIdentity(TRIM_ID);
+    vi.restoreAllMocks();
+  });
+
+  it('addMessage drops oldest rows past the Meshtastic load limit', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('old'), timestamp: 1 });
+    addMessage(TRIM_ID, { ...sampleRecord('mid'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('new'), timestamp: 3 });
+    addMessage(TRIM_ID, { ...sampleRecord('newest'), timestamp: 4 });
+
+    const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(Object.keys(bucket).sort()).toEqual(['mid', 'new', 'newest']);
+    expect(bucket.old).toBeUndefined();
+  });
+
+  it('upsertMessage insert trims; update of an existing id does not', () => {
+    upsertMessage(TRIM_ID, { ...sampleRecord('a'), timestamp: 1 });
+    upsertMessage(TRIM_ID, { ...sampleRecord('b'), timestamp: 2 });
+    upsertMessage(TRIM_ID, { ...sampleRecord('c'), timestamp: 3 });
+    expect(Object.keys(useMessageStore.getState().messages[TRIM_ID] ?? {})).toHaveLength(3);
+
+    upsertMessage(TRIM_ID, { ...sampleRecord('a'), timestamp: 1, payload: 'edited' });
+    const afterUpdate = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(Object.keys(afterUpdate).sort()).toEqual(['a', 'b', 'c']);
+    expect(afterUpdate.a?.payload).toBe('edited');
+
+    upsertMessage(TRIM_ID, { ...sampleRecord('d'), timestamp: 4 });
+    const afterInsert = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(Object.keys(afterInsert).sort()).toEqual(['b', 'c', 'd']);
+  });
+
+  it('bulk upsertMessageRecordsForIdentity does not trim past the live cap', () => {
+    upsertMessageRecordsForIdentity(TRIM_ID, [
+      { ...sampleRecord('b1'), timestamp: 1 },
+      { ...sampleRecord('b2'), timestamp: 2 },
+      { ...sampleRecord('b3'), timestamp: 3 },
+      { ...sampleRecord('b4'), timestamp: 4 },
+    ]);
+    expect(Object.keys(useMessageStore.getState().messages[TRIM_ID] ?? {}).sort()).toEqual([
+      'b1',
+      'b2',
+      'b3',
+      'b4',
+    ]);
+  });
+
+  it('removes relay coverage for an evicted message id', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('old'), timestamp: 1 });
+    useRelayCoverageStore.getState().set(TRIM_ID, 'old', {
+      protocol: 'meshtastic',
+      mode: 'predicted',
+      predictedRelayHops: 1,
+    });
+    addMessage(TRIM_ID, { ...sampleRecord('mid'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('new'), timestamp: 3 });
+    addMessage(TRIM_ID, { ...sampleRecord('newest'), timestamp: 4 });
+
+    expect(useRelayCoverageStore.getState().coverageFor(TRIM_ID, 'old')).toBeUndefined();
+    expect(useMessageStore.getState().messages[TRIM_ID]?.old).toBeUndefined();
+  });
+
+  it('drops multiple oldest rows when the live cap shrinks mid-session', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('a'), timestamp: 1 });
+    addMessage(TRIM_ID, { ...sampleRecord('b'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('c'), timestamp: 3 });
+    expect(Object.keys(useMessageStore.getState().messages[TRIM_ID] ?? {})).toHaveLength(3);
+
+    vi.mocked(meshtasticMessageLoadLimit.getMeshtasticMessageLoadLimit).mockReturnValue(1);
+    addMessage(TRIM_ID, { ...sampleRecord('d'), timestamp: 4 });
+
+    const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(Object.keys(bucket)).toEqual(['d']);
+  });
+});
+
+describe.each(['meshcore', 'reticulum'] as const)(
+  'messageStore live trim hard cap (%s)',
+  (type) => {
+    const TRIM_ID = `identity-trim-${type}`;
+
+    beforeEach(() => {
+      useMessageStore.setState({ messages: {} });
+      useRelayCoverageStore.setState({ coverage: {} });
+      // Meshtastic load limit stays tiny so a mistaken branch would under-cap.
+      vi.spyOn(meshtasticMessageLoadLimit, 'getMeshtasticMessageLoadLimit').mockReturnValue(3);
+      addIdentity({
+        id: TRIM_ID,
+        protocol: { type } as unknown as Protocol,
+        signature: '',
+        transports: [],
+        createdAt: 0,
+        lastSeenAt: 0,
+      });
+    });
+
+    afterEach(() => {
+      removeIdentity(TRIM_ID);
+      vi.restoreAllMocks();
+    });
+
+    it(`retains ${MAX_IN_MEMORY_CHAT_MESSAGES} after live overflow past the hard cap`, () => {
+      const seeded: MessageRecord[] = [];
+      for (let i = 0; i < MAX_IN_MEMORY_CHAT_MESSAGES; i++) {
+        seeded.push({ ...sampleRecord(`m${i}`), timestamp: i + 1 });
+      }
+      // Bulk seed avoids O(n²) live inserts; one live add exercises the non-Meshtastic cap.
+      replaceMessageRecordsForIdentity(TRIM_ID, seeded);
+      addMessage(TRIM_ID, {
+        ...sampleRecord('overflow'),
+        timestamp: MAX_IN_MEMORY_CHAT_MESSAGES + 1,
+      });
+
+      const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+      expect(Object.keys(bucket)).toHaveLength(MAX_IN_MEMORY_CHAT_MESSAGES);
+      expect(bucket.m0).toBeUndefined();
+      expect(bucket.overflow).toBeDefined();
+      expect(meshtasticMessageLoadLimit.getMeshtasticMessageLoadLimit).not.toHaveBeenCalled();
+    });
+  },
+);
+
+describe('messageStore MeshCore fair channel floors', () => {
+  const TRIM_ID = 'identity-trim-meshcore-floors';
+
+  beforeEach(() => {
+    useMessageStore.setState({ messages: {} });
+    addIdentity({
+      id: TRIM_ID,
+      protocol: { type: 'meshcore' } as unknown as Protocol,
+      signature: '',
+      transports: [],
+      createdAt: 0,
+      lastSeenAt: 0,
+    });
+  });
+
+  afterEach(() => {
+    removeIdentity(TRIM_ID);
+  });
+
+  it('keeps a quiet channel when a live insert follows a >2000 fair hydration', () => {
+    const seeded: MessageRecord[] = [];
+    for (let channel = 0; channel < 21; channel++) {
+      for (let i = 0; i < 100; i++) {
+        seeded.push({
+          ...sampleRecord(`${channel}-${i}`),
+          channelIndex: channel,
+          timestamp: channel * 1_000 + i,
+        });
+      }
+    }
+    replaceMessageRecordsForIdentity(TRIM_ID, seeded);
+    addMessage(TRIM_ID, {
+      ...sampleRecord('live'),
+      channelIndex: 20,
+      timestamp: 999_999,
+    });
+
+    const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(bucket['0-0']).toBeDefined();
+    expect(Object.values(bucket).filter((message) => message.channelIndex === 0)).toHaveLength(100);
+    expect(bucket.live).toBeDefined();
+  });
+});
+
+describe('messageStore live trim keeps sending rows', () => {
+  const TRIM_ID = 'identity-trim-sending';
+
+  beforeEach(() => {
+    useMessageStore.setState({ messages: {} });
+    vi.spyOn(meshtasticMessageLoadLimit, 'getMeshtasticMessageLoadLimit').mockReturnValue(2);
+    addIdentity({
+      id: TRIM_ID,
+      protocol: { type: 'meshtastic' } as unknown as Protocol,
+      signature: '',
+      transports: [],
+      createdAt: 0,
+      lastSeenAt: 0,
+    });
+  });
+
+  afterEach(() => {
+    removeIdentity(TRIM_ID);
+    vi.restoreAllMocks();
+  });
+
+  it('does not evict a sending row when a newer message arrives', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('old'), timestamp: 1, status: 'sending' });
+    addMessage(TRIM_ID, { ...sampleRecord('mid'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('new'), timestamp: 3 });
+    const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(bucket.old?.status).toBe('sending');
+    expect(bucket.new).toBeDefined();
+    expect(bucket.mid).toBeUndefined();
+  });
+
+  it('emits added only when the inserted id remains', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('a'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('b'), timestamp: 3 });
+    const events: MessageStoreEvent[] = [];
+    const unsubscribe = subscribeMessageStoreEvents((event) => {
+      events.push(event);
+    });
+    // A record that arrives already carrying an older receipt is the oldest row, so the cap drops it.
+    addMessage(TRIM_ID, { ...sampleRecord('ancient'), timestamp: 1, receivedAt: 1 });
+    unsubscribe();
+    expect(useMessageStore.getState().messages[TRIM_ID]?.ancient).toBeUndefined();
+    expect(events.filter((event) => event.type === 'added')).toEqual([]);
+  });
+
+  it('keeps a message that just arrived with an old sender clock and drops the oldest receipt', () => {
+    addMessage(TRIM_ID, { ...sampleRecord('a'), timestamp: 2 });
+    addMessage(TRIM_ID, { ...sampleRecord('b'), timestamp: 3 });
+    addMessage(TRIM_ID, { ...sampleRecord('late clock'), timestamp: 1 });
+    const bucket = useMessageStore.getState().messages[TRIM_ID] ?? {};
+    expect(Object.keys(bucket).sort()).toEqual(['b', 'late clock']);
+  });
+});
+
+describe('messageStore receipt times', () => {
+  const ID = 'identity-receipts';
+  const stored = (id: string) => useMessageStore.getState().messages[ID]?.[id];
+
+  beforeEach(() => {
+    useMessageStore.setState({ messages: {} });
+  });
+
+  it('stamps a first sighting and keeps that receipt when the message arrives again', () => {
+    upsertMessage(ID, sampleRecord('m'));
+    const first = stored('m')?.receivedAt;
+    expect(typeof first).toBe('number');
+    upsertMessage(ID, { ...sampleRecord('m'), receivedAt: first! + 5_000 });
+    addMessage(ID, { ...sampleRecord('m'), payload: 'edited', receivedAt: first! + 9_000 });
+    expect(stored('m')?.receivedAt).toBe(first);
+  });
+
+  it('takes an earlier receipt carried by a merged copy of the same message', () => {
+    upsertMessage(ID, sampleRecord('m'));
+    upsertMessage(ID, { ...sampleRecord('m'), receivedAt: 42 });
+    expect(stored('m')?.receivedAt).toBe(42);
+  });
+
+  it('leaves a row loaded without a receipt without one when the message arrives again', () => {
+    replaceMessageRecordsForIdentity(ID, [sampleRecord('old')]);
+    upsertMessage(ID, sampleRecord('old'));
+    addMessage(ID, { ...sampleRecord('old'), payload: 'again' });
+    expect(stored('old')?.receivedAt).toBeUndefined();
+  });
+
+  it('lets a stored row without a receipt win over a live stamp, and keeps an earlier stored one', () => {
+    upsertMessage(ID, sampleRecord('replayed old'));
+    upsertMessage(ID, { ...sampleRecord('kept'), receivedAt: 500 });
+    mergeMessageRecordsFromDbForIdentity(ID, [
+      { ...sampleRecord('replayed old'), status: 'acked' },
+      { ...sampleRecord('kept'), receivedAt: 900, status: 'acked' },
+    ]);
+    expect(stored('replayed old')?.receivedAt).toBeUndefined();
+    expect(stored('kept')?.receivedAt).toBe(500);
+    upsertMessageRecordsForIdentity(ID, [{ ...sampleRecord('kept'), receivedAt: 300 }]);
+    expect(stored('kept')?.receivedAt).toBe(300);
+  });
+
+  it('keeps the first receipt when a sent row is renamed onto its delivered copy', () => {
+    upsertMessage(ID, { ...sampleRecord('pending'), receivedAt: 100, status: 'sending' });
+    upsertMessage(ID, { ...sampleRecord('hash'), receivedAt: 200, status: 'acked' });
+    renameMessageId(ID, 'pending', 'hash');
+    expect(stored('hash')?.receivedAt).toBe(100);
   });
 });

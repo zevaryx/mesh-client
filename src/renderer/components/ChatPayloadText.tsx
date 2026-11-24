@@ -12,6 +12,7 @@ import {
   SignalReportChip,
 } from '@/renderer/components/chat/ChatStructuredPayloads';
 import { buildStaticTileUrl, parseLocationMessage } from '@/renderer/lib/chatLocationUtils';
+import { parseChatMarkdown, renderChatMarkdownNodes } from '@/renderer/lib/chatMarkdown';
 import { isSafeChatUrl, parseChatMentionSegments } from '@/renderer/lib/chatMentionSegments';
 import { parseDroneReport } from '@/renderer/lib/droneReportParse';
 import {
@@ -128,8 +129,8 @@ function LinkPreview({
       .then((result: LinkPreviewData | null) => {
         if (!cancelled) setPreview(result);
       })
-      .catch(() => {
-        // catch-no-log-ok: silent failure per design — no preview shown on error
+      .catch((e: unknown) => {
+        console.debug('[renderer/components/ChatPayloadText] catch:', e);
       });
     return () => {
       cancelled = true;
@@ -158,8 +159,8 @@ function LinkPreview({
   let hostname = '';
   try {
     hostname = new URL(url).hostname;
-  } catch {
-    // catch-no-log-ok: url already validated upstream
+  } catch (e: unknown) {
+    console.debug('[renderer/components/ChatPayloadText] catch:', e);
   }
 
   return (
@@ -192,8 +193,9 @@ function HttpsLinkPreview({
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:') return null;
-  } catch {
-    // catch-no-log-ok invalid URL segments do not receive previews
+  } catch (e: unknown) {
+    console.debug('[renderer/components/ChatPayloadText] catch:', e);
+
     return null;
   }
 
@@ -385,7 +387,11 @@ export function ChatPayloadText({
             )
           ) : (
             <span key={`t-${i}`} className="whitespace-pre-wrap">
-              {highlightCaseInsensitive(seg.text, query)}
+              {renderChatMarkdownNodes(
+                parseChatMarkdown(seg.text),
+                `t-${i}`,
+                query.trim() ? (text) => highlightCaseInsensitive(text, query) : undefined,
+              )}
             </span>
           ),
         )}

@@ -17,7 +17,6 @@ import {
   readReticulumAttachmentAsDataUrl,
   takeReticulumAttachmentImageRateToken,
 } from '../reticulum-attachment-image';
-import { errorMessageText } from '../sanitize-log-message';
 import { validateIpcSender } from '../validate-ipc-sender';
 
 /** Register chat content handlers. Channel name literals keep check:ipc-contract aligned. */
@@ -48,8 +47,8 @@ export function registerChatContentIpcHandlers(): void {
       return { dataUrl };
     } catch (err) {
       console.error(
-        '[IPC] chat:readReticulumAttachmentAsDataUrl failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0127 [IPC] chat:readReticulumAttachmentAsDataUrl failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }
@@ -69,8 +68,8 @@ export function registerChatContentIpcHandlers(): void {
       return { dataBase64 };
     } catch (err) {
       console.error(
-        '[IPC] chat:readReticulumAttachmentBytes failed:',
-        sanitizeLogMessage(errorMessageText(err)),
+        'mcL0128 [IPC] chat:readReticulumAttachmentBytes failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
     }

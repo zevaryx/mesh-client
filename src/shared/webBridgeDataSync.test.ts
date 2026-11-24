@@ -18,6 +18,14 @@ describe('webBridgeDataSync', () => {
       kind: 'nodes',
     });
     expect(webBridgeDataChangeFor('db:saveReticulumMessage')?.protocol).toBe('reticulum');
+    expect(webBridgeDataChangeFor('db:saveMeshcomMessage')).toEqual({
+      protocol: 'meshcom',
+      kind: 'messages',
+    });
+    expect(webBridgeDataChangeFor('db:saveMeshcomContact')).toEqual({
+      protocol: 'meshcom',
+      kind: 'nodes',
+    });
     for (const channel of [
       'db:saveNode',
       'db:savePositionHistory',
@@ -37,6 +45,7 @@ describe('webBridgeDataSync', () => {
 
   it('validates pushed payloads', () => {
     expect(isWebBridgeDataChange({ protocol: 'meshcore', kind: 'nodes' })).toBe(true);
+    expect(isWebBridgeDataChange({ protocol: 'meshcom', kind: 'messages' })).toBe(true);
     expect(isWebBridgeDataChange({ protocol: 'x', kind: 'nodes' })).toBe(false);
     expect(
       isWebBridgeLinkChange({

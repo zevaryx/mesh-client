@@ -647,9 +647,10 @@ if ! pnpm run lint:md; then
   exit 1
 fi
 
-# Lint code
+# Lint code — match ci.yaml: two workers + eslint.ci.config.mjs. format:check already
+# covered Prettier for ts/tsx/js/jsx; unbounded workers OOM type-aware lint on GHA (~4GB).
 echo "Running ESLint..."
-if ! pnpm run lint; then
+if ! pnpm run lint --concurrency 2 --config eslint.ci.config.mjs; then
   print_error "ESLint check failed."
   exit 1
 fi
@@ -719,9 +720,22 @@ if ! pnpm run check:console-log; then
   exit 1
 fi
 
+if ! pnpm run check:log-ids; then
+  print_error "Log message ID check failed."
+  exit 1
+fi
+
 if ! pnpm run check:silent-catches; then
   print_error "Silent catch policy check failed."
   exit 1
+fi
+
+# Semgrep runs locally (pre-commit + dev setup), not in GitHub Actions — saves CI time.
+if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  if ! pnpm run check:semgrep; then
+    print_error "Semgrep check failed (auto + .semgrep.yml). Research findings before dismissing; update .semgrep.yml if a rule is wrong for this repo."
+    exit 1
+  fi
 fi
 
 if ! pnpm run check:url-hostname-sanitization; then

@@ -190,6 +190,22 @@ describe('useMeshcoreRuntime auto-reconnect (regression)', () => {
     expect(prepareBody).not.toContain('setConnectedMeshcoreBleMac(null)');
     const failureBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleRfConnectFailure');
     expect(failureBody).toContain('preserveOrClearMeshcoreBleSuppression');
+    expect(failureBody).toContain('meshcoreConnectionParamsRef.current.serialPort = null');
+    expect(failureBody).not.toContain('meshcoreConnectionParamsRef.current = null');
+  });
+
+  it('preserves BLE connection params in handleRfConnectFailure for lease-yield reconnect', () => {
+    const failureBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleRfConnectFailure');
+    expect(failureBody).not.toContain('meshcoreConnectionParamsRef.current = null');
+    expect(RUNTIME_SOURCE).toMatch(
+      /onBleLeaseReleased[\s\S]*?meshcoreConnectionParamsRef\.current\?\.rfType !== 'ble'/,
+    );
+  });
+
+  it('serial disconnect registration requires an active connection handle', () => {
+    expect(RUNTIME_SOURCE).toMatch(
+      /isSerialConnected:\s*\(\)\s*=>[\s\S]*?meshcoreConnectionParamsRef\.current\?\.rfType === 'serial'[\s\S]*?connRef\.current != null/,
+    );
   });
 
   it('pre-arms MeshCore BLE MAC suppress on runtime mount before Meshtastic NodeDB race', () => {
@@ -252,7 +268,7 @@ describe('useMeshcoreRuntime auto-reconnect (regression)', () => {
       /const shouldAbortPing = evaluateMeshcorePingRouteAbort\(\{[\s\S]*?floodPrimeExhausted[\s\S]*?pathResolvedComposed: pathResolved\.composed/,
     );
     expect(RUNTIME_SOURCE).toMatch(
-      /radioContactPathLen != null &&[\s\S]*?radioContactPathLen >= 0[\s\S]*?ensureBestPathLoaded\(nodeId\)/,
+      /meshcoreRadioContactRoute\(radioContactPathLen\) != null\s*\) \{\s*try \{\s*const selPrime = await usePathHistoryStore\s*\.getState\(\)\s*\.ensureBestPathLoaded\(nodeId\)/,
     );
   });
 
@@ -711,12 +727,30 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     );
   });
 
-  it('uses short TCP timeout for post-connect self telemetry', () => {
+  it('uses short TCP timeout for post-connect companion self telemetry', () => {
     expect(RUNTIME_SOURCE).toMatch(
       /transportType === 'tcp'[\s\S]*?MESHCORE_POST_CONNECT_SELF_TELEMETRY_TIMEOUT_MS/,
     );
     expect(RUNTIME_SOURCE).not.toMatch(
       /runPostConnectSelfTelemetryIfReady[\s\S]{0,800}MESHCORE_TELEMETRY_TIMEOUT_MS/,
+    );
+    expect(RUNTIME_SOURCE).toMatch(
+      /runPostConnectSelfTelemetryIfReady[\s\S]*?requestSelfTelemetryMeshCoreRef/,
+    );
+    expect(RUNTIME_SOURCE).toContain('runMeshcoreSelfTelemetryRequest');
+    // Post-connect must not use the 36-byte repeater telemetry path for self GPS.
+    expect(RUNTIME_SOURCE).not.toMatch(
+      /runPostConnectSelfTelemetryIfReady[\s\S]{0,600}requestTelemetryMeshCoreRef/,
+    );
+  });
+
+  it('discards self telemetry replies after setup generation changes', () => {
+    const body = extractUseCallbackBody(RUNTIME_SOURCE, 'requestSelfTelemetry');
+    expect(body).toMatch(
+      /const setupGen = meshcoreSetupGenerationRef\.current[\s\S]*?await runMeshcoreSelfTelemetryRequest/,
+    );
+    expect(body).toMatch(
+      /await runMeshcoreSelfTelemetryRequest[\s\S]*?meshcoreSetupGenerationRef\.current !== setupGen[\s\S]*?return;[\s\S]*?applyMeshcoreTelemetryLpp/,
     );
   });
 
@@ -761,9 +795,14 @@ describe('meshcoreConnSideEffects disconnected handler (regression)', () => {
     expect(CONN_EVENTS_SOURCE).toMatch(/isMeshcoreSyncNextMessageTimeoutError\(e\)[\s\S]*?break;/);
   });
 
-  it('syncs rawPacketsRef inside event 136 setRawPackets updater (same-tick hop correlation)', () => {
+  it('eagerly syncs rawPacketsRef on RF RX before batched setRawPackets (same-tick hop correlation)', () => {
     expect(RF_RX_RUNTIME_SOURCE).toMatch(
-      /setRawPackets\(\(prev\) => \{[\s\S]*?rawPacketsRef\.current = trimmed;[\s\S]*?return trimmed;/,
+      /rawPacketsRef\.current = computeNextRawPacketLog\([\s\S]*?meshcoreRawPacketAppenderFor\(deps\)\.append\(rxEntry\)/,
+    );
+    expect(RF_RX_RUNTIME_SOURCE).toContain('syncBeforeCommit:');
+    // Commit must not clobber a ref that eager appends already advanced past this batch.
+    expect(RF_RX_RUNTIME_SOURCE).toMatch(
+      /syncBeforeCommit:\s*\(next\)\s*=>\s*\{[\s\S]*?cur\.length > next\.length/,
     );
   });
 });
@@ -799,6 +838,12 @@ describe('useMeshcoreRuntime prepareRfConnect driver teardown (regression)', () 
     expect(tcpGuardIdx).toBeGreaterThan(-1);
     expect(openHopClearIdx).toBeLessThan(tcpGuardIdx);
     expect(bridgeClearIdx).toBeLessThan(tcpGuardIdx);
+  });
+
+  it('clears MeshCore radio self position before each transport open', () => {
+    const prepareBody = extractUseCallbackBody(RUNTIME_SOURCE, 'prepareRfConnect');
+    expect(prepareBody).toContain("clearRadioSelfPosition('meshcore')");
+    expect(prepareBody).toContain('refreshOurPositionGenerationRef.current += 1');
   });
 
   it('clears connection params on manual prepare and latches provisional params before open', () => {

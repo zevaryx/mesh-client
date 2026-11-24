@@ -36,6 +36,13 @@ export const SOURCE_POLICY_RULES: SourcePolicyRule[] = [
     message: 'Use loadRuntimeSource() from sourceContractTestHelpers',
   },
   {
+    id: 'runtime-disabled-stub-uses-inert-base',
+    include: ['src/renderer/runtime/*RuntimeDisabledStub.ts'],
+    require: /createInertProtocolRuntimeBase/,
+    message:
+      'Disabled/pre-live runtime stubs must spread createInertProtocolRuntimeBase() so App paint adapters never see missing Maps/arrays',
+  },
+  {
     id: 'chat-export-incremental-cap',
     include: ['src/main/chatExportFormat.ts'],
     forbid: /formatChatExportLinesWithTotalCap[\s\S]*?formatChatExportLines\s*\(/,
@@ -89,6 +96,18 @@ export const SOURCE_POLICY_RULES: SourcePolicyRule[] = [
     include: ['src/renderer/lib/defaultAppSettings.ts'],
     require: /mecpComposeEnabled:\s*false/,
     message: 'mecpComposeEnabled must default false (EMCOMM safety S14)',
+  },
+  {
+    id: 'renderer-clipboard-via-helper',
+    include: ['src/renderer/**/*.ts', 'src/renderer/**/*.tsx'],
+    exclude: [
+      'src/renderer/**/*.test.ts',
+      'src/renderer/**/*.test.tsx',
+      'src/renderer/lib/writeClipboardText.ts',
+    ],
+    forbid: /\bnavigator\.clipboard\.writeText\b/,
+    message:
+      'Copy with writeClipboardText() (lib/writeClipboardText.ts) or CopyButton: sandboxed Electron renderers often reject navigator.clipboard, and the helper uses the preload clipboard IPC',
   },
   {
     id: 'renderer-font-size-in-rem',
@@ -163,8 +182,42 @@ export const SOURCE_POLICY_RULES: SourcePolicyRule[] = [
     when: /(?:data-setting-anchor|anchorId)\s*=\s*["']/,
     // Two or three lower-camel segments, spelled out as alternatives to avoid nested quantifiers.
     forbid:
-      /(?:data-setting-anchor|anchorId)\s*=\s*(["'])(?!(?:connection|chat|games|rrc|nomadNetwork|remote|nodes|map|radio|modules|admin|rooms|telemetry|security|tak|incident|app|diagnostics|stats|sniffer|rf|graph|topology)\.(?:[a-z][a-zA-Z0-9]*|[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*)\1)/,
+      /(?:data-setting-anchor|anchorId)\s*=\s*(["'])(?!(?:connection|chat|scheduledBroadcasts|games|rrc|nomadNetwork|remote|nodes|map|radio|modules|admin|rooms|telemetry|security|tak|incident|app|diagnostics|stats|sniffer|rf|graph|topology)\.(?:[a-z][a-zA-Z0-9]*|[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*)\1)/,
     message:
       'Setting anchor ids are <slotCamel>.<subsectionCamel>.<settingCamel> and live in the owning panel (see docs/development/settings-search.md)',
+  },
+  {
+    id: 'meshcore-cli-received-single-writer',
+    include: ['src/renderer/runtime/useMeshcoreRuntime.ts'],
+    forbid: /type:\s*['"]received['"]/,
+    message:
+      'Wire-originated CLI received lines belong in handleCliResponse; runtime may only append local [Error: …] (suppress with source-policy-ok)',
+  },
+  {
+    id: 'app-no-inline-chat-pipeline',
+    include: ['src/renderer/App.tsx'],
+    forbid: /messageRecordsToChatMessages\s*\(|repairMeshtasticReplyPreviews\s*\(/,
+    message:
+      'Store→ChatMessage pipeline belongs in useProtocolChatMessages / ChatSurface — not inline in App.tsx',
+  },
+  {
+    id: 'e2e-no-bare-app-close',
+    include: ['e2e/**/*.ts'],
+    exclude: ['e2e/electronApp.ts'],
+    forbid: /\bapp(?:\?\.|!\.|\.)close\s*\(/,
+    message:
+      'Use closeElectronApplication / closeApp / teardownApp so hung Electron cannot burn the Playwright test/worker timeout (macOS E2E flake)',
+  },
+  {
+    id: 'main-executeJavaScript-browser-safe',
+    include: ['src/main/**/*.ts'],
+    exclude: ['src/main/**/*.test.ts'],
+    when: /executeJavaScript\s*\(\s*`/,
+    // Bound to the template literal (no nested backticks) so later main-side
+    // sanitizeLogMessage / catch (e: unknown) after the closing ` do not match.
+    forbid:
+      /executeJavaScript\s*\(\s*`[^`]*?(?:sanitizeLogMessage\s*\(|catch\s*\(\s*\w+\s*:\s*unknown\s*\))[^`]*`/,
+    message:
+      'Injected executeJavaScript templates must stay browser-safe JS — no sanitizeLogMessage() calls or TypeScript catch (e: unknown); sanitize on the main side after return',
   },
 ];

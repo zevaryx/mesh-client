@@ -14,6 +14,9 @@
  * - `chat:showItemInFolder` reports `ok: false`: the file is on the server (Save… downloads it).
  * - Electron chooser / power-save signals (`serial-port-*`, `device-*`) are dropped: Web Serial has
  *   its own chooser in the browser and the server has no close-prevention or power-save blocker.
+ * - The live map pop-out (`liveMap:*`) is a separate OS window. The web bridge reports
+ *   `liveMap.available: false`, so the renderer never offers it; these answers keep a stray call
+ *   defined (nothing open, `liveMap:open` rejects) and drop its fire-and-forget updates.
  *
  * Clipboard, window focus and session-data clearing run in the browser instead
  * (`preload/web/browserLocalInvokes.ts`), so they never reach the server.
@@ -37,6 +40,12 @@ export const HEADLESS_WINDOW_INVOKE_CHANNELS = [
   'media:ensureMicrophoneAccess',
   'media:ensureCameraAccess',
   'chat:showItemInFolder',
+  'liveMap:open',
+  'liveMap:close',
+  'liveMap:getOpen',
+  'liveMap:init',
+  'liveMap:setAlwaysOnTop',
+  'liveMap:dock',
 ] as const;
 
 /** Fire-and-forget channels dropped here (Electron chooser / tray / power-save signals). */
@@ -47,11 +56,18 @@ export const HEADLESS_DROPPED_SEND_CHANNELS = [
   'serial-port-selected',
   'serial-port-cancelled',
   // Electron's Web Bluetooth pairing prompt (setBluetoothPairingHandler); LoRa BLE pairs through
-  // the sidecar or bluetoothctl instead, so there is never a pending prompt to answer.
+  // the sidecar or BlueZ over D-Bus instead, so there is never a pending prompt to answer.
   'bluetooth-provide-pin',
   'bluetooth-cancel-pairing',
   'ble-reset-pairing-retry-count',
+  // Live map pop-out updates (no pop-out window exists in a browser).
+  'liveMap:publish',
+  'liveMap:reportView',
+  'liveMap:selectNode',
 ] as const;
+
+export const HEADLESS_LIVE_MAP_UNAVAILABLE =
+  'the live map pop-out is a desktop window; it is not available in the web UI';
 
 export const HEADLESS_QUIT_UNAVAILABLE =
   'quitting is not available from a browser; stop the mesh-client server instead';
@@ -64,7 +80,8 @@ function noopInvoke(channel: string): void {
 
 function dropSend(channel: string): void {
   ipcMain.on(channel, (event: IpcMainEvent) => {
-    if (!validateIpcSender(event)) console.warn(`[headless] ${channel}: unauthorized sender`);
+    if (!validateIpcSender(event))
+      console.warn(`mcL1514 [headless] ${channel}: unauthorized sender`);
   });
 }
 
@@ -115,6 +132,22 @@ export function registerHeadlessAppHandlers(): void {
     assertIpcSender(event, 'chat:showItemInFolder');
     return { ok: false };
   });
+
+  ipcMain.handle('liveMap:open', (event) => {
+    assertIpcSender(event, 'liveMap:open');
+    throw new Error(HEADLESS_LIVE_MAP_UNAVAILABLE);
+  });
+  noopInvoke('liveMap:close');
+  ipcMain.handle('liveMap:getOpen', (event) => {
+    assertIpcSender(event, 'liveMap:getOpen');
+    return [];
+  });
+  ipcMain.handle('liveMap:init', (event) => {
+    assertIpcSender(event, 'liveMap:init');
+    return null;
+  });
+  noopInvoke('liveMap:setAlwaysOnTop');
+  noopInvoke('liveMap:dock');
 
   for (const channel of HEADLESS_DROPPED_SEND_CHANNELS) dropSend(channel);
 }

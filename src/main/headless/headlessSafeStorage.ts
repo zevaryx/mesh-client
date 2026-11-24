@@ -55,7 +55,7 @@ export function createHeadlessSafeStorage(keyMaterial: string | null): HeadlessS
     encryptString: (plainText) => {
       const k = requireKey();
       const iv = randomBytes(IV_BYTES);
-      const cipher = createCipheriv('aes-256-gcm', k, iv);
+      const cipher = createCipheriv('aes-256-gcm', k, iv, { authTagLength: TAG_BYTES });
       const body = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
       return Buffer.concat([FORMAT_PREFIX, iv, cipher.getAuthTag(), body]);
     },
@@ -73,6 +73,8 @@ export function createHeadlessSafeStorage(keyMaterial: string | null): HeadlessS
         'aes-256-gcm',
         k,
         encrypted.subarray(FORMAT_PREFIX.length, ivEnd),
+        // Pin the tag length so a truncated tag cannot pass authentication.
+        { authTagLength: TAG_BYTES },
       );
       decipher.setAuthTag(encrypted.subarray(ivEnd, headerBytes));
       // A wrong key or tampered ciphertext fails authentication here and throws.

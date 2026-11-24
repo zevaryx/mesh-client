@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildChatDmPeerIndex,
+  buildParkedChatDmPeerIndex,
   chatDmPeerMessageCounts,
   mergeChatDmPeerDbRows,
 } from './chatDmPeerIndex';
@@ -70,6 +71,28 @@ describe('buildChatDmPeerIndex', () => {
     expect(index.has(12)).toBe(false);
   });
 
+  it.each([
+    ['meshtastic', 0],
+    ['meshcore', -1],
+  ] as const)(
+    'keeps the latest %s DM arrival per peer, not the latest stamp',
+    (protocol, channel) => {
+      const index = buildChatDmPeerIndex(
+        [
+          msg({ channel, sender_id: 2, to: 1, timestamp: 5_000, receivedAt: 5_000 }),
+          // Peer 2's clock runs behind: stamped earlier, arrived later.
+          msg({ channel, sender_id: 2, to: 1, timestamp: 1_000, receivedAt: 9_000 }),
+          // Saved before arrival times were kept, so its stamp stands in.
+          msg({ channel, sender_id: 3, to: 1, timestamp: 7_000 }),
+        ],
+        OWN,
+        protocol,
+      );
+      expect(index.get(2)?.lastMessageAt).toBe(9_000);
+      expect(index.get(3)?.lastMessageAt).toBe(7_000);
+    },
+  );
+
   it('chatDmPeerMessageCounts matches index counts', () => {
     const messages = [
       msg({ channel: 0, sender_id: 2, to: 1, timestamp: 1000 }),
@@ -77,6 +100,15 @@ describe('buildChatDmPeerIndex', () => {
     ];
     const counts = chatDmPeerMessageCounts(messages, OWN, 'meshtastic');
     expect(counts.get(2)).toBe(2);
+  });
+
+  it('buildParkedChatDmPeerIndex merges session and SQLite rows without chat scans', () => {
+    const index = buildParkedChatDmPeerIndex(
+      [{ node_id: 9, last_message_at: 5000 }],
+      [{ node_id: 7, last_message_at: 8000 }],
+    );
+    expect([...index.keys()].sort((a, b) => a - b)).toEqual([7, 9]);
+    expect(index.get(9)?.lastMessageAt).toBe(5000);
   });
 
   it('mergeChatDmPeerDbRows keeps newer lastMessageAt and existing counts', () => {

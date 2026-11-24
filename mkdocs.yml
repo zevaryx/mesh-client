@@ -1,7 +1,7 @@
 site_name: Colorado Mesh Client
 site_url: https://colorado-mesh.github.io/mesh-client/
 site_description: >-
-  Cross-platform desktop client for Meshtastic, MeshCore, and Reticulum (LXMF) mesh networks.
+  Cross-platform desktop client for Meshtastic, MeshCore, Reticulum (LXMF), and MeshCom mesh networks.
 repo_url: https://github.com/Colorado-Mesh/mesh-client
 repo_name: Colorado-Mesh/mesh-client
 edit_uri: edit/main/docs/
@@ -106,11 +106,21 @@ nav:
   - Release notes:
       - Catch up (unreleased): release-notes/ai-catch-up.md
   - User Guide:
+      - Chat and messaging: chat.md
+      - Catch up (AI summaries): ai-catch-up.md
+      - Scheduled Broadcasts: scheduled-broadcasts.md
+      - Maps and offline maps: maps.md
+      - TAK gateway: tak.md
+      - Firmware and device maintenance: firmware.md
+      - Meshtastic guide: meshtastic.md
+      - MeshCore guide: meshcore.md
+      - Settings and shortcuts: settings.md
       - Live Traffic Map: live-traffic-map.md
       - Reticulum Setup Guide: reticulum-setup-guide.md
       - Reticulum: reticulum.md
       - EMCOMM (MECP & Incident Command): emcomm.md
       - Key Backup & Crypto: key-backup-and-crypto.md
+      - Database Encryption Decision: database-encryption-decision.md
       - Meshtastic Telemetry: meshtastic-telemetry-local-client.md
       - Notification Sounds: notification-sounds.md
       - Localization: localization.md
@@ -119,6 +129,7 @@ nav:
       - Troubleshooting: troubleshooting.md
       - MeshCore Troubleshooting: troubleshooting-meshcore.md
       - Reticulum Troubleshooting: troubleshooting-reticulum.md
+      - MeshCom Troubleshooting: troubleshooting-meshcom.md
       - Diagnostics: diagnostics.md
       - Log Analysis: log-analysis.md
       - Community: https://coloradomesh.org/
@@ -130,6 +141,7 @@ nav:
       - CI/CD: ci-cd.md
       - Release Process: release-process.md
       - Service Announcements: service-announcements.md
+      - Tests & Interoperability: interop.md
       - Meshtastic & MeshCore Parity: meshcore-meshtastic-parity.md
       - Reticulum Development: reticulum-development.md
       - Reticulum Sidecar IPC: reticulum-sidecar-ipc.md
@@ -141,21 +153,29 @@ nav:
           - Architecture quick reference: development/architecture-quick-ref.md
           - Common issues: development/common-issues.md
           - Renderer hooks: development/renderer-hooks.md
+          - Renderer performance: development/renderer-performance.md
           - Renderer storage: development/renderer-storage.md
           - Renderer origin and recovery: development/renderer-origin-coi.md
           - BLE and serial: development/ble-serial.md
           - Chat: development/chat.md
+          - Scheduled Broadcasts: development/scheduled-broadcasts.md
+          - Contact Cards / Team Roster: development/team-roster.md
           - AI summaries: development/ai-summarization.md
           - Mobile UI prototype (draft): development/mobile-prototype.md
           - Connection panel: development/connection-panel.md
           - Meshtastic: development/meshtastic.md
+          - Firmware flash: development/firmware-flash.md
           - MQTT: development/mqtt.md
           - MeshCore Repeaters: development/meshcore-repeaters.md
           - MeshCore Rooms: development/meshcore-rooms.md
           - MeshCore companion CLI: development/meshcore-companion-cli.md
+          - MeshCom: development/meshcom.md
+          - Adding a MeshProtocol: development/adding-a-protocol.md
           - EMCOMM: development/emcomm.md
           - MECP: development/mecp.md
+          - TAK gateway: development/tak.md
           - Offline maps: development/offline-maps.md
+          - Internet weather: development/internet-weather.md
           - Live packet map: development/live-packet-map.md
           - Settings search: development/settings-search.md
           - Headless web UI: development/headless-webui.md

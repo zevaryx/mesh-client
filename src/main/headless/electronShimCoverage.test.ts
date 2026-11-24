@@ -10,29 +10,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import * as esbuild from 'esbuild';
 import { describe, expect, it } from 'vitest';
 
 import * as shim from './electronShim';
+import { headlessServerMetafile } from './headlessBundleTestHelpers';
 
 const ROOT = path.resolve(__dirname, '../../..');
 
 async function bundleInputs(): Promise<string[]> {
-  const result = await esbuild.build({
-    absWorkingDir: ROOT,
-    entryPoints: ['src/main/headless/index.ts'],
-    bundle: true,
-    platform: 'node',
-    format: 'cjs',
-    write: false,
-    metafile: true,
-    logLevel: 'silent',
-    alias: {
-      electron: './src/main/headless/electronShim.ts',
-      'electron-updater': './src/main/headless/electronUpdaterUnavailable.ts',
-    },
-    define: { __MESH_CLIENT_APP_VERSION__: '"0"', __MESH_CLIENT_BUILD_INFO__: '""' },
-  });
+  const result = { metafile: await headlessServerMetafile() };
   return Object.keys(result.metafile.inputs).filter(
     (f) => f.startsWith('src/') && f.endsWith('.ts') && !f.startsWith('src/main/headless/'),
   );

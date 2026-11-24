@@ -10,6 +10,7 @@ import {
 
 import { APP_SETTINGS_STORAGE_KEY, LEGACY_APP_SETTINGS_STORAGE_KEY } from './appSettingsStorage';
 import { errLikeToLogString } from './errLikeToLogString';
+import { migrateLegacyMeshtasticMqttChannelPsks } from './meshtasticMqttSettingsStorage';
 import {
   commitRendererStorageItem,
   flushRendererStorageDeletions,
@@ -21,7 +22,9 @@ import {
 export const MESHCORE_IDENTITY_SECRET_KEY = 'meshcore:identity';
 export const MESHCORE_MQTT_SECRET_KEY = 'mqtt:meshcore';
 export const MESHTASTIC_MQTT_SECRET_KEY = 'mqtt:meshtastic';
+export const MESHCOM_MQTT_SECRET_KEY = 'mqtt:meshcom';
 export const MQTT_PROFILES_SECRET_KEY = 'mqtt:profiles';
+export const MESHCOM_MQTT_PROFILES_SECRET_KEY = 'mqtt:profiles:meshcom';
 
 const LEGACY_MESHCORE_IDENTITY_KEY = 'mesh-client:meshcoreIdentity';
 const LEGACY_MESHCORE_IDENTITY_CIPHERTEXT_KEY = 'mesh-client:meshcoreIdentityEncPK';
@@ -33,7 +36,7 @@ const LEGACY_MESHTASTIC_BACKUP_PREFIX = 'mesh-client:meshtastic-dm-key-backup:';
 const COMPATIBILITY_CREDENTIAL_PREFIX = 'mesh-client:credentialCompatibility:';
 
 function compatibilityCredentialKey(key: string): boolean {
-  return /^(?:meshcore:identity|mqtt:(?:meshcore|meshtastic|profiles)|meshcore:(?:room|repeater):\d{1,10})$/.test(
+  return /^(?:meshcore:identity|mqtt:(?:meshcore|meshtastic|meshcom|profiles(?::meshcom)?)|meshcore:(?:room|repeater):\d{1,10})$/.test(
     key,
   );
 }
@@ -183,8 +186,8 @@ function mutateSecret<T>(key: string, operation: () => Promise<T>): Promise<T> {
   // Existing synchronous readers consume the optimistic cache on the first save.
   const next = previous
     ? previous
-        .catch(() => {
-          /* catch-no-log-ok the original caller receives the error */
+        .catch((e: unknown) => {
+          console.debug('[renderer/lib/secureSecretStorage] catch:', e);
         })
         .then(operation)
     : operation();
@@ -298,7 +301,7 @@ async function writeSecureSecret(
           await clearCompatibilityCredential(key);
         } catch (error) {
           console.warn(
-            '[secureSecretStorage] compatibility cleanup deferred',
+            'mcL1117 [secureSecretStorage] compatibility cleanup deferred',
             errLikeToLogString(error),
           );
         }
@@ -793,8 +796,8 @@ export async function initializeSecureSecrets(
   await migrateMqttSettings(LEGACY_MESHCORE_MQTT_KEY, MESHCORE_MQTT_SECRET_KEY);
   if (!routedLegacyMqtt)
     await migrateMqttSettings(LEGACY_MESHTASTIC_MQTT_KEY, MESHTASTIC_MQTT_SECRET_KEY);
-  const { migrateLegacyMeshtasticMqttChannelPsks } =
-    await import('./meshtasticMqttSettingsStorage');
+  // Static import: meshtasticMqttSettingsStorage is already in the main graph via ConnectionPanel /
+  // MQTT helpers, so a dynamic import would be ineffective for code-splitting.
   await migrateLegacyMeshtasticMqttChannelPsks();
   await migrateMqttProfiles();
   await migrateCredentialSettings();
@@ -815,7 +818,9 @@ export async function initializeSecureSecretsFailClosed(
   try {
     await initializeSecureSecrets(preferences);
   } catch (error) {
-    console.warn('[secureSecretStorage] initialization failed ' + errLikeToLogString(error));
+    console.warn(
+      'mcL1118 [secureSecretStorage] initialization failed ' + errLikeToLogString(error),
+    );
     throw error;
   }
 }

@@ -1,19 +1,32 @@
 import { create } from 'zustand';
 
 import { isMeshtasticBroadcastNodeNum } from '@/shared/nodeNameUtils';
+import type { ReticulumCachedAttachment } from '@/shared/reticulumCachedAttachment';
 import type { ReticulumDeliveryMethod } from '@/shared/reticulumDeliveryMethod';
 
+import { MAX_IN_MEMORY_CHAT_MESSAGES } from '../lib/chatInMemoryBuffer';
+import {
+  compareChatReceiveOrderLocalIdTie,
+  earliestChatReceivedAt,
+  nextChatReceivedAt,
+} from '../lib/chatReceiveOrder';
 import {
   clearHeardRepeatWindowIfMessage,
   renameHeardRepeatWindowMessageId,
 } from '../lib/meshcore/heardRepeatTracker';
+import { trimMeshcoreMemoryWindow } from '../lib/meshcoreMessageMemoryWindow';
+import type {
+  MeshtasticAckProofStatus,
+  MeshtasticSfppPhase,
+} from '../lib/meshtastic/meshtasticAckProof';
+import { getMeshtasticMessageLoadLimit } from '../lib/meshtasticMessageLoadLimit';
 import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import type { IdentityId } from '../lib/types';
 import { getIdentity } from './identityStore';
 import { getLiveChannelKeys } from './liveChannelKeyStore';
 import { omitRecordKey } from './storeUtils';
 
-export type MessageStatus = 'sending' | 'acked' | 'failed';
+export type MessageStatus = 'sending' | 'acked' | 'failed' | 'blocked';
 
 /**
  * Transport markers. Reticulum multi-egress uses `+`-joined atoms (e.g. `rf+tcp`).
@@ -29,6 +42,7 @@ export type MessageTransport =
   | 'paper'
   | `${'rf' | 'ble' | 'tcp' | 'network'}+${string}`;
 
+/** Records are immutable once stored — writers always replace. Do not mutate in place. */
 export interface MessageRecord {
   id: string;
   from: number;
@@ -39,12 +53,20 @@ export interface MessageRecord {
   timestamp: number;
   /** First local observation order for MeshCore same-second DM display. */
   localOrder?: number;
+  /**
+   * When this app first received (or sent) the message, in ms; chat rows are ordered by it while
+   * `timestamp` stays the sender's time. Live writers stamp it on first sight and keep the earliest
+   * after that; rows saved before receipt times were kept have none (see `chatReceiveOrder.ts`).
+   */
+  receivedAt?: number;
   rxSnr?: number;
   rxRssi?: number;
   rxRadioTransport?: 'rf' | 'ble';
   hopCount?: number;
   /** RF-derived hops away for this receive when known (Meshtastic hopStart−hopLimit; MeshCore path hops). */
   rxHops?: number;
+  /** MeshCore on-air path hash width (1/2/3 bytes) for this receive when known. */
+  rxPathHashSizeBytes?: 1 | 2 | 3;
   tapback?: boolean;
   replyTo?: string;
   replyPreviewText?: string;
@@ -66,8 +88,10 @@ export interface MessageRecord {
   reticulumDeliveryMethod?: ReticulumDeliveryMethod;
   /** Sidecar outbound delivery_attempts (for triage dumps; optional). */
   reticulumDeliveryAttempts?: number;
-  /** Saved attachment path on disk (local saves). */
+  /** Saved attachment path on disk (local saves); first of {@link reticulumAttachments}. */
   reticulumAttachmentPath?: string;
+  /** All cached LXMF file attachments for this row (multi-file FIELD_FILE_ATTACHMENTS). */
+  reticulumAttachments?: ReticulumCachedAttachment[];
   /** Kind of inbound attachment saved at reticulumAttachmentPath. */
   reticulumAttachmentKind?: 'image' | 'audio';
   /** LXMF FIELD_AUDIO mode (16 = AM_OPUS_OGG). */
@@ -76,6 +100,10 @@ export interface MessageRecord {
   reticulumAudioDurationSec?: number;
   /** Message was replayed from a Store & Forward server (Meshtastic only). */
   viaStoreForward?: boolean;
+  /** Meshtastic MeshPacket.ackProofStatus for outbound delivery proof badges. */
+  ackProofStatus?: MeshtasticAckProofStatus;
+  /** Meshtastic Store & Forward++ chain phase correlated by encapsulatedId. */
+  sfppPhase?: MeshtasticSfppPhase;
   /** Group-channel identity key (`channelIdentityKey.ts`); null-ish for DMs or legacy rows. */
   channelKey?: string;
   /** Radio (local node number) that recorded this message, when known. */
@@ -120,7 +148,7 @@ function emitMessageStoreEvent(event: MessageStoreEvent): void {
     try {
       listener(event);
     } catch (err: unknown) {
-      console.warn('[messageStore] event listener failed', err);
+      console.warn('mcL1419 [messageStore] event listener failed', err);
     }
   }
 }
@@ -134,11 +162,13 @@ const MESSAGE_RECORD_KEYS: (keyof MessageRecord)[] = [
   'channelIndex',
   'timestamp',
   'localOrder',
+  'receivedAt',
   'rxSnr',
   'rxRssi',
   'rxRadioTransport',
   'hopCount',
   'rxHops',
+  'rxPathHashSizeBytes',
   'tapback',
   'replyTo',
   'replyPreviewText',
@@ -155,17 +185,29 @@ const MESSAGE_RECORD_KEYS: (keyof MessageRecord)[] = [
   'reticulumDeliveryMethod',
   'reticulumDeliveryAttempts',
   'reticulumAttachmentPath',
+  'reticulumAttachments',
   'reticulumAttachmentKind',
   'reticulumAudioMode',
   'reticulumAudioDurationSec',
   'viaStoreForward',
+  'ackProofStatus',
+  'sfppPhase',
   'channelKey',
   'radioNodeId',
 ];
 
 function messageRecordFieldsEqual(a: MessageRecord, b: MessageRecord): boolean {
-  // MessageRecord fields are primitives (string/number/boolean/undefined); strict === is sufficient.
+  // Most MessageRecord fields are primitives; reticulumAttachments is a small object array.
   for (const key of MESSAGE_RECORD_KEYS) {
+    if (key === 'reticulumAttachments') {
+      if (
+        JSON.stringify(a.reticulumAttachments ?? null) !==
+        JSON.stringify(b.reticulumAttachments ?? null)
+      ) {
+        return false;
+      }
+      continue;
+    }
     if (a[key] !== b[key]) return false;
   }
   return true;
@@ -211,6 +253,52 @@ function stampLiveChannelIdentity(identityId: IdentityId, message: MessageRecord
   };
 }
 
+/**
+ * Live writers: a first sighting is stamped now, and after that the earliest receipt is kept, so
+ * a re-delivery never moves a row down. A row loaded from SQLite without one (saved before
+ * receipt times were kept) stays without, so a re-delivery of old history keeps its place too.
+ */
+function liveReceivedAt(
+  existing: MessageRecord | undefined,
+  incoming: MessageRecord,
+): number | undefined {
+  if (!existing) return incoming.receivedAt ?? nextChatReceivedAt();
+  if (existing.receivedAt == null) return undefined;
+  return earliestChatReceivedAt(existing.receivedAt, incoming.receivedAt);
+}
+
+/**
+ * Bulk (SQLite) writers never stamp. A stored row without a receipt is old history and wins over a
+ * live stamp from a re-delivery; otherwise the earliest receipt is kept.
+ */
+function storedReceivedAt(
+  existing: MessageRecord | undefined,
+  incoming: MessageRecord,
+): number | undefined {
+  if (incoming.receivedAt == null) return undefined;
+  return earliestChatReceivedAt(existing?.receivedAt, incoming.receivedAt);
+}
+
+/**
+ * A duplicate merge that rewrites a stored row (`receiptOf`), possibly under another id: the row
+ * keeps its own receipt, or none when it was loaded without one, so a later copy never moves it.
+ */
+function movedReceivedAt(
+  receiptOf: Pick<MessageRecord, 'receivedAt'>,
+  existing: MessageRecord | undefined,
+  incoming: MessageRecord,
+): number | undefined {
+  if (receiptOf.receivedAt == null) return undefined;
+  return earliestChatReceivedAt(
+    receiptOf.receivedAt,
+    earliestChatReceivedAt(existing?.receivedAt, incoming.receivedAt),
+  );
+}
+
+function withReceivedAt(message: MessageRecord, receivedAt: number | undefined): MessageRecord {
+  return message.receivedAt === receivedAt ? message : { ...message, receivedAt };
+}
+
 /** A full-record replace keeps the channel identity the existing row already carried. */
 function carryChannelIdentity(existing: MessageRecord, incoming: MessageRecord): MessageRecord {
   if (
@@ -226,37 +314,164 @@ function carryChannelIdentity(existing: MessageRecord, incoming: MessageRecord):
   };
 }
 
+/**
+ * Live insert cap: Meshtastic matches the SQLite load setting (hard-capped at
+ * MAX_IN_MEMORY_CHAT_MESSAGES); other protocols use the hard in-memory ceiling.
+ */
+function resolveLiveMessageCap(identityId: IdentityId): number {
+  const protocol = getIdentity(identityId)?.protocol.type;
+  if (protocol === 'meshtastic') {
+    return Math.min(getMeshtasticMessageLoadLimit(), MAX_IN_MEMORY_CHAT_MESSAGES);
+  }
+  return MAX_IN_MEMORY_CHAT_MESSAGES;
+}
+
+/** Oldest receipt first, so the cap never drops a message that just arrived with an old clock. */
+function compareMessageRecordsForTrim(a: MessageRecord, b: MessageRecord): number {
+  return compareChatReceiveOrderLocalIdTie(a, b);
+}
+
+function isProtectedFromLiveTrim(message: MessageRecord): boolean {
+  return message.status === 'sending';
+}
+
+/**
+ * MeshCore keeps each logical channel's hydration floor, then surplus up to `cap`.
+ * Other protocols drop the oldest rows down to `cap`.
+ */
+function trimIdentityBucketToNewest(
+  byIdentity: Record<string, MessageRecord>,
+  cap: number,
+  protocol: string | undefined,
+): { next: Record<string, MessageRecord>; evictedIds: string[] } {
+  const values = Object.values(byIdentity);
+  const size = values.length;
+  if (size <= cap) return { next: byIdentity, evictedIds: [] };
+  // MeshCore-only: SQL hydration floors are not the shared newest-N cap.
+  if (protocol === 'meshcore') return trimMeshcoreIdentityBucket(byIdentity, values, cap);
+
+  const protectedRows = values.filter(isProtectedFromLiveTrim);
+  const evictable = values
+    .filter((message) => !isProtectedFromLiveTrim(message))
+    .sort(compareMessageRecordsForTrim);
+  const evictCount = Math.min(evictable.length, Math.max(0, size - cap));
+  if (evictCount === 0) return { next: byIdentity, evictedIds: [] };
+
+  // Routine live insert is one over the cap: omit the oldest row that is not still sending.
+  if (size === cap + 1 && evictCount === 1) {
+    const oldest = evictable[0];
+    if (!oldest) return { next: byIdentity, evictedIds: [] };
+    return { next: omitRecordKey(byIdentity, oldest.id), evictedIds: [oldest.id] };
+  }
+
+  const evictedIds = evictable.slice(0, evictCount).map((m) => m.id);
+  const evicted = new Set(evictedIds);
+  const next: Record<string, MessageRecord> = {};
+  for (const message of protectedRows) {
+    if (!evicted.has(message.id)) next[message.id] = message;
+  }
+  for (const message of evictable.slice(evictCount)) next[message.id] = message;
+  return { next, evictedIds };
+}
+
+/** Drop MeshCore rows that sit outside each channel floor and the surplus cap. */
+function trimMeshcoreIdentityBucket(
+  byIdentity: Record<string, MessageRecord>,
+  values: MessageRecord[],
+  cap: number,
+): { next: Record<string, MessageRecord>; evictedIds: string[] } {
+  const kept = trimMeshcoreMemoryWindow(
+    values,
+    (message) => ({
+      timestamp: message.timestamp,
+      receivedAt: message.receivedAt,
+      localOrder: message.localOrder,
+      channelIndex: message.channelIndex,
+      to: message.to,
+      roomServerId: message.roomServerId,
+      status: message.status,
+      trimId: message.id,
+    }),
+    cap,
+  );
+  if (kept.length === values.length) return { next: byIdentity, evictedIds: [] };
+  const keepIds = new Set<string>();
+  for (const message of kept) keepIds.add(message.id);
+  const next: Record<string, MessageRecord> = {};
+  const evictedIds: string[] = [];
+  for (const message of values) {
+    if (keepIds.has(message.id)) next[message.id] = message;
+    else evictedIds.push(message.id);
+  }
+  return { next, evictedIds };
+}
+
+function cleanupEvictedLiveMessages(identityId: IdentityId, evictedIds: string[]): void {
+  if (evictedIds.length === 0) return;
+  const relay = useRelayCoverageStore.getState();
+  for (const id of evictedIds) {
+    relay.remove(identityId, id);
+    clearHeardRepeatWindowIfMessage(identityId, id);
+  }
+}
+
 /** Insert or replace the full record when fields differ (no merge). Use upsertMessage for partial updates. */
 export function addMessage(identityId: IdentityId, incoming: MessageRecord): void {
   let inserted = null as MessageRecord | null;
+  let evictedIds: string[] = [];
   useMessageStore.setState((s) => {
     const byIdentity = s.messages[identityId] ?? {};
     const existing = byIdentity[incoming.id];
-    const message = existing
-      ? carryChannelIdentity(existing, incoming)
-      : stampLiveChannelIdentity(identityId, incoming);
+    const message = withReceivedAt(
+      existing
+        ? carryChannelIdentity(existing, incoming)
+        : stampLiveChannelIdentity(identityId, incoming),
+      liveReceivedAt(existing, incoming),
+    );
     if (existing === message || (existing && messageRecordFieldsEqual(existing, message))) {
       return s;
     }
-    if (!existing) inserted = message;
-    return mergeIdentityMessages(s, identityId, { ...byIdentity, [message.id]: message });
+    const grown = { ...byIdentity, [message.id]: message };
+    if (!existing) {
+      inserted = message;
+      const trimmed = trimIdentityBucketToNewest(
+        grown,
+        resolveLiveMessageCap(identityId),
+        getIdentity(identityId)?.protocol.type,
+      );
+      evictedIds = trimmed.evictedIds;
+      return mergeIdentityMessages(s, identityId, trimmed.next);
+    }
+    return mergeIdentityMessages(s, identityId, grown);
   });
-  if (inserted) emitMessageStoreEvent({ type: 'added', identityId, record: inserted });
+  cleanupEvictedLiveMessages(identityId, evictedIds);
+  if (inserted && useMessageStore.getState().messages[identityId]?.[inserted.id]) {
+    emitMessageStoreEvent({ type: 'added', identityId, record: inserted });
+  }
 }
 
 /**
  * Replace-or-insert. Used by PacketRouter to dedupe outbound echo: when the
  * radio reports the just-sent packet with its real id, this overwrites the
  * optimistic row instead of creating a duplicate.
+ *
+ * `receiptOf`: the stored row a duplicate merge rewrites; the written row keeps that row's receipt
+ * (or none) even when it lands under another id.
  */
-export function upsertMessage(identityId: IdentityId, message: MessageRecord): void {
+export function upsertMessage(
+  identityId: IdentityId,
+  message: MessageRecord,
+  receiptOf?: Pick<MessageRecord, 'receivedAt'>,
+): void {
   let inserted = null as MessageRecord | null;
+  let evictedIds: string[] = [];
   useMessageStore.setState((s) => {
     const byIdentity = s.messages[identityId] ?? {};
     const existing = byIdentity[message.id];
-    const merged = existing
-      ? { ...existing, ...message }
-      : stampLiveChannelIdentity(identityId, message);
+    const merged = withReceivedAt(
+      existing ? { ...existing, ...message } : stampLiveChannelIdentity(identityId, message),
+      receiptOf ? movedReceivedAt(receiptOf, existing, message) : liveReceivedAt(existing, message),
+    );
     if (existing?.localOrder != null) merged.localOrder = existing.localOrder;
     if (existing && merged.to === 0 && existing.to != null && existing.to !== 0) {
       merged.to = existing.to;
@@ -264,10 +479,23 @@ export function upsertMessage(identityId: IdentityId, message: MessageRecord): v
     if (existing === merged || (existing && messageRecordFieldsEqual(existing, merged))) {
       return s;
     }
-    if (!existing) inserted = merged;
-    return mergeIdentityMessages(s, identityId, { ...byIdentity, [message.id]: merged });
+    const grown = { ...byIdentity, [message.id]: merged };
+    if (!existing) {
+      inserted = merged;
+      const trimmed = trimIdentityBucketToNewest(
+        grown,
+        resolveLiveMessageCap(identityId),
+        getIdentity(identityId)?.protocol.type,
+      );
+      evictedIds = trimmed.evictedIds;
+      return mergeIdentityMessages(s, identityId, trimmed.next);
+    }
+    return mergeIdentityMessages(s, identityId, grown);
   });
-  if (inserted) emitMessageStoreEvent({ type: 'added', identityId, record: inserted });
+  cleanupEvictedLiveMessages(identityId, evictedIds);
+  if (inserted && useMessageStore.getState().messages[identityId]?.[inserted.id]) {
+    emitMessageStoreEvent({ type: 'added', identityId, record: inserted });
+  }
 }
 
 /**
@@ -305,7 +533,9 @@ export function upsertMessageRecordsForIdentity(
     let changed = false;
     for (const message of records) {
       const existing = byIdentity[message.id];
-      const merged = existing ? { ...existing, ...message } : message;
+      const merged = existing
+        ? { ...existing, ...message, receivedAt: storedReceivedAt(existing, message) }
+        : message;
       if (existing?.localOrder != null) merged.localOrder = existing.localOrder;
       if (existing && merged.to === 0 && existing.to != null && existing.to !== 0) {
         merged.to = existing.to;
@@ -379,9 +609,10 @@ export function mergeMessageRecordsFromDbForIdentity(
         changed = true;
         continue;
       }
-      if (!messageRecordFieldsEqual(existing, message)) {
-        markBulkLoaded(existing, message);
-        byIdentity[message.id] = message;
+      const stored = withReceivedAt(message, storedReceivedAt(existing, message));
+      if (!messageRecordFieldsEqual(existing, stored)) {
+        markBulkLoaded(existing, stored);
+        byIdentity[message.id] = stored;
         changed = true;
       }
     }
@@ -442,12 +673,20 @@ export function renameMessageId(identityId: IdentityId, fromId: string, toId: st
       // optimistic row (voice memos cache Ogg before the LXMF hash is known).
       const merged: MessageRecord = {
         ...target,
+        // Both rows are this message; it keeps its first receipt (old history keeps none).
+        receivedAt:
+          target.receivedAt == null
+            ? undefined
+            : earliestChatReceivedAt(target.receivedAt, existing.receivedAt),
         ...(existing.reticulumAttachmentPath && !target.reticulumAttachmentPath
           ? {
               reticulumAttachmentPath: existing.reticulumAttachmentPath,
               reticulumAttachmentKind:
                 existing.reticulumAttachmentKind ?? target.reticulumAttachmentKind,
             }
+          : {}),
+        ...(existing.reticulumAttachments?.length && !target.reticulumAttachments?.length
+          ? { reticulumAttachments: existing.reticulumAttachments }
           : {}),
         ...(existing.reticulumAudioMode != null && target.reticulumAudioMode == null
           ? { reticulumAudioMode: existing.reticulumAudioMode }
@@ -511,6 +750,35 @@ export function updateMessageMqttStatus(
     const existing = byIdentity?.[messageId];
     if (!existing) return s;
     const updated = { ...existing, mqttStatus };
+    if (messageRecordFieldsEqual(existing, updated)) return s;
+    return mergeIdentityMessages(s, identityId, { ...byIdentity, [messageId]: updated });
+  });
+}
+
+export function updateMeshtasticDeliveryMeta(
+  identityId: IdentityId,
+  messageId: string,
+  patch: {
+    ackProofStatus?: MeshtasticAckProofStatus;
+    sfppPhase?: MeshtasticSfppPhase;
+  },
+): void {
+  useMessageStore.setState((s) => {
+    const byIdentity = s.messages[identityId];
+    const existing = byIdentity?.[messageId];
+    if (!existing) return s;
+    const updated: MessageRecord = { ...existing };
+    if (patch.ackProofStatus !== undefined) {
+      // A later absent/unknown must not erase a verified receipt; new valid/invalid/no_key still apply.
+      const prev = existing.ackProofStatus;
+      const next = patch.ackProofStatus;
+      if (prev === 'valid' && (next === 'absent' || next === 'unknown')) {
+        // keep prev
+      } else {
+        updated.ackProofStatus = next;
+      }
+    }
+    if (patch.sfppPhase !== undefined) updated.sfppPhase = patch.sfppPhase;
     if (messageRecordFieldsEqual(existing, updated)) return s;
     return mergeIdentityMessages(s, identityId, { ...byIdentity, [messageId]: updated });
   });

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,8 @@ import { axe } from 'vitest-axe';
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
 import { mergeAppSetting } from '@/renderer/lib/appSettingsStorage';
 import {
+  loadPersistedRoomsLastRead,
+  loadStarred,
   mergeRoomLastReadWatermark,
   savePersistedRoomsLastRead,
   saveStarred,
@@ -32,15 +34,21 @@ import {
 import { computeRoomUnreadCounts } from '@/renderer/lib/meshcoreRoomsUnread';
 import {
   getMeshcoreRoomSyncConfig,
+  listMeshcoreRoomAutoLoginOnConnectNodeIds,
   meshcoreRoomSyncSettingForNode,
+  setMeshcoreRoomSyncConfig,
 } from '@/renderer/lib/meshcoreRoomSyncStorage';
 import { resetTranslation } from '@/renderer/lib/translation/translationTestFixtures';
 import type { ChatMessage, MeshNode } from '@/renderer/lib/types';
+import { buildUnifiedInboxItems } from '@/renderer/lib/unifiedInbox';
+import { starInboxItems } from '@/renderer/lib/unifiedInboxActions';
 import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
 import { disposeAiSummaries, useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
+import { formatIsoDate, formatIsoDateTime } from '@/shared/formatIsoDate';
 
 import * as chatScrollUtils from '../lib/chatScrollUtils';
 import RoomsPanel from './RoomsPanel';
+import { ToastProvider } from './Toast';
 
 const mockScrollToEnd = vi.fn();
 const mockScrollToIndex = vi.fn();
@@ -60,6 +68,7 @@ vi.mock('@tanstack/react-virtual', () => ({
         })),
       getTotalSize: () => count * 96,
       measureElement: () => {},
+      resizeItem: () => {},
       containerRef: { current: null },
       isAtEnd: () => mockIsAtEnd,
       scrollToEnd: mockScrollToEnd,
@@ -100,6 +109,8 @@ function makeRoom(nodeId: number, longName: string): MeshNode {
     long_name: longName,
     short_name: '',
     hw_model: 'Room',
+    // Favorited ⇒ joined so Chat Rooms list includes fixture rooms by default.
+    favorited: true,
     battery: 0,
     snr: 0,
     rssi: 0,
@@ -112,11 +123,12 @@ function makeRoom(nodeId: number, longName: string): MeshNode {
 function renderRoomsPanel(
   nodes: Map<number, MeshNode>,
   props: Partial<ComponentProps<typeof RoomsPanel>> = {},
+  options: { toasts?: boolean } = {},
 ) {
   const onLoginRoom = props.onLoginRoom ?? vi.fn().mockResolvedValue(undefined);
   const onCancelRoomLogin = props.onCancelRoomLogin ?? vi.fn();
   const onLeaveRoom = props.onLeaveRoom ?? vi.fn().mockResolvedValue(undefined);
-  render(
+  const panel = (
     <RoomsPanel
       nodes={nodes}
       messages={[]}
@@ -128,9 +140,16 @@ function renderRoomsPanel(
       onSendRoomPost={vi.fn()}
       onSendRoomAdminCli={vi.fn()}
       {...props}
-    />,
+    />
   );
+  render(options.toasts ? <ToastProvider>{panel}</ToastProvider> : panel);
   return { onLoginRoom, onCancelRoomLogin, onLeaveRoom };
+}
+
+/** The text of every toast currently shown (needs `renderRoomsPanel(..., { toasts: true })`). */
+function shownToasts(): string[] {
+  const stack = document.querySelector('[data-toast-stack]');
+  return stack ? [...stack.querySelectorAll('span')].map((s) => s.textContent ?? '') : [];
 }
 
 describe('RoomsPanel', () => {
@@ -192,6 +211,10 @@ describe('RoomsPanel', () => {
           'aiSummary.error.noMessages',
         );
       });
+      // Rooms read marks are arrival times, so their history is asked for by arrival.
+      expect(window.electronAPI.ai.getHistory).toHaveBeenLastCalledWith(
+        expect.objectContaining({ surface: 'room', byArrival: true }),
+      );
       expect(window.electronAPI.ai.summarize).not.toHaveBeenCalled();
     } finally {
       dist.mockRestore();
@@ -636,6 +659,47 @@ describe('RoomsPanel', () => {
     expect(screen.getByText(/messageStatusBadge\.transportBt/)).toBeInTheDocument();
   });
 
+  it('links to Network Room servers from the joined list chrome', () => {
+    const room = makeRoom(0x10ab, 'Joined Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    const onOpenRoomServers = vi.fn();
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: room.node_id,
+      onOpenRoomServers,
+    });
+    expect(screen.getByText('roomsPanel.joinedListHint')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.browseRoomServersAria' }));
+    expect(onOpenRoomServers).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes a room from Chat Rooms and clears last-read', async () => {
+    meshcoreClearAllRoomSessions();
+    const room = { ...makeRoom(0x10aa, 'Dismiss Room'), favorited: false };
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    savePersistedRoomsLastRead({ [room.node_id]: 5_000 });
+    const onToggleFavorite = vi.fn();
+
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: room.node_id,
+      onToggleFavorite,
+    });
+
+    expect(screen.getAllByText('Dismiss Room').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.moreActions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'roomsPanel.removeFromRooms' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'roomsPanel.removeFromRooms',
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByText('Dismiss Room')).not.toBeInTheDocument();
+    });
+    expect(loadPersistedRoomsLastRead()[room.node_id]).toBeUndefined();
+    expect(screen.getByText('roomsPanel.noJoinedRoomsYet')).toBeInTheDocument();
+  });
+
   it('shows leave in progress while onLeaveRoom is pending', async () => {
     meshcoreClearAllRoomSessions();
     const room = makeRoom(0x100b, 'Leave Room');
@@ -659,6 +723,12 @@ describe('RoomsPanel', () => {
     });
 
     fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'roomsPanel.leaveRoom',
+      }),
+    );
     expect(screen.getByText('roomsPanel.leaveRoomInProgress')).toBeInTheDocument();
     expect(screen.getByLabelText('roomsPanel.leavingRoom')).toBeDisabled();
 
@@ -688,9 +758,113 @@ describe('RoomsPanel', () => {
     });
 
     fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'roomsPanel.leaveRoom',
+      }),
+    );
     await waitFor(() => {
       expect(screen.getByText('roomsPanel.loginTitle')).toBeInTheDocument();
     });
+  });
+
+  it('does not leave when leave confirmation is cancelled', () => {
+    meshcoreClearAllRoomSessions();
+    const room = makeRoom(0x100e, 'Stay Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const onLeaveRoom = vi.fn().mockResolvedValue(undefined);
+
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: room.node_id,
+      onLeaveRoom,
+    });
+
+    fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: 'common.cancel' }),
+    );
+    expect(onLeaveRoom).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('dismisses leave confirmation when the selected room changes', async () => {
+    meshcoreClearAllRoomSessions();
+    const roomA = makeRoom(0x1010, 'Room A');
+    const roomB = makeRoom(0x1011, 'Room B');
+    const nodes = new Map<number, MeshNode>([
+      [roomA.node_id, roomA],
+      [roomB.node_id, roomB],
+    ]);
+    meshcoreApplyRoomSession(roomA.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    meshcoreApplyRoomSession(roomB.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const onLeaveRoom = vi.fn().mockResolvedValue(undefined);
+
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: roomA.node_id,
+      onLeaveRoom,
+      isActive: true,
+    });
+
+    fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /Room B/i }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(onLeaveRoom).not.toHaveBeenCalled();
+  });
+
+  it('dismisses leave confirmation when the panel becomes inactive', () => {
+    meshcoreClearAllRoomSessions();
+    const room = makeRoom(0x1012, 'Inactive Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const onLeaveRoom = vi.fn().mockResolvedValue(undefined);
+    const props = {
+      nodes,
+      messages: [] as ComponentProps<typeof RoomsPanel>['messages'],
+      myNodeNum: 1,
+      isConnected: true,
+      isActive: true,
+      initialRoomTarget: room.node_id,
+      onLoginRoom: vi.fn().mockResolvedValue(undefined),
+      onCancelRoomLogin: vi.fn(),
+      onLeaveRoom,
+      onSendRoomPost: vi.fn(),
+      onSendRoomAdminCli: vi.fn(),
+    };
+    const view = render(<RoomsPanel {...props} />);
+
+    fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    view.rerender(<RoomsPanel {...props} isActive={false} />);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(onLeaveRoom).not.toHaveBeenCalled();
+  });
+
+  it('links Rooms Docs to the MeshCore rooms section', () => {
+    meshcoreClearAllRoomSessions();
+    const room = makeRoom(0x100f, 'Docs Room');
+    renderRoomsPanel(new Map([[room.node_id, room]]));
+    expect(screen.getByRole('link', { name: 'common.docsLink' })).toHaveAttribute(
+      'href',
+      'https://colorado-mesh.github.io/mesh-client/meshcore/#rooms-bbs',
+    );
   });
 
   it('shows leave error and keeps composer when onLeaveRoom fails', async () => {
@@ -710,6 +884,11 @@ describe('RoomsPanel', () => {
     });
 
     fireEvent.click(screen.getByLabelText('roomsPanel.leaveRoom'));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'roomsPanel.leaveRoom',
+      }),
+    );
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Room logout timed out');
     });
@@ -766,6 +945,54 @@ describe('RoomsPanel', () => {
     expect(onMessageNode).toHaveBeenCalledWith(posterId);
   });
 
+  it('keeps a star saved elsewhere while Rooms was open when Rooms stars a post', async () => {
+    meshcoreClearAllRoomSessions();
+    const roomId = 0x2004;
+    const room = makeRoom(roomId, 'Shared Star Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    meshcoreApplyRoomSession(roomId, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const post = buildMeshcoreRoomIncomingMessage({
+      rawText: 'Room keeper',
+      roomServerId: roomId,
+      authorId: 0x11,
+      authorName: 'Author',
+      timestamp: 1_700_000_000_000,
+      receivedVia: 'rf',
+    });
+    renderRoomsPanel(nodes, { initialRoomTarget: roomId, messages: [post] });
+
+    // The inbox (or the Chat panel) stars a DM while this panel is mounted.
+    const dm: ChatMessage = {
+      id: 42,
+      sender_id: 0x33,
+      sender_name: 'Bob',
+      payload: 'DM keeper',
+      channel: 0,
+      to: 9,
+      timestamp: 1_700_000_100_000,
+    };
+    act(() => {
+      starInboxItems(
+        buildUnifiedInboxItems({
+          enabledProtocols: ['meshcore'],
+          messagesByProtocol: { meshtastic: [], meshcore: [dm], reticulum: [], meshcom: [] },
+        }),
+      );
+    });
+    expect(loadStarred('meshcore').map((s) => s.payload)).toEqual(['DM keeper']);
+
+    await userEvent.click(screen.getByLabelText('chatPanel.starMessage'));
+    expect(
+      loadStarred('meshcore')
+        .map((s) => s.payload)
+        .sort(),
+    ).toEqual(['DM keeper', 'Room keeper']);
+  });
+
   it('persists starred room posts under meshcore storage', async () => {
     meshcoreClearAllRoomSessions();
     const roomId = 0x2002;
@@ -791,6 +1018,83 @@ describe('RoomsPanel', () => {
     const raw = localStorage.getItem('mesh-client:starred:meshcore');
     expect(raw).toBeTruthy();
     expect(raw).toContain('Bookmark me');
+  });
+
+  describe('two posts by one author in the same second', () => {
+    const roomId = 0x2010;
+    function setUpPair(): ChatMessage[] {
+      meshcoreClearAllRoomSessions();
+      meshcoreApplyRoomSession(roomId, {
+        guestPassword: 'hello',
+        adminPassword: '',
+        role: 'readwrite',
+      });
+      return ['first in second', 'second in second'].map((rawText, i) =>
+        buildMeshcoreRoomIncomingMessage({
+          rawText,
+          roomServerId: roomId,
+          authorId: 0x11,
+          authorName: 'Author',
+          timestamp: 1_700_000_000_000 + i * 200,
+          receivedVia: 'rf',
+        }),
+      );
+    }
+    const nodes = () => new Map<number, MeshNode>([[roomId, makeRoom(roomId, 'Pair Room')]]);
+
+    it('stars only the post that was starred', async () => {
+      const messages = setUpPair();
+      renderRoomsPanel(nodes(), { initialRoomTarget: roomId, messages });
+
+      await userEvent.click(screen.getAllByLabelText('chatPanel.starMessage')[1]);
+
+      expect({
+        starred: screen.getAllByLabelText('chatPanel.unstarMessage').length,
+        unstarred: screen.getAllByLabelText('chatPanel.starMessage').length,
+        saved: loadStarred('meshcore').map((s) => s.payload),
+      }).toEqual({ starred: 1, unstarred: 1, saved: ['second in second'] });
+    });
+
+    it('jumps to the starred post of the two', async () => {
+      const messages = setUpPair();
+      renderRoomsPanel(nodes(), { initialRoomTarget: roomId, messages, isActive: true });
+      await userEvent.click(screen.getAllByLabelText('chatPanel.starMessage')[1]);
+      await userEvent.click(screen.getByLabelText('chatPanel.starredMessages'));
+      mockScrollToIndex.mockClear();
+
+      await userEvent.click(screen.getByLabelText('chatPanel.goToMessage'));
+
+      expect(mockScrollToIndex).toHaveBeenCalledWith(1, { align: 'center', behavior: 'smooth' });
+    });
+
+    it('shows and jumps to a star saved before star ids carried the text', async () => {
+      const messages = setUpPair();
+      const second = messages[1];
+      saveStarred('meshcore', [
+        {
+          starId: `room:${roomId}:${Math.floor(second.timestamp / 1000)}:${second.sender_id}`,
+          timestamp: second.timestamp,
+          payload: second.payload,
+          sender_name: second.sender_name,
+          sender_id: second.sender_id,
+          viewKey: `room:${roomId}`,
+          channel: second.channel,
+          to: second.to ?? null,
+          starredAt: Date.now(),
+        },
+      ]);
+      renderRoomsPanel(nodes(), { initialRoomTarget: roomId, messages, isActive: true });
+      const starredOnPosts = screen.getAllByLabelText('chatPanel.unstarMessage').length;
+      await userEvent.click(screen.getByLabelText('chatPanel.starredMessages'));
+      mockScrollToIndex.mockClear();
+
+      await userEvent.click(screen.getByLabelText('chatPanel.goToMessage'));
+
+      expect({ starredOnPosts, jump: mockScrollToIndex.mock.calls[0] }).toEqual({
+        starredOnPosts: 1,
+        jump: [1, { align: 'center', behavior: 'smooth' }],
+      });
+    });
   });
 
   it('keeps room post actions visible when alwaysShowMessageActions is set', () => {
@@ -910,6 +1214,38 @@ describe('RoomsPanel', () => {
     ).toBeGreaterThan(0);
   });
 
+  it('login overlay does not offer auto-login for an admin-only credential', async () => {
+    const room = makeRoom(0x10221, 'Admin Only Login Card');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { adminPassword: 'ops' });
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+
+    await waitFor(() => {
+      expect(screen.getByText('roomsPanel.loginTitle')).toBeInTheDocument();
+    });
+    expect(screen.getByText('roomsPanel.statusPasswordSaved')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'roomsPanel.enableAutoLoginAria' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('login overlay can re-enable auto-login for a blank guest password', async () => {
+    const room = makeRoom(0x10222, 'Blank Guest Login Card');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: '' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test blank guest enable auto',
+    );
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'roomsPanel.enableAutoLoginAria' })).toBeEnabled();
+    });
+  });
+
   it('login overlay can re-enable auto-login when saved credential has it turned off', async () => {
     const room = makeRoom(0x1023, 'Enable Auto Room');
     const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
@@ -1001,15 +1337,25 @@ describe('RoomsPanel', () => {
       });
     }
     let rejectSave: (e: Error) => void = () => {};
-    const setSpy = vi.spyOn(window.electronAPI.appSettings, 'set').mockImplementationOnce(
-      () =>
-        new Promise<{ changes: number }>((_resolve, reject) => {
-          rejectSave = reject;
-        }),
-    );
+    // Hold only room A's auto-login write: other settings writes (deferred credential
+    // bookkeeping from the setup above) may land before it.
+    const syncKeyA = meshcoreRoomSyncSettingForNode(roomA.node_id);
+    const originalSet = window.electronAPI.appSettings.set;
+    const setSpy = vi
+      .spyOn(window.electronAPI.appSettings, 'set')
+      .mockImplementation((key: string, value: string) =>
+        key === syncKeyA
+          ? new Promise<{ changes: number }>((_resolve, reject) => {
+              rejectSave = reject;
+            })
+          : originalSet(key, value),
+      );
     const warn = mockConsoleWarn();
     try {
       renderRoomsPanel(nodes, { initialRoomTarget: roomA.node_id });
+      // The initial room target is selected in a microtask; let it run so it cannot undo the
+      // click on room B below.
+      await act(async () => {});
       if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
         fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
       }
@@ -1019,10 +1365,12 @@ describe('RoomsPanel', () => {
 
       fireEvent.click(screen.getByRole('button', { name: /Switch Room B/i }));
       await waitFor(() => {
-        expect(
-          screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' }),
-        ).toHaveAttribute('aria-checked', 'true');
+        expect(screen.getByRole('heading', { name: 'Switch Room B' })).toBeInTheDocument();
       });
+      expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
 
       rejectSave(new Error('disk full'));
       await waitFor(() => {
@@ -1030,6 +1378,7 @@ describe('RoomsPanel', () => {
           expect.stringContaining('[RoomsPanel] save auto-login failed'),
         );
       });
+      expect(screen.getByRole('heading', { name: 'Switch Room B' })).toBeInTheDocument();
       expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
         'aria-checked',
         'true',
@@ -1112,6 +1461,312 @@ describe('RoomsPanel', () => {
     });
     expect(getMeshcoreRoomAutoLoginFailure(room.node_id)).toBeUndefined();
     expect(screen.queryByLabelText('roomsPanel.autoLoginFailedAria')).not.toBeInTheDocument();
+  });
+
+  it('saves the session password when auto-login is turned on without a saved one', async () => {
+    // Connect-time auto-login only runs for rooms with a saved password, so a switch that is on
+    // without one never logs in.
+    const room = makeRoom(0x1024, 'Unsaved Auto Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    mergeAppSetting(
+      `meshcoreRoomSync:${String(room.node_id >>> 0)}`,
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test unsaved auto-login',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    expect(getMeshcoreRoomCredential(room.node_id)).toBeUndefined();
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+
+    await userEvent.click(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' }));
+
+    await waitFor(() => {
+      expect(getMeshcoreRoomCredential(room.node_id)).toEqual({ guestPassword: 'hello' });
+    });
+    expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(true);
+    expect(listMeshcoreRoomAutoLoginOnConnectNodeIds()).toContain(room.node_id >>> 0);
+  });
+
+  it('keeps the Room details switches on the stored values when they change elsewhere', async () => {
+    // A login with Remember password turns auto-login on in the runtime, outside this panel.
+    const room = makeRoom(0x1029, 'Remembered Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: 'hello' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test external sync change',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+
+    await act(async () => {
+      await setMeshcoreRoomSyncConfig(room.node_id, {
+        enabled: true,
+        intervalMinutes: 120,
+        autoLoginOnConnect: true,
+      });
+    });
+
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoSync' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+  });
+
+  it('keeps an unsaved Auto-sync edit when auto-login changes', async () => {
+    const room = makeRoom(0x102a, 'Pending Sync Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: 'hello' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test pending sync edit',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    await userEvent.click(screen.getByRole('switch', { name: 'roomsPanel.autoSync' }));
+    expect(screen.getByRole('button', { name: 'roomsPanel.saveSyncConfig' })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' }));
+    await waitFor(() => {
+      expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(true);
+    });
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoSync' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(getMeshcoreRoomSyncConfig(room.node_id).enabled).toBe(false);
+
+    await userEvent.click(screen.getByRole('button', { name: 'roomsPanel.saveSyncConfig' }));
+    await waitFor(() => {
+      expect(getMeshcoreRoomSyncConfig(room.node_id).enabled).toBe(true);
+    });
+    expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(true);
+  });
+
+  it('leaves auto-login off when the room has no session or saved password left', async () => {
+    const room = makeRoom(0x102b, 'Stale Switch Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test stale switch',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id }, { toasts: true });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    const toggle = screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' });
+    expect(toggle).toBeEnabled();
+
+    // The session ends while the enabled switch is still on screen.
+    meshcoreClearRoomSession(room.node_id);
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(shownToasts()).toContain('roomsPanel.autoLoginRequiresSavedPassword');
+    });
+    expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(false);
+    expect(getMeshcoreRoomCredential(room.node_id)).toBeUndefined();
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+  });
+
+  it('does not enable auto-login from an admin-only credential', async () => {
+    const room = makeRoom(0x102c1, 'Admin Only Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { adminPassword: 'ops' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test admin-only auto-login',
+    );
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id }, { toasts: true });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    const toggle = screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' });
+    expect(toggle).toBeDisabled();
+    expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(false);
+    expect(getMeshcoreRoomCredential(room.node_id)).toEqual({ adminPassword: 'ops' });
+  });
+
+  it('leaves auto-login available for an intentional blank guest password', async () => {
+    const room = makeRoom(0x102c3, 'Blank Guest Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: '' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test blank guest auto-login',
+    );
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toBeEnabled();
+  });
+
+  it('saves the session guest password when auto-login is enabled on an admin-only record', async () => {
+    const room = makeRoom(0x102c2, 'Admin Plus Session Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { adminPassword: 'ops' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test admin-only session guest',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    await userEvent.click(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' }));
+
+    await waitFor(() => {
+      expect(getMeshcoreRoomSyncConfig(room.node_id).autoLoginOnConnect).toBe(true);
+    });
+    expect(getMeshcoreRoomCredential(room.node_id)).toEqual({
+      guestPassword: 'hello',
+      adminPassword: 'ops',
+    });
+  });
+
+  it('keeps the Auto-sync edit and says so when saving sync settings fails', async () => {
+    const room = makeRoom(0x102c, 'Full Disk Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: 'hello' });
+    const syncKey = meshcoreRoomSyncSettingForNode(room.node_id);
+    mergeAppSetting(
+      syncKey,
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test sync save failure',
+    );
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const originalSet = window.electronAPI.appSettings.set;
+    const setSpy = vi
+      .spyOn(window.electronAPI.appSettings, 'set')
+      .mockImplementation((key: string, value: string) =>
+        key === syncKey ? Promise.reject(new Error('disk full')) : originalSet(key, value),
+      );
+    const warn = mockConsoleWarn();
+    try {
+      renderRoomsPanel(nodes, { initialRoomTarget: room.node_id }, { toasts: true });
+      await act(async () => {});
+      if (!screen.queryByRole('switch', { name: 'roomsPanel.autoSync' })) {
+        fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+      }
+      await userEvent.click(screen.getByRole('switch', { name: 'roomsPanel.autoSync' }));
+      await userEvent.click(screen.getByRole('button', { name: 'roomsPanel.saveSyncConfig' }));
+
+      await waitFor(() => {
+        expect(shownToasts()).toContain('roomsPanel.syncSaveFailed');
+      });
+      expect(warn.spy).toHaveBeenCalledWith(
+        expect.stringContaining('[RoomsPanel] save sync settings failed'),
+      );
+      expect(screen.getByRole('button', { name: 'roomsPanel.saveSyncConfig' })).toBeInTheDocument();
+      expect(screen.getByRole('switch', { name: 'roomsPanel.autoSync' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      expect(getMeshcoreRoomSyncConfig(room.node_id).enabled).toBe(false);
+    } finally {
+      warn.restore();
+      setSpy.mockRestore();
+    }
+  });
+
+  it('opens Room details before login so auto-login can be set there', async () => {
+    meshcoreClearAllRoomSessions();
+    const plain = makeRoom(0x1027, 'Plain Room');
+    const keyed = makeRoom(0x1028, 'Keyed Room');
+    const nodes = new Map<number, MeshNode>([
+      [plain.node_id, plain],
+      [keyed.node_id, keyed],
+    ]);
+    await setMeshcoreRoomCredential(keyed.node_id, { guestPassword: 'hello' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(keyed.node_id),
+      JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
+      'RoomsPanel.test details before login',
+    );
+
+    renderRoomsPanel(nodes, { initialRoomTarget: plain.node_id });
+    await act(async () => {});
+    expect(screen.getByRole('heading', { name: 'roomsPanel.loginTitle' })).toBeInTheDocument();
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toBeDisabled();
+    expect(screen.getByText('roomsPanel.autoLoginRequiresSavedPassword')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Keyed Room/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Keyed Room' })).toBeInTheDocument();
+    });
+    const keyedSwitch = screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' });
+    expect(keyedSwitch).toBeEnabled();
+    await userEvent.click(keyedSwitch);
+
+    await waitFor(() => {
+      expect(getMeshcoreRoomSyncConfig(keyed.node_id).autoLoginOnConnect).toBe(true);
+    });
+    expect(listMeshcoreRoomAutoLoginOnConnectNodeIds()).toContain(keyed.node_id >>> 0);
   });
 
   it('clears auto-login failure marker after successful manual login', async () => {
@@ -1626,6 +2281,31 @@ describe('RoomsPanel', () => {
     expect(lastRoomsVirtualizerOptions?.count).toBe(2);
   });
 
+  it('does not count an admin-only credential as a Log in all target', async () => {
+    const adminOnly = makeRoom(0x10311, 'Admin Only List');
+    const guest = makeRoom(0x10312, 'Guest List');
+    const nodes = new Map<number, MeshNode>([
+      [adminOnly.node_id, adminOnly],
+      [guest.node_id, guest],
+    ]);
+    await setMeshcoreRoomCredential(adminOnly.node_id, { adminPassword: 'ops' });
+    const onLoginAllSaved = vi.fn().mockResolvedValue(undefined);
+
+    renderRoomsPanel(nodes, { onLoginAllSaved });
+    const loginAll = screen.getByRole('button', { name: 'roomsPanel.loginAllSavedAria' });
+    expect(loginAll).toBeDisabled();
+
+    cleanup();
+    await setMeshcoreRoomCredential(guest.node_id, { guestPassword: 'hello' });
+    renderRoomsPanel(nodes, { onLoginAllSaved });
+    const enabled = screen.getByRole('button', { name: 'roomsPanel.loginAllSavedAria' });
+    expect(enabled).toBeEnabled();
+    await userEvent.click(enabled);
+    await waitFor(() => {
+      expect(onLoginAllSaved).toHaveBeenCalledWith([guest.node_id]);
+    });
+  });
+
   it('hides the room list, persists the preference, and shows it again from the header', async () => {
     meshcoreClearAllRoomSessions();
     localStorage.removeItem('mesh-client:roomsListCollapsed');
@@ -1902,5 +2582,263 @@ describe('Room translation actions', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'chatTranslation.translate' }));
     expect(await screen.findByText('Hello everyone')).toBeInTheDocument();
     expect(api.translate).toHaveBeenCalledWith(expect.objectContaining({ provider: 'offline' }));
+  });
+});
+
+describe('RoomsPanel receive order', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    meshcoreClearAllRoomSessions();
+  });
+
+  it('lists posts in the order they arrived, under the day they arrived', async () => {
+    const room = makeRoom(0x1101, 'Order Room');
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    const arrived = new Date();
+    arrived.setHours(10, 0, 0, 0);
+    const arrivedMs = arrived.getTime();
+    // A room server whose clock runs two days behind.
+    const serverTime = arrivedMs - 2 * 86_400_000;
+    const post = (authorId: number, authorName: string, rawText: string, timestamp: number) =>
+      buildMeshcoreRoomIncomingMessage({
+        roomServerId: room.node_id,
+        authorId,
+        authorName,
+        rawText,
+        timestamp,
+        receivedVia: 'rf',
+      });
+    renderRoomsPanel(new Map([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      isActive: true,
+      messages: [
+        { ...post(3, 'Bob', 'second in', serverTime), receivedAt: arrivedMs + 60_000 },
+        { ...post(2, 'Alice', 'first in', arrivedMs), receivedAt: arrivedMs },
+      ],
+    });
+
+    const first = await screen.findByText('first in');
+    const second = screen.getByText('second in');
+    expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // One separator for the day both arrived, none for the server's day; the post still shows
+    // the server's date and time.
+    expect(screen.getAllByText('chatPanel.dayToday')).toHaveLength(1);
+    expect(screen.queryByText(formatIsoDate(serverTime))).not.toBeInTheDocument();
+    expect(screen.getAllByText(formatIsoDateTime(serverTime)).length).toBeGreaterThan(0);
+  });
+
+  describe('read marks and times', () => {
+    const HOUR = 3_600_000;
+    const readStored = () =>
+      JSON.parse(localStorage.getItem('mesh-client:roomsLastRead:meshcore') ?? '{}') as Record<
+        string,
+        number
+      >;
+    const joinRoom = (nodeId: number, name: string) => {
+      const room = makeRoom(nodeId, name);
+      meshcoreApplyRoomSession(room.node_id, {
+        guestPassword: 'hello',
+        adminPassword: '',
+        role: 'readwrite',
+      });
+      return room;
+    };
+    const roomPost = (
+      room: MeshNode,
+      rawText: string,
+      authorId: number,
+      authorName: string,
+      timestamp: number,
+      receivedAt: number,
+    ): ChatMessage => ({
+      ...buildMeshcoreRoomIncomingMessage({
+        rawText,
+        roomServerId: room.node_id,
+        authorId,
+        authorName,
+        timestamp,
+        receivedVia: 'rf',
+      }),
+      receivedAt,
+    });
+
+    beforeEach(() => {
+      mockIsAtEnd = false;
+      disposeAiSummaries();
+      useAiSummaryStore.setState({ status: null });
+    });
+
+    it('puts the unread divider above a slow-clock post that arrived after the read mark', async () => {
+      const now = Date.now();
+      const unreadRoom = joinRoom(0x1102, 'Unread Room');
+      const currentRoom = joinRoom(0x1103, 'Current Room');
+      savePersistedRoomsLastRead(mergeRoomLastReadWatermark({}, unreadRoom.node_id, now - 5000));
+      const distSpy = vi.spyOn(chatScrollUtils, 'getDistFromChatBottom').mockReturnValue(300);
+      try {
+        renderRoomsPanel(
+          new Map([
+            [unreadRoom.node_id, unreadRoom],
+            [currentRoom.node_id, currentRoom],
+          ]),
+          {
+            initialRoomTarget: currentRoom.node_id,
+            isActive: true,
+            messages: [
+              roomPost(unreadRoom, 'Read post', 0x200, 'Alice', now - 6000, now - 6000),
+              roomPost(unreadRoom, 'Slow clock post', 0x201, 'Bob', now - 3 * HOUR, now - 1000),
+            ],
+          },
+        );
+
+        await userEvent.click(screen.getByRole('button', { name: /Unread Room/i }));
+        const divider = await screen.findByText('roomsPanel.newMessagesDivider');
+        expect(
+          screen.getByText('Read post').compareDocumentPosition(divider) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(
+          divider.compareDocumentPosition(screen.getByText('Slow clock post')) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      } finally {
+        distSpy.mockRestore();
+      }
+    });
+
+    it('stores the newest arrival as the room read mark', async () => {
+      const now = Date.now();
+      const room = joinRoom(0x1104, 'Read Room');
+      savePersistedRoomsLastRead(mergeRoomLastReadWatermark({}, room.node_id, now - 5000));
+      const distSpy = vi.spyOn(chatScrollUtils, 'getDistFromChatBottom').mockReturnValue(0);
+      const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        renderRoomsPanel(new Map([[room.node_id, room]]), {
+          initialRoomTarget: room.node_id,
+          isActive: true,
+          messages: [
+            roomPost(room, 'Read post', 0x200, 'Alice', now - 6000, now - 6000),
+            roomPost(room, 'Slow clock post', 0x201, 'Bob', now - 3 * HOUR, now),
+          ],
+        });
+
+        await waitFor(() => {
+          expect(readStored()[String(room.node_id)]).toBe(now);
+        });
+      } finally {
+        distSpy.mockRestore();
+        hasFocusSpy.mockRestore();
+      }
+    });
+
+    it('stores the receipt of the last chunk of a multipart post as the read mark', async () => {
+      const now = Date.now();
+      const room = joinRoom(0x1107, 'Chunk Room');
+      savePersistedRoomsLastRead(mergeRoomLastReadWatermark({}, room.node_id, now - 5000));
+      const distSpy = vi.spyOn(chatScrollUtils, 'getDistFromChatBottom').mockReturnValue(0);
+      const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        renderRoomsPanel(new Map([[room.node_id, room]]), {
+          initialRoomTarget: room.node_id,
+          isActive: true,
+          messages: [
+            roomPost(room, '[1/2] hello ', 0x200, 'Alice', now - 3000, now - 3000),
+            roomPost(room, '[2/2] world', 0x200, 'Alice', now - 2000, now - 1000),
+          ],
+        });
+
+        await screen.findByText('hello world');
+        await waitFor(() => {
+          expect(readStored()[String(room.node_id)]).toBe(now - 1000);
+        });
+      } finally {
+        distSpy.mockRestore();
+        hasFocusSpy.mockRestore();
+      }
+    });
+
+    // The room server stamps other people's posts in the order it stores them, but our own post
+    // carries this computer's clock and can arrive between two chunks of someone else's post.
+    it('assembles a multipart post when an own post arrived between its chunks', async () => {
+      const now = Date.now();
+      const room = joinRoom(0x1108, 'Interleave Room');
+      renderRoomsPanel(new Map([[room.node_id, room]]), {
+        initialRoomTarget: room.node_id,
+        isActive: true,
+        messages: [
+          roomPost(room, '[1/2] hello ', 0x200, 'Alice', now - 20_000, now - 10_000),
+          {
+            ...roomPost(room, 'my reply', 1, 'Me', now - 5000, now - 9000),
+            status: 'acked',
+          },
+          roomPost(room, '[2/2] world', 0x200, 'Alice', now - 19_000, now - 8000),
+        ],
+      });
+
+      const assembled = await screen.findByText('hello world');
+      const reply = screen.getByText('my reply');
+      // The assembled post sorts at its last chunk's arrival, after the reply.
+      expect(
+        reply.compareDocumentPosition(assembled) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    });
+
+    it('catches up on posts that arrived after the read mark, whatever their stamps', async () => {
+      const now = Date.now();
+      const room = joinRoom(0x1106, 'Catch Up Room');
+      savePersistedRoomsLastRead(mergeRoomLastReadWatermark({}, room.node_id, now - 5000));
+      useAiSummaryStore.getState().setStatus({
+        ...(await window.electronAPI.ai.getStatus()),
+        enabled: true,
+        engine: 'local',
+        model: 'test',
+        baseUrl: 'http://127.0.0.1:1234',
+      });
+      vi.mocked(window.electronAPI.ai.getHistory).mockResolvedValue([]);
+      vi.mocked(window.electronAPI.ai.summarize).mockClear();
+      const distSpy = vi.spyOn(chatScrollUtils, 'getDistFromChatBottom').mockReturnValue(300);
+      try {
+        renderRoomsPanel(new Map([[room.node_id, room]]), {
+          initialRoomTarget: room.node_id,
+          isActive: true,
+          messages: [
+            roomPost(room, 'Read fast clock post', 0x200, 'Alice', now + 2 * 60_000, now - 6000),
+            roomPost(room, 'Unread slow clock post', 0x201, 'Bob', now - 3 * HOUR, now - 1000),
+          ],
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'aiSummary.catchUp' }));
+        await waitFor(() => {
+          expect(window.electronAPI.ai.summarize).toHaveBeenCalledOnce();
+        });
+        const request = vi.mocked(window.electronAPI.ai.summarize).mock.calls[0][0];
+        expect(request.messages.map((message) => message.body)).toEqual(['Unread slow clock post']);
+      } finally {
+        distSpy.mockRestore();
+      }
+    });
+
+    it('shows the newest arrival as the last post and lists posters by latest arrival', async () => {
+      const now = Date.now();
+      const room = joinRoom(0x1105, 'Header Room');
+      const slowStamp = now - 3 * HOUR;
+      renderRoomsPanel(new Map([[room.node_id, room]]), {
+        initialRoomTarget: room.node_id,
+        messages: [
+          roomPost(room, 'On time post', 0x200, 'Alice', now - 60_000, now - 60_000),
+          roomPost(room, 'Slow clock post', 0x201, 'Bob', slowStamp, now - 1000),
+        ],
+      });
+
+      expect(
+        await screen.findByText(`roomsPanel.lastPost: ${formatIsoDateTime(slowStamp)}`),
+      ).toBeInTheDocument();
+      const members = screen.getByRole('region', { name: 'roomsPanel.membersHeadingWithCount' });
+      const posters = within(members).getAllByRole('listitem');
+      expect(posters.map((li) => li.querySelector('span')?.textContent)).toEqual(['Bob', 'Alice']);
+      expect(within(posters[0]).getByText(formatIsoDateTime(slowStamp))).toBeInTheDocument();
+    });
   });
 });

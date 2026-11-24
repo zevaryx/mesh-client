@@ -4,22 +4,23 @@
 
 Surveyed against `c63bccf3` (Electron 44.1.1), September 23, 2026.
 
-| Event                                    | Existing sound                                             | Owner                                        |
-| ---------------------------------------- | ---------------------------------------------------------- | -------------------------------------------- |
-| Channel message                          | 880 Hz, 150 ms pulse                                       | `chatNotifications.ts`                       |
-| DM                                       | 587/784 Hz double pulse, 135 ms overall                    | Same                                         |
-| Reply or mention                         | Same sound as DM                                           | Same                                         |
-| MECP ROUTINE                             | Repeated rising triple pulse                               | Same, selected by `mecpAlert.ts`             |
-| MECP SAFETY                              | Short–long (dit–dah) pairs × 6, piercing square (~4.4s)    | Same                                         |
-| MECP URGENT                              | 853+960 Hz attention tone, 5 seconds                       | Same                                         |
-| MECP MAYDAY                              | Six sweeping siren cycles, ~5.0 seconds (matches URGENT)   | Same                                         |
-| Radio link lost (`connectionLost`)       | 784→523 Hz falling double pulse                            | Same, gated by `operationalAlerts.ts`        |
-| Node battery low (`batteryLow`)          | 440 Hz flat double pulse                                   | Same, gated by `operationalAlerts.ts`        |
-| RRC room messages, mentions and whispers | Reuses channel/reply/DM categories                         | `rrcInactiveNotifications.ts`                |
-| Reticulum game activity                  | Reuses DM                                                  | `reticulumGamesNotifications.ts`             |
-| Watched node online/offline              | OS default notification sound                              | `useNodeStatusNotifier.ts`                   |
-| Update-check results                     | OS default notification sound                              | Main `notify:message` IPC                    |
-| Reticulum voice call progress            | Dial, DTMF, modem handshake/carrier, ringback, busy/reject | Separate `reticulumVoiceCallTones.ts` engine |
+| Event                                    | Existing sound                                             | Owner                                                       |
+| ---------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------- |
+| Channel message                          | 880 Hz, 150 ms pulse                                       | `chatNotifications.ts`                                      |
+| DM                                       | 587/784 Hz double pulse, 135 ms overall                    | Same                                                        |
+| Reply or mention                         | Same sound as DM                                           | Same                                                        |
+| MECP ROUTINE                             | Repeated rising triple pulse                               | Same, selected by `mecpAlert.ts`                            |
+| MECP SAFETY                              | Short–long (dit–dah) pairs × 6, piercing square (~4.4s)    | Same                                                        |
+| MECP URGENT                              | 853+960 Hz attention tone, 5 seconds                       | Same                                                        |
+| MECP MAYDAY                              | Six sweeping siren cycles, ~5.0 seconds (matches URGENT)   | Same                                                        |
+| Radio link lost (`connectionLost`)       | 784→523 Hz falling double pulse                            | Same, gated by `operationalAlerts.ts`                       |
+| Node battery low (`batteryLow`)          | 440 Hz flat double pulse                                   | Same, gated by `operationalAlerts.ts`                       |
+| Diagnostics error (`diagnosticError`)    | Rising triple (alert-style)                                | Opt-in via App → ops alerts (`useDiagnosticSeverityAlerts`) |
+| RRC room messages, mentions and whispers | Reuses channel/reply/DM categories                         | `rrcInactiveNotifications.ts`                               |
+| Reticulum game activity                  | Reuses DM                                                  | `reticulumGamesNotifications.ts`                            |
+| Watched node online/offline              | OS default notification sound                              | `useNodeStatusNotifier.ts`                                  |
+| Update-check results                     | OS default notification sound                              | Main `notify:message` IPC                                   |
+| Reticulum voice call progress            | Dial, DTMF, modem handshake/carrier, ringback, busy/reject | Separate `reticulumVoiceCallTones.ts` engine                |
 
 ### Default MECP tone shapes
 
@@ -45,11 +46,11 @@ There is no single documented Electron API for opening each OS's alert-tone sett
 
 Sources: [Electron Notification](https://www.electronjs.org/docs/latest/api/notification), [Electron Dialog](https://www.electronjs.org/docs/latest/api/dialog), [Windows toast audio](https://learn.microsoft.com/en-us/uwp/schemas/tiles/toastschema/element-audio), [Desktop Notifications](https://specifications.freedesktop.org/notification/latest-single/).
 
-Keep a single Web Audio owner for chat/MECP. Adding a second native sound path would risk two sounds per event and different behavior when the app is focused. This change adds flexibility there first; watched-node/update OS notifications and the voice-call state machine remain separate follow-up work.
+Keep a single Web Audio owner for chat/MECP on macOS and Linux. On Windows, notification Preview and incoming tones are also rendered to WAV and played through `System.Media.SoundPlayer` so audio still works when Chromium never opens a WASAPI session ([#1487](https://github.com/Colorado-Mesh/mesh-client/issues/1487)); win32 also disables Chromium `AudioServiceOutOfProcess` / `AudioServiceSandbox`. Watched-node/update OS notifications and the voice-call state machine remain separate.
 
 ## Controls
 
-**App → Notifications → Notification tones** provides an independent selection for channel messages, DMs, replies/mentions, each of the four MECP severities, and the operational alerts (radio link lost, node battery low). DM settings also apply to game notifications and RRC whispers; RRC mentions use the reply setting.
+**App → Notifications → Notification tones** provides an independent selection for channel messages, DMs, replies/mentions, each of the four MECP severities, and the operational alerts (radio link lost, node battery low, diagnostics error). DM settings also apply to game notifications and RRC whispers; RRC mentions use the reply setting.
 
 Each row offers the original sound, four additional presets, **Choose file**, **Preview/Stop**, volume, and **Reset**. Existing users retain their original sounds until they choose another. Preview is an explicit playback action even when notifications are muted. MAYDAY and URGENT retain mute bypass and a 10% minimum volume; this cannot override a muted output device or guarantee that a custom recording is audible.
 

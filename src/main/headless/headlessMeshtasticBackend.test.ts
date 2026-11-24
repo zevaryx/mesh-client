@@ -20,6 +20,7 @@ const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry
 const { createHeadlessWebServer } = await import('./webServer');
 const { closeDatabase, getDatabase, initDatabase } = await import('../database');
 const { registerMeshtasticDbIpcHandlers } = await import('../ipc/db-meshtastic-handlers');
+const { registerMeshcoreDbIpcHandlers } = await import('../ipc/db-meshcore-handlers');
 const { destroyRegisteredTcpBridgeSockets, registerTcpBridgeIpcHandlers } =
   await import('../ipc/tcp-bridge');
 const { sendMeshtasticBackendCaughtUp } = await import('../ipc/meshtastic-backend-push');
@@ -136,6 +137,8 @@ describe('headless Meshtastic background ingest', () => {
     configureHeadlessApp({ dataDir, version: '0.0.0-test' });
     initDatabase();
     registerMeshtasticDbIpcHandlers();
+    // `db:getMessages` comes from the identity-hydration handlers registered here.
+    await registerMeshcoreDbIpcHandlers();
     fs.writeFileSync(path.join(dataDir, 'index.html'), '<html><head></head></html>');
     fs.writeFileSync(path.join(dataDir, 'bridge.js'), '');
 
@@ -219,7 +222,8 @@ describe('headless Meshtastic background ingest', () => {
     await vi.waitFor(async () => {
       expect(await storedMessages()).toHaveLength(2);
     });
-    const [row] = await storedMessages();
+    // Row order follows the hydration query (upstream ordering), so pick the packet by id.
+    const row = (await storedMessages()).find((m) => m.packetId === 301);
     expect(row).toMatchObject({ sender_id: ALICE, sender_name: 'ALI', packetId: 301 });
     expect(row?.channel_key ?? row?.channelKey).toBe(
       computeChannelIdentityKey('meshtastic', 'Ops', PSK),
@@ -328,11 +332,18 @@ describe('headless Meshtastic background ingest', () => {
     ).toBe(true);
     const env = db
       .prepareOnce(
-        'SELECT protocol, source, temperature, relative_humidity FROM node_environment_telemetry WHERE node_id = ?',
+        'SELECT protocol, identity_id, source, temperature, relative_humidity FROM node_environment_telemetry WHERE node_id = ?',
       )
       .all(nodeId);
+    // Unattributed: the renderer claims '' rows for the connected identity.
     expect(env).toEqual([
-      { protocol: 'meshtastic', source: 'rf', temperature: 18.25, relative_humidity: 40 },
+      {
+        protocol: 'meshtastic',
+        identity_id: '',
+        source: 'rf',
+        temperature: 18.25,
+        relative_humidity: 40,
+      },
     ]);
   });
 });

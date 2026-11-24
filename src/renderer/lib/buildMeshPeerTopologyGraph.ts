@@ -1,15 +1,14 @@
 import type { ForceEdge } from './forceDirectedGraphLayout';
 import { nodeHealthScore, type NodeHealthTier, nodeHealthTier } from './nodeHealthScore';
+import { nodeDisplayName } from './nodeLongNameOrHex';
 import { effectiveLastHeardMs } from './nodeStatus';
 import { MS_PER_HOUR } from './timeConstants';
 import {
-  MESH_TOPOLOGY_NEARBY_MAX_HOPS,
   TOPOLOGY_GRAPH_DISTANT_NODE_CAP,
-  TOPOLOGY_GRAPH_NEARBY_NODE_CAP,
   topologyGraphVisibleNodeCap,
   topologyPeerPassesHopFilters,
 } from './topologyGraphLimits';
-import type { MeshNode } from './types';
+import type { MeshNode, MeshProtocol } from './types';
 
 export type MeshPeerGraphNodeKind = 'self' | 'relay' | 'peer';
 
@@ -39,12 +38,7 @@ export interface MeshPeerTopologyGraph {
 }
 
 export interface MeshPeerTopologyFilterOptions {
-  /**
-   * When false and Max hops is All, hide hops above the Mesh nearby ceiling (1).
-   * Numeric Max hops is not gated by this checkbox.
-   */
-  includeDistantPeers?: boolean;
-  /** When set, hide peers whose hop count exceeds this value. */
+  /** When set, hide peers whose hop count exceeds this value. Null = Show all. */
   maxHops?: number | null;
 }
 
@@ -55,11 +49,11 @@ export interface BuildMeshPeerTopologyGraphOptions {
   cy?: number;
   filter?: MeshPeerTopologyFilterOptions;
   nowMs?: number;
+  /** When `meshcom`, peer labels prefer full callsign (`long_name`) over 4-char short. */
+  protocol?: MeshProtocol;
 }
 
-/** Default visible node budget when distant peers are hidden. */
-export const MESH_PEER_MAX_VISIBLE_NODES = TOPOLOGY_GRAPH_NEARBY_NODE_CAP;
-/** Visible node budget when distant peers are shown. */
+/** Visible node budget after hop filters (Show all still truncates here). */
 export const MESH_PEER_MAX_VISIBLE_NODES_UNFILTERED = TOPOLOGY_GRAPH_DISTANT_NODE_CAP;
 /** Max relay hubs with thick self spokes; excess direct peers render as compact leaf dots. */
 export const MESH_PEER_MAX_RELAY_HUBS = 20;
@@ -81,7 +75,12 @@ export function isMeshPeerOnline(node: MeshNode, nowMs: number = Date.now()): bo
   return nowMs - effectiveMs < MS_PER_HOUR;
 }
 
-function nodeLabel(node: MeshNode): string {
+function nodeLabel(node: MeshNode, protocol?: MeshProtocol): string {
+  if (protocol === 'meshcom') {
+    const display = nodeDisplayName(node, 'meshcom');
+    if (display) return display;
+    return `!${node.node_id.toString(16).slice(-4)}`;
+  }
   return (
     node.short_name.trim() || node.long_name.trim() || `!${node.node_id.toString(16).slice(-4)}`
   );
@@ -138,16 +137,9 @@ function filterMeshPeers(
   peers: readonly MeshNode[],
   opts?: MeshPeerTopologyFilterOptions,
 ): { visible: MeshNode[]; hiddenCount: number } {
-  const includeDistant = opts?.includeDistantPeers !== false;
   const maxHops = opts?.maxHops ?? null;
 
-  let filtered = peers.filter((peer) =>
-    topologyPeerPassesHopFilters(effectiveHops(peer), {
-      includeDistantPeers: includeDistant,
-      maxHops,
-      nearbyMaxHops: MESH_TOPOLOGY_NEARBY_MAX_HOPS,
-    }),
-  );
+  let filtered = peers.filter((peer) => topologyPeerPassesHopFilters(effectiveHops(peer), maxHops));
 
   const peerBudget = Math.max(0, topologyGraphVisibleNodeCap() - 1);
   const hiddenCount = Math.max(0, filtered.length - peerBudget);
@@ -238,12 +230,13 @@ function buildGraphNode(
   cx: number,
   cy: number,
   nowMs: number,
+  protocol?: MeshProtocol,
 ): MeshPeerTopologyGraphNode {
   const pos = positions.get(node.node_id) ?? { x: cx, y: cy };
   return {
     id: String(node.node_id),
     nodeId: node.node_id,
-    label: nodeLabel(node),
+    label: nodeLabel(node, protocol),
     kind,
     depth,
     hops: effectiveHops(node),
@@ -268,6 +261,7 @@ export function buildMeshPeerTopologyGraph(
   const cy = opts.cy ?? 300;
   const myNodeId = opts.myNodeId;
   const nowMs = opts.nowMs ?? Date.now();
+  const protocol = opts.protocol;
   const selfNode = nodes.get(myNodeId);
 
   const allPeers = [...nodes.values()].filter((n) => n.node_id !== myNodeId);
@@ -297,11 +291,16 @@ export function buildMeshPeerTopologyGraph(
     }
   }
 
+  const visiblePeerIds = new Set(visiblePeers.map((peer) => peer.node_id));
   const relayCandidates = new Map<number, number>();
   for (const peer of directPeers) {
     relayCandidates.set(peer.node_id, peersByRelay.get(peer.node_id)?.length ?? 0);
   }
+  // Only promote relays that survived hop filters / the visible-node cap. Path hops that
+  // point at filtered or truncated nodes stay out of the hub ring; distant peers fall back
+  // to a self edge when their relay is not visible.
   for (const relayId of peersByRelay.keys()) {
+    if (!visiblePeerIds.has(relayId)) continue;
     relayCandidates.set(relayId, peersByRelay.get(relayId)?.length ?? 0);
   }
 
@@ -354,7 +353,9 @@ export function buildMeshPeerTopologyGraph(
     const relayNode = nodes.get(relayId);
     if (!relayNode) continue;
     const childCount = peersByRelay.get(relayId)?.length ?? 0;
-    graphNodes.push(buildGraphNode(relayNode, 'relay', 1, childCount, positions, cx, cy, nowMs));
+    graphNodes.push(
+      buildGraphNode(relayNode, 'relay', 1, childCount, positions, cx, cy, nowMs, protocol),
+    );
     visibleNodeIds.add(relayId);
     forceEdges.push({
       source: String(myNodeId),
@@ -365,7 +366,7 @@ export function buildMeshPeerTopologyGraph(
   }
 
   for (const peer of demotedDirectPeers) {
-    graphNodes.push(buildGraphNode(peer, 'peer', 1, 0, positions, cx, cy, nowMs));
+    graphNodes.push(buildGraphNode(peer, 'peer', 1, 0, positions, cx, cy, nowMs, protocol));
     visibleNodeIds.add(peer.node_id);
     forceEdges.push({
       source: String(myNodeId),
@@ -376,7 +377,9 @@ export function buildMeshPeerTopologyGraph(
   }
 
   for (const peer of distantPeers) {
-    graphNodes.push(buildGraphNode(peer, 'peer', 2, 0, positions, cx, cy, nowMs));
+    // Multi-hop path hubs may already be emitted as relays; do not duplicate them as peers.
+    if (visibleNodeIds.has(peer.node_id)) continue;
+    graphNodes.push(buildGraphNode(peer, 'peer', 2, 0, positions, cx, cy, nowMs, protocol));
     visibleNodeIds.add(peer.node_id);
 
     const relayId = resolveMeshPeerRelayId(peer, nodes, myNodeId);

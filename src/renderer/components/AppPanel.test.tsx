@@ -96,6 +96,28 @@ describe('AppPanel GPS refresh with Share off', () => {
   });
 });
 
+describe('AppPanel docs link', () => {
+  it('links Docs to the settings guide', async () => {
+    render(
+      <ToastProvider>
+        <AppPanel
+          protocol="meshtastic"
+          nodeCount={0}
+          messageCount={0}
+          channels={[]}
+          myNodeNum={null}
+          onLocationFilterChange={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    await screen.findByText('App Settings');
+    expect(screen.getByRole('link', { name: /docs/i })).toHaveAttribute(
+      'href',
+      'https://colorado-mesh.github.io/mesh-client/settings/',
+    );
+  });
+});
+
 describe('AppPanel migrated settings preservation', () => {
   it('shows a saved manual GPS interval instead of replacing zero with the hourly default', async () => {
     localStorage.setItem('mesh-client:gpsSettings', JSON.stringify({ refreshInterval: 0 }));
@@ -252,7 +274,6 @@ describe('AppPanel: DB-backed message retention card (issue #387)', () => {
       'aria-label',
       expect.stringMatching(/Cap stored messages, keep newest 7500 messages/i),
     );
-    expect(input).toHaveAccessibleName(/Cap stored messages/i);
   });
 
   it('debounces count edits and persists via appSettings.set with the meshtastic key', async () => {
@@ -262,9 +283,17 @@ describe('AppPanel: DB-backed message retention card (issue #387)', () => {
       </ToastProvider>,
     );
 
-    const input = await screen.findByLabelText(/Cap stored messages, keep newest 4000 messages/i);
+    // Prefer the stable id over findByLabelText: AccName walks the whole AppPanel and can
+    // exceed the default 5s test timeout on loaded CI shards (same pattern as the hydrate test).
+    await waitFor(() => {
+      expect(document.getElementById('apppanel-message-retention-meshtastic-count')).toHaveValue(
+        4000,
+      );
+    });
+    const input = document.getElementById('apppanel-message-retention-meshtastic-count');
+    expect(input).toBeInstanceOf(HTMLInputElement);
 
-    fireEvent.change(input, { target: { value: '6000' } });
+    fireEvent.change(input as HTMLInputElement, { target: { value: '6000' } });
     expect(window.electronAPI.appSettings.set).not.toHaveBeenCalledWith(
       MESSAGE_RETENTION_KEYS.meshtasticCount,
       expect.anything(),
@@ -316,8 +345,17 @@ describe('AppPanel: DB-backed message retention card (issue #387)', () => {
       </ToastProvider>,
     );
 
-    const input = await screen.findByLabelText(/Cap stored messages, keep newest 4000 messages/i);
-    expect(input.id).toBe('apppanel-message-retention-meshcore-count');
+    await waitFor(() => {
+      expect(document.getElementById('apppanel-message-retention-meshcore-count')).toHaveValue(
+        4000,
+      );
+    });
+    const input = document.getElementById('apppanel-message-retention-meshcore-count');
+    expect(input).toBeInstanceOf(HTMLInputElement);
+    expect(input).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Cap stored messages, keep newest 4000 messages/i),
+    );
   });
 });
 
@@ -334,6 +372,29 @@ describe('AppPanel: theme presets', () => {
   beforeEach(() => {
     localStorage.removeItem('mesh-client:themeColors');
     localStorage.removeItem('mesh-client:themeSurface');
+  });
+
+  it('wraps the swatches of each colour row on phones and keeps one line on desktop', async () => {
+    // A row of 27 swatches is about 750px, so under 768px (SHELL_COMPACT_QUERY, Tailwind md) it
+    // must wrap; a nested overflow-x-auto strip is not an option (App.test.tsx, issue #356).
+    // From md up the row keeps the single-line layout desktop had before.
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    await screen.findByRole('button', { name: 'Slate' });
+    const rows = document.querySelectorAll(
+      '[role="group"][aria-labelledby^="theme-color-heading-"]',
+    );
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      const classes = row.className.split(/\s+/);
+      expect(classes).toContain('flex-wrap');
+      expect(classes).not.toContain('flex-nowrap');
+      expect(classes).toContain('md:flex-nowrap');
+      expect(classes).toContain('md:flex-1');
+    }
   });
 
   it('picks surfaces and an accent separately, one click each', async () => {
@@ -763,6 +824,105 @@ describe('AppPanel: close to tray toggle', () => {
   });
 });
 
+describe('AppPanel: keep computer awake select', () => {
+  const defaultProps = {
+    protocol: 'meshtastic' as const,
+    nodeCount: 0,
+    messageCount: 0,
+    channels: [] as { index: number; name: string }[],
+    myNodeNum: null as number | null,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  beforeEach(() => {
+    localStorage.removeItem(APP_SETTINGS_STORAGE_KEY);
+    vi.mocked(window.electronAPI.appSettings.set).mockReset();
+    vi.mocked(window.electronAPI.appSettings.set).mockResolvedValue({ changes: 1 });
+  });
+
+  it('defaults to radio link only and persists always when selected', async () => {
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    const select = await screen.findByRole('combobox', {
+      name: /keep computer awake while connected/i,
+    });
+    expect(select).toHaveValue('rf');
+    act(() => {
+      fireEvent.change(select, { target: { value: 'always' } });
+    });
+    expect(select).toHaveValue('always');
+    expect(window.electronAPI.appSettings.set).toHaveBeenCalledWith(
+      'preventSleepWhileConnected',
+      'always',
+    );
+    const parsed = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(parsed.preventSleepWhileConnected).toBe('always');
+  });
+
+  it('hydrates off from SQLite and falls back to rf for garbage', async () => {
+    vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValueOnce({
+      preventSleepWhileConnected: 'off',
+    });
+    const { unmount } = render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    const select = await screen.findByRole('combobox', {
+      name: /keep computer awake while connected/i,
+    });
+    await waitFor(() => {
+      expect(select).toHaveValue('off');
+    });
+    unmount();
+
+    vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValueOnce({
+      preventSleepWhileConnected: 'garbage',
+    });
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    const select2 = await screen.findByRole('combobox', {
+      name: /keep computer awake while connected/i,
+    });
+    await waitFor(() => {
+      expect(select2).toHaveValue('rf');
+    });
+  });
+
+  it('rolls back the select and shows an error when the SQLite write fails', async () => {
+    vi.mocked(window.electronAPI.appSettings.set).mockRejectedValueOnce(new Error('db locked'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    const select = await screen.findByRole('combobox', {
+      name: /keep computer awake while connected/i,
+    });
+    act(() => {
+      fireEvent.change(select, { target: { value: 'off' } });
+    });
+    await waitFor(() => {
+      expect(select).toHaveValue('rf');
+    });
+    expect(await screen.findByText('Could not save the keep-awake setting.')).toBeInTheDocument();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('[AppPanel] preventSleepWhileConnected persist'),
+    );
+    warn.mockRestore();
+  });
+});
+
 describe('AppPanel: RRC unread all room messages toggle', () => {
   const defaultProps = {
     nodeCount: 0,
@@ -876,7 +1036,7 @@ describe('AppPanel: MeshCore Radio-owned settings are not on App', () => {
     expect(screen.queryByLabelText(/Default path hash size/i)).toBeNull();
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();
-  });
+  }, 15_000);
 });
 
 describe('AppPanel: support bundle exports', () => {
@@ -962,6 +1122,72 @@ describe('AppPanel: support bundle exports', () => {
         'developer',
         expect.stringContaining('"capturedAt"'),
       );
+    });
+  });
+});
+
+describe('AppPanel: Danger Zone delete-nodes age', () => {
+  const defaultProps = {
+    protocol: 'meshtastic' as const,
+    nodeCount: 0,
+    messageCount: 0,
+    channels: [] as { index: number; name: string }[],
+    myNodeNum: null as number | null,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  afterEach(() => {
+    localStorage.removeItem(APP_SETTINGS_STORAGE_KEY);
+  });
+
+  it('falls back to default deleteNodesDays when stored value is a non-integer string', async () => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ deleteNodesDays: '30abc' }));
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    // Prefer the stable id over findByLabelText: AccName walks the whole AppPanel and can
+    // exceed the default 5s test timeout on loaded CI shards.
+    await waitFor(() => {
+      expect(document.getElementById('apppanel-delete-age-days')).toHaveValue(90);
+    });
+  });
+
+  it('hydrates the age input from persisted AppSettings', async () => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ deleteNodesDays: 10 }));
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByText('Destructive actions'));
+    await waitFor(() => {
+      expect(document.getElementById('apppanel-delete-age-days')).toHaveValue(10);
+    });
+  });
+
+  it('persists age changes to AppSettings localStorage', async () => {
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByText('Destructive actions'));
+    await waitFor(() => {
+      expect(document.getElementById('apppanel-delete-age-days')).toBeInstanceOf(HTMLInputElement);
+    });
+    const input = document.getElementById('apppanel-delete-age-days');
+    expect(input).toBeInstanceOf(HTMLInputElement);
+    fireEvent.change(input as HTMLInputElement, { target: { value: '15' } });
+
+    await waitFor(() => {
+      const raw = localStorage.getItem(APP_SETTINGS_STORAGE_KEY);
+      expect(raw).toBeTruthy();
+      expect(JSON.parse(raw ?? '{}')).toMatchObject({ deleteNodesDays: 15 });
     });
   });
 });
@@ -1152,7 +1378,7 @@ describe('AppPanel: Protocols section (#1124)', () => {
     vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValue({});
   });
 
-  it('enables every protocol by default', () => {
+  it('enables Meshtastic/MeshCore/Reticulum by default; MeshCom stays opt-in', () => {
     render(
       <ToastProvider>
         <AppPanel {...defaultProps} />
@@ -1163,6 +1389,7 @@ describe('AppPanel: Protocols section (#1124)', () => {
       expect(box).toBeChecked();
       expect(box).toBeEnabled();
     }
+    expect(screen.getByRole('checkbox', { name: 'Enable MeshCom' })).not.toBeChecked();
   });
 
   it('persists hidden protocols, reports them, and keeps the last one enabled', async () => {
@@ -1172,28 +1399,54 @@ describe('AppPanel: Protocols section (#1124)', () => {
         <AppPanel {...defaultProps} onHiddenProtocolsChange={onHiddenProtocolsChange} />
       </ToastProvider>,
     );
-    expect(onHiddenProtocolsChange).toHaveBeenLastCalledWith([]);
+    expect(onHiddenProtocolsChange).toHaveBeenLastCalledWith(['meshcom']);
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Enable MeshCore' }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Enable Reticulum' }));
 
     await waitFor(() => {
-      expect(onHiddenProtocolsChange).toHaveBeenLastCalledWith(['meshcore', 'reticulum']);
+      expect(onHiddenProtocolsChange).toHaveBeenLastCalledWith([
+        'meshcom',
+        'meshcore',
+        'reticulum',
+      ]);
     });
     const stored = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as {
       hiddenProtocols?: string[];
     };
-    expect(stored.hiddenProtocols).toEqual(['meshcore', 'reticulum']);
+    expect(stored.hiddenProtocols).toEqual(['meshcom', 'meshcore', 'reticulum']);
 
     const last = screen.getByRole('checkbox', { name: 'Enable Meshtastic' });
     expect(last).toBeChecked();
     expect(last).toBeDisabled();
   });
 
+  it('shows MeshCom license notice before enabling and persists acknowledgment', async () => {
+    const onHiddenProtocolsChange = vi.fn();
+    render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} onHiddenProtocolsChange={onHiddenProtocolsChange} />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable MeshCom' }));
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    expect(screen.getByText(/licensed amateur radio/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /I understand/i }));
+    await waitFor(() => {
+      expect(onHiddenProtocolsChange).toHaveBeenLastCalledWith([]);
+    });
+    const stored = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      meshcomLicenseAcknowledged?: boolean;
+      hiddenProtocols?: string[];
+    };
+    expect(stored.meshcomLicenseAcknowledged).toBe(true);
+    expect(stored.hiddenProtocols ?? []).not.toContain('meshcom');
+  });
+
   it('has no axe violations with one protocol left enabled', async () => {
     localStorage.setItem(
       APP_SETTINGS_STORAGE_KEY,
-      JSON.stringify({ hiddenProtocols: ['meshcore', 'reticulum'] }),
+      JSON.stringify({ hiddenProtocols: ['meshcore', 'reticulum', 'meshcom'] }),
     );
     const { container } = render(
       <ToastProvider>
@@ -1391,4 +1644,43 @@ describe('AppPanel: clear messages by channel (#1098)', () => {
       resetLiveChannelKeyStoreForTests();
     }
   });
+});
+
+describe('AppPanel fresh location consent', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+    'starts %s sharing off and preserves an explicit opt-in',
+    async (protocol) => {
+      const props = {
+        protocol,
+        nodeCount: 0,
+        messageCount: 0,
+        channels: [],
+        myNodeNum: null,
+        onLocationFilterChange: vi.fn(),
+      };
+      const first = render(
+        <ToastProvider>
+          <AppPanel {...props} />
+        </ToastProvider>,
+      );
+      fireEvent.click(await screen.findByText('GPS / Location'));
+      const sharing = screen.getByRole('checkbox', { name: 'Share my location' });
+      expect(sharing).not.toBeChecked();
+      fireEvent.click(sharing);
+      expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}')).toMatchObject({
+        shareMyLocation: true,
+      });
+      first.unmount();
+      render(
+        <ToastProvider>
+          <AppPanel {...props} />
+        </ToastProvider>,
+      );
+      fireEvent.click(await screen.findByText('GPS / Location'));
+      expect(screen.getByRole('checkbox', { name: 'Share my location' })).toBeChecked();
+    },
+  );
 });

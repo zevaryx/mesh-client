@@ -100,7 +100,46 @@ describe('packaging sidecar workflow gates', () => {
     expect(sidecars).toContain('targets: ${{ matrix.target }}');
     expect(sidecars).toContain('--platform ${{ matrix.platform }} --arch ${{ matrix.arch }}');
     expect(sidecars).toContain("${{ !matrix.run_tests && '--skip-tests' || '' }}");
+    expect(sidecars).toContain('Smoke-test staged sidecar HTTP');
+    expect(sidecars).toContain('node scripts/smoke-reticulum-sidecar-http.mjs');
+    expect(sidecars).toContain('Assert Linux sidecar glibc floor');
+    expect(sidecars).toContain('node scripts/check-reticulum-sidecar-glibc.mjs');
+    expect(sidecars).toContain('Setup Zig');
+    expect(sidecars).toContain('mlugg/setup-zig@');
+    expect(sidecars).toContain('version: 0.15.1');
+    expect(sidecars).not.toContain('version: latest');
+    expect(sidecars).toContain('Install cargo-zigbuild');
+    expect(sidecars).toContain('cargo install cargo-zigbuild --version 0.24.1 --locked');
+    expect(sidecars).toContain('docs/ci-cd.md#linux-sidecar-glibc');
     expect(sidecars).not.toMatch(/continue-on-error:/);
+    const smoke = yaml
+      .load(sidecars)
+      .jobs.build.steps.find((step) => step.name === 'Smoke-test staged sidecar HTTP');
+    expect(smoke?.shell).toBe('bash');
+  });
+
+  it('keeps Zig + cargo-zigbuild before the Linux release build', () => {
+    const workflow = yaml.load(sidecars);
+    const steps = workflow.jobs.build.steps;
+    const zig = steps.findIndex((step) => step.name === 'Setup Zig');
+    const zigbuild = steps.findIndex((step) => step.name === 'Install cargo-zigbuild');
+    const build = steps.findIndex((step) => step.name === 'Build and stage sidecar');
+    expect(zig).toBeGreaterThanOrEqual(0);
+    expect(zigbuild).toBeGreaterThan(zig);
+    expect(build).toBeGreaterThan(zigbuild);
+    expect(steps[zig].if).toBe("matrix.platform == 'linux'");
+    expect(steps[zigbuild].if).toBe("matrix.platform == 'linux'");
+  });
+
+  it('runs staged sidecar HTTP smoke under bash so Windows expands env vars', () => {
+    const workflow = yaml.load(sidecars);
+    const smoke = workflow.jobs.build.steps.find(
+      (step) => step.name === 'Smoke-test staged sidecar HTTP',
+    );
+    expect(smoke).toBeDefined();
+    expect(smoke.shell).toBe('bash');
+    expect(smoke.if).toBe('matrix.run_tests');
+    expect(smoke.run).toContain('smoke-reticulum-sidecar-http.mjs');
   });
 
   it('downloads only this run’s staged Reticulum binaries and requires both architectures', () => {
@@ -120,13 +159,29 @@ describe('packaging sidecar workflow gates', () => {
   it('prefixes Build Binaries installer artifacts with test- and keeps Release unprefixed', () => {
     const build = read('.github/workflows/build.yaml');
     const release = read('.github/workflows/release.yaml');
-    for (const os of ['macos', 'linux', 'windows']) {
+    // macOS/Linux still use a single test-prefixed zip artifact.
+    for (const os of ['macos', 'linux']) {
       expect(build).toContain(`name: test-mesh-client-${os}-\${{ github.sha }}`);
       expect(build).toContain(`artifact: test-mesh-client-${os}-\${{ github.sha }}`);
+    }
+    // Windows Build Binaries: archive:false Setup .exe (basename artifact) + test-prefixed meta zip.
+    expect(build).toContain('name: test-mesh-client-windows-meta-${{ github.sha }}');
+    expect(build).toContain('archive: false');
+    expect(build).toContain('artifact_mode: windows-split');
+    expect(build).toContain('pattern: Mesh-client-Setup-*');
+    expect(build).not.toContain('name: test-mesh-client-windows-${{ github.sha }}');
+    expect(build).not.toContain('artifact: test-mesh-client-windows-${{ github.sha }}');
+    for (const os of ['macos', 'linux']) {
       expect(release).toContain(`name: mesh-client-${os}-\${{ github.sha }}`);
       expect(release).toContain(`artifact: mesh-client-${os}-\${{ github.sha }}`);
       expect(release).not.toContain(`test-mesh-client-${os}-`);
     }
+    expect(release).toContain('name: mesh-client-windows-meta-${{ github.sha }}');
+    expect(release).toContain('archive: false');
+    expect(release).toContain('artifact_mode: windows-split');
+    expect(release).toContain('pattern: Mesh-client-Setup-*');
+    expect(release).not.toContain('name: mesh-client-windows-${{ github.sha }}');
+    expect(release).not.toContain('artifact: mesh-client-windows-${{ github.sha }}');
     expect(build).toContain('name: Stage Reticulum');
     expect(release).toContain('name: Stage Reticulum');
     expect(build).toContain('name: Package ${{ matrix.sidecar_platform }}');
@@ -141,14 +196,22 @@ afterEach(() => {
 function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'mesh-sidecar-archive-'));
   fixtures.push(root);
-  for (const dir of ['scripts', '.rsstack', '.sidecar-artifacts']) mkdirSync(path.join(root, dir));
+  for (const dir of ['scripts', 'scripts/lib', '.rsstack', '.sidecar-artifacts']) {
+    mkdirSync(path.join(root, dir));
+  }
   for (const file of [
     'verify-reticulum-sidecar-staged.mjs',
     'reticulum-sidecar-staging.mjs',
     'resolve-release-matrix.mjs',
+    'check-reticulum-sidecar-glibc.mjs',
+    'binary-arch.mjs',
   ]) {
     copyFileSync(new URL(file, import.meta.url), path.join(root, 'scripts', file));
   }
+  copyFileSync(
+    new URL('./lib/path-under-root.mjs', import.meta.url),
+    path.join(root, 'scripts/lib/path-under-root.mjs'),
+  );
   writeFileSync(path.join(root, '.rsstack/RESOLVED_SHAS.txt'), 'rsNomad abc123\n');
   return root;
 }

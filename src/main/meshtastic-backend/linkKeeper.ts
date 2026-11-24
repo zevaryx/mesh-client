@@ -12,7 +12,7 @@
  */
 import { MS_PER_SECOND } from '../../shared/timeConstants';
 import type { TcpBridgeTap } from '../ipc/tcp-bridge';
-import { sanitizeLogMessage } from '../sanitize-log-message';
+import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 import type { MeshtasticLinkTarget } from './linkTarget';
 
 export const MESHTASTIC_LINK_KEEPER_STARTUP_DELAY_MS = 15 * MS_PER_SECOND;
@@ -58,7 +58,11 @@ export class MeshtasticLinkKeeper {
     try {
       this.target = deps.loadTarget();
     } catch (err) {
-      console.warn(`[${this.tag}] could not load the saved radio link`, err);
+      console.warn(
+        'mcL1545 [%s] could not load the saved radio link',
+        this.tag,
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     }
   }
 
@@ -113,7 +117,11 @@ export class MeshtasticLinkKeeper {
     try {
       this.deps.saveTarget(target);
     } catch (err) {
-      console.warn(`[${this.tag}] could not save the radio link`, err);
+      console.warn(
+        'mcL1546 [%s] could not save the radio link',
+        this.tag,
+        sanitizeLogMessage(errorMessageText(err)),
+      );
     }
   }
 

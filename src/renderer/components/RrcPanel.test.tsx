@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
+import { draftsStorageKey, loadDraftsInitial } from '@/renderer/lib/chatPanelProtocolStorage';
+import { resetLateSendOutcomesForTests } from '@/renderer/lib/lateSendOutcomes';
 import { peekPendingRrcLinkJoin, setPendingRrcLinkJoin } from '@/renderer/lib/openRrcHubFromLink';
 import * as pathReady from '@/renderer/lib/reticulum/reticulumRrcPathReady';
 import * as transportReady from '@/renderer/lib/reticulum/reticulumRrcTransportReady';
@@ -26,9 +28,11 @@ import {
 import { saveRrcHubAutoJoin } from '@/renderer/lib/rrcHubPrefs';
 import { resetRrcNickCacheHydrationForTests } from '@/renderer/lib/rrcNickCacheHydrate';
 import { clearRrcOpenDms, loadRrcOpenDms, upsertRrcOpenDm } from '@/renderer/lib/rrcOpenDms';
+import { rrcReadKey, savePersistedRrcLastRead } from '@/renderer/lib/rrcReadWatermark';
 import { hydrateRrcRoomMessages, resetRrcRoomHistoryForTests } from '@/renderer/lib/rrcRoomHistory';
 import { applyRrcWhoInboundNotice } from '@/renderer/lib/rrcWhoInbound';
 import { RRC_WHO_REPLY_TIMEOUT_MS } from '@/renderer/lib/timeConstants';
+import { disposeAiSummaries, useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
 import { useRrcHubStore } from '@/renderer/stores/rrcHubStore';
 import {
   resetRrcRememberedRoomForTests,
@@ -97,6 +101,8 @@ describe('RrcPanel', () => {
     vi.mocked(window.electronAPI.db.deleteRrcMessagesByRoom).mockClear();
     vi.mocked(window.electronAPI.db.deleteRrcMessagesByRoom).mockResolvedValue({ changes: 1 });
     localStorage.removeItem('mesh-client:rrc:hubAutoJoin');
+    localStorage.removeItem(draftsStorageKey('reticulum'));
+    resetLateSendOutcomesForTests();
     clearRrcOpenDms(hubA);
     clearRrcOpenDms(hubB);
     vi.mocked(window.electronAPI.db.listRrcMessages).mockResolvedValue([]);
@@ -463,6 +469,248 @@ describe('RrcPanel', () => {
     });
   });
 
+  describe('DM wire ids', () => {
+    const peerHash = 'dddddddddddddddddddddddddddddddd';
+
+    it('stores an outbound DM line under the id the sidecar sent', async () => {
+      const user = userEvent.setup();
+      const store = useRrcSessionStore.getState();
+      store.applyStatus('active', hubA, 'Hub A');
+      store.setCapabilities({ direct_notice: true });
+      store.openDm({ identity_hash: peerHash, nickname: 'Alice' }, hubA);
+      store.setActiveRoom(`@${peerHash}`);
+      vi.mocked(window.electronAPI.reticulum.rrc.send).mockResolvedValue({
+        ok: true,
+        id: '4444444444444444',
+      });
+
+      render(<RrcPanel isActive />);
+      const composer = screen.getByRole('textbox', { name: /Reply to Alice/i });
+      await user.type(composer, 'hello');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+
+      await waitFor(() => {
+        const key = useRrcSessionStore.getState().roomMessageKey(`@${peerHash}`) ?? '';
+        expect(useRrcSessionStore.getState().messages.get(key)).toContainEqual(
+          expect.objectContaining({ id: '4444444444444444', body: 'hello' }),
+        );
+      });
+    });
+
+    it('stores a /msg line under the id the sidecar sent', async () => {
+      const user = userEvent.setup();
+      const store = useRrcSessionStore.getState();
+      store.applyStatus('active', hubA, 'Hub A');
+      store.setCapabilities({ direct_notice: true });
+      store.roomJoined('#general', [{ identity_hash: peerHash, nickname: 'Alice' }]);
+      store.setActiveRoom('#general');
+      vi.mocked(window.electronAPI.reticulum.rrc.send).mockResolvedValue({
+        ok: true,
+        id: '5555555555555555',
+      });
+
+      render(<RrcPanel isActive />);
+      const composer = screen.getByRole('textbox', { name: /Message or \/command/i });
+      await user.clear(composer);
+      await user.type(composer, '/msg Alice hi there');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+
+      await waitFor(() => {
+        const key = useRrcSessionStore.getState().roomMessageKey(`@${peerHash}`) ?? '';
+        const stored = useRrcSessionStore
+          .getState()
+          .messages.get(key)
+          ?.find((m) => m.id === '5555555555555555');
+        expect(stored?.body).toBe('hi there');
+      });
+    });
+  });
+
+  it('clears the room composer after a successful /msg opens the DM', async () => {
+    const user = userEvent.setup();
+    const peerHash = 'dddddddddddddddddddddddddddddddd';
+    const store = useRrcSessionStore.getState();
+    store.applyStatus('active', hubA, 'Hub A');
+    store.setCapabilities({ direct_notice: true });
+    store.roomJoined('#general', []);
+    store.setActiveRoom('#general');
+
+    render(<RrcPanel isActive />);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /Message or \/command/i }),
+      `/msg ${peerHash} hello`,
+    );
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(useRrcSessionStore.getState().activeRoom).toBe(`@${peerHash}`);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Open room #general' }));
+    expect(screen.getByRole('textbox', { name: /Message or \/command/i })).toHaveValue('');
+    expect(loadDraftsInitial('reticulum')[`rrc:${hubA}:#general`]).toBeUndefined();
+  });
+
+  it('keeps the /msg text in the room composer when the hub refuses the notice', async () => {
+    const user = userEvent.setup();
+    const peerHash = 'dddddddddddddddddddddddddddddddd';
+    const store = useRrcSessionStore.getState();
+    store.applyStatus('active', hubA, 'Hub A');
+    store.setCapabilities({ direct_notice: true });
+    store.roomJoined('#general', []);
+    store.setActiveRoom('#general');
+    vi.mocked(window.electronAPI.reticulum.rrc.send).mockResolvedValue({
+      ok: false,
+      error: 'notice rejected by hub',
+    });
+
+    render(<RrcPanel isActive />);
+
+    const composer = screen.getByRole('textbox', { name: /Message or \/command/i });
+    await user.type(composer, `/msg ${peerHash} hello`);
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(window.electronAPI.reticulum.rrc.send).toHaveBeenCalledWith({
+        hub_dest_hash: hubA,
+        body: 'hello',
+        type: 'notice',
+        dst_hash: peerHash,
+      });
+    });
+    expect(useRrcSessionStore.getState().activeRoom).toBe('#general');
+    expect(useRrcSessionStore.getState().rooms.has(`@${peerHash}`)).toBe(false);
+    await waitFor(() => {
+      expect(composer).toHaveValue(`/msg ${peerHash} hello`);
+    });
+    // Shown once, under the composer, not again in the panel banner.
+    expect(screen.getByRole('alert')).toHaveTextContent('notice rejected by hub');
+    expect(screen.getAllByText('notice rejected by hub')).toHaveLength(1);
+  });
+
+  // The RRC read mark is a stamped time, so Catch up "since last read" asks saved history by
+  // stamp: a line stamped before the mark stays out even when it was saved here after it.
+  it('catches up on saved room history by the stamped read mark', async () => {
+    const now = Date.now();
+    const mark = now - 60_000;
+    savePersistedRrcLastRead({ [rrcReadKey(hubA, '#general')]: mark });
+    const saved = [
+      { id: 1, at: mark - 10_000, receivedAt: now - 5_000, sender: 'Ann', body: 'Read earlier' },
+      { id: 2, at: mark + 10_000, receivedAt: mark + 11_000, sender: 'Ben', body: 'New line' },
+    ];
+    // Stands in for the main-process query: range and `order` follow the key the request asks for.
+    vi.mocked(window.electronAPI.ai.getHistory).mockImplementationOnce((query) => {
+      const key = (row: (typeof saved)[number]) => (query.byArrival ? row.receivedAt : row.at);
+      return Promise.resolve(
+        saved
+          .filter((row) => key(row) >= query.sinceMs && key(row) <= query.untilMs)
+          .map(({ receivedAt, ...row }) => (query.byArrival ? { ...row, order: receivedAt } : row)),
+      );
+    });
+    vi.mocked(window.electronAPI.ai.summarize).mockClear();
+    useAiSummaryStore.getState().setStatus({
+      ...(await window.electronAPI.ai.getStatus()),
+      enabled: true,
+      engine: 'local',
+      model: 'test',
+      baseUrl: 'http://127.0.0.1:1234',
+    });
+    const store = useRrcSessionStore.getState();
+    store.applyStatus('active', hubA, 'Hub A');
+    store.roomJoined('#general', []);
+    store.setActiveRoom('#general');
+    const user = userEvent.setup();
+    const { unmount } = render(<RrcPanel isActive />);
+    try {
+      await user.click(screen.getByRole('button', { name: 'Catch up' }));
+      await waitFor(() => {
+        expect(window.electronAPI.ai.summarize).toHaveBeenCalledOnce();
+      });
+      expect(window.electronAPI.ai.getHistory).toHaveBeenCalledWith(
+        expect.objectContaining({ surface: 'rrc', hubHash: hubA, room: '#general', sinceMs: mark }),
+      );
+      expect(vi.mocked(window.electronAPI.ai.getHistory).mock.calls[0]?.[0].byArrival).toBe(
+        undefined,
+      );
+      const request = vi.mocked(window.electronAPI.ai.summarize).mock.calls[0][0];
+      expect(request.messages.map((message) => message.body)).toEqual(['New line']);
+    } finally {
+      unmount();
+      disposeAiSummaries();
+      useAiSummaryStore.setState({ status: null, cachedEnabled: false });
+      savePersistedRrcLastRead({});
+    }
+  });
+
+  it('shows why a /msg failed when the user switched rooms while it was sending', async () => {
+    const user = userEvent.setup();
+    const peerHash = 'dddddddddddddddddddddddddddddddd';
+    const store = useRrcSessionStore.getState();
+    store.applyStatus('active', hubA, 'Hub A');
+    store.setCapabilities({ direct_notice: true });
+    store.roomJoined('#general', []);
+    store.roomJoined('#lobby', []);
+    store.setActiveRoom('#general');
+    let finishSend: (res: { ok: boolean; error?: string }) => void = () => {};
+    vi.mocked(window.electronAPI.reticulum.rrc.send).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishSend = resolve;
+        }),
+    );
+
+    render(<RrcPanel isActive />);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /Message or \/command/i }),
+      `/msg ${peerHash} hello`,
+    );
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(window.electronAPI.reticulum.rrc.send).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'notice', dst_hash: peerHash }),
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Open room #lobby' }));
+    await act(async () => {
+      finishSend({ ok: false, error: 'notice rejected by hub' });
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Open room #general' }));
+    expect(screen.getByRole('textbox', { name: /Message or \/command/i })).toHaveValue(
+      `/msg ${peerHash} hello`,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('notice rejected by hub');
+  });
+
+  it('keeps the /msg text in the room composer when the target cannot be resolved', async () => {
+    const user = userEvent.setup();
+    const store = useRrcSessionStore.getState();
+    store.applyStatus('active', hubA, 'Hub A');
+    store.setCapabilities({ direct_notice: true });
+    store.roomJoined('#general', []);
+    store.setActiveRoom('#general');
+
+    render(<RrcPanel isActive />);
+
+    const composer = screen.getByRole('textbox', { name: /Message or \/command/i });
+    await user.type(composer, '/msg Nobody hello');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Could not resolve /msg target to a full identity hash.',
+      );
+    });
+    expect(composer).toHaveValue('/msg Nobody hello');
+    expect(window.electronAPI.reticulum.rrc.send).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'notice' }),
+    );
+  });
+
   it('keeps separate DM tabs when whispering two peers', async () => {
     const user = userEvent.setup();
     const aliceHash = 'dddddddddddddddddddddddddddddddd';
@@ -757,22 +1005,27 @@ describe('RrcPanel', () => {
       store.roomJoined('general', undefined, hubA);
       store.setFocusedHub(hubA);
       store.setActiveRoom('general', hubA);
-      vi.mocked(window.electronAPI.reticulum.rrc.send).mockClear();
+      vi.mocked(window.electronAPI.reticulum.rrc.send).mockReset();
+      vi.mocked(window.electronAPI.reticulum.rrc.send).mockResolvedValue({ ok: true });
 
       render(<RrcPanel isActive />);
+      // Pending is set synchronously before send; assert it in the same waitFor so a
+      // follow-up expect cannot race a clear under CI load after the send is visible.
       await waitFor(() => {
         expect(whoSendCalls()).toHaveLength(1);
         expect(whoSendCalls()[0]?.[0]).toMatchObject({
           hub_dest_hash: hubA,
           body: '/who general',
         });
+        expect(useRrcSessionStore.getState().hasWhoReplyPending('general', hubA)).toBe(true);
       });
-      expect(useRrcSessionStore.getState().hasWhoReplyPending('general', hubA)).toBe(true);
 
       // Focus another active hub before the watchdog fires — must not skip hub A.
-      store.applyStatus('active', hubB, 'Hub B');
-      store.roomJoined('lobby', undefined, hubB);
-      store.setFocusedHub(hubB);
+      act(() => {
+        store.applyStatus('active', hubB, 'Hub B');
+        store.roomJoined('lobby', undefined, hubB);
+        store.setFocusedHub(hubB);
+      });
       expect(useRrcSessionStore.getState().hubDestHash).toBe(hubB);
 
       await act(async () => {

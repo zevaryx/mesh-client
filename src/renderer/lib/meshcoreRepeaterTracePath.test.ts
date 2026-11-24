@@ -4,8 +4,13 @@ import {
   computeMeshcoreTracePrimeStrategy,
   evaluateMeshcorePingRouteAbort,
   MESHCORE_CLI_PREEMPT_TRACE_REASON,
+  meshcoreBestInboundRfOutboundPath,
+  meshcoreBlindSynthLacksRouteEvidence,
   meshcoreDirectRepeaterRelayPubKeys,
+  meshcoreExpandTracePathWithAutoReturn,
+  meshcoreHashSizeForTraceSeed,
   meshcoreIsUsableTraceStoredPath,
+  meshcoreOutboundRelaysFromInboundRfPath,
   meshcoreRadioContactPathLenSaysMultiHop,
   meshcoreShouldAbortMultiHopPingNoRoute,
   meshcoreStoredPathLooksLikeFullPubKey,
@@ -13,6 +18,12 @@ import {
   meshcoreSynthesizeOneHopTracePath,
   meshcoreTraceCancelledForCliPreempt,
   meshcoreTraceDirectRetryEligible,
+  meshcoreTraceOutboundFromStoredPath,
+  meshcoreTraceOutboundLegOfRoundTrip,
+  meshcoreTracePingHopsAway,
+  meshcoreTracePingTriesDirectFirst,
+  meshcoreTraceStoredPathFromOutbound,
+  meshcoreTraceZeroHopStoredPath,
   planMeshcoreRepeaterTraceRoute,
   resolveMeshcoreTraceOutPathSeed,
 } from './meshcoreRepeaterTracePath';
@@ -43,6 +54,11 @@ describe('meshcoreIsUsableTraceStoredPath', () => {
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0xab]), 0, pubKey)).toBe(true);
   });
 
+  it('requires full hash-size dest prefix for 0-hop under 2-byte mode', () => {
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0xab]), 0, pubKey, 2)).toBe(false);
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0xab, 0xcd]), 0, pubKey, 2)).toBe(true);
+  });
+
   it('allows full pubkey only for 0-hop (direct-retry send path)', () => {
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array(pubKey), 0, pubKey)).toBe(true);
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array(pubKey), 1, pubKey)).toBe(false);
@@ -53,7 +69,9 @@ describe('meshcoreIsUsableTraceStoredPath', () => {
     expect(meshcoreIsUsableTraceStoredPath(oddPath, 1, pubKey)).toBe(false);
   });
 
-  it('rejects path segments shorter than hop count + 1', () => {
+  it('rejects a stored route too short for the hop count (1-byte: hops + 1; wider: hops * size)', () => {
+    // 1-byte hashes: a stored route is its relays plus one trailing byte.
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11]), 1, pubKey)).toBe(false);
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x22]), 1, pubKey)).toBe(true);
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x22]), 2, pubKey)).toBe(false);
     expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x22, 0x33]), 3, pubKey)).toBe(
@@ -62,6 +80,20 @@ describe('meshcoreIsUsableTraceStoredPath', () => {
     expect(
       meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x22, 0x33, 0x44]), 3, pubKey),
     ).toBe(true);
+    // 2-byte hashes: a stored route is exactly its relay hashes.
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x12]), 1, pubKey, 2)).toBe(true);
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11]), 1, pubKey, 2)).toBe(false);
+  });
+
+  it('rejects all-zero path bytes at any hop count', () => {
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0]), 0, pubKey)).toBe(false);
+    expect(meshcoreIsUsableTraceStoredPath(new Uint8Array([0, 0]), 1, pubKey)).toBe(false);
+  });
+
+  it('rejects a longer-than-exact multi-hop path at the companion width', () => {
+    expect(
+      meshcoreIsUsableTraceStoredPath(new Uint8Array([0x11, 0x12, 0x21, 0x22]), 1, pubKey, 2),
+    ).toBe(false);
   });
 });
 
@@ -76,7 +108,8 @@ describe('planMeshcoreRepeaterTraceRoute', () => {
       radioContactPathLen: 0,
     });
     expect(plan.needsRoutePrime).toBe(false);
-    expect(plan.pathTooShort).toBe(true);
+    expect(plan.pathTooShort).toBe(false);
+    expect(plan.hashSizeBytes).toBe(1);
     expect(plan.outPathSeed).toEqual(new Uint8Array([0xab]));
   });
 
@@ -88,7 +121,33 @@ describe('planMeshcoreRepeaterTraceRoute', () => {
       radioContactPathLen: null,
       companionPathHashMode: 1,
     });
+    expect(plan.hashSizeBytes).toBe(2);
     expect(plan.outPathSeed).toEqual(pubKey.subarray(0, 2));
+  });
+
+  it('0-hop: widens a stale 1-byte seed to 2 bytes under 2-byte path hashes', () => {
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: new Uint8Array([0xab]),
+      hopsAway: 0,
+      pubKey,
+      radioContactPathLen: null,
+      companionPathHashMode: 1,
+    });
+    expect(plan.pathTooShort).toBe(true);
+    expect(plan.storedPath).toBeUndefined();
+    expect(plan.outPathSeed).toEqual(pubKey.subarray(0, 2));
+  });
+
+  it('0-hop: companion pathHashMode 3-byte seeds a 3-byte dest prefix', () => {
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: undefined,
+      hopsAway: 0,
+      pubKey,
+      radioContactPathLen: null,
+      companionPathHashMode: 2,
+    });
+    expect(plan.hashSizeBytes).toBe(3);
+    expect(plan.outPathSeed).toEqual(pubKey.subarray(0, 3));
   });
 
   it('0-hop: packed contact outPathLen wins over companion pathHashMode', () => {
@@ -140,6 +199,21 @@ describe('planMeshcoreRepeaterTraceRoute', () => {
     expect(plan.outPathSeed).toEqual(relayPath);
   });
 
+  it('1-hop: 2-byte path hashes accept a 2-byte relay intermediate without priming', () => {
+    const relayPath = new Uint8Array([0x11, 0x22]);
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: relayPath,
+      hopsAway: 1,
+      pubKey,
+      radioContactPathLen: null,
+      companionPathHashMode: 1,
+    });
+    expect(plan.hashSizeBytes).toBe(2);
+    expect(plan.pathTooShort).toBe(false);
+    expect(plan.needsRoutePrime).toBe(false);
+    expect(plan.storedPath).toEqual(relayPath);
+  });
+
   it('1-hop: prefers path history when map holds invalid full pubkey and radio confirms route', () => {
     const historyPath = new Uint8Array([0xaa, 0xbb]);
     const plan = planMeshcoreRepeaterTraceRoute({
@@ -154,7 +228,23 @@ describe('planMeshcoreRepeaterTraceRoute', () => {
     expect(plan.outPathSeed).toEqual(historyPath);
   });
 
-  it('1-hop: ignores path history when radio reports no outbound path', () => {
+  it('1-hop: uses path history when a 3-byte route length arrives as a negative int8', () => {
+    const historyPath = new Uint8Array([0x57, 0xa1, 0x11]);
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: new Uint8Array(pubKey),
+      hopsAway: 1,
+      pubKey,
+      // 0x81 (one hop of 3-byte hashes) as meshcore.js reads it.
+      radioContactPathLen: 0x81 - 256,
+      pathFromHistory: historyPath,
+    });
+    expect(plan.hashSizeBytes).toBe(3);
+    expect(plan.storedPath).toEqual(historyPath);
+    expect(plan.pathTooShort).toBe(false);
+    expect(plan.needsRoutePrime).toBe(false);
+  });
+
+  it('1-hop: uses path history when radio reports no outbound path (0xFF)', () => {
     const historyPath = new Uint8Array([0xaa, 0xbb]);
     const plan = planMeshcoreRepeaterTraceRoute({
       storedPath: undefined,
@@ -162,10 +252,169 @@ describe('planMeshcoreRepeaterTraceRoute', () => {
       pubKey,
       radioContactPathLen: -1,
       pathFromHistory: historyPath,
+      companionPathHashMode: 1,
+    });
+    expect(plan.storedPath).toEqual(historyPath);
+    expect(plan.needsRoutePrime).toBe(false);
+    expect(plan.pathTooShort).toBe(false);
+  });
+});
+
+describe('planMeshcoreRepeaterTraceRoute for a direct contact with leftover path bytes', () => {
+  const pubKey = makePubKey(0xab);
+
+  it.each([
+    { name: 'a direct route', radioContactPathLen: 0 },
+    { name: 'no known route', radioContactPathLen: -1 },
+    { name: 'no cached length', radioContactPathLen: null },
+  ])('0-hop with $name: drops a stored path that is not the dest prefix', (c) => {
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: new Uint8Array([0x57]),
+      hopsAway: 0,
+      pubKey,
+      radioContactPathLen: c.radioContactPathLen,
     });
     expect(plan.storedPath).toBeUndefined();
-    expect(plan.needsRoutePrime).toBe(true);
+    expect(Array.from(plan.outPathSeed)).toEqual([0xab]);
+    expect(plan.needsRoutePrime).toBe(false);
   });
+
+  it('0-hop: drops a path-history route that is not the dest prefix', () => {
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: undefined,
+      hopsAway: 0,
+      pubKey,
+      radioContactPathLen: 0,
+      pathFromHistory: new Uint8Array([0x57, 0x21]),
+    });
+    expect(plan.storedPath).toBeUndefined();
+    expect(Array.from(plan.outPathSeed)).toEqual([0xab]);
+  });
+
+  it('0-hop: keeps a stored dest prefix', () => {
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: new Uint8Array([0xab, 0xcd]),
+      hopsAway: 0,
+      pubKey,
+      radioContactPathLen: 0x40,
+    });
+    expect(Array.from(plan.storedPath ?? [])).toEqual([0xab, 0xcd]);
+    expect(Array.from(plan.outPathSeed)).toEqual([0xab, 0xcd]);
+  });
+});
+
+describe('meshcoreTracePingHopsAway', () => {
+  it.each([0x00, 0x40, -128])(
+    'reads a direct contact (length %i) with leftover bytes as zero hops',
+    (radioContactPathLen) => {
+      expect(
+        meshcoreTracePingHopsAway({
+          displayedHopsAway: 2,
+          radioContactPathLen,
+          radioPathLeftover: true,
+        }),
+      ).toBe(0);
+    },
+  );
+
+  it('keeps the displayed hops when the radio knows a route or none', () => {
+    for (const radioContactPathLen of [0x02, 0x41, -127, -1, 0xff, null, undefined]) {
+      expect(
+        meshcoreTracePingHopsAway({
+          displayedHopsAway: 2,
+          radioContactPathLen,
+          radioPathLeftover: true,
+        }),
+      ).toBe(2);
+    }
+  });
+
+  it('reads a direct contact as zero hops even with a clean path buffer', () => {
+    for (const radioPathLeftover of [false, undefined]) {
+      expect(
+        meshcoreTracePingHopsAway({
+          displayedHopsAway: 1,
+          radioContactPathLen: 0,
+          radioPathLeftover,
+        }),
+      ).toBe(0);
+    }
+  });
+});
+
+describe('meshcoreTracePingTriesDirectFirst', () => {
+  const tries = (
+    hopsAway: number | undefined,
+    radioContactPathLen: number | null | undefined,
+    radioPathLeftover: boolean | undefined,
+  ) => meshcoreTracePingTriesDirectFirst({ hopsAway, radioContactPathLen, radioPathLeftover });
+
+  it.each([
+    { name: '0xFF read as -1', len: -1 },
+    { name: '0xFF', len: 0xff },
+    { name: 'the reserved size code 3', len: 0xc1 },
+  ])('tries direct first: no route ($name), older route bytes, row shows hops', ({ len }) => {
+    expect(tries(1, len, true)).toBe(true);
+    expect(tries(3, len, true)).toBe(true);
+  });
+
+  it('tries direct first for a contact the radio never routed (clean 0xFF buffer)', () => {
+    expect(tries(1, -1, false)).toBe(true);
+    expect(tries(1, -1, undefined)).toBe(true);
+  });
+
+  it('does not for a node the row shows at zero hops or unknown', () => {
+    expect(tries(0, -1, true)).toBe(false);
+    expect(tries(undefined, -1, true)).toBe(false);
+  });
+
+  it.each([
+    { name: 'a direct route', len: 0 },
+    { name: 'a 1-byte route', len: 2 },
+    { name: 'a 2-byte route', len: 0x41 },
+    { name: 'a 3-byte route read as int8', len: -127 },
+  ])('does not when the radio knows $name', ({ len }) => {
+    expect(tries(1, len, true)).toBe(false);
+  });
+
+  it('does not when the radio length was never read', () => {
+    expect(tries(1, null, true)).toBe(false);
+    expect(tries(1, undefined, true)).toBe(false);
+  });
+});
+
+describe('meshcoreTraceZeroHopStoredPath', () => {
+  const dest = new Uint8Array(32).map((_, i) => 0x07 + i);
+
+  it('keeps a reply that is the destination prefix at the path hash size', () => {
+    expect(Array.from(meshcoreTraceZeroHopStoredPath(dest.slice(0, 1), dest, 1))).toEqual([0x07]);
+    expect(Array.from(meshcoreTraceZeroHopStoredPath(dest.slice(0, 2), dest, 2))).toEqual([
+      0x07, 0x08,
+    ]);
+  });
+
+  // 3-byte hashes go out as one 2-byte entry, so the reply is 2 bytes: stored as is, the next
+  // ping would reject a length that is not a whole 3-byte hash.
+  it('stores a 2-byte reply in 3-byte mode as the full 3-byte prefix', () => {
+    expect(Array.from(meshcoreTraceZeroHopStoredPath(dest.slice(0, 2), dest, 3))).toEqual([
+      0x07, 0x08, 0x09,
+    ]);
+  });
+
+  it('replaces a reply that is not the destination prefix', () => {
+    expect(Array.from(meshcoreTraceZeroHopStoredPath(new Uint8Array([0x9b]), dest, 1))).toEqual([
+      0x07,
+    ]);
+  });
+
+  it.each([1, 2, 3] as const)(
+    'stores the 8-byte full-key reply as the %i-byte prefix',
+    (hashSizeBytes) => {
+      expect(
+        Array.from(meshcoreTraceZeroHopStoredPath(dest.slice(0, 8), dest, hashSizeBytes)),
+      ).toEqual(Array.from(dest.slice(0, hashSizeBytes)));
+    },
+  );
 });
 
 describe('meshcoreTraceDirectRetryEligible', () => {
@@ -220,30 +469,183 @@ describe('meshcoreShouldAbortMultiHopPingNoRoute', () => {
 });
 
 describe('meshcoreSynthesizeOneHopTracePath', () => {
-  it('builds [relayPrefix, destPrefix] from a direct repeater', () => {
+  it('builds outbound [relayPrefix] from a direct repeater', () => {
     const relay = new Uint8Array(32);
     relay[0] = 0x06;
     const dest = new Uint8Array(32);
     dest[0] = 0x3d;
-    expect(meshcoreSynthesizeOneHopTracePath(dest, [relay])).toEqual(new Uint8Array([0x06, 0x3d]));
+    expect(meshcoreSynthesizeOneHopTracePath(dest, [relay])).toEqual(new Uint8Array([0x06]));
+  });
+
+  it('uses 2-byte relay prefixes when path hash mode is 2-byte', () => {
+    const relay = new Uint8Array(32);
+    relay[0] = 0x57;
+    relay[1] = 0xaa;
+    const dest = new Uint8Array(32);
+    dest[0] = 0x07;
+    dest[1] = 0xbb;
+    expect(meshcoreSynthesizeOneHopTracePath(dest, [relay], 2)).toEqual(
+      new Uint8Array([0x57, 0xaa]),
+    );
+  });
+
+  it('uses 3-byte relay prefixes when path hash mode is 3-byte', () => {
+    const relay = new Uint8Array(32);
+    relay[0] = 0x57;
+    relay[1] = 0xaa;
+    relay[2] = 0x11;
+    const dest = new Uint8Array(32);
+    dest[0] = 0x07;
+    dest[1] = 0xbb;
+    dest[2] = 0x22;
+    expect(meshcoreSynthesizeOneHopTracePath(dest, [relay], 3)).toEqual(
+      new Uint8Array([0x57, 0xaa, 0x11]),
+    );
+  });
+});
+
+describe('stored route shape', () => {
+  const dest = makePubKey(0x07);
+
+  it('drops the trailing byte of a 1-byte stored route and keeps wider routes whole', () => {
+    expect(meshcoreTraceOutboundFromStoredPath(new Uint8Array([0x57, 0xee]), 1)).toEqual(
+      new Uint8Array([0x57]),
+    );
+    expect(meshcoreTraceOutboundFromStoredPath(new Uint8Array([0x57, 0x21, 0xee]), 1)).toEqual(
+      new Uint8Array([0x57, 0x21]),
+    );
+    expect(meshcoreTraceOutboundFromStoredPath(new Uint8Array([0x57, 0xa1]), 2)).toEqual(
+      new Uint8Array([0x57, 0xa1]),
+    );
+    expect(meshcoreTraceOutboundFromStoredPath(new Uint8Array([0x57, 0xa1, 0x11]), 3)).toEqual(
+      new Uint8Array([0x57, 0xa1, 0x11]),
+    );
+  });
+
+  it('stores 1-byte relays with a trailing byte so hop readers count length - 1', () => {
+    const stored = meshcoreTraceStoredPathFromOutbound(new Uint8Array([0x57]), dest, 1);
+    expect(stored).toEqual(new Uint8Array([0x57, 0x07]));
+    expect(meshcoreTraceOutboundFromStoredPath(stored, 1)).toEqual(new Uint8Array([0x57]));
+    expect(meshcoreTraceStoredPathFromOutbound(new Uint8Array([0x57, 0xa1]), dest, 2)).toEqual(
+      new Uint8Array([0x57, 0xa1]),
+    );
+  });
+});
+
+describe('meshcoreTraceOutboundLegOfRoundTrip', () => {
+  it('keeps the relays and the destination with the SNRs heard on the way out', () => {
+    // Two relays at 2-byte entries: r1, r2, dest, r2, r1. SNRs: r1, r2, dest, r2, r1 heard it.
+    expect(
+      meshcoreTraceOutboundLegOfRoundTrip({
+        pathHashes: [0x57, 0xa1, 0x21, 0xb2, 0x07, 0xc3, 0x21, 0xb2, 0x57, 0xa1],
+        pathSnrsDb: [9, 8, 7, 6, 5],
+        entryBytes: 2,
+      }),
+    ).toEqual({
+      pathHashes: [0x57, 0xa1, 0x21, 0xb2, 0x07, 0xc3],
+      pathSnrsDb: [9, 8],
+      destSnrDb: 7,
+    });
+  });
+
+  it('returns null when the reply is not a whole round trip', () => {
+    expect(
+      meshcoreTraceOutboundLegOfRoundTrip({
+        pathHashes: [0x57, 0x07],
+        pathSnrsDb: [9, 8],
+        entryBytes: 1,
+      }),
+    ).toBeNull();
+    expect(
+      meshcoreTraceOutboundLegOfRoundTrip({
+        pathHashes: [0x57, 0x07, 0x57],
+        pathSnrsDb: [9],
+        entryBytes: 1,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('meshcoreHashSizeForTraceSeed', () => {
+  it('reads a routed contact at the size its own length byte packs', () => {
+    // Plain 1: one hop of 1-byte hashes, even on a companion set to 2-byte hashes.
+    expect(meshcoreHashSizeForTraceSeed(1, 1)).toBe(1);
+    expect(meshcoreHashSizeForTraceSeed(0x41, 0)).toBe(2);
+    // 0x81 read by meshcore.js as int8.
+    expect(meshcoreHashSizeForTraceSeed(0x81 - 256, 0)).toBe(3);
+  });
+
+  it('uses the companion mode when the contact has no route or a plain zero-hop one', () => {
+    expect(meshcoreHashSizeForTraceSeed(0, 1)).toBe(2);
+    expect(meshcoreHashSizeForTraceSeed(-1, 2)).toBe(3);
+    expect(meshcoreHashSizeForTraceSeed(null, null)).toBe(1);
+    // A packed zero-hop length still carries its size.
+    expect(meshcoreHashSizeForTraceSeed(0x40, 0)).toBe(2);
+  });
+});
+
+describe('meshcoreExpandTracePathWithAutoReturn', () => {
+  it('adds the destination even when the last relay hash equals the destination prefix', () => {
+    const dest = makePubKey(0x07);
+    expect(meshcoreExpandTracePathWithAutoReturn(new Uint8Array([0x57, 0x07]), dest, 1)).toEqual(
+      new Uint8Array([0x57, 0x07, 0x07, 0x07, 0x57]),
+    );
+  });
+
+  it('expands 1-hop outbound into relay→dest→relay so TraceData returns', () => {
+    const dest = makePubKey(0x07);
+    dest[1] = 0x00;
+    expect(meshcoreExpandTracePathWithAutoReturn(new Uint8Array([0x57, 0x31]), dest, 2)).toEqual(
+      new Uint8Array([0x57, 0x31, 0x07, 0x00, 0x57, 0x31]),
+    );
+  });
+
+  it('keeps zero-hop as a single dest prefix', () => {
+    const dest = makePubKey(0x06);
+    expect(meshcoreExpandTracePathWithAutoReturn(new Uint8Array(0), dest, 2)).toEqual(
+      dest.subarray(0, 2),
+    );
   });
 });
 
 describe('meshcoreDirectRepeaterRelayPubKeys', () => {
-  it('returns pubkeys for 0-hop repeaters only', () => {
-    const relayKey = new Uint8Array(32);
-    relayKey[0] = 0x06;
+  it('returns 0-hop Repeaters and Rooms, newest last_heard first', () => {
+    const olderRepeater = new Uint8Array(32);
+    olderRepeater[0] = 0x75;
+    const newerRoom = new Uint8Array(32);
+    newerRoom[0] = 0x06;
     const nodes = new Map([
-      [1, { hops_away: 0, hw_model: 'Repeater' }],
-      [2, { hops_away: 1, hw_model: 'Repeater' }],
-      [3, { hops_away: 0, hw_model: 'Room' }],
+      [1, { hops_away: 0, hw_model: 'Repeater', last_heard: 100 }],
+      [2, { hops_away: 1, hw_model: 'Repeater', last_heard: 999 }],
+      [3, { hops_away: 0, hw_model: 'Room', last_heard: 200 }],
+      [4, { hops_away: 0, hw_model: 'Companion', last_heard: 300 }],
     ]);
     const pubKeys = new Map([
-      [1, relayKey],
+      [1, olderRepeater],
       [2, new Uint8Array(32)],
-      [3, new Uint8Array(32)],
+      [3, newerRoom],
+      [4, new Uint8Array(32)],
     ]);
-    expect(meshcoreDirectRepeaterRelayPubKeys(nodes, pubKeys, 99)).toEqual([relayKey]);
+    expect(meshcoreDirectRepeaterRelayPubKeys(nodes, pubKeys, 99)).toEqual([
+      newerRoom,
+      olderRepeater,
+    ]);
+  });
+
+  it('excludes Rooms with missing hops_away but keeps Repeaters with missing hops', () => {
+    const roomKey = new Uint8Array(32);
+    roomKey[0] = 0x06;
+    const repeaterKey = new Uint8Array(32);
+    repeaterKey[0] = 0x75;
+    const nodes = new Map([
+      [1, { hops_away: undefined, hw_model: 'Room', last_heard: 200 }],
+      [2, { hops_away: undefined, hw_model: 'Repeater', last_heard: 100 }],
+    ]);
+    const pubKeys = new Map([
+      [1, roomKey],
+      [2, repeaterKey],
+    ]);
+    expect(meshcoreDirectRepeaterRelayPubKeys(nodes, pubKeys, 99)).toEqual([repeaterKey]);
   });
 });
 
@@ -272,7 +674,7 @@ describe('computeMeshcoreTracePrimeStrategy', () => {
     ).toBe('passive');
   });
 
-  it('still passive when synthesis is available but radio path is missing', () => {
+  it('skips priming for 1-hop when synthesis is available', () => {
     expect(
       computeMeshcoreTracePrimeStrategy({
         needsRoutePrime: true,
@@ -281,12 +683,12 @@ describe('computeMeshcoreTracePrimeStrategy', () => {
         hasUsableStoredPath: false,
         canSynthesizePath: true,
       }),
-    ).toBe('passive');
+    ).toBe('none');
   });
 });
 
 describe('meshcoreSynthesizeMultiHopTracePath', () => {
-  it('composes 3-byte path for 2-hop when relay and 2-byte stored path exist', () => {
+  it('composes two relays for 2-hop from a direct relay and a 1-hop stored route', () => {
     const relayKey = new Uint8Array(32);
     relayKey[0] = 0x06;
     const dest = makePubKey(0x3d);
@@ -296,7 +698,8 @@ describe('meshcoreSynthesizeMultiHopTracePath', () => {
       [1, relayKey],
       [destId, dest],
     ]);
-    const pathByNode = new Map([[destId, new Uint8Array([0x11, 0x3d])]]);
+    // Stored 1-byte route: the relay 0x11 plus one trailing byte that is not a hop.
+    const pathByNode = new Map([[destId, new Uint8Array([0x11, 0xee])]]);
     expect(
       meshcoreSynthesizeMultiHopTracePath({
         destPubKey: dest,
@@ -306,7 +709,33 @@ describe('meshcoreSynthesizeMultiHopTracePath', () => {
         excludeNodeId: destId,
         pathByNodeId: pathByNode,
       }),
-    ).toEqual(new Uint8Array([0x06, 0x11, 0x3d]));
+    ).toEqual(new Uint8Array([0x06, 0x11]));
+  });
+
+  it('composes 4-byte intermediate path for 2-hop under 2-byte path hashes', () => {
+    const relayKey = new Uint8Array(32);
+    relayKey[0] = 0x06;
+    relayKey[1] = 0xaa;
+    const dest = makePubKey(0x3d);
+    dest[1] = 0xbb;
+    const destId = 99;
+    const nodes = new Map([[1, { hops_away: 0, hw_model: 'Repeater' }]]);
+    const pubKeys = new Map([
+      [1, relayKey],
+      [destId, dest],
+    ]);
+    const pathByNode = new Map([[destId, new Uint8Array([0x11, 0x12])]]);
+    expect(
+      meshcoreSynthesizeMultiHopTracePath({
+        destPubKey: dest,
+        hopsAway: 2,
+        nodes,
+        pubKeyByNodeId: pubKeys,
+        excludeNodeId: destId,
+        pathByNodeId: pathByNode,
+        hashSizeBytes: 2,
+      }),
+    ).toEqual(new Uint8Array([0x06, 0xaa, 0x11, 0x12]));
   });
 });
 
@@ -337,7 +766,99 @@ describe('resolveMeshcoreTraceOutPathSeed', () => {
       pathByNodeId: new Map(),
     });
     expect(resolved.composed).toBe(true);
-    expect(resolved.outPath).toEqual(new Uint8Array([0x06, 0x3d]));
+    expect(resolved.autoReturn).toBe(true);
+    expect(resolved.outboundPath).toEqual(new Uint8Array([0x06]));
+    expect(resolved.outPath).toEqual(new Uint8Array([0x06, 0x3d, 0x06]));
+  });
+
+  it('synthesizes auto-return 2-byte-hash one-hop path when hashSizeBytes is 2', () => {
+    const relayKey = new Uint8Array(32);
+    relayKey[0] = 0x57;
+    relayKey[1] = 0xaa;
+    const dest = makePubKey(0x07);
+    dest[1] = 0xbb;
+    const destId = 42;
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: undefined,
+      hopsAway: 1,
+      pubKey: dest,
+      radioContactPathLen: null,
+      companionPathHashMode: 1,
+    });
+    const nodes = new Map([[1, { hops_away: 0, hw_model: 'Repeater' }]]);
+    const pubKeys = new Map([
+      [1, relayKey],
+      [destId, dest],
+    ]);
+    const resolved = resolveMeshcoreTraceOutPathSeed({
+      tracePlan: plan,
+      pubKey: dest,
+      hopsAway: 1,
+      nodeId: destId,
+      nodes,
+      pubKeyByNodeId: pubKeys,
+      pathByNodeId: new Map(),
+      hashSizeBytes: 2,
+    });
+    expect(resolved.composed).toBe(true);
+    expect(resolved.autoReturn).toBe(true);
+    expect(resolved.outboundPath).toEqual(new Uint8Array([0x57, 0xaa]));
+    expect(resolved.outPath).toEqual(new Uint8Array([0x57, 0xaa, 0x07, 0xbb, 0x57, 0xaa]));
+  });
+});
+
+describe('meshcoreBlindSynthLacksRouteEvidence', () => {
+  it('is true only for composed paths with radio 0xFF and no leftover/inbound/history/relay', () => {
+    expect(
+      meshcoreBlindSynthLacksRouteEvidence({
+        pathResolvedComposed: true,
+        radioContactPathLen: -1,
+        radioPathLeftover: false,
+        hasInboundRfOutbound: false,
+        hasPathFromHistory: false,
+        hasKnownDirectRelay: false,
+      }),
+    ).toBe(true);
+  });
+
+  it('is false when inbound RF, history, leftover, radio route, or a known direct relay exists', () => {
+    expect(
+      meshcoreBlindSynthLacksRouteEvidence({
+        pathResolvedComposed: true,
+        radioContactPathLen: -1,
+        radioPathLeftover: false,
+        hasInboundRfOutbound: true,
+        hasPathFromHistory: false,
+      }),
+    ).toBe(false);
+    expect(
+      meshcoreBlindSynthLacksRouteEvidence({
+        pathResolvedComposed: true,
+        radioContactPathLen: -1,
+        radioPathLeftover: true,
+        hasInboundRfOutbound: false,
+        hasPathFromHistory: false,
+      }),
+    ).toBe(false);
+    expect(
+      meshcoreBlindSynthLacksRouteEvidence({
+        pathResolvedComposed: true,
+        radioContactPathLen: 0x41,
+        radioPathLeftover: false,
+        hasInboundRfOutbound: false,
+        hasPathFromHistory: false,
+      }),
+    ).toBe(false);
+    expect(
+      meshcoreBlindSynthLacksRouteEvidence({
+        pathResolvedComposed: true,
+        radioContactPathLen: -1,
+        radioPathLeftover: false,
+        hasInboundRfOutbound: false,
+        hasPathFromHistory: false,
+        hasKnownDirectRelay: true,
+      }),
+    ).toBe(false);
   });
 });
 
@@ -368,5 +889,132 @@ describe('evaluateMeshcorePingRouteAbort', () => {
         hasResolvedPath: false,
       }),
     ).toBe(true);
+  });
+});
+
+describe('meshcoreOutboundRelaysFromInboundRfPath', () => {
+  it('reverses 2-byte hop segments for the outbound route', () => {
+    expect(
+      Array.from(meshcoreOutboundRelaysFromInboundRfPath([0x11, 0x22, 0x33, 0x44], 2)!),
+    ).toEqual([0x33, 0x44, 0x11, 0x22]);
+  });
+
+  it('leaves a single 2-byte hop unchanged', () => {
+    expect(Array.from(meshcoreOutboundRelaysFromInboundRfPath([0x75, 0x19], 2)!)).toEqual([
+      0x75, 0x19,
+    ]);
+  });
+});
+
+describe('meshcoreBestInboundRfOutboundPath', () => {
+  it('prefers the latest RF packet with a matching hop-sized path', () => {
+    const outbound = meshcoreBestInboundRfOutboundPath(
+      42,
+      [
+        {
+          source: 'rf',
+          fromNodeId: 42,
+          pathBytes: [0xaa, 0xbb],
+          pathHashSizeBytes: 2,
+          parseOk: true,
+        },
+        {
+          source: 'rf',
+          fromNodeId: 42,
+          pathBytes: [0x75, 0x19],
+          pathHashSizeBytes: 2,
+          parseOk: true,
+        },
+      ],
+      2,
+      1,
+    );
+    expect(Array.from(outbound!)).toEqual([0x75, 0x19]);
+  });
+
+  it('skips MQTT-only rows but accepts a 1-byte RF path when companion is 2-byte', () => {
+    expect(
+      meshcoreBestInboundRfOutboundPath(
+        42,
+        [
+          {
+            source: 'mqtt',
+            fromNodeId: 42,
+            pathBytes: [0x75, 0x19],
+            pathHashSizeBytes: 2,
+            parseOk: true,
+          },
+          {
+            source: 'rf',
+            fromNodeId: 42,
+            pathBytes: [0x75],
+            pathHashSizeBytes: 1,
+            parseOk: true,
+          },
+        ],
+        2,
+        1,
+      ),
+    ).toEqual(Uint8Array.of(0x75));
+  });
+
+  it('does not regroup an even-length 1-byte path at a 2-byte companion request width', () => {
+    // Two 1-byte hops must stay two hops — using companion size 2 would invent one false hop.
+    expect(
+      meshcoreBestInboundRfOutboundPath(
+        42,
+        [
+          {
+            source: 'rf',
+            fromNodeId: 42,
+            pathBytes: [0x75, 0x19],
+            pathHashSizeBytes: 1,
+            parseOk: true,
+          },
+        ],
+        2,
+        1,
+      ),
+    ).toEqual(Uint8Array.of(0x19, 0x75));
+  });
+});
+
+describe('resolveMeshcoreTraceOutPathSeed inbound RF', () => {
+  it('prefers inbound RF outbound over blind zero-hop synthesis', () => {
+    const dest = makePubKey(0xce);
+    const destId = 99;
+    const wrongRelay = makePubKey(0x75);
+    const nodes = new Map([[1, { hops_away: 0, hw_model: 'Repeater' }]]);
+    const pubKeys = new Map([
+      [1, wrongRelay],
+      [destId, dest],
+    ]);
+    const plan = planMeshcoreRepeaterTraceRoute({
+      storedPath: undefined,
+      hopsAway: 1,
+      pubKey: dest,
+      radioContactPathLen: -1,
+      companionPathHashMode: 1,
+    });
+    const resolved = resolveMeshcoreTraceOutPathSeed({
+      tracePlan: plan,
+      pubKey: dest,
+      hopsAway: 1,
+      nodeId: destId,
+      nodes,
+      pubKeyByNodeId: pubKeys,
+      pathByNodeId: new Map(),
+      hashSizeBytes: 2,
+      inboundRfOutbound: new Uint8Array([0x06, 0x47]),
+    });
+    expect(Array.from(resolved.outboundPath)).toEqual([0x06, 0x47]);
+    expect(Array.from(resolved.outPath)).toEqual([
+      0x06,
+      0x47,
+      ...Array.from(dest.subarray(0, 2)),
+      0x06,
+      0x47,
+    ]);
+    expect(resolved.autoReturn).toBe(true);
   });
 });

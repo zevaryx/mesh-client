@@ -128,16 +128,13 @@ pub fn resolve_outbound_sent_via_with_primary(
     interfaces: &[InterfaceRow],
     primary_local_serial_id: Option<&str>,
 ) -> &'static str {
-    if let Some(primary_id) = primary_local_serial_id {
-        if let Some(iface) = interfaces.iter().find(|i| i.id == primary_id && i.enabled) {
-            let via = classify_interface_row(
-                &iface.iface_type,
-                &iface.name,
-                iface.serial_port.as_deref(),
-            );
-            if via == "rf" || via == "ble" {
-                return via;
-            }
+    if let Some(primary_id) = primary_local_serial_id
+        && let Some(iface) = interfaces.iter().find(|i| i.id == primary_id && i.enabled)
+    {
+        let via =
+            classify_interface_row(&iface.iface_type, &iface.name, iface.serial_port.as_deref());
+        if via == "rf" || via == "ble" {
+            return via;
         }
     }
 
@@ -308,6 +305,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }
@@ -444,6 +445,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }];
@@ -491,6 +496,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }];
@@ -533,6 +542,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }];
@@ -588,6 +601,10 @@ mod tests {
                 bootstrap_only: None,
                 tx_queue_used: None,
                 tx_queue_max: None,
+                protocol_violations: None,
+                ifac_violations: None,
+                packet_filter_hits: None,
+                tx_dropped_bytes: None,
                 host_rssi: None,
                 extra_config: std::collections::HashMap::new(),
             },
@@ -630,6 +647,10 @@ mod tests {
                 bootstrap_only: None,
                 tx_queue_used: None,
                 tx_queue_max: None,
+                protocol_violations: None,
+                ifac_violations: None,
+                packet_filter_hits: None,
+                tx_dropped_bytes: None,
                 host_rssi: None,
                 extra_config: std::collections::HashMap::new(),
             },
@@ -683,6 +704,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }];
@@ -736,6 +761,10 @@ mod tests {
             bootstrap_only: Some(true),
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: extra.clone(),
         }];
@@ -778,6 +807,10 @@ mod tests {
             bootstrap_only: None,
             tx_queue_used: None,
             tx_queue_max: None,
+            protocol_violations: None,
+            ifac_violations: None,
+            packet_filter_hits: None,
+            tx_dropped_bytes: None,
             host_rssi: None,
             extra_config: std::collections::HashMap::new(),
         }];

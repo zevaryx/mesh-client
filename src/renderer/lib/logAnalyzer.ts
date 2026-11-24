@@ -1,13 +1,10 @@
+import type { LogEntry } from '../../shared/electron-api.types';
 import { formatIsoDate } from '../../shared/formatIsoDate';
+import { resolveLogProtocol } from '../../shared/logProtocolScope';
 import { formatDisplayTime } from './formatDisplayTime';
 import type { MeshProtocol } from './types';
 
-export interface LogEntry {
-  ts: number;
-  level: string;
-  source: string;
-  message: string;
-}
+export type { LogEntry };
 
 export type LogSeverity = 'error' | 'warning' | 'info';
 
@@ -47,6 +44,8 @@ export interface AnalysisResult {
   oldestTs: number;
   newestTs: number;
   categories: CategoryFinding[];
+  /** Lines owned by a different protocol than the active tab (excluded from findings). */
+  ignoredOtherProtocol: number;
 }
 
 const LAST_MESSAGE_MAX = 100;
@@ -68,11 +67,9 @@ function truncateLastMessage(message: string): string {
  * Categories are evaluated independently; one log line may match multiple patterns.
  * dedupeRecommendations() merges rows that share the same `recommendationGroup` in the analyze modal.
  *
- * Protocol: `LogEntry` has no protocol field. `analyzeLogs()` receives the **currently active**
- * radio protocol only to include or skip categories with `protocols?: [...]`. Most categories
- * apply regardless of protocol; a subset (e.g. MeshCore TCP, stack-specific SDK rows) is gated.
- * Exported or buffered logs may contain lines from another protocol than the one selected at
- * analysis time.
+ * Protocol: entries owned by another stack are dropped first (`ignoredOtherProtocol`). The active
+ * `protocol` argument still gates which categories with `protocols?: [...]` offer advice.
+ * Shared (unowned) lines remain analyzable from every tab.
  */
 const PATTERN_CATEGORIES: PatternCategory[] = [
   {
@@ -101,6 +98,7 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /\[ReticulumIPC\] (?:start|stop) failed:/i,
       /\[ReticulumSidecar\] (?:voice )?ws (?:error|bridge unavailable):/i,
       /\[useReticulumRuntime\] (?:stack restart|stack_restart_requested) failed/i,
+      /\[useReticulumRuntime\] power resume reconnect failed/i,
     ],
     severity: 'warning',
     protocols: ['reticulum'],
@@ -145,35 +143,155 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /le-connection-abort/i,
       /gatt operation failed/i,
       /BLE.*\s+disconnected?\b/i,
-      /BLE.*fail/i,
-      /BLE.*timeout/i,
+      // Exclude dual-radio coexistence coordination and RF auto-connect (dedicated categories).
+      /^(?!.*(?:bleCoexistence|useProtocolRfAutoConnect)).*BLE.*fail/i,
+      /^(?!.*(?:bleCoexistence|useProtocolRfAutoConnect)).*BLE.*timeout/i,
       /Bluetooth.*unavailable/i,
-      /Bluetooth.*fail/i,
+      /^(?!.*(?:bleCoexistence|useProtocolRfAutoConnect)).*Bluetooth.*fail/i,
       /peripheral.*\s+disconnected?\b/i,
     ],
     severity: 'error',
   },
   {
+    id: 'mqtt-packet-limit',
+    patterns: [
+      /\[(?:Meshtastic |MeshCore )?MQTT\].*Broker sent an MQTT packet larger than the \d+-byte safety limit; automatic reconnect is disabled/i,
+    ],
+    severity: 'error',
+    requireWarnOrError: true,
+    protocols: ['meshtastic', 'meshcore'],
+  },
+  {
     id: 'mqtt',
+    protocols: ['meshtastic', 'meshcore'],
     patterns: [
       /\[(?:Meshtastic |MeshCore )?MQTT\].*Network error/i,
       /\[(?:Meshtastic |MeshCore )?MQTT\].*Connection timeout/i,
       /\[(?:Meshtastic |MeshCore )?MQTT\].*will reconnect/i,
       /\[(?:Meshtastic |MeshCore )?MQTT\].*Reconnecting in/i,
       /\[(?:Meshtastic |MeshCore )?MQTT\].*Fatal connection error/i,
+      /\[(?:Meshtastic |MeshCore )?MQTT\].*connection watchdog:/i,
+      /\[(?:Meshtastic |MeshCore )?MQTT\].*power resume token refresh timed out/i,
+      /\[(?:Meshtastic |MeshCore )?MQTT\].*Invalid publish PSK/i,
+      /\[(?:Meshtastic |MeshCore )?MQTT\].*(?:fail|error)/i,
       /Subscribe failed/i,
       /MQTT disconnected/i,
-      /MQTT.*fail/i,
-      /MQTT.*error/i,
+      /MQTT Network error/i,
       /(?:\[MQTT\]|MQTT|mqtt|broker|:1883|:8883|ECONNREFUSED).*connection refused/i,
       /connection refused.*(?:\[MQTT\]|MQTT|mqtt|broker|:1883|:8883|ECONNREFUSED)/i,
     ],
     severity: 'warning',
+    requireWarnOrError: true,
   },
   {
     id: 'mqtt-retries-exhausted',
     patterns: [/Connection lost after \d+ reconnect attempt/i],
     severity: 'warning',
+    requireWarnOrError: true,
+    protocols: ['meshtastic', 'meshcore'],
+  },
+  {
+    id: 'transport-loss',
+    patterns: [
+      /\[meshtasticTransportLoss\].*link lost/i,
+      /\[meshcoreSerialTransportLoss\].*link lost/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'rf-auto-connect',
+    patterns: [
+      /\[useProtocolRfAutoConnect\].*auto-connect timed out after \d+s/i,
+      /\[useProtocolRfAutoConnect\].*serial auto-connect failed for \w+; falling back to BLE/i,
+      /\[useProtocolRfAutoConnect\].*(?:ble|serial|tcp|http) auto-connect failed:/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'power-save-blocker',
+    patterns: [/\[main\] powerSaveBlocker (?:start|stop) failed:/i],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'tak-chat',
+    patterns: [
+      /\[TakDirectMessages\] pushDirectMessage failed/i,
+      /\[TakInboundChat\] mesh send failed/i,
+      /\[TakGeochat\] pushChatMessage failed/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'mecp',
+    patterns: [
+      /\[mecp-rebroadcast\] (?:notice )?send failed/i,
+      /\[mecp-received-log\] (?:append|rotate) failed/i,
+      /\[mecp\] failed to load language/i,
+      /\[MecpComposeModal\] (?:GPS|send) failed/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'offline-maps',
+    patterns: [
+      /\[offline-maps\] download start failed:/i,
+      /\[offline-maps\] job failed:/i,
+      /\[offline-maps\] mbtiles (?:inspect|import) failed:/i,
+      /\[offline-maps\] custom source cleanup failed:/i,
+      /\[offline-maps\] custom-sources\.json unreadable/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'meshcore-cli',
+    patterns: [
+      /\[MeshcoreCompanionCliSection\].*failed/i,
+      /\[MeshcoreRemoteCliSection\] (?:read|write) remote CLI flag failed/i,
+    ],
+    severity: 'warning',
+    protocols: ['meshcore'],
+    requireWarnOrError: true,
+  },
+  {
+    id: 'ai-summary',
+    patterns: [/\[ai\] Download failed:/i, /\[ai\] Startup status unavailable/i],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'live-map',
+    patterns: [
+      /\[live-map\] pop-out failed to (?:open|close)/i,
+      /\[live-map\] pop-out state unavailable/i,
+      /\[live-map\] pop-out is unavailable for this renderer origin/i,
+      /\[live-map\] window (?:boot|init) failed/i,
+      /\[live-map\] regional feed did not resume/i,
+      /\[live-map\] keep on top failed/i,
+      /\[live-map\] return to main window failed/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'coi-memory',
+    patterns: [
+      /\[coiMemorySampler\] (?:measurement|persist) failed/i,
+      /\[renderer-memory-auto-sampler\] persist failed/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
+  },
+  {
+    id: 'gps',
+    patterns: [/\[gps\] ip fix failed:/i, /\[gps\] inetChecksite preflight failed:/i],
+    severity: 'warning',
+    requireWarnOrError: true,
   },
   {
     id: 'watchdog',
@@ -225,6 +343,24 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /\[main\] Failed to load:/i,
     ],
     severity: 'error',
+  },
+  {
+    id: 'caught-serious-error',
+    patterns: [/\[main\] Caught serious error\b/i],
+    severity: 'error',
+    requireWarnOrError: true,
+    recommendationGroup: 'internal-error',
+  },
+  {
+    id: 'path-containment',
+    patterns: [
+      /PATH_ESCAPES_ROOT/i,
+      /path escapes root/i,
+      /\[pathUnderRoot\]/i,
+      /PathEscapesRootError/i,
+    ],
+    severity: 'warning',
+    requireWarnOrError: true,
   },
   {
     id: 'database-error',
@@ -285,8 +421,10 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /bluetooth-pairing:\s*PIN prompt timed out/i,
       /bluetooth-pair failed/i,
       /bluetooth-unpair failed/i,
+      /\[IPC\] bluetooth-connect (?:failed|error):/i,
     ],
     severity: 'warning',
+    requireWarnOrError: true,
   },
   {
     id: 'store-forward',
@@ -302,9 +440,15 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /Cannot cancel a locked stream/i,
       /reconnectSerial createFromPort failed/i,
       /TransportWebSerial\.createFromPort failed/i,
+      /\[serialDeliveryHealth\]/i,
+      /\[serialDeliveryProbe\] FAILED/i,
+      /watchdog: serial dead/i,
+      /\[usePowerRecovery\].*resume/i,
+      /\[meshcoreDmAck\] TIMEOUT/i,
+      /\[meshtasticAck\] TIMEOUT/i,
     ],
     severity: 'warning',
-    protocols: ['meshtastic'],
+    protocols: ['meshtastic', 'meshcore', 'meshcom'],
     recommendationGroup: 'serial-reconnect',
     requireWarnOrError: true,
   },
@@ -361,17 +505,46 @@ function isFailedLoadAbortNoise(message: string): boolean {
   return /\[main\] Failed to load:\s*-3\b/.test(message);
 }
 
+/**
+ * Electron prints these only when unpackaged (Web Serial / Blink features).
+ * Known/intentional in `pnpm run dev`; omit from Analyze findings.
+ */
+function isElectronDevSecurityWarningNoise(message: string): boolean {
+  return /Electron Security Warning \((?:experimentalFeatures|enableBlinkFeatures)\)/i.test(
+    message,
+  );
+}
+
+/**
+ * `@meshtastic/core` queue.js logs for packets that did not map to a tracked chat
+ * outbound (wantAck background / already-resolved sends). Chat failures are already
+ * applied in-app and re-logged at debug; leave the raw lines out of Analyze.
+ */
+function isMeshtasticSdkUnmatchedPacketNoise(message: string): boolean {
+  const text = message.trim();
+  return (
+    /^Error received for packet \d+: NO_RESPONSE$/i.test(text) ||
+    /^Packet \d+ of type \w+ timed out\.?$/i.test(text)
+  );
+}
+
+/** Lines that must never become findings (known noise / intentional suppressions). */
+function isIgnoredAnalysisNoise(message: string): boolean {
+  return (
+    isFailedLoadAbortNoise(message) ||
+    isElectronDevSecurityWarningNoise(message) ||
+    isMeshtasticSdkUnmatchedPacketNoise(message)
+  );
+}
+
 function matchesCategory(entry: LogEntry, category: PatternCategory): boolean {
   if (category.requireWarnOrError && !isWarnOrErrorLevel(entry.level)) {
     return false;
   }
-  return category.patterns.some((p) => {
-    if (!p.test(entry.message)) return false;
-    if (category.id === 'internal-error' && isFailedLoadAbortNoise(entry.message)) {
-      return false;
-    }
-    return true;
-  });
+  if (isIgnoredAnalysisNoise(entry.message)) {
+    return false;
+  }
+  return category.patterns.some((p) => p.test(entry.message));
 }
 
 export function dedupeRecommendations(categories: CategoryFinding[]): DedupedRecommendation[] {
@@ -409,11 +582,17 @@ export function dedupeRecommendations(categories: CategoryFinding[]): DedupedRec
 }
 
 /**
- * Summarize log entries into finding categories. `protocol` is the active radio stack in the UI,
- * not per-entry metadata — see the protocol note on `PATTERN_CATEGORIES` above.
+ * Summarize log entries into finding categories. Entries owned by another protocol are
+ * dropped before matching; `protocol` still gates which advice categories apply.
  */
 export function analyzeLogs(entries: LogEntry[], protocol: MeshProtocol): AnalysisResult {
-  if (entries.length === 0) {
+  const owned = entries.filter((e) => {
+    const owner = e.protocol ?? resolveLogProtocol(e);
+    return owner == null || owner === protocol;
+  });
+  const ignoredOtherProtocol = entries.length - owned.length;
+
+  if (owned.length === 0) {
     return {
       totalEntries: 0,
       errorCount: 0,
@@ -421,13 +600,14 @@ export function analyzeLogs(entries: LogEntry[], protocol: MeshProtocol): Analys
       oldestTs: Date.now(),
       newestTs: Date.now(),
       categories: [],
+      ignoredOtherProtocol,
     };
   }
 
-  const errorCount = entries.filter((e) => e.level === 'error').length;
-  const warningCount = entries.filter((e) => e.level === 'warn').length;
+  const errorCount = owned.filter((e) => e.level === 'error').length;
+  const warningCount = owned.filter((e) => e.level === 'warn').length;
 
-  const timestamps = entries.map((e) => e.ts);
+  const timestamps = owned.map((e) => e.ts);
   const oldestTs = Math.min(...timestamps);
   const newestTs = Math.max(...timestamps);
 
@@ -439,7 +619,7 @@ export function analyzeLogs(entries: LogEntry[], protocol: MeshProtocol): Analys
       continue;
     }
 
-    const matchingEntries = entries.filter((e) => matchesCategory(e, category));
+    const matchingEntries = owned.filter((e) => matchesCategory(e, category));
     matchingEntries.sort((a, b) => b.ts - a.ts);
     for (const entry of matchingEntries) classified.add(entry);
     if (matchingEntries.length === 0) continue;
@@ -460,12 +640,12 @@ export function analyzeLogs(entries: LogEntry[], protocol: MeshProtocol): Analys
   }
   // Unrecognized warnings are evidence to review, not a guessed root cause.
   // Keep the existing cancelled-navigation exclusion out of this fallback too.
-  const unclassified = entries
+  const unclassified = owned
     .filter(
       (entry) =>
         isWarnOrErrorLevel(entry.level) &&
         !classified.has(entry) &&
-        !isFailedLoadAbortNoise(entry.message),
+        !isIgnoredAnalysisNoise(entry.message),
     )
     .sort((a, b) => b.ts - a.ts);
   if (unclassified.length > 0) {
@@ -487,12 +667,13 @@ export function analyzeLogs(entries: LogEntry[], protocol: MeshProtocol): Analys
   });
 
   return {
-    totalEntries: entries.length,
+    totalEntries: owned.length,
     errorCount,
     warningCount,
     oldestTs,
     newestTs,
     categories: categoryFindings,
+    ignoredOtherProtocol,
   };
 }
 

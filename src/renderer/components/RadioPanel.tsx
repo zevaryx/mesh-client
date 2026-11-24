@@ -1,18 +1,23 @@
 /* eslint-disable react-hooks/set-state-in-effect */
-import { Lock, LockOpen, TriangleAlert } from 'lucide-react-motion';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+/** Catalog UI stays out of the Radio sync graph / App chunk budget. */
+const MeshComDeviceCommandsSection = lazy(() => import('./MeshComDeviceCommandsSection'));
+
+import { ChannelSecurityBadges } from '@/renderer/components/chat/ChannelSecurityBadges';
 import { useFloodScopeOverride } from '@/renderer/hooks/useFloodScopeOverride';
+import { channelSecurityLevel } from '@/renderer/lib/channelSecurityBadges';
 import {
   FLOOD_SCOPE_OVERRIDE_UNSCOPED,
   loadFloodScopeOverridesInitial,
   saveFloodScopeOverride,
 } from '@/renderer/lib/chatPanelProtocolStorage';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
-import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
 import { tryPersistMeshcoreIdentityFromRadioExport } from '@/renderer/lib/letsMeshJwt';
 import { applyMeshcoreContactAdd } from '@/renderer/lib/meshClientDeepLinkApply';
+import type { MeshcoreQrImportResult } from '@/renderer/lib/meshcore/meshcoreQrIngest';
+import { classifyMeshcoreQr } from '@/renderer/lib/meshcore/meshcoreQrIngest';
 import {
   effectiveMeshcoreChannelScope,
   meshcoreChannelScopeKey,
@@ -21,6 +26,11 @@ import {
 } from '@/renderer/lib/meshcoreChannelScope';
 import { normalizeMeshcoreFloodScopeHashtag } from '@/renderer/lib/meshcoreFloodScope';
 import { isValidMeshcoreFloodScopeHashtag } from '@/renderer/lib/meshcoreFloodScopePresetsStorage';
+import type {
+  DiscoveredMeshcoreRegion,
+  MeshcoreRegionDiscoveryProgress,
+  MeshcoreRegionDiscoveryRun,
+} from '@/renderer/lib/meshcoreRegionDiscovery';
 import { formatMeshtasticModuleApplyError } from '@/renderer/lib/meshtastic/meshtasticApplyErrorMessage';
 import { clearMeshtasticClientNotification } from '@/renderer/lib/meshtastic/meshtasticClientNotification';
 import {
@@ -61,14 +71,16 @@ import {
   REBROADCAST_MODE_OPTIONS,
   REGION_OPTIONS,
 } from '@/renderer/lib/meshtastic/protobufEnumOptions';
+import { syncAppUnitsFromMeshtasticDisplayUnits } from '@/renderer/lib/meshtasticDisplayUnitsSync';
+import {
+  takePendingMeshcoreChannelQr,
+  takePendingMeshtasticChannelQr,
+} from '@/renderer/lib/qrChannelHandoff';
 import type { IdentityId } from '@/renderer/lib/types';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { useIdentityStore } from '@/renderer/stores/identityStore';
 import { bytesToHex, hexToBytesExactOrThrow } from '@/shared/hexBytes';
-import {
-  buildMeshcoreChannelAddUri,
-  classifyMeshClientDeepLink,
-} from '@/shared/meshClientDeepLink';
+import { buildMeshcoreChannelAddUri } from '@/shared/meshClientDeepLink';
 import { isMeshcorePathHashMode, type MeshcorePathHashMode } from '@/shared/meshcorePathHash';
 import {
   meshtasticDeviceRoleFromConfigSlice,
@@ -115,6 +127,8 @@ function setOwnerApplyErrorMessage(
   }
   return err instanceof Error ? err.message : t('common.unknown');
 }
+
+import type { MeshcomDeviceCommandsActions } from '../hooks/meshcom/useMeshcomDeviceCommands';
 import type { MeshcoreCompanionCliActions } from '../hooks/meshcore/useMeshcoreCompanionCli';
 import {
   type OffloadContactsFromRadioFn,
@@ -129,6 +143,11 @@ import { getAppSettingsRaw, mergeAppSetting } from '../lib/appSettingsStorage';
 import { DEFAULT_APP_SETTINGS_SHARED } from '../lib/defaultAppSettings';
 import type { OurPosition } from '../lib/gpsSource';
 import { canTransmitLocation } from '../lib/locationTransmit';
+import {
+  formatMeshcomCountryFrequency,
+  getMeshcomCountryByCode,
+  MESHCOM_COUNTRY_PROFILES,
+} from '../lib/meshcom/meshcomCountryProfiles';
 import type { MeshCoreContactRaw, MeshCoreSelfInfo } from '../lib/meshcore/meshcoreHookTypes';
 import type { MeshcoreAutoaddWireState } from '../lib/meshcoreContactAutoAdd';
 import {
@@ -142,6 +161,7 @@ import {
   meshcoreChannelNameFromQr,
   meshcoreContactThresholds,
   meshcoreDeriveChannelKeyHexFromName,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
   meshcoreResolvedTxPowerMax,
   meshcoreScaledAdvLatLonToDeg,
   meshcoreSelfInfoBwToDisplayKhz,
@@ -250,6 +270,8 @@ interface Props {
   identityId?: IdentityId | null;
   onMeshcoreSetChannel?: (idx: number, name: string, secret: Uint8Array) => Promise<void>;
   onMeshcoreDeleteChannel?: (idx: number) => Promise<void>;
+  /** MeshCore: prefer runtime import so contact QR updates the Contacts list immediately. */
+  onImportContactFromQr?: (text: string) => Promise<MeshcoreQrImportResult>;
   onApplyLoraParams?: (params: {
     freq: number;
     bw: number;
@@ -267,6 +289,8 @@ interface Props {
   }) => Promise<void>;
   /** MeshCore companion CLI (firmware v1.18+): device, radio tuning, WiFi, power, console. */
   meshcoreCompanionCli?: MeshcoreCompanionCliActions;
+  /** MeshCom ICSSW node `--` / APP commands (Serial/BLE). */
+  meshcomDeviceCommands?: MeshcomDeviceCommandsActions;
   meshcoreAutoadd?: MeshcoreAutoaddWireState | null;
   meshtasticLoraConfig?: MeshtasticLoraConfig | null;
   /** Cached Meshtastic ModuleConfig slices for merge-on-apply (local device or remote snapshot). */
@@ -304,6 +328,16 @@ interface Props {
   onMeshcoreFloodScopeHashtagChange?: (hashtag: string) => void;
   meshcoreFloodScopePresets?: string[];
   onMeshcoreFloodScopePresetsChange?: (presets: string[]) => void;
+  meshcoreDiscoveredRegions?: readonly DiscoveredMeshcoreRegion[];
+  meshcoreDiscoveredRegionsReadAt?: number | null;
+  onDiscoverMeshcoreRegions?: (
+    signal: AbortSignal,
+    onProgress: (progress: MeshcoreRegionDiscoveryProgress) => void,
+  ) => Promise<
+    MeshcoreRegionDiscoveryRun & {
+      skipped: readonly { nodeId: number; reason: 'no-pubkey' }[];
+    }
+  >;
   onXmodemUpload?: () => Promise<void>;
   onXmodemDownload?: (filename: string) => Promise<void>;
   onSyncClock?: () => Promise<void>;
@@ -351,10 +385,16 @@ function ContactCountBadge({
         onOffloadContactsFromRadio,
       );
       addToast(t('radioPanel.offloadedContacts', { count: offloadedCount }), 'success');
-      if (reconciledCount !== null && reconciledCount >= summary.max) {
+      // Protocol ceiling (510) is not a reliable table size — skip count-based reconcile alarms.
+      if (
+        reconciledCount !== null &&
+        !meshcoreReportedMaxContactsIsProtocolCeiling(summary.max) &&
+        reconciledCount >= summary.max
+      ) {
         addToast(t('radioPanel.offloadReconcileStillFull', { count: reconciledCount }), 'error');
       } else if (
         reconciledCount !== null &&
+        !meshcoreReportedMaxContactsIsProtocolCeiling(summary.max) &&
         reconciledCount >= meshcoreContactThresholds(summary.max).warning
       ) {
         addToast(
@@ -375,7 +415,9 @@ function ContactCountBadge({
         );
         return;
       }
-      console.warn('[RadioPanel] offloadAllMeshcoreContacts error ' + errLikeToLogString(e));
+      console.warn(
+        'mcL0510 [RadioPanel] offloadAllMeshcoreContacts error ' + errLikeToLogString(e),
+      );
       addToast(t('radioPanel.failedOffloadContacts'), 'error');
     }
   };
@@ -854,6 +896,7 @@ export default function RadioPanel({
   identityId,
   onMeshcoreSetChannel,
   onMeshcoreDeleteChannel,
+  onImportContactFromQr,
   onApplyLoraParams,
   loraConfig,
   meshtasticLoraConfig,
@@ -865,6 +908,7 @@ export default function RadioPanel({
   meshcoreContactsForTelemetry,
   onApplyMeshcoreTelemetryPrivacy,
   meshcoreCompanionCli,
+  meshcomDeviceCommands,
   meshcoreAutoadd,
   onApplyMeshcoreContactAutoAdd,
   onRefreshMeshcoreAutoaddFromDevice,
@@ -882,6 +926,9 @@ export default function RadioPanel({
   onMeshcoreFloodScopeHashtagChange,
   meshcoreFloodScopePresets = [],
   onMeshcoreFloodScopePresetsChange,
+  meshcoreDiscoveredRegions = [],
+  meshcoreDiscoveredRegionsReadAt = null,
+  onDiscoverMeshcoreRegions,
   onXmodemUpload,
   onXmodemDownload,
   onSyncClock,
@@ -897,6 +944,15 @@ export default function RadioPanel({
   const [longName, setLongName] = useState('');
   const [shortName, setShortName] = useState('');
   const [isLicensed, setIsLicensed] = useState(false);
+  const [meshcomCountryCode, setMeshcomCountryCode] = useState(() => {
+    const parsed = parseStoredJson<{ meshcomCountryCode?: unknown }>(
+      getAppSettingsRaw(),
+      'RadioPanel meshcomCountry',
+    );
+    return typeof parsed?.meshcomCountryCode === 'string' && parsed.meshcomCountryCode
+      ? parsed.meshcomCountryCode
+      : 'EU';
+  });
   /** Last device-reported owner applied to the form (skip redundant overwrites while editing). */
   const syncedDeviceOwnerRef = useRef<string | null>(null);
   /** Last device-reported MeshCore LoRa params applied to the form. */
@@ -914,10 +970,21 @@ export default function RadioPanel({
       if (syncedDeviceOwnerRef.current === signature) return;
       syncedDeviceOwnerRef.current = signature;
       setLongName(deviceOwner.longName);
-      setShortName(truncateMeshtasticShortName(deviceOwner.shortName));
+      setShortName(
+        capabilities?.hasMeshcomDeviceCommands
+          ? deviceOwner.shortName
+          : truncateMeshtasticShortName(deviceOwner.shortName),
+      );
       setIsLicensed(deviceOwner.isLicensed);
     }
-  }, [deviceOwner]);
+  }, [capabilities?.hasMeshcomDeviceCommands, deviceOwner]);
+
+  useEffect(() => {
+    const code = meshcomDeviceCommands?.settings?.countryCode?.trim();
+    if (!code || !capabilities?.hasMeshcomDeviceCommands) return;
+    if (!getMeshcomCountryByCode(code)) return;
+    setMeshcomCountryCode((prev) => (prev === code ? prev : code));
+  }, [capabilities?.hasMeshcomDeviceCommands, meshcomDeviceCommands?.settings?.countryCode]);
 
   const shortNameValidationIssue = capabilities?.hasChannelConfig
     ? validateMeshtasticShortName(shortName)
@@ -1088,6 +1155,7 @@ export default function RadioPanel({
 
   useSyncFormFromConfig(meshtasticConfigSlices?.display, (cfg) => {
     if (typeof cfg.screenOnSecs === 'number') setScreenOnSecs(cfg.screenOnSecs);
+    // Form only — do not push device units into App prefs on hydrate (wipes persisted Layers °F/mph/in).
     if (typeof cfg.units === 'number') setDisplayUnits(cfg.units);
     if (typeof cfg.autoScreenCarouselSecs === 'number')
       setAutoScreenCarouselSecs(cfg.autoScreenCarouselSecs);
@@ -1254,6 +1322,16 @@ export default function RadioPanel({
   const { t } = useTranslation();
   const scopeRadioSignature = useIdentityStore((s) =>
     identityId ? s.identities[identityId]?.signature : undefined,
+  );
+  const discoveredScopeHashtags = useMemo(
+    () => [
+      ...new Set(
+        meshcoreDiscoveredRegions
+          .map((region) => region.scopeHashtag)
+          .filter((tag): tag is string => tag != null),
+      ),
+    ],
+    [meshcoreDiscoveredRegions],
   );
   /**
    * Labels come from the proto enum name, not the wire number, so a new upstream value
@@ -1437,15 +1515,26 @@ export default function RadioPanel({
   const networkApplyDisabled = disabled || !networkConfigReady;
 
   const locationSendAllowed = useMemo(() => {
+    if (capabilities?.hasMeshcomDeviceCommands) {
+      return canTransmitLocation({ protocol: 'meshcom' });
+    }
     if (capabilities?.hasCompanionContactManagementConfig) {
       return canTransmitLocation({ protocol: 'meshcore' });
+    }
+    if (capabilities?.hasReticulumNetworkPanel) {
+      return canTransmitLocation({ protocol: 'reticulum' });
     }
     const appliedRole = resolveAppliedMeshtasticDeviceRole(
       meshtasticDeviceRoleFromConfigSlice(meshtasticConfigSlices?.device),
       null,
     );
     return canTransmitLocation({ protocol: 'meshtastic', meshtasticRole: appliedRole });
-  }, [capabilities?.hasCompanionContactManagementConfig, meshtasticConfigSlices?.device]);
+  }, [
+    capabilities?.hasMeshcomDeviceCommands,
+    capabilities?.hasCompanionContactManagementConfig,
+    capabilities?.hasReticulumNetworkPanel,
+    meshtasticConfigSlices?.device,
+  ]);
 
   const applyClientMuteGpsSuppression = async () => {
     if (!onSetModuleConfig) return;
@@ -1515,7 +1604,8 @@ export default function RadioPanel({
         );
         return true;
       } catch (err: unknown) {
-        // catch-no-log-ok commit failure surfaced in panel status text
+        console.debug('[renderer/components/RadioPanel] catch:', err);
+
         if (!stillCurrent()) return false;
         showSectionStatus(
           configCase,
@@ -1529,7 +1619,7 @@ export default function RadioPanel({
       }
     } catch (err) {
       if (!stillCurrent()) return false;
-      console.warn('[RadioPanel] apply section failed ' + errLikeToLogString(err));
+      console.warn('mcL0511 [RadioPanel] apply section failed ' + errLikeToLogString(err));
       showSectionStatus(
         configCase,
         t('radioPanel.applyStatusFailed', {
@@ -1569,7 +1659,7 @@ export default function RadioPanel({
       await onSendAdvert();
       addToast(t('radioPanel.floodAdvertSent'), 'success');
     } catch (e) {
-      console.warn('[RadioPanel] sendAdvert failed:', e instanceof Error ? e.message : e);
+      console.warn('mcL0512 [RadioPanel] sendAdvert failed:', e instanceof Error ? e.message : e);
       addToast(
         t('radioPanel.advertFailed', { message: e instanceof Error ? e.message : String(e) }),
         'error',
@@ -1586,7 +1676,10 @@ export default function RadioPanel({
       await onSendZeroHopAdvert();
       addToast(t('radioPanel.zeroHopAdvertSent'), 'success');
     } catch (e) {
-      console.warn('[RadioPanel] sendZeroHopAdvert failed:', e instanceof Error ? e.message : e);
+      console.warn(
+        'mcL0513 [RadioPanel] sendZeroHopAdvert failed:',
+        e instanceof Error ? e.message : e,
+      );
       addToast(
         t('radioPanel.advertFailed', { message: e instanceof Error ? e.message : String(e) }),
         'error',
@@ -1603,7 +1696,7 @@ export default function RadioPanel({
       await onSyncClock();
       addToast(t('radioPanel.clockSynced'), 'success');
     } catch (e) {
-      console.warn('[RadioPanel] syncClock failed:', e instanceof Error ? e.message : e);
+      console.warn('mcL0514 [RadioPanel] syncClock failed:', e instanceof Error ? e.message : e);
       addToast(
         t('radioPanel.syncFailed', { message: e instanceof Error ? e.message : String(e) }),
         'error',
@@ -1673,7 +1766,7 @@ export default function RadioPanel({
               `[RadioPanel] extracted lora values: importedFreqHz=${importedFreqHz} importedBwKhz=${importedBwKhz} importedSf=${importedSf} importedCr=${importedCr} importedTxPower=${importedTxPower}`,
             );
           } else {
-            console.warn('[RadioPanel] no radio_settings in config');
+            console.warn('mcL0515 [RadioPanel] no radio_settings in config');
           }
 
           if (cfg.public_key || cfg.private_key) {
@@ -1694,8 +1787,8 @@ export default function RadioPanel({
                 }
                 window.dispatchEvent(new Event('meshclient:meshcoreIdentityUpdated'));
               }
-            } catch {
-              // catch-no-log-ok localStorage quota or private mode — non-critical identity cache
+            } catch (e: unknown) {
+              console.debug('[renderer/components/RadioPanel] catch:', e);
             }
           }
 
@@ -1710,7 +1803,7 @@ export default function RadioPanel({
               console.debug('[RadioPanel] onSetOwner succeeded');
               applied.push('name');
             } catch (e) {
-              console.error('[RadioPanel] onSetOwner threw: ' + errLikeToLogString(e));
+              console.error('mcL0516 [RadioPanel] onSetOwner threw: ' + errLikeToLogString(e));
               notSupported.push('name');
             }
           } else {
@@ -1750,7 +1843,9 @@ export default function RadioPanel({
               console.debug('[RadioPanel] onApplyLoraParams succeeded');
               applied.push('radio settings');
             } catch (e) {
-              console.error('[RadioPanel] onApplyLoraParams threw: ' + errLikeToLogString(e));
+              console.error(
+                'mcL0517 [RadioPanel] onApplyLoraParams threw: ' + errLikeToLogString(e),
+              );
               notSupported.push('radio settings');
             }
           }
@@ -1773,7 +1868,7 @@ export default function RadioPanel({
             addToast(t('radioPanel.configImportedNoChanges'), 'success');
           }
         } catch (err) {
-          console.error('[RadioPanel] config import error: ' + errLikeToLogString(err));
+          console.error('mcL0518 [RadioPanel] config import error: ' + errLikeToLogString(err));
           addToast(
             t('radioPanel.configParseFailed', {
               message: err instanceof Error ? err.message : t('common.unknown'),
@@ -1787,7 +1882,7 @@ export default function RadioPanel({
   }, [addToast, onSetOwner, onApplyLoraParams, shortName, isLicensed, bandwidth, radioFreqHz, t]);
 
   return (
-    <div className="w-full space-y-4">
+    <div data-panel-anchor="Radio" className="w-full space-y-4">
       <h2 className="text-ink-200 text-xl font-semibold">{t('radioPanel.title')}</h2>
 
       {capabilities?.hasJsonRadioConfigImport && (
@@ -1846,7 +1941,10 @@ export default function RadioPanel({
             await onSetOwner({ longName, shortName, isLicensed });
             showSectionStatus('user', t('radioPanel.applyUserSuccess'), 'success');
           } catch (err) {
-            console.warn('[RadioPanel] setOwner failed:', err instanceof Error ? err.message : err);
+            console.warn(
+              'mcL0519 [RadioPanel] setOwner failed:',
+              err instanceof Error ? err.message : err,
+            );
             showSectionStatus(
               'user',
               t('radioPanel.applyStatusFailed', {
@@ -1865,10 +1963,16 @@ export default function RadioPanel({
         }
       >
         <div data-setting-anchor="radio.user.longName" className="space-y-1">
-          <label htmlFor="radio-long-name" className="text-muted text-sm">
+          <label
+            htmlFor="radio-long-name"
+            data-setting-anchor="radio.user.meshcomCallsign"
+            className="text-muted text-sm"
+          >
             {capabilities?.hasCompanionContactManagementConfig
               ? t('radioPanel.meshcoreNameFieldLabel')
-              : t('radioPanel.longNameFieldLabel')}
+              : capabilities?.hasMeshcomDeviceCommands
+                ? t('meshcom.callsignFieldLabel')
+                : t('radioPanel.longNameFieldLabel')}
           </label>
           <input
             id="radio-long-name"
@@ -1898,7 +2002,9 @@ export default function RadioPanel({
           <p className="text-muted text-xs">
             {capabilities?.hasCompanionContactManagementConfig
               ? t('radioPanel.longNameHintMeshcore')
-              : t('radioPanel.longNameHintMeshtasticBytes')}
+              : capabilities?.hasMeshcomDeviceCommands
+                ? t('meshcom.callsignHint')
+                : t('radioPanel.longNameHintMeshtasticBytes')}
           </p>
           {longNameValidationError ? (
             <p id="radio-long-name-error" className="text-xs text-red-400" role="alert">
@@ -1906,6 +2012,27 @@ export default function RadioPanel({
             </p>
           ) : null}
         </div>
+        {capabilities?.hasMeshcomDeviceCommands && (
+          <div data-setting-anchor="radio.user.meshcomOperator" className="space-y-1">
+            <label htmlFor="radio-meshcom-operator" className="text-muted text-sm">
+              {t('meshcom.operatorNameFieldLabel')}
+            </label>
+            <input
+              id="radio-meshcom-operator"
+              type="text"
+              value={shortName}
+              onChange={(e) => {
+                setShortName(e.target.value.slice(0, 19));
+              }}
+              maxLength={19}
+              disabled={disabled}
+              placeholder={t('meshcom.operatorNamePlaceholder')}
+              className={`${INPUT_BOX_CLASS} w-full`}
+              aria-label={t('meshcom.operatorNameFieldLabel')}
+            />
+            <p className="text-muted text-xs">{t('meshcom.operatorNameHint')}</p>
+          </div>
+        )}
         {capabilities?.hasChannelConfig && (
           <>
             <div data-setting-anchor="radio.user.shortName" className="space-y-1">
@@ -1944,6 +2071,76 @@ export default function RadioPanel({
         )}
       </ConfigSection>
 
+      {capabilities?.hasMeshcomDeviceCommands && (
+        <ConfigSection
+          anchorId="radio.meshcom.country"
+          title={t('meshcom.countrySettingLabel')}
+          onApply={async () => {
+            setApplyingSection('meshcomCountry');
+            try {
+              mergeAppSetting(
+                'meshcomCountryCode',
+                meshcomCountryCode,
+                'RadioPanel meshcomCountry',
+              );
+              if (meshcomDeviceCommands?.available) {
+                await meshcomDeviceCommands.run(`--setctry ${meshcomCountryCode}`);
+                showSectionStatus(
+                  'meshcomCountry',
+                  t('meshcomDeviceCommands.setctrySent', { code: meshcomCountryCode }),
+                  'success',
+                );
+              } else {
+                showSectionStatus(
+                  'meshcomCountry',
+                  t('meshcomDeviceCommands.setctrySavedLocal'),
+                  'success',
+                );
+              }
+            } catch (e) {
+              const detail = errLikeToLogString(e);
+              console.warn('mcL0520 [RadioPanel] meshcom setctry failed ' + detail);
+              showSectionStatus(
+                'meshcomCountry',
+                t('meshcomDeviceCommands.sendFailed', { detail }),
+                'error',
+              );
+            } finally {
+              setApplyingSection(null);
+            }
+          }}
+          applying={applyingSection === 'meshcomCountry'}
+          status={sectionStatus('meshcomCountry')}
+          disabled={disabled}
+        >
+          <div data-setting-anchor="radio.meshcom.countrySetting" className="space-y-1">
+            <label htmlFor="radio-meshcom-country" className="text-muted text-sm">
+              {t('meshcom.countrySettingLabel')}
+            </label>
+            <select
+              id="radio-meshcom-country"
+              className={`${SELECT_BOX_CLASS} w-full`}
+              value={meshcomCountryCode}
+              disabled={disabled}
+              aria-label={t('meshcom.countrySettingLabel')}
+              onChange={(e) => {
+                setMeshcomCountryCode(e.target.value);
+              }}
+            >
+              {MESHCOM_COUNTRY_PROFILES.map((profile) => {
+                const freq = formatMeshcomCountryFrequency(profile);
+                return (
+                  <option key={profile.code} value={profile.code}>
+                    {freq ? `${profile.code} — ${freq}` : profile.code}
+                  </option>
+                );
+              })}
+            </select>
+            <p className="text-muted text-xs">{t('meshcom.connectionHint')}</p>
+          </div>
+        </ConfigSection>
+      )}
+
       {/* ═══ LoRa / Radio ═══ */}
       {onApplyLoraParams ? (
         /* MeshCore path: direct radio params (freq, bw, sf, cr, txPower) */
@@ -1971,7 +2168,7 @@ export default function RadioPanel({
                 showSectionStatus('lora', t('radioPanel.applyLoraSuccess'), 'success');
               } catch (err) {
                 console.warn(
-                  '[RadioPanel] setLoRaConfig failed:',
+                  'mcL0521 [RadioPanel] setLoRaConfig failed:',
                   err instanceof Error ? err.message : err,
                 );
                 showSectionStatus(
@@ -2076,7 +2273,7 @@ export default function RadioPanel({
                 showSectionStatus('txPower', t('radioPanel.applyTxPowerSuccess'), 'success');
               } catch (err) {
                 console.warn(
-                  '[RadioPanel] setTxPower failed:',
+                  'mcL0522 [RadioPanel] setTxPower failed:',
                   err instanceof Error ? err.message : err,
                 );
                 showSectionStatus(
@@ -2137,7 +2334,8 @@ export default function RadioPanel({
                     'success',
                   );
                 } catch (err) {
-                  // catch-no-log-ok MeshcoreFloodScopeSection logs; inline status shown below
+                  console.debug('[renderer/components/RadioPanel] catch:', err);
+
                   showSectionStatus(
                     'floodScope',
                     t('radioPanel.applyStatusFailed', {
@@ -2154,6 +2352,7 @@ export default function RadioPanel({
               disabled={loraDisabled}
             >
               <MeshcoreFloodScopeSection
+                key={identityId ?? 'meshcore-flood-scope'}
                 ref={floodScopeRef}
                 embedded
                 disabled={disabled}
@@ -2163,12 +2362,15 @@ export default function RadioPanel({
                 onSavedPresetsChange={onMeshcoreFloodScopePresetsChange ?? (() => {})}
                 onApplyFloodScope={onApplyMeshcoreFloodScopeHashtag}
                 onSavedHashtagChange={onMeshcoreFloodScopeHashtagChange}
+                discoveredRegions={meshcoreDiscoveredRegions}
+                discoveredRegionsReadAt={meshcoreDiscoveredRegionsReadAt}
+                onDiscoverRegions={onDiscoverMeshcoreRegions}
               />
             </ConfigSection>
           )}
         </>
-      ) : (
-        /* Meshtastic path: region, presets, hop limit */
+      ) : capabilities?.hasMeshcomDeviceCommands ? null : (
+        /* Meshtastic path: region, presets, hop limit (MeshCom uses --setctry instead) */
         <ConfigSection
           anchorId="radio.lora.section"
           title={t('radioPanel.sectionLora')}
@@ -2426,9 +2628,10 @@ export default function RadioPanel({
           channels={meshcoreChannels}
           radioSignature={scopeRadioSignature}
           radioScope={meshcoreFloodScopeHashtag}
-          scopePresets={meshcoreFloodScopePresets}
+          scopePresets={[...new Set([...meshcoreFloodScopePresets, ...discoveredScopeHashtags])]}
           onSetChannel={onMeshcoreSetChannel ?? (async () => {})}
           onDeleteChannel={onMeshcoreDeleteChannel ?? (async () => {})}
+          onImportContactFromQr={onImportContactFromQr}
           disabled={disabled}
         />
       )}
@@ -2479,7 +2682,8 @@ export default function RadioPanel({
                 addToast(t('radioPanel.contactManagementUpdated'), 'success');
               } catch (e) {
                 console.warn(
-                  '[RadioPanel] meshcore contact management apply failed ' + errLikeToLogString(e),
+                  'mcL0523 [RadioPanel] meshcore contact management apply failed ' +
+                    errLikeToLogString(e),
                 );
                 addToast(
                   e instanceof Error ? e.message : t('radioPanel.contactMgmtFailed'),
@@ -2497,8 +2701,24 @@ export default function RadioPanel({
         {t('radioPanel.sectionGroupDevice')}
       </h3>
 
+      {/* MeshCom: ICSSW node commands as first-class Radio sections (Display, GPS, Wi‑Fi, …). */}
+      {capabilities?.hasMeshcomDeviceCommands && meshcomDeviceCommands ? (
+        <Suspense
+          fallback={
+            <p className="text-muted text-sm">{t('meshcomDeviceCommands.loadingConfig')}</p>
+          }
+        >
+          <MeshComDeviceCommandsSection
+            key={identityId ?? 'meshcom-device-commands'}
+            commands={meshcomDeviceCommands}
+            disabled={disabled}
+            onToast={addToast}
+          />
+        </Suspense>
+      ) : null}
+
       {/* ═══ Device Role ═══ */}
-      {capabilities?.hasDeviceRoleConfig !== false && (
+      {capabilities?.hasDeviceRoleConfig !== false && !capabilities?.hasMeshcomDeviceCommands && (
         <ConfigSection
           anchorId="radio.device.section"
           title={t('radioPanel.sectionDeviceRole')}
@@ -2532,7 +2752,8 @@ export default function RadioPanel({
                 showSectionStatus('device', t('radioPanel.clientMuteGpsSuppressed'), 'success');
               } catch (err) {
                 console.warn(
-                  '[RadioPanel] Client Mute GPS suppression failed ' + errLikeToLogString(err),
+                  'mcL0524 [RadioPanel] Client Mute GPS suppression failed ' +
+                    errLikeToLogString(err),
                 );
                 showSectionStatus(
                   'device',
@@ -2652,298 +2873,302 @@ export default function RadioPanel({
         </ConfigSection>
       )}
 
-      {/* ═══ Position / GPS ═══ */}
-      <ConfigSection
-        anchorId="radio.position.section"
-        title={t('radioPanel.sectionPositionGps')}
-        onApply={
-          capabilities?.hasFullPositionConfig === false
-            ? undefined
-            : () =>
-                applyConfigWithExtra(
-                  t('radioPanel.sectionPositionGps'),
-                  'position',
-                  {
-                    positionBroadcastSecs,
-                    gpsUpdateInterval,
-                    fixedPosition,
-                    gpsMode,
-                    positionPrecision,
-                    positionBroadcastSmartEnabled: smartPositionEnabled,
-                    broadcastSmartMinimumDistance: smartPositionMinDistance,
-                    broadcastSmartMinimumIntervalSecs: smartPositionMinInterval,
-                  },
-                  positionExtra,
-                )
-        }
-        applying={applyingSection === 'position'}
-        status={sectionStatus('position')}
-        disabled={positionApplyDisabled}
-      >
-        {capabilities?.hasFullPositionConfig !== false && !positionConfigReady && isConnected && (
-          <p className="text-xs text-orange-300/90">
-            {t('radioPanel.waitingForConfigSection', {
-              section: t('radioPanel.sectionPositionGps'),
-            })}
-          </p>
-        )}
-        {capabilities?.hasFullPositionConfig !== false && (
-          <>
-            <ConfigNumber
-              anchorId="radio.position.broadcastInterval"
-              label={t('radioPanel.positionBroadcastIntervalLabel')}
-              value={positionBroadcastSecs}
-              onChange={setPositionBroadcastSecs}
-              disabled={disabled || applyingSection !== null}
-              min={0}
-              max={86400}
-              unit={t('radioPanel.secondsUnit')}
-              description={t('radioPanel.positionBroadcastIntervalDesc')}
-            />
-            <ConfigNumber
-              anchorId="radio.position.gpsUpdateInterval"
-              label={t('radioPanel.gpsUpdateIntervalLabel')}
-              value={gpsUpdateInterval}
-              onChange={setGpsUpdateInterval}
-              disabled={disabled || applyingSection !== null}
-              min={0}
-              max={86400}
-              unit={t('radioPanel.secondsUnit')}
-              description={t('radioPanel.gpsUpdateIntervalDesc')}
-            />
-            <ConfigSelect
-              anchorId="radio.position.gpsMode"
-              label={t('radioPanel.gpsModeLabel')}
-              value={gpsMode}
-              options={[
-                { value: 0, label: t('radioPanel.gpsModeDisabled') },
-                { value: 1, label: t('radioPanel.gpsModeEnabled') },
-                { value: 2, label: t('radioPanel.gpsModeNotPresent') },
-              ]}
-              onChange={setGpsMode}
-              disabled={disabled || applyingSection !== null}
-              description={t('radioPanel.gpsModeDesc')}
-            />
-            <ConfigNumber
-              anchorId="radio.position.precision"
-              label={t('radioPanel.positionPrecisionLabel')}
-              value={positionPrecision}
-              onChange={setPositionPrecision}
-              disabled={disabled || applyingSection !== null}
-              min={1}
-              max={19}
-              description={t('radioPanel.positionPrecisionDesc')}
-            />
-            <ConfigToggle
-              anchorId="radio.position.smartBroadcast"
-              label={t('radioPanel.smartPositionBroadcastLabel')}
-              checked={smartPositionEnabled}
-              onChange={setSmartPositionEnabled}
-              disabled={disabled || applyingSection !== null}
-              description={t('radioPanel.smartPositionBroadcastDesc')}
-            />
-            {smartPositionEnabled && (
-              <div className="border-ink-700 space-y-4 border-l pl-3">
-                <ConfigNumber
-                  anchorId="radio.position.smartMinDistance"
-                  label={t('radioPanel.minDistanceTriggerLabel')}
-                  value={smartPositionMinDistance}
-                  onChange={setSmartPositionMinDistance}
-                  disabled={disabled || applyingSection !== null}
-                  min={0}
-                  unit={t('radioPanel.metersUnit')}
-                />
-                <ConfigNumber
-                  anchorId="radio.position.smartMinInterval"
-                  label={t('radioPanel.minIntervalLabel')}
-                  value={smartPositionMinInterval}
-                  onChange={setSmartPositionMinInterval}
-                  disabled={disabled || applyingSection !== null}
-                  min={0}
-                  unit={t('radioPanel.secondsUnit')}
-                />
-              </div>
-            )}
-            <ConfigToggle
-              anchorId="radio.position.fixedPosition"
-              label={t('radioPanel.fixedPositionLabel')}
-              checked={fixedPosition}
-              onChange={setFixedPosition}
-              disabled={disabled || applyingSection !== null}
-              description={t('radioPanel.fixedPositionDesc')}
-            />
-            <MeshtasticExtraConfigField
-              anchorId="radio.position.flags"
-              spec={POSITION_EXTRA_FIELDS.positionFlags}
-              state={positionExtra}
-              disabled={disabled || applyingSection !== null}
-            />
-            <MeshtasticAdvancedHardwareGroup>
-              <MeshtasticExtraConfigField
-                spec={POSITION_EXTRA_FIELDS.rxGpio}
-                state={positionExtra}
-                disabled={disabled || applyingSection !== null}
-              />
-              <MeshtasticExtraConfigField
-                spec={POSITION_EXTRA_FIELDS.txGpio}
-                state={positionExtra}
-                disabled={disabled || applyingSection !== null}
-              />
-              <MeshtasticExtraConfigField
-                spec={POSITION_EXTRA_FIELDS.gpsEnGpio}
-                state={positionExtra}
-                disabled={disabled || applyingSection !== null}
-              />
-            </MeshtasticAdvancedHardwareGroup>
-          </>
-        )}
-        {/* For Meshtastic: lat/lon shown when fixedPosition toggle is on */}
-        {/* For MeshCore: lat/lon always shown (fixed position is the only option) */}
-        {(fixedPosition || capabilities?.hasFullPositionConfig === false) && (
-          <div
-            data-setting-anchor="radio.position.sendToDevice"
-            className="border-ink-700 space-y-3 border-t pt-2"
-          >
-            {capabilities?.hasFullPositionConfig === false &&
-              (() => {
-                const advertised = formatMeshcoreAdvertisedPositionDegrees(
-                  meshcoreSelfInfo?.advLat,
-                  meshcoreSelfInfo?.advLon,
-                );
-                if (!advertised) return null;
-                return (
-                  <p className="text-muted text-xs">
-                    {t('radioPanel.advertisedPositionLabel', {
-                      lat: advertised.lat,
-                      lon: advertised.lon,
-                    })}
-                  </p>
-                );
-              })()}
-            <p className="text-muted text-xs">
-              {t('radioPanel.setCoordinatesHint')}
-              {ourPosition && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    meshcorePositionFormDirtyRef.current = true;
-                    setLatStr(String(ourPosition.lat));
-                    setLonStr(String(ourPosition.lon));
-                    const a = ourPosition.altitudeMeters;
-                    if (a != null && Number.isFinite(a)) {
-                      setAltStr(String(a));
-                    }
-                  }}
-                  className="text-brand-green ml-2 underline hover:opacity-80"
-                >
-                  {t('radioPanel.useCurrentGps')}
-                </button>
-              )}
+      {/* ═══ Position / GPS ═══ (Meshtastic / MeshCore — MeshCom uses ICSSW --setlat/--gps/…) */}
+      {!capabilities?.hasMeshcomDeviceCommands && (
+        <ConfigSection
+          anchorId="radio.position.section"
+          title={t('radioPanel.sectionPositionGps')}
+          onApply={
+            capabilities?.hasFullPositionConfig === false
+              ? undefined
+              : () =>
+                  applyConfigWithExtra(
+                    t('radioPanel.sectionPositionGps'),
+                    'position',
+                    {
+                      positionBroadcastSecs,
+                      gpsUpdateInterval,
+                      fixedPosition,
+                      gpsMode,
+                      positionPrecision,
+                      positionBroadcastSmartEnabled: smartPositionEnabled,
+                      broadcastSmartMinimumDistance: smartPositionMinDistance,
+                      broadcastSmartMinimumIntervalSecs: smartPositionMinInterval,
+                    },
+                    positionExtra,
+                  )
+          }
+          applying={applyingSection === 'position'}
+          status={sectionStatus('position')}
+          disabled={positionApplyDisabled}
+        >
+          {capabilities?.hasFullPositionConfig !== false && !positionConfigReady && isConnected && (
+            <p className="text-xs text-orange-300/90">
+              {t('radioPanel.waitingForConfigSection', {
+                section: t('radioPanel.sectionPositionGps'),
+              })}
             </p>
-            <div className="space-y-1">
-              <label htmlFor="radio-fixed-lat" className="text-muted text-sm">
-                {t('radioPanel.latitudeLabel')}
-              </label>
-              <input
-                id="radio-fixed-lat"
-                type="text"
-                inputMode="decimal"
-                value={latStr}
-                onChange={(e) => {
-                  meshcorePositionFormDirtyRef.current = true;
-                  setLatStr(e.target.value);
-                }}
+          )}
+          {capabilities?.hasFullPositionConfig !== false && (
+            <>
+              <ConfigNumber
+                anchorId="radio.position.broadcastInterval"
+                label={t('radioPanel.positionBroadcastIntervalLabel')}
+                value={positionBroadcastSecs}
+                onChange={setPositionBroadcastSecs}
                 disabled={disabled || applyingSection !== null}
-                placeholder="0.000000"
-                className={`${INPUT_BOX_CLASS} w-36`}
+                min={0}
+                max={86400}
+                unit={t('radioPanel.secondsUnit')}
+                description={t('radioPanel.positionBroadcastIntervalDesc')}
               />
-            </div>
-            <div className="space-y-1">
-              <label htmlFor="radio-fixed-lon" className="text-muted text-sm">
-                {t('radioPanel.longitudeLabel')}
-              </label>
-              <input
-                id="radio-fixed-lon"
-                type="text"
-                inputMode="decimal"
-                value={lonStr}
-                onChange={(e) => {
-                  meshcorePositionFormDirtyRef.current = true;
-                  setLonStr(e.target.value);
-                }}
+              <ConfigNumber
+                anchorId="radio.position.gpsUpdateInterval"
+                label={t('radioPanel.gpsUpdateIntervalLabel')}
+                value={gpsUpdateInterval}
+                onChange={setGpsUpdateInterval}
                 disabled={disabled || applyingSection !== null}
-                placeholder="0.000000"
-                className={`${INPUT_BOX_CLASS} w-36`}
+                min={0}
+                max={86400}
+                unit={t('radioPanel.secondsUnit')}
+                description={t('radioPanel.gpsUpdateIntervalDesc')}
               />
-            </div>
-            {capabilities?.hasFullPositionConfig !== false && (
+              <ConfigSelect
+                anchorId="radio.position.gpsMode"
+                label={t('radioPanel.gpsModeLabel')}
+                value={gpsMode}
+                options={[
+                  { value: 0, label: t('radioPanel.gpsModeDisabled') },
+                  { value: 1, label: t('radioPanel.gpsModeEnabled') },
+                  { value: 2, label: t('radioPanel.gpsModeNotPresent') },
+                ]}
+                onChange={setGpsMode}
+                disabled={disabled || applyingSection !== null}
+                description={t('radioPanel.gpsModeDesc')}
+              />
+              <ConfigNumber
+                anchorId="radio.position.precision"
+                label={t('radioPanel.positionPrecisionLabel')}
+                value={positionPrecision}
+                onChange={setPositionPrecision}
+                disabled={disabled || applyingSection !== null}
+                min={1}
+                max={19}
+                description={t('radioPanel.positionPrecisionDesc')}
+              />
+              <ConfigToggle
+                anchorId="radio.position.smartBroadcast"
+                label={t('radioPanel.smartPositionBroadcastLabel')}
+                checked={smartPositionEnabled}
+                onChange={setSmartPositionEnabled}
+                disabled={disabled || applyingSection !== null}
+                description={t('radioPanel.smartPositionBroadcastDesc')}
+              />
+              {smartPositionEnabled && (
+                <div className="border-ink-700 space-y-4 border-l pl-3">
+                  <ConfigNumber
+                    anchorId="radio.position.smartMinDistance"
+                    label={t('radioPanel.minDistanceTriggerLabel')}
+                    value={smartPositionMinDistance}
+                    onChange={setSmartPositionMinDistance}
+                    disabled={disabled || applyingSection !== null}
+                    min={0}
+                    unit={t('radioPanel.metersUnit')}
+                  />
+                  <ConfigNumber
+                    anchorId="radio.position.smartMinInterval"
+                    label={t('radioPanel.minIntervalLabel')}
+                    value={smartPositionMinInterval}
+                    onChange={setSmartPositionMinInterval}
+                    disabled={disabled || applyingSection !== null}
+                    min={0}
+                    unit={t('radioPanel.secondsUnit')}
+                  />
+                </div>
+              )}
+              <ConfigToggle
+                anchorId="radio.position.fixedPosition"
+                label={t('radioPanel.fixedPositionLabel')}
+                checked={fixedPosition}
+                onChange={setFixedPosition}
+                disabled={disabled || applyingSection !== null}
+                description={t('radioPanel.fixedPositionDesc')}
+              />
+              <MeshtasticExtraConfigField
+                anchorId="radio.position.flags"
+                spec={POSITION_EXTRA_FIELDS.positionFlags}
+                state={positionExtra}
+                disabled={disabled || applyingSection !== null}
+              />
+              <MeshtasticAdvancedHardwareGroup>
+                <MeshtasticExtraConfigField
+                  spec={POSITION_EXTRA_FIELDS.rxGpio}
+                  state={positionExtra}
+                  disabled={disabled || applyingSection !== null}
+                />
+                <MeshtasticExtraConfigField
+                  spec={POSITION_EXTRA_FIELDS.txGpio}
+                  state={positionExtra}
+                  disabled={disabled || applyingSection !== null}
+                />
+                <MeshtasticExtraConfigField
+                  spec={POSITION_EXTRA_FIELDS.gpsEnGpio}
+                  state={positionExtra}
+                  disabled={disabled || applyingSection !== null}
+                />
+              </MeshtasticAdvancedHardwareGroup>
+            </>
+          )}
+          {/* For Meshtastic: lat/lon shown when fixedPosition toggle is on */}
+          {/* For MeshCore: lat/lon always shown (fixed position is the only option) */}
+          {(fixedPosition || capabilities?.hasFullPositionConfig === false) && (
+            <div
+              data-setting-anchor="radio.position.sendToDevice"
+              className="border-ink-700 space-y-3 border-t pt-2"
+            >
+              {capabilities?.hasFullPositionConfig === false &&
+                (() => {
+                  const advertised = formatMeshcoreAdvertisedPositionDegrees(
+                    meshcoreSelfInfo?.advLat,
+                    meshcoreSelfInfo?.advLon,
+                  );
+                  if (!advertised) return null;
+                  return (
+                    <p className="text-muted text-xs">
+                      {t('radioPanel.advertisedPositionLabel', {
+                        lat: advertised.lat,
+                        lon: advertised.lon,
+                      })}
+                    </p>
+                  );
+                })()}
+              <p className="text-muted text-xs">
+                {t('radioPanel.setCoordinatesHint')}
+                {ourPosition && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      meshcorePositionFormDirtyRef.current = true;
+                      setLatStr(String(ourPosition.lat));
+                      setLonStr(String(ourPosition.lon));
+                      const a = ourPosition.altitudeMeters;
+                      if (a != null && Number.isFinite(a)) {
+                        setAltStr(String(a));
+                      }
+                    }}
+                    className="text-brand-green ml-2 underline hover:opacity-80"
+                  >
+                    {t('radioPanel.useCurrentGps')}
+                  </button>
+                )}
+              </p>
               <div className="space-y-1">
-                <label htmlFor="radio-fixed-alt" className="text-muted text-sm">
-                  {t('radioPanel.altitudeMetersLabel')}
+                <label htmlFor="radio-fixed-lat" className="text-muted text-sm">
+                  {t('radioPanel.latitudeLabel')}
                 </label>
                 <input
-                  id="radio-fixed-alt"
+                  id="radio-fixed-lat"
                   type="text"
                   inputMode="decimal"
-                  value={altStr}
+                  value={latStr}
                   onChange={(e) => {
-                    setAltStr(e.target.value);
+                    meshcorePositionFormDirtyRef.current = true;
+                    setLatStr(e.target.value);
                   }}
                   disabled={disabled || applyingSection !== null}
-                  placeholder="0"
+                  placeholder="0.000000"
                   className={`${INPUT_BOX_CLASS} w-36`}
                 />
               </div>
-            )}
-            <button
-              type="button"
-              onClick={async () => {
-                if (!onSendPositionToDevice) return;
-                const lat = parseFloat(latStr);
-                const lon = parseFloat(lonStr);
-                const alt = parseFloat(altStr);
-                if (!isFinite(lat) || !isFinite(lon)) {
-                  addToast(t('radioPanel.invalidCoordinates'), 'error');
-                  return;
+              <div className="space-y-1">
+                <label htmlFor="radio-fixed-lon" className="text-muted text-sm">
+                  {t('radioPanel.longitudeLabel')}
+                </label>
+                <input
+                  id="radio-fixed-lon"
+                  type="text"
+                  inputMode="decimal"
+                  value={lonStr}
+                  onChange={(e) => {
+                    meshcorePositionFormDirtyRef.current = true;
+                    setLonStr(e.target.value);
+                  }}
+                  disabled={disabled || applyingSection !== null}
+                  placeholder="0.000000"
+                  className={`${INPUT_BOX_CLASS} w-36`}
+                />
+              </div>
+              {(capabilities?.hasFullPositionConfig !== false ||
+                capabilities?.hasMeshcomDeviceCommands) && (
+                <div className="space-y-1">
+                  <label htmlFor="radio-fixed-alt" className="text-muted text-sm">
+                    {t('radioPanel.altitudeMetersLabel')}
+                  </label>
+                  <input
+                    id="radio-fixed-alt"
+                    type="text"
+                    inputMode="decimal"
+                    value={altStr}
+                    onChange={(e) => {
+                      setAltStr(e.target.value);
+                    }}
+                    disabled={disabled || applyingSection !== null}
+                    placeholder="0"
+                    className={`${INPUT_BOX_CLASS} w-36`}
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!onSendPositionToDevice) return;
+                  const lat = parseFloat(latStr);
+                  const lon = parseFloat(lonStr);
+                  const alt = parseFloat(altStr);
+                  if (!isFinite(lat) || !isFinite(lon)) {
+                    addToast(t('radioPanel.invalidCoordinates'), 'error');
+                    return;
+                  }
+                  try {
+                    await onSendPositionToDevice(lat, lon, isFinite(alt) ? alt : 0);
+                    syncedMeshcoreAdvertRef.current = {
+                      lat: String(lat),
+                      lon: String(lon),
+                    };
+                    meshcorePositionFormDirtyRef.current = false;
+                    addToast(t('radioPanel.positionSent'), 'success');
+                  } catch (err) {
+                    console.warn(
+                      'mcL0525 [RadioPanel] send position to device failed ' +
+                        errLikeToLogString(err),
+                    );
+                    addToast(
+                      capabilities?.hasCompanionContactManagementConfig
+                        ? t('radioPanel.meshcoreGpsFailed', {
+                            message: err instanceof Error ? err.message : t('common.unknown'),
+                          })
+                        : t('radioPanel.actionFailed', {
+                            message: err instanceof Error ? err.message : t('common.unknown'),
+                          }),
+                      'error',
+                    );
+                  }
+                }}
+                disabled={disabled || !onSendPositionToDevice || !locationSendAllowed}
+                title={
+                  !locationSendAllowed ? t('radioPanel.sendPositionDisabledShareOff') : undefined
                 }
-                try {
-                  await onSendPositionToDevice(lat, lon, isFinite(alt) ? alt : 0);
-                  syncedMeshcoreAdvertRef.current = {
-                    lat: String(lat),
-                    lon: String(lon),
-                  };
-                  meshcorePositionFormDirtyRef.current = false;
-                  addToast(t('radioPanel.positionSent'), 'success');
-                } catch (err) {
-                  console.warn(
-                    '[RadioPanel] send position to device failed ' + errLikeToLogString(err),
-                  );
-                  addToast(
-                    capabilities?.hasCompanionContactManagementConfig
-                      ? t('radioPanel.meshcoreGpsFailed', {
-                          message: err instanceof Error ? err.message : t('common.unknown'),
-                        })
-                      : t('radioPanel.actionFailed', {
-                          message: err instanceof Error ? err.message : t('common.unknown'),
-                        }),
-                    'error',
-                  );
-                }
-              }}
-              disabled={disabled || !onSendPositionToDevice || !locationSendAllowed}
-              title={
-                !locationSendAllowed ? t('radioPanel.sendPositionDisabledShareOff') : undefined
-              }
-              className={buttonClassName('primary', 'md')}
-            >
-              {t('radioPanel.sendPositionToDevice')}
-            </button>
-          </div>
-        )}
-      </ConfigSection>
+                className={buttonClassName('primary', 'md')}
+              >
+                {t('radioPanel.sendPositionToDevice')}
+              </button>
+            </div>
+          )}
+        </ConfigSection>
+      )}
 
       {/* ═══ Power ═══ */}
-      {capabilities?.hasPowerConfig !== false && (
+      {capabilities?.hasPowerConfig !== false && !capabilities?.hasMeshcomDeviceCommands && (
         <ConfigSection
           anchorId="radio.power.section"
           title={t('radioPanel.sectionPower')}
@@ -3065,7 +3290,8 @@ export default function RadioPanel({
                 addToast(t('radioPanel.telemetryPrivacyUpdated'), 'success');
               } catch (e) {
                 console.warn(
-                  '[RadioPanel] meshcore telemetry privacy apply failed ' + errLikeToLogString(e),
+                  'mcL0526 [RadioPanel] meshcore telemetry privacy apply failed ' +
+                    errLikeToLogString(e),
                 );
                 addToast(
                   e instanceof Error ? e.message : t('radioPanel.telemetryPrivacyFailed'),
@@ -3088,7 +3314,7 @@ export default function RadioPanel({
       )}
 
       {/* ═══ WiFi / Network ═══ */}
-      {capabilities?.hasWifiConfig !== false && (
+      {capabilities?.hasWifiConfig !== false && !capabilities?.hasMeshcomDeviceCommands && (
         <ConfigSection
           anchorId="radio.wifi.section"
           title={t('radioPanel.sectionWifi')}
@@ -3220,7 +3446,7 @@ export default function RadioPanel({
       )}
 
       {/* ═══ Display ═══ */}
-      {capabilities?.hasDisplayConfig !== false && (
+      {capabilities?.hasDisplayConfig !== false && !capabilities?.hasMeshcomDeviceCommands && (
         <ConfigSection
           anchorId="radio.display.section"
           title={t('radioPanel.sectionDisplay')}
@@ -3269,7 +3495,10 @@ export default function RadioPanel({
             label={t('radioPanel.displayUnitsFieldLabel')}
             value={displayUnits}
             options={displayUnitOptions}
-            onChange={setDisplayUnits}
+            onChange={(v) => {
+              setDisplayUnits(v);
+              syncAppUnitsFromMeshtasticDisplayUnits(v);
+            }}
             disabled={disabled || applyingSection !== null}
           />
           <ConfigNumber
@@ -3360,7 +3589,7 @@ export default function RadioPanel({
       )}
 
       {/* ═══ Bluetooth ═══ */}
-      {capabilities?.hasBluetoothConfig !== false && (
+      {capabilities?.hasBluetoothConfig !== false && !capabilities?.hasMeshcomDeviceCommands && (
         <ConfigSection
           anchorId="radio.bluetooth.section"
           title={t('radioPanel.sectionBluetooth')}
@@ -3579,53 +3808,18 @@ export default function RadioPanel({
   );
 }
 
-// ─── Security level helpers ──────────────────────────────────────
-type SecurityLevel = 'encrypted' | 'open' | 'open-location' | 'open-location-uplink';
-
-function getSecurityLevel(cfg: ChannelConfig): SecurityLevel {
-  const secure = cfg.psk.length === 16 || cfg.psk.length === 32;
-  if (secure) return 'encrypted';
-  if (cfg.positionPrecision > 0 && cfg.uplinkEnabled) return 'open-location-uplink';
-  if (cfg.positionPrecision > 0) return 'open-location';
-  return 'open';
-}
-
-function SecurityIcon({ level }: { level: SecurityLevel }) {
-  const { t } = useTranslation();
-  const trigger = useIconTrigger();
-  const iconProps = {
-    'aria-hidden': true as const,
-    trigger,
-    size: 14,
-  };
-
-  if (level === 'encrypted') {
-    return (
-      <span
-        title={t('radioPanel.aesEncryptedTooltip')}
-        className="flex items-center text-green-400"
-      >
-        <Lock {...iconProps} className="h-3.5 w-3.5" />
-      </span>
-    );
+function radioChannelSecurityLabel(t: (key: string) => string, cfg: ChannelConfig): string {
+  const level = channelSecurityLevel(cfg);
+  switch (level) {
+    case 'encrypted':
+      return t('radioPanel.aesEncryptedTooltip');
+    case 'open-location-uplink':
+      return t('radioPanel.securityOpenLocationUplinkTooltip');
+    case 'open-location':
+      return t('radioPanel.securityOpenLocationTooltip');
+    case 'open':
+      return t('radioPanel.securityNoEncryptionTooltip');
   }
-  const tooltip =
-    level === 'open-location-uplink'
-      ? t('radioPanel.securityOpenLocationUplinkTooltip')
-      : level === 'open-location'
-        ? t('radioPanel.securityOpenLocationTooltip')
-        : t('radioPanel.securityNoEncryptionTooltip');
-  return (
-    <span title={tooltip} className="flex items-center gap-0.5 text-orange-500">
-      <LockOpen
-        {...iconProps}
-        className={`h-3.5 w-3.5 ${level !== 'open' ? 'text-red-400' : ''}`}
-      />
-      {level === 'open-location-uplink' && (
-        <TriangleAlert {...iconProps} className="h-3.5 w-3.5 text-red-400" />
-      )}
-    </span>
-  );
 }
 
 // ─── Channel URL import / export (Meshtastic) ───────────────────
@@ -3694,7 +3888,7 @@ function ChannelUrlImportExport({
       await writeClipboardText(text);
       setStatus(t('radioPanel.channelUrl.copied'), 'success');
     } catch (e) {
-      console.warn('[RadioPanel] channel URL copy failed ' + errLikeToLogString(e));
+      console.warn('mcL0527 [RadioPanel] channel URL copy failed ' + errLikeToLogString(e));
       setStatus(t('radioPanel.channelUrl.copyFailed'), 'error');
     }
   };
@@ -3711,7 +3905,8 @@ function ChannelUrlImportExport({
         setParsed(parseConfigUrl(trimmed));
         setParseError(null);
       } catch (e) {
-        // catch-no-log-ok expected while user pastes invalid channel URLs; parseError shown in UI
+        console.debug('[renderer/components/RadioPanel] catch:', e);
+
         setParsed(null);
         setParseError(
           e instanceof MeshtasticUrlError
@@ -3726,11 +3921,29 @@ function ChannelUrlImportExport({
   }, [importUrl, t]);
 
   useEffect(() => {
-    const onChannelDeepLink = (ev: Event) => {
-      const detail = (ev as CustomEvent<string>).detail;
-      if (typeof detail === 'string' && detail.trim()) {
-        setImportUrl(detail.trim());
+    const applyChannelUrl = (raw: unknown) => {
+      let url = '';
+      let settle: ((outcome: 'accepted' | 'rejected') => void) | undefined;
+      if (typeof raw === 'string') {
+        url = raw.trim();
+      } else if (raw && typeof raw === 'object' && 'url' in raw) {
+        const detail = raw as { url?: unknown; settle?: (o: 'accepted' | 'rejected') => void };
+        url = typeof detail.url === 'string' ? detail.url.trim() : '';
+        settle = detail.settle;
       }
+      if (!url) {
+        settle?.('rejected');
+        return;
+      }
+      setImportUrl(url);
+      settle?.('accepted');
+    };
+
+    const pending = takePendingMeshtasticChannelQr();
+    if (pending) applyChannelUrl(pending.url);
+
+    const onChannelDeepLink = (ev: Event) => {
+      applyChannelUrl((ev as CustomEvent<unknown>).detail);
     };
     window.addEventListener('mesh-client:meshtasticChannelUrl', onChannelDeepLink);
     return () => {
@@ -3759,7 +3972,7 @@ function ChannelUrlImportExport({
       setImportUrl('');
       setConfirmApply(null);
     } catch (e) {
-      console.warn('[RadioPanel] apply channel URL failed ' + errLikeToLogString(e));
+      console.warn('mcL0528 [RadioPanel] apply channel URL failed ' + errLikeToLogString(e));
       setStatus(
         t('radioPanel.channelUrl.applyFailed', {
           message: e instanceof Error ? e.message : t('common.unknown'),
@@ -3863,12 +4076,6 @@ function ChannelUrlImportExport({
 
       <div data-setting-anchor="radio.channels.importUrl" className="space-y-2">
         <p className="text-muted text-xs font-medium">{t('radioPanel.channelUrl.importTitle')}</p>
-        <QrIngestControl
-          disabled={disabled || applying}
-          onDecoded={(text) => {
-            setImportUrl(text);
-          }}
-        />
         <label className="text-muted text-xs">{t('radioPanel.channelUrl.pasteUrlLabel')}</label>
         <input
           type="text"
@@ -4086,8 +4293,9 @@ function ChannelSection({
     let psk: Uint8Array;
     try {
       psk = base64ToPsk(editPskB64);
-    } catch {
-      // catch-no-log-ok base64ToPsk logs invalid input; user sees validation toast
+    } catch (e: unknown) {
+      console.debug('[renderer/components/RadioPanel] catch:', e);
+
       setValidationError(t('radioPanel.validationInvalidPsk'));
       return;
     }
@@ -4115,7 +4323,7 @@ function ChannelSection({
       await onCommit();
       setStatus(t('radioPanel.channelSavedStatus', { index: selectedIndex }), 'success');
     } catch (err) {
-      console.warn('[RadioPanel] save channel failed ' + errLikeToLogString(err));
+      console.warn('mcL0529 [RadioPanel] save channel failed ' + errLikeToLogString(err));
       setStatus(
         t('radioPanel.channelSaveFailed', {
           message: err instanceof Error ? err.message : t('common.unknown'),
@@ -4149,7 +4357,7 @@ function ChannelSection({
       await onCommit();
       setStatus(t('radioPanel.channelResetStatus', { index: selectedIndex }), 'success');
     } catch (err) {
-      console.warn('[RadioPanel] reset channel failed ' + errLikeToLogString(err));
+      console.warn('mcL0530 [RadioPanel] reset channel failed ' + errLikeToLogString(err));
       setStatus(
         t('radioPanel.channelSaveFailed', {
           message: err instanceof Error ? err.message : t('common.unknown'),
@@ -4364,12 +4572,27 @@ function ChannelSection({
       anchorId="radio.channels.list"
     >
       <>
+        {/* Scan first (parity with MeshCore Channels) — fills the import form below. */}
+        <div data-setting-anchor="radio.channels.scanQr" className="space-y-1">
+          <p className="text-ink-300 text-label font-medium">
+            {t('qrIngest.meshtasticScanHeading')}
+          </p>
+          <p className="text-muted text-label">{t('qrIngest.meshtasticScanHint')}</p>
+          <QrIngestControl
+            onDecoded={(text) => {
+              window.dispatchEvent(
+                new CustomEvent('mesh-client:meshtasticChannelUrl', { detail: text }),
+              );
+            }}
+          />
+        </div>
+
         {/* ── Channel List ── */}
         <div className="space-y-1">
           {slots.map((cfg, i) => {
             const isSelected = selectedIndex === i;
             const role = cfg?.role ?? 0;
-            const secLevel = cfg && role !== 0 ? getSecurityLevel(cfg) : null;
+            const showSecurity = Boolean(cfg && role !== 0);
             const isFailed = remoteChannelFailedIndices?.includes(i) ?? false;
             const isPendingTail =
               i >= 1 && !cfg && !isFailed && remoteChannelsTailStatus === 'loading';
@@ -4444,7 +4667,13 @@ function ChannelSection({
                             : t('radioPanel.channelRoleDisabled')}
                   </span>
                   {/* Security indicator */}
-                  {secLevel && <SecurityIcon level={secLevel} />}
+                  {showSecurity && cfg ? (
+                    <ChannelSecurityBadges
+                      channel={cfg}
+                      label={radioChannelSecurityLabel(t, cfg)}
+                      size={14}
+                    />
+                  ) : null}
                 </button>
                 {isSelected && renderEditForm()}
               </div>
@@ -4513,6 +4742,7 @@ function MeshcoreChannelSection({
   channels,
   onSetChannel,
   onDeleteChannel,
+  onImportContactFromQr,
   disabled,
   radioSignature,
   radioScope,
@@ -4521,6 +4751,7 @@ function MeshcoreChannelSection({
   channels: { index: number; name: string; secret: Uint8Array }[];
   onSetChannel: (idx: number, name: string, secret: Uint8Array) => Promise<void>;
   onDeleteChannel: (idx: number) => Promise<void>;
+  onImportContactFromQr?: (text: string) => Promise<MeshcoreQrImportResult>;
   disabled: boolean;
   radioSignature?: string;
   radioScope: string;
@@ -4574,16 +4805,16 @@ function MeshcoreChannelSection({
   ];
 
   useEffect(() => {
-    const onChannelQr = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{
-          name: string;
-          secretHex: string;
-          regionScope?: string;
-          settle?: (outcome: 'accepted' | 'rejected') => void;
-        }>
-      ).detail;
-      if (!detail?.name || !detail.secretHex) return;
+    const applyChannelQr = (detail: {
+      name?: string;
+      secretHex?: string;
+      regionScope?: string;
+      settle?: (outcome: 'accepted' | 'rejected') => void;
+    }) => {
+      if (!detail?.name || !detail.secretHex) {
+        detail.settle?.('rejected');
+        return;
+      }
       const name = meshcoreChannelNameFromQr(detail.name);
       if (!name) {
         detail.settle?.('rejected');
@@ -4607,6 +4838,22 @@ function MeshcoreChannelSection({
       if (detailsRef.current) detailsRef.current.open = true;
       addToast(t('qrIngest.meshcoreChannelPrefill'), 'success');
       detail.settle?.('accepted');
+    };
+
+    const pending = takePendingMeshcoreChannelQr();
+    if (pending) applyChannelQr(pending.payload);
+
+    const onChannelQr = (ev: Event) => {
+      applyChannelQr(
+        (
+          ev as CustomEvent<{
+            name: string;
+            secretHex: string;
+            regionScope?: string;
+            settle?: (outcome: 'accepted' | 'rejected') => void;
+          }>
+        ).detail,
+      );
     };
     window.addEventListener('mesh-client:meshcoreChannelFromQr', onChannelQr);
     return () => {
@@ -4684,7 +4931,7 @@ function MeshcoreChannelSection({
       setAddingNew(false);
     } catch (e) {
       const errorMsg = serializeErrorLike(e) || t('common.unknown');
-      console.warn(`[MeshcoreChannelSection] save failed ${errorMsg}`);
+      console.warn(`mcL0531 [MeshcoreChannelSection] save failed ${errorMsg}`);
       addToast(t('radioPanel.channelSaveFailed', { message: errorMsg }), 'error');
     } finally {
       setSaving(false);
@@ -4706,7 +4953,7 @@ function MeshcoreChannelSection({
       if (editingIdx === idx) setEditingIdx(null);
       if (shareQrIdx === idx) setShareQrIdx(null);
     } catch (e) {
-      console.warn('[MeshcoreChannelSection] delete failed ' + errLikeToLogString(e));
+      console.warn('mcL0532 [MeshcoreChannelSection] delete failed ' + errLikeToLogString(e));
     } finally {
       setSaving(false);
     }
@@ -4725,7 +4972,7 @@ function MeshcoreChannelSection({
       const hex = await meshcoreDeriveChannelKeyHexFromName(editName);
       setEditKeyHex(hex);
     } catch (e) {
-      console.warn('[MeshcoreChannelSection] derive key failed ' + errLikeToLogString(e));
+      console.warn('mcL0533 [MeshcoreChannelSection] derive key failed ' + errLikeToLogString(e));
     } finally {
       setDeriveKeyBusy(false);
     }
@@ -4921,6 +5168,67 @@ function MeshcoreChannelSection({
       anchorId="radio.channels.meshcoreList"
     >
       <>
+        <div data-setting-anchor="radio.channels.meshcoreScan" className="space-y-1">
+          <p className="text-ink-300 text-label font-medium">{t('qrIngest.meshcoreScanHeading')}</p>
+          <p className="text-muted text-label">{t('qrIngest.meshcoreScanHint')}</p>
+          {/* Contact import is DB-only — keep scan enabled offline. Channel save buttons stay gated. */}
+          <QrIngestControl
+            onDecoded={(text) => {
+              void (async () => {
+                const parsed = classifyMeshcoreQr(text);
+                if (parsed.kind === 'meshcoreChannelAdd') {
+                  window.dispatchEvent(
+                    new CustomEvent('mesh-client:meshcoreChannelFromQr', {
+                      detail: {
+                        name: parsed.name,
+                        secretHex: parsed.secretHex,
+                        ...(parsed.regionScope !== undefined
+                          ? { regionScope: parsed.regionScope }
+                          : {}),
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (parsed.kind === 'meshcoreContactAdd') {
+                  if (onImportContactFromQr) {
+                    const result = await onImportContactFromQr(text);
+                    addToast(t(result.toastKey), result.ok ? 'success' : 'error');
+                    return;
+                  }
+                  const result = await applyMeshcoreContactAdd(parsed, {
+                    saveContact: async ({ nodeId, publicKeyHex, name, contactType }) => {
+                      try {
+                        await window.electronAPI.db.saveMeshcoreContact({
+                          node_id: nodeId,
+                          public_key: publicKeyHex,
+                          adv_name: name,
+                          contact_type: contactType,
+                          on_radio: 0,
+                        });
+                        return true;
+                      } catch (err) {
+                        console.error(
+                          'mcL0534 [MeshcoreChannelSection] contact QR import failed: ' +
+                            errLikeToLogString(err),
+                        );
+                        return false;
+                      }
+                    },
+                  });
+                  if (result.ok) {
+                    addToast(t('qrIngest.meshcoreContactImported'), 'success');
+                  } else {
+                    addToast(t(result.errorKey), 'error');
+                  }
+                  return;
+                }
+                addToast(t('qrIngest.unknownLink'), 'error');
+              })();
+            }}
+          />
+        </div>
+
         {/* ── Channel List ── */}
         <div className="space-y-1">
           {channels.length === 0 && (
@@ -4940,8 +5248,9 @@ function MeshcoreChannelSection({
                   secretHex: bytesToHex(ch.secret),
                   ...meshcoreScopeOverrideForQr(shareScopeOverride),
                 });
-              } catch {
-                // catch-no-log-ok invalid channel secret hides QR
+              } catch (e: unknown) {
+                console.debug('[renderer/components/RadioPanel] catch:', e);
+
                 shareQrUri = null;
               }
             }
@@ -5052,61 +5361,6 @@ function MeshcoreChannelSection({
               </div>
             );
           })}
-        </div>
-
-        <div className="pt-1">
-          <p className="text-muted text-label mb-1">{t('qrIngest.pasteImageHint')}</p>
-          <QrIngestControl
-            disabled={disabled}
-            onDecoded={(text) => {
-              const parsed = classifyMeshClientDeepLink(text);
-              if (parsed.kind === 'meshcoreChannelAdd') {
-                window.dispatchEvent(
-                  new CustomEvent('mesh-client:meshcoreChannelFromQr', {
-                    detail: {
-                      name: parsed.name,
-                      secretHex: parsed.secretHex,
-                      ...(parsed.regionScope !== undefined
-                        ? { regionScope: parsed.regionScope }
-                        : {}),
-                    },
-                  }),
-                );
-                return;
-              }
-              if (parsed.kind === 'meshcoreContactAdd') {
-                void (async () => {
-                  const result = await applyMeshcoreContactAdd(parsed, {
-                    saveContact: async ({ nodeId, publicKeyHex, name, contactType }) => {
-                      try {
-                        await window.electronAPI.db.saveMeshcoreContact({
-                          node_id: nodeId,
-                          public_key: publicKeyHex,
-                          adv_name: name,
-                          contact_type: contactType,
-                          on_radio: 0,
-                        });
-                        return true;
-                      } catch (err) {
-                        console.error(
-                          '[MeshcoreChannelSection] contact QR import failed: ' +
-                            errLikeToLogString(err),
-                        );
-                        return false;
-                      }
-                    },
-                  });
-                  if (result.ok) {
-                    addToast(t('qrIngest.meshcoreContactImported'), 'success');
-                  } else {
-                    addToast(t(result.errorKey), 'error');
-                  }
-                })();
-                return;
-              }
-              addToast(t('qrIngest.unknownLink'), 'error');
-            }}
-          />
         </div>
 
         {/* ── Add Form (no parent row) ── */}

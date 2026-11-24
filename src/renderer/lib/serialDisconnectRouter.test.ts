@@ -5,6 +5,7 @@ vi.mock('./serialPortRecovery', () => ({
 }));
 
 import {
+  registerMeshcomSerialDisconnectTarget,
   registerMeshcoreSerialDisconnectTarget,
   registerMeshtasticSerialDisconnectTarget,
   routeSerialServiceDisconnect,
@@ -22,11 +23,13 @@ describe('serialDisconnectRouter', () => {
     vi.mocked(serialPortMatchesPersistedIdentity).mockReturnValue(true);
     registerMeshtasticSerialDisconnectTarget(null);
     registerMeshcoreSerialDisconnectTarget(null);
+    registerMeshcomSerialDisconnectTarget(null);
   });
 
   afterEach(() => {
     registerMeshtasticSerialDisconnectTarget(null);
     registerMeshcoreSerialDisconnectTarget(null);
+    registerMeshcomSerialDisconnectTarget(null);
     vi.useRealTimers();
   });
 
@@ -46,6 +49,27 @@ describe('serialDisconnectRouter', () => {
 
     expect(meshtasticOnDisconnected).toHaveBeenCalledTimes(1);
     expect(meshcoreOnDisconnected).not.toHaveBeenCalled();
+  });
+
+  it('prefers the target whose open port matches the disconnected port', () => {
+    const port = {} as SerialPort;
+    const meshtasticOnDisconnected = vi.fn();
+    const meshcoreOnDisconnected = vi.fn();
+    registerMeshtasticSerialDisconnectTarget({
+      isSerialConnected: () => true,
+      getOpenSerialPort: () => ({}) as SerialPort,
+      onDisconnected: meshtasticOnDisconnected,
+    });
+    registerMeshcoreSerialDisconnectTarget({
+      isSerialConnected: () => true,
+      getOpenSerialPort: () => port,
+      onDisconnected: meshcoreOnDisconnected,
+    });
+
+    routeSerialServiceDisconnect(port);
+
+    expect(meshcoreOnDisconnected).toHaveBeenCalledTimes(1);
+    expect(meshtasticOnDisconnected).not.toHaveBeenCalled();
   });
 
   it('skips targets that are not serial-connected', () => {
@@ -91,5 +115,21 @@ describe('serialDisconnectRouter', () => {
     vi.advanceTimersByTime(500);
     routeSerialServiceDisconnect({} as SerialPort);
     expect(onDisconnected).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts optional getOpenSerialPort and releaseHold on registration', async () => {
+    const releaseHold = vi.fn().mockResolvedValue(undefined);
+    const port = {} as SerialPort;
+    registerMeshtasticSerialDisconnectTarget({
+      isSerialConnected: () => true,
+      getOpenSerialPort: () => port,
+      onDisconnected: vi.fn(),
+      releaseHold,
+    });
+    const { getRegisteredSerialDisconnectTargets } = await import('./serialDisconnectRouter');
+    const target = getRegisteredSerialDisconnectTargets().get('meshtastic');
+    expect(target?.getOpenSerialPort?.()).toBe(port);
+    await target?.releaseHold?.();
+    expect(releaseHold).toHaveBeenCalledTimes(1);
   });
 });

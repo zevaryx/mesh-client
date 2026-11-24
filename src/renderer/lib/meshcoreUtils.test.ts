@@ -13,9 +13,11 @@ import {
   MESHCORE_CHANNEL_NAME_MAX_LEN,
   MESHCORE_CONTACTS_CRITICAL_THRESHOLD,
   MESHCORE_CONTACTS_WARNING_THRESHOLD,
+  MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING,
   MESHCORE_MAX_CONTACTS,
   meshcoreAppendRepeaterAuthHint,
   meshcoreChatStubNodeIdFromDisplayName,
+  meshcoreCompanionRxPathLenToHashSizeBytes,
   meshcoreCompanionRxPathLenToHopCount,
   meshcoreConnectionImpliesUsbPower,
   meshcoreContactThresholds,
@@ -35,6 +37,7 @@ import {
   meshcorePreviousAdvertNameForRebuild,
   meshcorePubkeyShortId,
   meshcoreRemoveContactErrorMessage,
+  meshcoreReportedMaxContactsIsProtocolCeiling,
   meshcoreResolvedTxPowerMax,
   meshcoreScaledAdvLatLonToDeg,
   meshcoreSelfInfoBwToDisplayKhz,
@@ -85,10 +88,22 @@ describe('MeshCore contact capacity thresholds', () => {
 
   it('meshcoreMaxContactsFromDeviceQuery reads positive integer maxContacts only', () => {
     expect(meshcoreMaxContactsFromDeviceQuery({ maxContacts: 100 })).toBe(100);
+    expect(
+      meshcoreMaxContactsFromDeviceQuery({
+        maxContacts: MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING,
+      }),
+    ).toBe(MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING);
     expect(meshcoreMaxContactsFromDeviceQuery({ maxContacts: null })).toBeNull();
     expect(meshcoreMaxContactsFromDeviceQuery({ maxContacts: 0 })).toBeNull();
     expect(meshcoreMaxContactsFromDeviceQuery({})).toBeNull();
     expect(meshcoreMaxContactsFromDeviceQuery(null)).toBeNull();
+  });
+
+  it('treats DEVICE_INFO maxContacts of 510 as the protocol ceiling', () => {
+    expect(MESHCORE_DEVICE_INFO_MAX_CONTACTS_CEILING).toBe(510);
+    expect(meshcoreReportedMaxContactsIsProtocolCeiling(510)).toBe(true);
+    expect(meshcoreReportedMaxContactsIsProtocolCeiling(350)).toBe(false);
+    expect(meshcoreReportedMaxContactsIsProtocolCeiling(1000)).toBe(false);
   });
 });
 
@@ -209,6 +224,9 @@ describe('meshcoreMinimalNodeFromAdvertEvent', () => {
     expect(r!.lastHeardSec).toBe(1_700_000_050);
     expect(r!.node.last_heard).toBe(1_700_000_050);
     expect(r!.node.hw_model).toBe('None');
+    expect(r!.node.public_key_hex).toBe(
+      Array.from(key32, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    );
     expect(r!.contactType).toBe(0);
   });
 
@@ -462,6 +480,14 @@ describe('meshcoreSliceContactOutPathForTrace', () => {
     expect(meshcoreSliceContactOutPathForTrace(buf, -1)).toEqual(new Uint8Array([10, 20, 30]));
   });
 
+  it('takes whole 3-byte hops when a packed 3-byte length arrives as a negative int8', () => {
+    // 0x81: one hop of 3 bytes; the bytes after it are left over from an older, longer route.
+    const buf = new Uint8Array([0x57, 0xa1, 0x11, 0xee, 0xdd, 0, 0]);
+    expect(meshcoreSliceContactOutPathForTrace(buf, 0x81 - 256)).toEqual(
+      new Uint8Array([0x57, 0xa1, 0x11]),
+    );
+  });
+
   it('returns empty when negative length and buffer all zeros', () => {
     const buf = new Uint8Array([0, 0, 0]);
     expect(meshcoreSliceContactOutPathForTrace(buf, -1).length).toBe(0);
@@ -513,6 +539,45 @@ describe('meshcoreCompanionRxPathLenToHopCount', () => {
   });
 });
 
+describe('meshcoreCompanionRxPathLenToHashSizeBytes', () => {
+  it('returns undefined for direct 0xFF', () => {
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(0xff)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(255)).toBeUndefined();
+  });
+
+  it('returns 1 for plain 0..63 pathLen values', () => {
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(0)).toBe(1);
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(3)).toBe(1);
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(63)).toBe(1);
+  });
+
+  it('unpacks packed multibyte path-hash pathLen bytes', () => {
+    // 2-byte: pack(1,2)=65; 3-byte: pack(3,3)=131
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(64)).toBe(2);
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(65)).toBe(2);
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(131)).toBe(3);
+  });
+
+  it('returns undefined for missing or non-finite values', () => {
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(undefined)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(null)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes('2')).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(Number.NaN)).toBeUndefined();
+  });
+
+  it('rejects negatives and oversized values without wrapping', () => {
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(-1)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(256)).toBeUndefined();
+  });
+
+  it('returns undefined for reserved hash-size code 3', () => {
+    // High 2 bits = 3 → reserved; low bits are hop count (e.g. 0xC0, 0xC1).
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(0xc0)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(0xc1)).toBeUndefined();
+    expect(meshcoreCompanionRxPathLenToHashSizeBytes(0xff - 1)).toBeUndefined(); // 0xFE still reserved code
+  });
+});
+
 describe('meshcoreTracePathLenToHops', () => {
   it('maps direct trace (pathLen 1) to 0 hops', () => {
     expect(meshcoreTracePathLenToHops(1)).toBe(0);
@@ -521,6 +586,11 @@ describe('meshcoreTracePathLenToHops', () => {
   it('subtracts one for multi-segment paths', () => {
     expect(meshcoreTracePathLenToHops(2)).toBe(1);
     expect(meshcoreTracePathLenToHops(5)).toBe(4);
+  });
+
+  it('maps auto-return segment counts to outbound hop counts', () => {
+    expect(meshcoreTracePathLenToHops(3, true)).toBe(1);
+    expect(meshcoreTracePathLenToHops(5, true)).toBe(2);
   });
 
   it('clamps non-positive or non-finite values to 0', () => {
@@ -534,6 +604,15 @@ describe('meshcoreInferHopsFromOutPath', () => {
   it('uses contact outPathLen as hop count (last-byte index semantics)', () => {
     expect(meshcoreInferHopsFromOutPath({ outPathLen: 1 })).toBe(1);
     expect(meshcoreInferHopsFromOutPath({ outPathLen: 3 })).toBe(3);
+  });
+
+  it('reads the hop count out of a packed multi-byte path length', () => {
+    const twoByteHops = new Uint8Array([0x57, 0xa1, 0x21, 0xb2, 0xee]);
+    expect(meshcoreInferHopsFromOutPath({ outPathLen: 0x41, outPath: twoByteHops })).toBe(1);
+    expect(meshcoreInferHopsFromOutPath({ outPathLen: 0x42, outPath: twoByteHops })).toBe(2);
+    // 0x81 (one 3-byte hop) arrives from meshcore.js as int8.
+    const threeByteHop = new Uint8Array([0x57, 0xa1, 0x11, 0xee, 0xdd]);
+    expect(meshcoreInferHopsFromOutPath({ outPathLen: 0x81 - 256, outPath: threeByteHop })).toBe(1);
   });
 
   it('when outPathLen is 0 but buffer still encodes hops, infers from bytes', () => {
@@ -786,6 +865,9 @@ describe('meshcoreContactToMeshNode', () => {
       outPathLen: 2,
     });
     expect(node.hops_away).toBe(2);
+    expect(node.public_key_hex).toBe(
+      Array.from(key32, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    );
   });
 
   it('infers hops from outPath when outPathLen is unset', () => {
@@ -828,6 +910,10 @@ describe('meshcoreAppendRepeaterAuthHint', () => {
 describe('mergeHwModelOnContactUpdate', () => {
   it('preserves Repeater hw_model when device pushes type None', () => {
     expect(mergeHwModelOnContactUpdate('Repeater', 'None')).toBe('Repeater');
+  });
+
+  it('preserves Chat hw_model when device pushes type None', () => {
+    expect(mergeHwModelOnContactUpdate('Chat', 'None')).toBe('Chat');
   });
 
   it('preserves Repeater hw_model when device pushes type Chat', () => {

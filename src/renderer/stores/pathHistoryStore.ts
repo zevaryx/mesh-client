@@ -28,8 +28,8 @@ function pathHistoryWireRowToRecord(row: MeshcorePathHistoryWireRow): PathRecord
   let pathBytes: number[] = [];
   try {
     pathBytes = JSON.parse(row.path_bytes) as number[];
-  } catch {
-    // catch-no-log-ok malformed stored path_bytes
+  } catch (e: unknown) {
+    console.debug('[renderer/stores/pathHistoryStore] catch:', e);
   }
   return {
     id: row.id,
@@ -151,6 +151,11 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
   lruOrder: [],
 
   recordPathUpdated(nodeId, pathBytes, hopCount, wasFloodDiscovery, routeWeight = 1.0) {
+    // All-zero / empty slices are not routes (common when outPathLen is unknown); storing
+    // them makes the UI claim a path that TRACE cannot use at 2/3-byte path.hash.mode.
+    if (pathBytes.length === 0 || pathBytes.every((b) => b === 0)) {
+      return;
+    }
     const pathHash = computePathHash(pathBytes);
     const now = Date.now();
 
@@ -203,7 +208,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       persist(nodeId, pathHash, hopCount, pathBytes, wasFloodDiscovery, routeWeight).catch(
         (err: unknown) => {
           console.warn(
-            '[pathHistory] upsertMeshcorePathHistory failed: ' + errLikeToLogString(err),
+            'mcL1430 [pathHistory] upsertMeshcorePathHistory failed: ' + errLikeToLogString(err),
           );
         },
       );
@@ -249,7 +254,9 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
     const persist = window.electronAPI?.db?.recordMeshcorePathOutcome;
     if (typeof persist === 'function') {
       persist(nodeId, pathHash, success, tripTimeMs).catch((err: unknown) => {
-        console.warn('[pathHistory] recordMeshcorePathOutcome failed: ' + errLikeToLogString(err));
+        console.warn(
+          'mcL1431 [pathHistory] recordMeshcorePathOutcome failed: ' + errLikeToLogString(err),
+        );
       });
     }
   },
@@ -294,7 +301,11 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       const rows = await window.electronAPI.db.getMeshcorePathHistory(nodeId);
       if (!rows || rows.length === 0) return;
 
-      const parsed: PathRecord[] = rows.map((row) => pathHistoryWireRowToRecord(row));
+      // Drop all-zero / empty rows left by older builds so selectBestPath cannot pick them.
+      const parsed: PathRecord[] = rows
+        .map((row) => pathHistoryWireRowToRecord(row))
+        .filter((rec) => rec.pathBytes.length > 0 && rec.pathBytes.some((b) => b !== 0));
+      if (parsed.length === 0) return;
 
       const state = get();
       const newRecords = new Map(state.records);
@@ -303,7 +314,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       evictLRU(newRecords, newLru);
       set({ records: newRecords, lruOrder: newLru });
     } catch (err) {
-      console.warn('[pathHistory] loadForNode failed: ' + errLikeToLogString(err));
+      console.warn('mcL1432 [pathHistory] loadForNode failed: ' + errLikeToLogString(err));
     }
   },
 
@@ -316,7 +327,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       const rows = rawResult as MeshcorePathHistoryWireRow[];
       if (rows.length >= MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT) {
         console.warn(
-          '[pathHistory] loadAllFromDb: loaded row count hit global DB limit; some history may be missing',
+          'mcL1433 [pathHistory] loadAllFromDb: loaded row count hit global DB limit; some history may be missing',
           MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT,
         );
       }
@@ -325,6 +336,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       const latestTs = new Map<number, number>();
       for (const row of rows) {
         const rec = pathHistoryWireRowToRecord(row);
+        if (rec.pathBytes.length === 0 || rec.pathBytes.every((b) => b === 0)) continue;
         const list = byNode.get(row.node_id) ?? [];
         list.push(rec);
         byNode.set(row.node_id, list);
@@ -343,7 +355,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
       }
       set({ records, lruOrder });
     } catch (err) {
-      console.warn('[pathHistory] loadAllFromDb failed: ' + errLikeToLogString(err));
+      console.warn('mcL1434 [pathHistory] loadAllFromDb failed: ' + errLikeToLogString(err));
     }
   },
 
@@ -356,7 +368,8 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
     if (typeof deleteForNode === 'function') {
       deleteForNode(nodeId).catch((err: unknown) => {
         console.warn(
-          '[pathHistory] deleteMeshcorePathHistoryForNode failed: ' + errLikeToLogString(err),
+          'mcL1435 [pathHistory] deleteMeshcorePathHistoryForNode failed: ' +
+            errLikeToLogString(err),
         );
       });
     }
@@ -368,7 +381,7 @@ export const usePathHistoryStore = create<PathHistoryState>((set, get) => ({
     if (typeof deleteAll === 'function') {
       deleteAll().catch((err: unknown) => {
         console.warn(
-          '[pathHistory] deleteAllMeshcorePathHistory failed: ' + errLikeToLogString(err),
+          'mcL1436 [pathHistory] deleteAllMeshcorePathHistory failed: ' + errLikeToLogString(err),
         );
       });
     }

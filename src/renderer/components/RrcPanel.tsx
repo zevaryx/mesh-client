@@ -29,7 +29,6 @@ import { StatusDot, type StatusDotTone } from '@/renderer/components/ui/StatusDo
 import { useConversationSummary } from '@/renderer/hooks/useConversationSummary';
 import { runRrcHubAutoConnectBatch } from '@/renderer/hooks/useRrcStartupAutoConnect';
 import { isAppWindowInactive } from '@/renderer/lib/appWindowActivity';
-import { loadMutedViews, saveMutedViews } from '@/renderer/lib/chatPanelProtocolStorage';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { formatBadgeCount, NAV_BADGE_FILL_CLASS } from '@/renderer/lib/navBadges';
 import {
@@ -39,8 +38,8 @@ import {
   takePendingRrcHubOpen,
 } from '@/renderer/lib/openRrcHubFromLink';
 import { reconcileRrcHubAfterDeadSend } from '@/renderer/lib/reconcileRrcSessionsFromSnapshot';
-import { withReticulumIpcSendDeadline } from '@/renderer/lib/reticulum/reticulumIpcDeadline';
 import { isReticulumSidecarRunning } from '@/renderer/lib/reticulum/reticulumSidecarReads';
+import { rrcSendBounded, type RrcSendResult } from '@/renderer/lib/rrc/rrcSendBounded';
 import {
   isRrcDmRoom,
   parseRrcDmRoomKey,
@@ -103,9 +102,11 @@ import {
   selectRrcFocusedHubNicks,
   useRrcSessionStore,
 } from '@/renderer/stores/rrcSessionStore';
-import type { RrcHubInfo, RrcRoomMember } from '@/shared/rrc-types';
+import type { RrcChatMessage, RrcHubInfo, RrcRoomMember } from '@/shared/rrc-types';
 import { touch } from '@/shared/touch';
 
+import { useConversationMutes } from '../hooks/useConversationMutes';
+import { isRrcRoomMuted, rrcMuteViewKey } from '../lib/rrcMention';
 import { CatchUpButton } from './chat/CatchUpButton';
 import { ChatSummaryCard } from './chat/ChatSummaryCard';
 
@@ -120,8 +121,9 @@ type RrcListView = 'rooms' | 'hubs';
 function readListView(): RrcListView {
   try {
     return localStorage.getItem(LIST_VIEW_KEY) === 'hubs' ? 'hubs' : 'rooms';
-  } catch {
-    // catch-no-log-ok localStorage may be unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/components/RrcPanel] catch:', e);
+
     return 'rooms';
   }
 }
@@ -139,8 +141,9 @@ function hubMatchesSearch(hub: RrcHubInfo, q: string): boolean {
 function readCollapsed(key: string): boolean {
   try {
     return localStorage.getItem(key) === '1';
-  } catch {
-    // catch-no-log-ok localStorage may be unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/components/RrcPanel] catch:', e);
+
     return false;
   }
 }
@@ -148,17 +151,14 @@ function readCollapsed(key: string): boolean {
 function persistCollapsed(key: string, next: boolean) {
   try {
     localStorage.setItem(key, next ? '1' : '0');
-  } catch {
-    // catch-no-log-ok localStorage may be unavailable
+  } catch (e: unknown) {
+    console.debug('[renderer/components/RrcPanel] catch:', e);
   }
 }
 
-type RrcSendArgs = Parameters<typeof window.electronAPI.reticulum.rrc.send>[0];
-type RrcSendResult = Awaited<ReturnType<typeof window.electronAPI.reticulum.rrc.send>>;
-
-/** Bound RRC send so a stuck proxy cannot hang the composer. */
-function rrcSendBounded(args: RrcSendArgs): Promise<RrcSendResult> {
-  return withReticulumIpcSendDeadline(window.electronAPI.reticulum.rrc.send(args));
+/** A `/msg` that did not send. handleSend rethrows it so ChatComposer keeps the text and shows why. */
+class RrcMsgNotSentError extends Error {
+  override readonly name = 'RrcMsgNotSentError';
 }
 
 export interface RrcPanelProps {
@@ -244,7 +244,7 @@ export default function RrcPanel({
   const [hubAutoJoinEpoch, setHubAutoJoinEpoch] = useState(0);
   /** Short-lived join/part only — never block the whole panel on connect. */
   const [actionBusy, setActionBusy] = useState(false);
-  const [mutedViews, setMutedViews] = useState(() => loadMutedViews('reticulum'));
+  const [mutedViews, setMutedViews] = useConversationMutes('reticulum');
   const [composeSeed, setComposeSeed] = useState<{ text: string; token: number } | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
@@ -252,8 +252,8 @@ export default function RrcPanel({
     try {
       const nick = localStorage.getItem(NICK_KEY);
       if (nick) setNickname(nick);
-    } catch {
-      // catch-no-log-ok localStorage may be unavailable
+    } catch (e: unknown) {
+      console.debug('[renderer/components/RrcPanel] catch:', e);
     }
   }, [setNickname]);
 
@@ -490,6 +490,10 @@ export default function RrcPanel({
             next.clearWhoReplyPending(room, hubDestHash);
             if (force) next.releaseWhoTranscriptForce(room, hubDestHash);
           } else {
+            // Re-arm pending in case a concurrent session transition cleared it
+            // between the sync mark and this successful send (watchdog needs it).
+            const next = useRrcSessionStore.getState();
+            next.markWhoReplyPending(room, hubDestHash);
             scheduleWhoReplyWatchdog(room);
           }
         } catch (e: unknown) {
@@ -591,8 +595,9 @@ export default function RrcPanel({
   const hubMessages = useRrcSessionStore((s) => s.messages);
   const cachedHubNicks = useRrcSessionStore(selectRrcFocusedHubNicks);
   const activeRoomInfo = activeRoom ? rooms.get(activeRoom) : undefined;
-  const muteKey = hubDestHash && activeRoom ? `rrc:${hubDestHash}:${activeRoom}` : null;
-  const isMuted = muteKey ? mutedViews.has(muteKey) : false;
+  const muteKey = hubDestHash && activeRoom ? rrcMuteViewKey(hubDestHash, activeRoom) : null;
+  const isMuted =
+    hubDestHash && activeRoom ? isRrcRoomMuted(hubDestHash, activeRoom, mutedViews) : false;
   const activeDmPeerHash = activeRoom ? parseRrcDmRoomKey(activeRoom) : null;
   const activeDmLabel = activeDmPeerHash
     ? (dmRoomLabels.get(rrcRoomMatchKey(activeRoom!)) ??
@@ -740,9 +745,10 @@ export default function RrcPanel({
           }
         }
       } catch (e) {
+        console.debug('[renderer/components/RrcPanel] catch:', e);
         const msg = errLikeToLogString(e);
         if (/cancelled/i.test(msg)) return;
-        // catch-no-log-ok error surfaced via setError
+
         setError(formatRrcErrorMessage(msg, t), target);
         const cur = useRrcSessionStore.getState().sessionsByHub.get(target);
         if (cur?.status === 'connecting' || cur?.status === 'awaiting_welcome') {
@@ -776,7 +782,7 @@ export default function RrcPanel({
       setRrcHubDisconnectSuppressed(target, true);
       clearHubSession(target);
     } catch (e) {
-      console.warn('[RrcPanel] disconnect ' + errLikeToLogString(e));
+      console.warn('mcL0613 [RrcPanel] disconnect ' + errLikeToLogString(e));
       setDisconnectIntent(false, target);
       setError(formatRrcErrorMessage(errLikeToLogString(e), t), target);
     }
@@ -831,7 +837,8 @@ export default function RrcPanel({
           setRecentRoomsEpoch((n) => n + 1);
         }
       } catch (e) {
-        // catch-no-log-ok error surfaced via setError
+        console.debug('[renderer/components/RrcPanel] catch:', e);
+
         setError(formatRrcErrorMessage(errLikeToLogString(e), t));
       } finally {
         setActionBusy(false);
@@ -905,7 +912,7 @@ export default function RrcPanel({
           setError(formatRrcErrorMessage(res.error ?? t('rrc.partFailed'), t));
         }
       } catch (e) {
-        console.warn('[RrcPanel] part ' + errLikeToLogString(e));
+        console.warn('mcL0614 [RrcPanel] part ' + errLikeToLogString(e));
         useRrcSessionStore.getState().clearPartIntent(target);
         setError(formatRrcErrorMessage(errLikeToLogString(e), t));
       } finally {
@@ -976,8 +983,8 @@ export default function RrcPanel({
             setNickname(parsed.nickname);
             try {
               localStorage.setItem(NICK_KEY, parsed.nickname);
-            } catch {
-              // catch-no-log-ok
+            } catch (e: unknown) {
+              console.debug('[renderer/components/RrcPanel] catch:', e);
             }
             if (status === 'active' && hubDestHash) {
               const nickRes = await window.electronAPI.reticulum.rrc.setNickname({
@@ -1055,20 +1062,18 @@ export default function RrcPanel({
             return;
           }
           if (parsed.command === 'msg') {
+            // Every exit that does not send throws, so the user can fix the target or retry.
             if (status !== 'active' || !hubDestHash) {
-              useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
-              return;
+              throw new RrcMsgNotSentError(t('rrc.sendFailed'));
             }
             if (!capabilities.direct_notice) {
-              useRrcSessionStore.getState().setError(t('rrc.directNoticeUnsupported'));
-              return;
+              throw new RrcMsgNotSentError(t('rrc.directNoticeUnsupported'));
             }
             const members = activeRoomInfo?.members ?? [];
             const allMembers = [...members, ...[...rooms.values()].flatMap((r) => r.members ?? [])];
             const resolved = resolveRrcMsgTarget(parsed.target, allMembers);
             if (resolved?.identity_hash.length !== 32) {
-              useRrcSessionStore.getState().setError(t('rrc.slash.msgTargetNotFound'));
-              return;
+              throw new RrcMsgNotSentError(t('rrc.slash.msgTargetNotFound'));
             }
             const bodyLim = computeRrcByteLimitStatus(
               parsed.text,
@@ -1079,15 +1084,23 @@ export default function RrcPanel({
                 t('rrc.byteLimit.overMax', { limit: bodyLim.limit }),
               );
             }
-            const res = await rrcSendBounded({
-              hub_dest_hash: hubDestHash,
-              body: parsed.text,
-              type: 'notice',
-              dst_hash: resolved.identity_hash,
-            });
+            let res: RrcSendResult;
+            try {
+              res = await rrcSendBounded({
+                hub_dest_hash: hubDestHash,
+                body: parsed.text,
+                type: 'notice',
+                dst_hash: resolved.identity_hash,
+              });
+            } catch (e) {
+              console.warn('mcL0615 [RrcPanel] /msg send ' + errLikeToLogString(e));
+              throw new RrcMsgNotSentError(formatRrcErrorMessage(errLikeToLogString(e), t));
+            }
             if (!res.ok) {
-              setRrcSendError(res.error ?? t('rrc.sendFailed'));
-              return;
+              const error = res.error ?? t('rrc.sendFailed');
+              // Sidecar already rejected the send: demote Connected before the next click.
+              if (isRrcDeadSessionSendError(error)) void reconcileRrcHubAfterDeadSend(hubDestHash);
+              throw new RrcMsgNotSentError(formatRrcErrorMessage(error, t));
             }
             const dmRoom = rrcDmRoomKey(resolved.identity_hash);
             openDm(
@@ -1099,7 +1112,7 @@ export default function RrcPanel({
               { focus: true },
             );
             addMessage({
-              id: `whisper-out-${Date.now()}`,
+              id: res.id ?? `whisper-out-${Date.now()}`,
               room: dmRoom,
               kind: 'msg',
               body: parsed.text,
@@ -1195,7 +1208,8 @@ export default function RrcPanel({
             return;
           }
           addMessage({
-            id: `whisper-out-${Date.now()}`,
+            // The wire id lets the peer's reactions find this line; the hub sends no echo.
+            id: res.id ?? `whisper-out-${Date.now()}`,
             room: activeRoom,
             kind: 'msg',
             body: parsed.body,
@@ -1226,8 +1240,8 @@ export default function RrcPanel({
         }
       } catch (e) {
         // Keep the draft: ChatComposer only clears after onInterceptSend resolves.
-        if (e instanceof RrcComposerPreflightError) throw e;
-        console.warn('[RrcPanel] send ' + errLikeToLogString(e));
+        if (e instanceof RrcComposerPreflightError || e instanceof RrcMsgNotSentError) throw e;
+        console.warn('mcL0616 [RrcPanel] send ' + errLikeToLogString(e));
         useRrcSessionStore.getState().setError(formatRrcErrorMessage(errLikeToLogString(e), t));
       }
     },
@@ -1258,13 +1272,83 @@ export default function RrcPanel({
     ],
   );
 
+  /**
+   * rrc-extensions.md reaction: an ordinary MSG whose body is the emoji, plus `react_to`.
+   * Room reactions come back through the hub echo; a DM reaction has no echo, so add it here.
+   */
+  const handleReact = useCallback(
+    async (target: RrcChatMessage, glyph: string) => {
+      if (status !== 'active' || !hubDestHash || !activeRoom) {
+        setRrcSendError(t('chatPanel.reactionFailed'));
+        return;
+      }
+      const dmHash = parseRrcDmRoomKey(activeRoom);
+      if (dmHash && !capabilities.direct_notice) {
+        setRrcSendError(t('rrc.directNoticeUnsupported'));
+        return;
+      }
+      try {
+        const res = await rrcSendBounded(
+          dmHash
+            ? {
+                hub_dest_hash: hubDestHash,
+                body: glyph,
+                type: 'notice',
+                dst_hash: dmHash,
+                react_to: target.id,
+              }
+            : {
+                hub_dest_hash: hubDestHash,
+                room: activeRoom,
+                body: glyph,
+                type: 'msg',
+                react_to: target.id,
+              },
+        );
+        if (!res.ok) {
+          setRrcSendError(res.error ?? t('chatPanel.reactionFailed'));
+          return;
+        }
+        if (dmHash && res.id) {
+          addMessage({
+            id: res.id,
+            room: activeRoom,
+            kind: 'msg',
+            body: glyph,
+            nickname: nickname || null,
+            sender_hash: localIdentityHash,
+            timestamp: Date.now(),
+            dst_hash: dmHash,
+            react_to: target.id,
+          });
+        }
+      } catch (e) {
+        console.warn('mcL0617 [RrcPanel] react ' + errLikeToLogString(e));
+        setRrcSendError(formatRrcErrorMessage(errLikeToLogString(e), t));
+      }
+    },
+    [
+      activeRoom,
+      addMessage,
+      capabilities.direct_notice,
+      hubDestHash,
+      localIdentityHash,
+      nickname,
+      setRrcSendError,
+      status,
+      t,
+    ],
+  );
+
   const toggleMute = () => {
     if (!muteKey) return;
     const next = new Set(mutedViews);
-    if (next.has(muteKey)) next.delete(muteKey);
-    else next.add(muteKey);
+    if (isMuted && hubDestHash && activeRoom) {
+      for (const key of next) {
+        if (isRrcRoomMuted(hubDestHash, activeRoom, new Set([key]))) next.delete(key);
+      }
+    } else next.add(muteKey);
     setMutedViews(next);
-    saveMutedViews('reticulum', next);
   };
 
   const bannerText = moderationBanner
@@ -1293,8 +1377,8 @@ export default function RrcPanel({
     setListView(view);
     try {
       localStorage.setItem(LIST_VIEW_KEY, view);
-    } catch {
-      // catch-no-log-ok localStorage may be unavailable
+    } catch (e: unknown) {
+      console.debug('[renderer/components/RrcPanel] catch:', e);
     }
   };
   const namedRoomOpen =
@@ -1307,7 +1391,8 @@ export default function RrcPanel({
     () =>
       aiEnabled
         ? activeMessages
-            .filter((m) => m.kind === 'msg' || m.kind === 'action')
+            // A reaction is an emoji MSG pointing at another line, not conversation.
+            .filter((m) => (m.kind === 'msg' || m.kind === 'action') && !m.react_to)
             .map((m) => ({
               at: m.timestamp,
               sender: (m.nickname ?? m.sender_hash ?? '').slice(0, 120),
@@ -1327,6 +1412,8 @@ export default function RrcPanel({
       (hubDestHash && activeRoom
         ? (loadPersistedRrcLastRead()[rrcReadKey(hubDestHash, activeRoom)] ?? 0)
         : 0),
+    // RRC read marks are stamped times, not arrival times (rrcReadWatermark.ts).
+    watermarkClock: 'stamp',
     available: !!hubDestHash && !!activeRoom,
     history:
       hubDestHash && activeRoom
@@ -1391,8 +1478,8 @@ export default function RrcPanel({
             setNickname(v);
             try {
               localStorage.setItem(NICK_KEY, v);
-            } catch {
-              // catch-no-log-ok
+            } catch (e: unknown) {
+              console.debug('[renderer/components/RrcPanel] catch:', e);
             }
           }}
           maxNickBytes={limits.max_nick_bytes}
@@ -1429,6 +1516,7 @@ export default function RrcPanel({
         />
       ) : (
         <RrcRoomSidebar
+          orderScope={hubDestHash ?? undefined}
           roomSearch={roomSearch}
           onRoomSearchChange={setRoomSearch}
           joinRoomName={joinRoomName}
@@ -1513,7 +1601,7 @@ export default function RrcPanel({
             {listToggleBadge}
           </span>
         ) : null}
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-3/4 md:basis-0">
           <h2 className="text-ink-100 truncate text-sm font-semibold">{headerTitle}</h2>
           <p className="text-muted flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
             <span className="inline-flex items-center gap-1.5">
@@ -1533,7 +1621,7 @@ export default function RrcPanel({
           </p>
         </div>
         {connected && (
-          <div className="flex items-center gap-0.5">
+          <div className="ml-auto flex shrink-0 items-center gap-0.5">
             <IconButton
               aria-label={t('rrc.toggleTimestamps')}
               aria-pressed={showTimestamps}
@@ -1661,13 +1749,14 @@ export default function RrcPanel({
             await handleSend(fullText);
             return true;
           }}
+          onReact={handleReact}
         />
       </div>
     </>
   );
 
   return (
-    <div className="text-ink-100 flex h-full min-h-0 w-full min-w-0">
+    <div data-panel-anchor="RRC" className="text-ink-100 flex h-full min-h-0 w-full min-w-0">
       <ConversationLayout
         mode={layoutMode}
         list={listColumn}
