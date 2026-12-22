@@ -10,6 +10,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 vi.mock('electron', async () => import('./electronShim'));
 
 const { BrowserWindow } = await import('./electronShim');
+const { assertIpcSender } = await import('../validate-ipc-sender');
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
 const { destroyRegisteredTcpBridgeSockets, registerTcpBridgeIpcHandlers } =
   await import('../ipc/tcp-bridge');
@@ -31,7 +32,11 @@ describe('TCP bridge on the headless shim', () => {
     const window = new BrowserWindow((channel, args) => {
       pushes.push({ channel, args });
     });
-    registerTcpBridgeIpcHandlers({ getMainWindow: () => window, validateHost: validateHttpHost });
+    registerTcpBridgeIpcHandlers({
+      assertIpcSender,
+      getMainWindow: () => window,
+      validateHost: validateHttpHost,
+    });
   });
 
   beforeEach(async () => {

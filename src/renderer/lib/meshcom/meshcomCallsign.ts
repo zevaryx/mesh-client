@@ -1,11 +1,48 @@
+import { meshcomCallsignToNodeId } from '@/shared/meshcomCallsignNodeId';
+
 /** Soft callsign normalize + stable node-id hash for MeshCom (no hard ITU reject). */
 
 /** Wire length for callsign+SSID (hyphen included); EXTUDP `dst` is tighter (1–9). */
-export const MESHCOM_CALLSIGN_MAX_LEN = 11;
+const MESHCOM_CALLSIGN_MAX_LEN = 11;
 export const MESHCOM_EXTUDP_DST_MAX_LEN = 9;
 
+/** Origin + up to 8 digipeaters (MeshCom protocol digipeater field). */
+export const MESHCOM_SRC_PATH_MAX_CALLS = 9;
+
 /** Permissive soft-warn pattern — does not block Save/Send. */
-export const MESHCOM_CALLSIGN_SOFT_PATTERN = /^[A-Z0-9]{1,7}-[0-9]{1,2}$/;
+const MESHCOM_CALLSIGN_SOFT_PATTERN = /^[A-Z0-9]{1,7}-[0-9]{1,2}$/;
+
+/**
+ * Invented when a node has no callsign: `N` + uppercase hex of `nodeId`
+ * (e.g. `NFFFFFFFF` for broadcast `0xffffffff`). Not a ham callsign.
+ */
+export function meshcomNodeIdPlaceholderCallsign(nodeId: number): string {
+  return `N${(nodeId >>> 0).toString(16).toUpperCase()}`;
+}
+
+/**
+ * True when `callsign` is the generated placeholder for this `nodeId` (provenance).
+ * Real callsigns such as `N0ABC` are preserved — they do not equal `N{hex(nodeId)}`
+ * for their hashed node id.
+ */
+export function isMeshcomNodeIdPlaceholderCallsign(callsign: string, nodeId: number): boolean {
+  const call = normalizeMeshcomCallsign(callsign);
+  if (!call) return true;
+  if (nodeId === 0 || nodeId === 0xffffffff) return true;
+  return call === meshcomNodeIdPlaceholderCallsign(nodeId);
+}
+
+/**
+ * Legacy broadcast destination strings written before channel-aware persist
+ * (`to_call_or_group` from `callsignFromNode(0xffffffff)`).
+ */
+export function isMeshcomLegacyBroadcastPlaceholder(callsign: string): boolean {
+  const call = normalizeMeshcomCallsign(callsign);
+  return (
+    call === meshcomNodeIdPlaceholderCallsign(0xffffffff) ||
+    call === meshcomNodeIdPlaceholderCallsign(0)
+  );
+}
 
 /**
  * Uppercase, trim, collapse leading SSID zero (`OE1KFR-02` → `OE1KFR-2`),
@@ -44,14 +81,7 @@ export function meshcomCallsignSoftWarn(callsign: string): boolean {
  * Avoids 0 (often used as unset / broadcast sentinel).
  */
 export function callsignToNodeId(callsign: string): number {
-  const key = normalizeMeshcomCallsign(callsign);
-  if (!key) return 0;
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < key.length; i++) {
-    hash ^= key.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash === 0 ? 1 : hash;
+  return meshcomCallsignToNodeId(normalizeMeshcomCallsign(callsign));
 }
 
 export interface MeshcomPathParse {
@@ -68,10 +98,22 @@ export function parseMeshcomSrcPath(src: string): MeshcomPathParse {
   const parts = src
     .split(',')
     .map((p) => normalizeMeshcomCallsign(p))
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, MESHCOM_SRC_PATH_MAX_CALLS);
   if (parts.length === 0) {
     return { origin: '', digis: [], hopCount: 0 };
   }
   const [origin, ...digis] = parts;
   return { origin, digis, hopCount: digis.length };
+}
+
+/**
+ * Normalize a comma-separated digipeater `src` path hop-by-hop.
+ * Does not clamp the whole path to {@link MESHCOM_CALLSIGN_MAX_LEN} (that mangled
+ * multi-hop paths into a single bogus callsign — see #1582).
+ */
+export function normalizeMeshcomSrcPath(raw: string): string {
+  const { origin, digis } = parseMeshcomSrcPath(raw);
+  if (!origin) return '';
+  return digis.length > 0 ? [origin, ...digis].join(',') : origin;
 }

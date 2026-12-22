@@ -47,13 +47,26 @@ function loaderKeysFromSource(src: string): string[] {
   return keys;
 }
 
+/** MECP 1.5.0 pack metadata keys (beyond categories/codes) from mecp-org/MECP. */
+const PACK_META_KEYS = [
+  'deprecations',
+  'flag_emoji',
+  'language',
+  'language_name',
+  'language_name_en',
+  'language_name_latin',
+  'severities',
+  'text_direction',
+  'ui',
+] as const;
+
 function assertPackShape(filePath: string): void {
   const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
   expect(parsed).toEqual(expect.any(Object));
   if (typeof parsed !== 'object' || parsed === null) {
     throw new Error(`${filePath} is not an object`);
   }
-  expect(Object.keys(parsed).sort()).toEqual(['categories', 'codes']);
+  expect(Object.keys(parsed).sort()).toEqual(['categories', 'codes', ...PACK_META_KEYS].sort());
   const categories: unknown = Reflect.get(parsed, 'categories');
   const codes: unknown = Reflect.get(parsed, 'codes');
   expect(categories).toEqual(expect.any(Object));
@@ -103,7 +116,7 @@ describe('MECP language pack contract', () => {
     expect(loaderKeys).not.toContain('en');
   });
 
-  it('ships codes and categories and nothing else', async () => {
+  it('ships codes, categories, and MECP 1.5.0 pack metadata', async () => {
     const files = readdirSync(LANG_DIR)
       .filter((name) => name.endsWith('.json'))
       .sort();
@@ -117,15 +130,20 @@ describe('MECP language pack contract', () => {
     expect(english.categories.M.name).toBe('Medical');
     expect(english.codes.M01).toBe('Injury');
     expect(english.codes.M16).toBe('Medical supply drop needed');
+    expect(english.codes.M18).toBe('Stroke');
+    expect(english.codes.W07).toBe('Tornado');
+    expect(english.codes.D05).toBe('End of test');
     expect(english.codes.R03).toBe('ETA [time]');
+    expect(Object.keys(english.codes).length).toBe(120);
 
     for (const key of loaderKeys) {
       const loaded = await loadMecpLanguage(key);
       expect(loaded).not.toBe(english);
       expect(Object.keys(loaded.categories).length).toBeGreaterThan(0);
-      expect(Object.keys(loaded.codes).length).toBeGreaterThan(0);
+      expect(Object.keys(loaded.codes).length).toBe(120);
       expect(loaded.codes.M01.length).toBeGreaterThan(0);
       expect(loaded.codes.M16.length).toBeGreaterThan(0);
+      expect(loaded.codes.M18.length).toBeGreaterThan(0);
     }
   });
 });

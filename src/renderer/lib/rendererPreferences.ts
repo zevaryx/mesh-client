@@ -16,6 +16,28 @@ import { createDurableRendererSetting } from './durableRendererSetting';
 const STORAGE_KEY = 'mesh-client:rendererPreferences';
 const credentialBearingKey =
   /^mesh-client:(?:appSettings|adminSettings|mqttSettings(?::(?:meshcore|meshcom))?|mqttProfiles:(?:meshtastic|meshcom)|meshcoreIdentity)$/;
+/**
+ * Keys previously collected into canonical preference envelopes that are now separately owned.
+ * Stripped during envelope hydration so upgrading users' saved envelopes never fail decoding.
+ */
+const migratedSeparatelyOwnedKey =
+  /^mesh-client:(?:(?:(?:meshtastic|meshcore)Chat|meshcoreRooms|rrc)Unread|cuHistorySnapshot)$/;
+
+function stripMigratedSeparatelyOwnedKeys(values: Record<string, unknown>): {
+  cleaned: Record<string, unknown>;
+  migrated: Record<string, unknown>;
+} {
+  let cleaned: Record<string, unknown> | null = null;
+  const migrated: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (migratedSeparatelyOwnedKey.test(key)) {
+      cleaned ??= { ...values };
+      Reflect.deleteProperty(cleaned, key);
+      migrated[key] = value;
+    }
+  }
+  return { cleaned: cleaned ?? values, migrated };
+}
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -27,9 +49,8 @@ function preferenceValue(key: string, raw: string): string | null {
 function hasInlineCredentials(raw: string): boolean {
   try {
     return rendererPreferenceHasInlineCredentials(JSON.parse(raw));
-  } catch (e: unknown) {
-    console.debug('[renderer/lib/rendererPreferences] catch:', e);
-
+  } catch {
+    // catch-no-log-ok plain preference strings are not credential-bearing JSON
     return false;
   }
 }
@@ -56,9 +77,8 @@ function encodeValues(values: Record<string, string>): Record<string, unknown> {
       try {
         const value: unknown = JSON.parse(raw);
         return [key, record(value) || Array.isArray(value) ? value : raw];
-      } catch (e: unknown) {
-        console.debug('[renderer/lib/rendererPreferences] catch:', e);
-
+      } catch {
+        // catch-no-log-ok plain strings (protocol, nick, section ids) stay scalar
         return [key, raw];
       }
     }),
@@ -78,9 +98,8 @@ function decodeValues(values: Record<string, unknown>): Record<string, string> {
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
-      } catch (e: unknown) {
-        console.debug('[renderer/lib/rendererPreferences] catch:', e);
-
+      } catch {
+        // catch-no-log-ok non-JSON scalars are valid for non-credential keys
         if (credentialBearingKey.test(key))
           throw new Error('Invalid structured renderer preference');
         return [key, raw];
@@ -143,6 +162,7 @@ const objects = new Set([
   'notificationSounds',
   'meshtasticOwnNodeNumsByPublicKey',
   'meshtasticRemoteAdminKeyByNode',
+  'displayUnits',
 ]);
 const sqlitePreferences = new Set([
   'autoUpdateDownloadEnabled',
@@ -169,8 +189,8 @@ export function importLegacyPreferenceAliases(
       values[appKey] ?? values['mesh-client:adminSettings'] ?? '{}',
     );
     if (record(parsed)) app = parsed;
-  } catch (e: unknown) {
-    console.debug('[renderer/lib/rendererPreferences] catch:', e);
+  } catch {
+    // catch-no-log-ok malformed legacy app blob is treated as empty for alias import
   }
   const selfNode = values['mesh-client:meshcoreLastSelfNodeId'];
   if (selfNode?.trim() && Number.isFinite(Number(selfNode)))
@@ -191,8 +211,8 @@ export function importLegacyPreferenceAliases(
       try {
         const parsed: unknown = JSON.parse(raw);
         if (record(parsed)) app[key] = parsed;
-      } catch (e: unknown) {
-        console.debug('[renderer/lib/rendererPreferences] catch:', e);
+      } catch {
+        // catch-no-log-ok malformed object scalar mirrors are skipped
       }
     } else if (/^(?:meshtasticRemoteAdminKey|meshcoreRoomSync|meshcoreRoomLastPost):/.test(key)) {
       app[key] = raw;
@@ -271,8 +291,8 @@ async function synchronizeScalarCaches(
       try {
         const parsed: unknown = typeof value === 'string' ? JSON.parse(value) : value;
         if (record(parsed)) encoded = JSON.stringify(parsed);
-      } catch (e: unknown) {
-        console.debug('[renderer/lib/rendererPreferences] catch:', e);
+      } catch {
+        // catch-no-log-ok malformed object fields are not mirrored to SQLite
       }
     }
     const limit =
@@ -362,11 +382,15 @@ export async function hydrateRendererPreferences(
     if (!record(parsed) || !record(parsed.values)) {
       throw new Error('Invalid renderer preference map');
     }
+    const { cleaned, migrated } = stripMigratedSeparatelyOwnedKeys(parsed.values);
+    const decoded = encodeValues(decodeValues(cleaned));
+    // Keep migrated keys in the hydrate baseline so `durable.write` below sees the diff
+    // and flushes the cleaned envelope back to SQLite (with offline journal retry).
     settings = {
       ...settings,
       [DURABLE_RENDERER_STORAGE_KEYS.preferences]: JSON.stringify({
         ...parsed,
-        values: encodeValues(decodeValues(parsed.values)),
+        values: { ...migrated, ...decoded },
       }),
     };
   }
@@ -379,7 +403,7 @@ export async function hydrateRendererPreferences(
   await durable.hydrate(settings);
   const saved: unknown = JSON.parse(durable.read() ?? '{}');
   if (!record(saved) || !record(saved.values)) throw new Error('Invalid renderer preference map');
-  const values = decodeValues(saved.values);
+  const values = decodeValues(stripMigratedSeparatelyOwnedKeys(saved.values).cleaned);
   if (saved.legacyAliasesImported !== true) {
     importLegacyPreferenceAliases(values, settings);
   }

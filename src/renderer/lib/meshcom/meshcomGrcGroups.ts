@@ -22,16 +22,6 @@ export interface MeshcomGrcGroup {
   reachKey?: string;
 }
 
-export interface MeshcomGrcRangeMeta {
-  /** Inclusive start of the documented range. */
-  from: number;
-  /** Inclusive end of the documented range. */
-  to: number;
-  prefix: string;
-  noteKey: string;
-  reachKey?: string;
-}
-
 /** Named single-id groups from the ICSSW GRC table (ranges listed separately). */
 export const MESHCOM_GRC_GROUPS: readonly MeshcomGrcGroup[] = [
   { id: 2, prefix: 'EU', noteKey: 'eu', reachKey: 'europeWide' },
@@ -109,17 +99,6 @@ export const MESHCOM_GRC_GROUPS: readonly MeshcomGrcGroup[] = [
 ];
 
 /** Documented ranges (not expanded into individual chat pills). */
-export const MESHCOM_GRC_RANGES: readonly MeshcomGrcRangeMeta[] = [
-  { from: 2321, to: 2329, prefix: 'OE1-OE9', noteKey: 'oeStates' },
-  {
-    from: 26200,
-    to: 26299,
-    prefix: 'DL00-DL99',
-    noteKey: 'dlRegional',
-    reachKey: 'germanLanguage',
-  },
-];
-
 const BY_ID = new Map(MESHCOM_GRC_GROUPS.map((g) => [g.id, g]));
 
 export function getMeshcomGrcGroup(id: number): MeshcomGrcGroup | undefined {
@@ -204,18 +183,23 @@ export interface MeshcomChatChannelPill {
 /**
  * Merge ALL (*) + listen groups + locally opened + history-discovered GRC ids.
  * Order: ALL, then listen (device order), then remaining local/history ascending.
+ * `hiddenGroupIds` are skipped from every source (user removed the pill).
  */
 export function buildMeshcomChatChannels(opts: {
   listenGroupIds: readonly number[];
   localGroupIds?: readonly number[];
   historyGroupIds: readonly number[];
+  hiddenGroupIds?: readonly number[];
   labelAll: string;
   labelGroup: (id: number) => string;
 }): MeshcomChatChannelPill[] {
+  const hidden = new Set(
+    (opts.hiddenGroupIds ?? []).filter((id) => Number.isInteger(id) && id > 0 && id <= 99999),
+  );
   const pills: MeshcomChatChannelPill[] = [{ index: 0, name: opts.labelAll }];
   const seen = new Set<number>([0]);
   const push = (id: number): void => {
-    if (!Number.isInteger(id) || id <= 0 || id > 99999 || seen.has(id)) return;
+    if (!Number.isInteger(id) || id <= 0 || id > 99999 || seen.has(id) || hidden.has(id)) return;
     seen.add(id);
     pills.push({ index: id, name: meshcomGrcChannelLabel(id, opts.labelGroup) });
   };

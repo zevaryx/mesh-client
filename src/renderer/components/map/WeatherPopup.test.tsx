@@ -5,9 +5,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
+import { useDisplayUnitsStore } from '@/renderer/stores/displayUnitsStore';
 import { useInternetWeatherStore } from '@/renderer/stores/internetWeatherStore';
 import { useMapToolStore } from '@/renderer/stores/mapToolStore';
-import { useTemperatureUnitStore } from '@/renderer/stores/temperatureUnitStore';
 
 import { WeatherPopup } from './WeatherPopup';
 
@@ -40,7 +40,11 @@ describe('WeatherPopup', () => {
     useInternetWeatherStore.getState().clear();
     useInternetWeatherStore.setState({ enabled: true });
     useMapToolStore.setState({ measureActive: false, profileActive: false });
-    useTemperatureUnitStore.setState({ useFahrenheit: false });
+    useDisplayUnitsStore.setState({
+      system: 'custom',
+      units: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      explicit: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+    });
     Object.defineProperty(navigator, 'onLine', {
       configurable: true,
       get: () => true,
@@ -113,8 +117,74 @@ describe('WeatherPopup', () => {
     expect(screen.getByText(/20°C/)).toBeTruthy();
   });
 
+  it('charts hourly temperature and precipitation when the forecast has hours', async () => {
+    vi.mocked(window.electronAPI.weather.pointForecast).mockResolvedValue({
+      ok: true,
+      data: {
+        provider: 'open-meteo',
+        latitude: 40,
+        longitude: -105,
+        elevationM: null,
+        fetchedAtMs: 1,
+        timezone: 'auto',
+        utcOffsetSeconds: 0,
+        current: {
+          timeMs: 1,
+          temperatureC: 20,
+          apparentTemperatureC: null,
+          relativeHumidityPct: null,
+          precipitationMm: null,
+          weatherCode: 0,
+          cloudCoverPct: null,
+          pressureHpa: null,
+          visibilityM: null,
+          windSpeedMs: null,
+          windDirectionDeg: null,
+          windGustMs: null,
+          isDay: true,
+        },
+        hourly: [
+          {
+            timeMs: 1_700_000_000_000,
+            temperatureC: 10,
+            apparentTemperatureC: null,
+            precipitationMm: 1.2,
+            precipitationProbabilityPct: 40,
+            weatherCode: 61,
+            windSpeedMs: null,
+            windDirectionDeg: null,
+            windGustMs: null,
+          },
+          {
+            timeMs: 1_700_003_600_000,
+            temperatureC: 11,
+            apparentTemperatureC: null,
+            precipitationMm: 0,
+            precipitationProbabilityPct: 10,
+            weatherCode: 1,
+            windSpeedMs: null,
+            windDirectionDeg: null,
+            windGustMs: null,
+          },
+        ],
+        daily: [],
+      },
+    });
+    render(<WeatherPopup />);
+    act(() => {
+      handlers.click?.({ latlng: { lat: 40, lng: -105 } });
+    });
+    expect(
+      await screen.findByRole('img', { name: 'charts.weatherHourlyAria' }),
+    ).toBeInTheDocument();
+  });
+
   it('shows Fahrenheit when the App temperature preference is °F', async () => {
-    useTemperatureUnitStore.setState({ useFahrenheit: true });
+    useDisplayUnitsStore.setState({
+      system: 'custom',
+      units: { distance: 'miles', temperature: 'f', wind: 'mph', precip: 'in' },
+      explicit: { distance: 'miles', temperature: 'f', wind: 'mph', precip: 'in' },
+    });
     vi.mocked(window.electronAPI.weather.pointForecast).mockResolvedValue({
       ok: true,
       data: {

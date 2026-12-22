@@ -19,8 +19,13 @@ import type {
 } from 'node:sqlite';
 
 import fs from 'fs';
+import path from 'path';
 
+import { joinUnderRoot } from '../shared/pathUnderRoot';
 import { sanitizeLogMessage } from './sanitize-log-message';
+
+/** Caller-chosen SQLite row shape for `WrappedStatement.get`. */
+export type SqliteStatementRow<T> = T;
 
 // node:sqlite is experimental in Node.js 22; suppress its ExperimentalWarning so
 // it does not pollute dev console output.  (The module is stable in Node.js 24+.)
@@ -68,7 +73,7 @@ function coerce(v: unknown): unknown {
   return v;
 }
 
-interface RunResult {
+export interface RunResult {
   changes: number | bigint;
   lastInsertRowid: number | bigint;
 }
@@ -77,7 +82,7 @@ interface RunResult {
  * Wraps a StatementSync to silently drop extra keys in bound objects.
  * better-sqlite3 ignores unknown keys; node:sqlite throws ERR_INVALID_STATE.
  */
-class WrappedStatement {
+export class WrappedStatement {
   private readonly stmt: StatementSyncType;
   private readonly paramKeys: Set<string>;
 
@@ -122,10 +127,17 @@ class WrappedStatement {
     }
   }
 
+  // Untyped calls stay first so a row assertion does not infer the generic.
+  // Explicit type arguments still select the typed overload.
+  get(...args: unknown[]): unknown;
+  // Call sites name the row shape; the parameter is the public typing API.
+  get<T>(...args: unknown[]): SqliteStatementRow<T> | undefined;
   get(...args: unknown[]): unknown {
     return (this.stmt.get as (...a: unknown[]) => unknown)(...this.prep(args));
   }
 
+  all(...args: unknown[]): unknown[];
+  all<T>(...args: unknown[]): T[];
   all(...args: unknown[]): unknown[] {
     return (this.stmt.all as (...a: unknown[]) => unknown[])(...this.prep(args));
   }
@@ -142,6 +154,12 @@ export class NodeSqliteDB {
   constructor(location: string, opts?: { readonly?: boolean }) {
     this.db = new DatabaseSync(location, { readOnly: opts?.readonly ?? false });
     this._run = this.db.exec.bind(this.db);
+    // SQLite's built-in LOWER() folds ASCII only; register Unicode-aware folding for search queries.
+    if (typeof this.db.function === 'function') {
+      this.db.function('mc_lower', { deterministic: true }, (v) =>
+        typeof v === 'string' ? v.toLowerCase() : '',
+      );
+    }
   }
 
   // ─── Pass-throughs ────────────────────────────────────────────────
@@ -184,6 +202,7 @@ export class NodeSqliteDB {
       'user_version',
       'foreign_keys',
       'mmap_size',
+      'optimize',
     ]);
     const eqIdx = str.indexOf('=');
     if (eqIdx !== -1) {
@@ -201,8 +220,9 @@ export class NodeSqliteDB {
     if (!ALLOWED_PRAGMAS.has(key)) {
       throw new Error(`db-compat: PRAGMA '${key}' is not on the allowed list`);
     }
-    const row = new WrappedStatement(this.db.prepare(`PRAGMA ${key}`), `PRAGMA ${key}`).get() as
-      Record<string, unknown> | undefined;
+    const row = new WrappedStatement(this.db.prepare(`PRAGMA ${key}`), `PRAGMA ${key}`).get<
+      Record<string, unknown>
+    >();
     return opts?.simple ? row?.[key] : row;
   }
 
@@ -239,16 +259,43 @@ export class NodeSqliteDB {
 
   /**
    * Creates a clean snapshot of the database at destPath via VACUUM INTO.
-   * Removes an existing file at destPath first (VACUUM INTO requires a
-   * non-existent destination).
+   * Stages inside a private sibling directory (mode 0o700) with a short fixed
+   * filename, locks the file to 0o600 before atomic rename, and leaves any
+   * existing destination untouched if VACUUM INTO fails.
    */
   backup(destPath: string): void {
+    const dir = path.dirname(destPath);
+    const stagingDir = fs.mkdtempSync(joinUnderRoot(dir, '.mesh-bak-'));
+    const tmpPath = joinUnderRoot(stagingDir, 'snap.db');
+    const escaped = tmpPath.replace(/'/g, "''");
     try {
-      fs.unlinkSync(destPath);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      try {
+        fs.chmodSync(stagingDir, 0o700);
+      } catch (e: unknown) {
+        console.debug(
+          '[main/db-compat] chmod backup staging dir (non-fatal on Windows):',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+      }
+      this._run(`VACUUM INTO '${escaped}'`);
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch (e: unknown) {
+        console.debug(
+          '[main/db-compat] chmod backup temp (non-fatal on Windows):',
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+      }
+      fs.renameSync(tmpPath, destPath);
+    } finally {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch (cleanupErr: unknown) {
+        console.debug(
+          '[main/db-compat] cleanup backup staging dir failed:',
+          sanitizeLogMessage(cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)),
+        );
+      }
     }
-    const escaped = destPath.replace(/'/g, "''");
-    this._run(`VACUUM INTO '${escaped}'`);
   }
 }

@@ -15,7 +15,7 @@ export const MAX_LATITUDE = 90;
 export const MAX_LONGITUDE = 180;
 
 /** Scaled 1e-7 lat/lon: finite + range-checked, else undefined (mirrors decodePosition). */
-function boundedLatLonFromScaledI(
+export function boundedLatLonFromScaledI(
   latitudeI: number | undefined,
   longitudeI: number | undefined,
 ): { latitude: number | undefined; longitude: number | undefined } {

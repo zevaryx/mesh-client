@@ -14,8 +14,11 @@ mod propagation;
 mod remote;
 mod rmap;
 mod rncp;
+#[cfg(feature = "rns-stack")]
+mod rngit;
 mod rnsh;
 mod rrc;
+mod rrc_hub;
 mod status;
 mod system;
 pub(crate) mod validate;
@@ -29,6 +32,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::{Router, middleware};
 use http::HeaderValue;
+use http::header;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::stack::StackHandle;
@@ -44,7 +48,7 @@ pub fn router(
         capability_issuer_token,
         capability_session_id,
     )?;
-    Ok(Router::new()
+    let router = Router::new()
         .route("/api/v1/status", get(status::status))
         .route("/api/v1/app/info", get(status::app_info))
         .route("/api/v1/identity/status", get(identity::identity_status))
@@ -122,6 +126,7 @@ pub fn router(
         // App-wide GATT (Meshtastic / MeshCore) — same process as Reticulum BLE.
         .route("/api/v1/gatt/availability", get(gatt::gatt_availability))
         .route("/api/v1/gatt/scan", get(gatt::gatt_scan))
+        .route("/api/v1/gatt/scan/stop", post(gatt::gatt_scan_stop))
         .route(
             "/api/v1/gatt/release-central",
             post(gatt::gatt_release_central),
@@ -167,6 +172,7 @@ pub fn router(
         .route("/api/v1/lxmf/paper/ingest", post(lxmf::lxmf_paper_ingest))
         .route("/api/v1/lxmf/reaction", post(lxmf::lxmf_reaction))
         .route("/api/v1/lxmf/recent", get(lxmf::list_recent_lxmf))
+        .route("/api/v1/lxmf/inbound-ack", post(lxmf::lxmf_inbound_ack))
         .route(
             "/api/v1/lxmf/messages/{hash}",
             axum::routing::delete(lxmf::lxmf_delete_message),
@@ -339,6 +345,30 @@ pub fn router(
         .route("/api/v1/rrc/send", post(rrc::rrc_send))
         .route("/api/v1/rrc/nick", post(rrc::rrc_set_nick))
         .route("/api/v1/rrc/rooms", get(rrc::rrc_rooms))
+        .route("/api/v1/rrc/hub/status", get(rrc_hub::rrc_hub_status))
+        .route(
+            "/api/v1/rrc/hub/config",
+            put(rrc_hub::rrc_hub_update_config),
+        )
+        .route("/api/v1/rrc/hub/enabled", put(rrc_hub::rrc_hub_set_enabled))
+        .route("/api/v1/rrc/hub/announce", post(rrc_hub::rrc_hub_announce))
+        .route(
+            "/api/v1/rrc/hub/identity/regenerate",
+            post(rrc_hub::rrc_hub_regenerate_identity),
+        )
+        .route(
+            "/api/v1/rrc/hub/rooms",
+            get(rrc_hub::rrc_hub_list_rooms)
+                .put(rrc_hub::rrc_hub_upsert_room)
+                .delete(rrc_hub::rrc_hub_delete_room),
+        )
+        .route("/api/v1/rrc/hub/people", get(rrc_hub::rrc_hub_people))
+        .route("/api/v1/rrc/hub/bans", get(rrc_hub::rrc_hub_bans))
+        .route(
+            "/api/v1/rrc/hub/audit",
+            get(rrc_hub::rrc_hub_audit).delete(rrc_hub::rrc_hub_audit_clear),
+        )
+        .route("/api/v1/rrc/hub/moderate", post(rrc_hub::rrc_hub_moderate))
         .route("/api/v1/rnsh/connect", post(rnsh::rnsh_connect))
         .route("/api/v1/rnsh/input", post(rnsh::rnsh_input))
         .route("/api/v1/rnsh/resize", post(rnsh::rnsh_resize))
@@ -412,16 +442,31 @@ pub fn router(
         .route("/api/v1/identities/switch", post(system::switch_identity))
         .route("/api/v1/identities/delete", post(system::delete_identity))
         .route("/ws", get(ws::ws_handler))
-        .route("/ws/voice", get(ws::ws_voice_handler))
+        .route("/ws/voice", get(ws::ws_voice_handler));
+    #[cfg(feature = "rns-stack")]
+    let router = router.merge(rngit::router());
+    Ok(with_api_layers(
+        router.with_state(stack),
+        auth,
+        path_capabilities,
+    ))
+}
+
+fn with_api_layers(
+    router: Router,
+    auth: auth::ApiAuth,
+    path_capabilities: path_capability::PathCapabilityStore,
+) -> Router {
+    router
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
-        .layer(localhost_cors_layer())
         .layer(axum::Extension(path_capabilities))
-        .with_state(stack)
-        // Last layer is outermost: every HTTP route and WebSocket upgrade authenticates first.
+        // Every HTTP route and WebSocket upgrade authenticates before handlers run.
         .layer(middleware::from_fn_with_state(
             auth,
             auth::require_bearer_auth,
-        )))
+        ))
+        // Last layer is outermost: answer CORS preflight before bearer auth rejects it.
+        .layer(localhost_cors_layer())
 }
 
 fn localhost_cors_layer() -> CorsLayer {
@@ -430,7 +475,9 @@ fn localhost_cors_layer() -> CorsLayer {
             |origin: &HeaderValue, _request_parts| is_localhost_origin(origin),
         ))
         .allow_methods(Any)
-        .allow_headers(Any)
+        // Browsers do not treat `*` as covering Authorization on credentialed
+        // preflights, so list the headers the API actually accepts.
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
 fn is_localhost_origin(origin: &HeaderValue) -> bool {
@@ -446,4 +493,81 @@ fn is_localhost_origin(origin: &HeaderValue) -> bool {
         || origin == "https://127.0.0.1"
         || origin.starts_with("http://127.0.0.1:")
         || origin.starts_with("https://127.0.0.1:")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const TEST_AUTH_TOKEN: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
+    const TEST_ISSUER_TOKEN: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
+    const TEST_SESSION_ID: &str = "MDEyMzQ1Njc4OWFiY2RlZg";
+
+    fn test_router() -> Router {
+        let auth = auth::ApiAuth::try_new(TEST_AUTH_TOKEN.to_string()).expect("valid auth token");
+        let capabilities = path_capability::PathCapabilityStore::try_new(
+            TEST_ISSUER_TOKEN.into(),
+            TEST_SESSION_ID.into(),
+        )
+        .expect("valid capability tokens");
+        with_api_layers(
+            Router::new()
+                .route("/api/v1/status", get(|| async { "ok" }))
+                .with_state(()),
+            auth,
+            capabilities,
+        )
+    }
+
+    #[tokio::test]
+    async fn localhost_preflight_bypasses_bearer_auth() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/status")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .expect("allow-origin header"),
+            "http://localhost:5173"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().contains("authorization")),
+            "localhost preflight must allow the Authorization header"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_preflight_requests_still_require_bearer_auth() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 }

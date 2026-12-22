@@ -117,6 +117,44 @@ describe('meshcoreStoreDedup', () => {
     expect(Object.keys(byId)).toHaveLength(2);
   });
 
+  it('keeps two same-sender channel posts in the same UTC second without preferredId', () => {
+    const senderId = 0x11;
+    const tsMs = 1_700_000_009_000;
+    const first = buildMeshcoreChannelIncomingMessage([], {
+      rawText: 'Alice: first line',
+      senderId,
+      displayName: 'Alice',
+      channel: 0,
+      timestamp: tsMs,
+      receivedVia: 'rf',
+    });
+    const second = buildMeshcoreChannelIncomingMessage([], {
+      rawText: 'Alice: second line',
+      senderId,
+      displayName: 'Alice',
+      channel: 0,
+      timestamp: tsMs,
+      receivedVia: 'rf',
+    });
+
+    const firstResult = upsertMeshcoreMessageWithDedup(ID, first);
+    const secondResult = upsertMeshcoreMessageWithDedup(ID, second);
+    expect(firstResult.inserted).toBe(true);
+    expect(secondResult.inserted).toBe(true);
+    expect(secondResult.canonicalId).not.toBe(firstResult.canonicalId);
+
+    const byId = useMessageStore.getState().messages[ID] ?? {};
+    expect(Object.keys(byId)).toHaveLength(2);
+    expect(
+      Object.values(byId)
+        .map((record) => messageRecordToChatMessage(record).payload)
+        .sort(),
+    ).toEqual(['first line', 'second line']);
+
+    expect(upsertMeshcoreMessageWithDedup(ID, second).inserted).toBe(false);
+    expect(Object.keys(useMessageStore.getState().messages[ID] ?? {})).toHaveLength(2);
+  });
+
   it('keeps same-payload channel siblings with distinct wire texts under preferredIds', () => {
     // `Alice: hello` and `Alice: @[Bob] hello` both normalize to payload `hello`.
     const senderId = 0x11;
@@ -653,7 +691,9 @@ describe('meshcoreStoreDedup', () => {
     syncMeshcoreDisplayReplyRepairs(ID, storeRecords, repaired);
     const row = Object.values(useMessageStore.getState().messages[ID] ?? {})[0];
     expect(row.replyTo).toBe('99');
-    expect(window.electronAPI.db.saveMeshcoreMessage).toHaveBeenCalled();
+    expect(window.electronAPI.db.saveMeshcoreMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ identity_id: ID }),
+    );
   });
 
   it('merges optimistic sendReaction row with skewed RF echo into one entry', () => {

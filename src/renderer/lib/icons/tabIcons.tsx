@@ -54,10 +54,16 @@ export function TabIcon({ name }: { name: string }) {
       return <Gamepad2 {...p} />;
     case 'RRC':
       return <Hash {...p} />;
+    case 'RrcHub':
+      return <Server {...p} />;
     case 'Remote':
       return <Terminal {...p} />;
     case 'NomadNetwork':
       return <Globe {...p} />;
+    case 'Rngit':
+      return <GitBranch {...p} />;
+    case 'RngitHost':
+      return <Server {...p} />;
     case 'Nodes':
     case 'Contacts':
     case 'TeamContacts':
@@ -69,6 +75,8 @@ export function TabIcon({ name }: { name: string }) {
       return <MapPin {...p} />;
     case 'Telemetry':
       return <ChartBar {...p} />;
+    case 'Terminal':
+      return <Terminal {...p} />;
     case 'Security':
       return <Lock {...p} />;
     case 'App':
@@ -89,6 +97,8 @@ export function TabIcon({ name }: { name: string }) {
       return <ChartPie {...p} />;
     case 'Sniffer':
       return <Code {...p} />;
+    case 'ChannelData':
+      return <ChartBar {...p} />;
     case 'RF':
       return <Wifi {...p} />;
     case 'Graph':
@@ -114,8 +124,12 @@ export function NavSectionIcon({ id }: { id: NavSectionId }) {
       return <Network {...p} />;
     case 'map':
       return <MapPin {...p} />;
+    case 'rrc':
+      return <Hash {...p} />;
     case 'nomad':
       return <Globe {...p} />;
+    case 'git':
+      return <GitBranch {...p} />;
     case 'monitor':
       return <FileChartColumn {...p} />;
     case 'device':

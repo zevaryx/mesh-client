@@ -11,7 +11,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', async () => import('./electronShim'));
 
-const { configureHeadlessApp } = await import('./electronShim');
+const { configureHeadlessApp, ipcMain } = await import('./electronShim');
+const { assertIpcSender } = await import('../validate-ipc-sender');
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
 const { HeadlessSessionSender } = await import('./sessionSender');
 const { initLogFile, patchMainConsole } = await import('../log-service');
@@ -41,7 +42,10 @@ describe('headless server-feature handlers', () => {
     initLogFile();
     registerLogIpcHandlers();
     registerChatContentIpcHandlers();
-    registerBeaconIpcHandlers();
+    registerBeaconIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+    } as unknown as Parameters<typeof registerBeaconIpcHandlers>[0]);
     const settings = new Map<string, string>();
     disposeTranslation = registerTranslationHandlers({
       getSetting: (k) => settings.get(k),

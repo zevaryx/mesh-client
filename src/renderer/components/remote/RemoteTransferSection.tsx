@@ -24,6 +24,7 @@ import { sendRncpRequestEnable } from '@/renderer/lib/sendRncpRequestEnable';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { useReticulumInboundPolicyStore } from '@/renderer/stores/reticulumInboundPolicyStore';
 import { useReticulumRemoteAddressStore } from '@/renderer/stores/reticulumRemoteAddressStore';
+import { useReticulumTransferIntentStore } from '@/renderer/stores/reticulumTransferIntentStore';
 import {
   DEFAULT_RNCP_MAX_RETRY_ATTEMPTS,
   type RncpTransferUiStatus,
@@ -32,6 +33,7 @@ import {
 import { resolveRemoteReasonI18nKey } from '@/shared/remote-types';
 import { buildRncpRequestEnableMessageBody } from '@/shared/rncpRequestEnable';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
 import { buttonClassName } from '../ui/Button';
 import { chipClass, INPUT_BOX_CLASS } from '../ui/formClasses';
 
@@ -87,6 +89,17 @@ export function RemoteTransferSection({
     identity_hash: string | null;
     rncp_receive_hash: string | null;
   } | null>(null);
+
+  // Prefill from a peer-name context menu (Remote → Transfer). Applied once per request.
+  const transferRequest = useReticulumTransferIntentStore((s) => s.request);
+  const appliedTransferNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!transferRequest) return;
+    if (appliedTransferNonceRef.current === transferRequest.nonce) return;
+    appliedTransferNonceRef.current = transferRequest.nonce;
+    setMode(transferRequest.mode);
+    setDestinationInput(transferRequest.destinationHash);
+  }, [transferRequest]);
 
   const parsedHash = parseReticulumDestinationInput(destinationInput);
   const { capability, loading: capabilityLoading } = useRemotePathCapability(parsedHash);
@@ -585,8 +598,10 @@ export function RemoteTransferSection({
             {t('reticulumRemote.transfer.notAllowedHint', {
               reason: capability.reason_key
                 ? t(
-                    resolveRemoteReasonI18nKey(capability.reason_key) ??
-                      'reticulumRemote.reasons.error',
+                    asAppTranslationKey(
+                      resolveRemoteReasonI18nKey(capability.reason_key) ??
+                        'reticulumRemote.reasons.error',
+                    ),
                   )
                 : t('reticulumRemote.reasons.error'),
             })}

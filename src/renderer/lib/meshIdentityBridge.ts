@@ -109,6 +109,8 @@ function buildMeshTransportParams(
       return { type: 'tcp', host: opts.host ?? '' };
     case 'udp':
       return { type: 'udp', host: opts.host ?? '' };
+    case 'netconsole':
+      return { type: 'netconsole', host: opts.host ?? '' };
     default: {
       const _exhaustive: never = type;
       throw new Error(`${caller}: unsupported connection type ${String(_exhaustive)}`);
@@ -202,16 +204,24 @@ export function attachMeshcoreProtocolIngress(
   setConnection(identityId, { status: 'connecting', connectionType });
   setActiveIdentity(identityId);
 
-  const teardown = meshcoreProtocol.subscribe(conn, (event) => {
-    try {
-      packetRouter.dispatch(event, identityId);
-    } catch (err) {
-      console.error(
-        'mcL0876 [meshIdentityBridge] packetRouter.dispatch failed:',
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  });
+  const touch = () => {
+    connectionDriver.noteInboundActivity(conn);
+  };
+  const teardown = meshcoreProtocol.subscribe(
+    conn,
+    (event) => {
+      touch();
+      try {
+        packetRouter.dispatch(event, identityId);
+      } catch (err) {
+        console.error(
+          'mcL0876 [meshIdentityBridge] packetRouter.dispatch failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    touch,
+  );
   const detachDriver = connectionDriver.registerExternalTransport(
     identityId,
     meshcoreProtocol,

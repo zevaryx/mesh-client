@@ -1,6 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { TFunction } from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
@@ -9,6 +8,7 @@ import { computeTabMappings } from '@/renderer/lib/appTabMappings';
 import { computeNavSections, type NavSectionId } from '@/renderer/lib/navSections';
 import { MESHCORE_CAPABILITIES } from '@/renderer/lib/radio/BaseRadioProvider';
 
+import type { Translate } from '../../lib/translateTypes';
 import { SectionHeader } from './SectionHeader';
 
 const labelT = ((key: string) =>
@@ -23,7 +23,7 @@ const labelT = ((key: string) =>
     'tabs.rf': 'RF',
     'tabs.graph': 'Graph',
     'tabs.map': 'Map',
-  })[key] ?? key) as TFunction;
+  })[key] ?? key) as unknown as Translate;
 
 const sections = computeNavSections(
   computeTabMappings(labelT, 'meshcore', MESHCORE_CAPABILITIES),
@@ -55,6 +55,7 @@ describe('SectionHeader', () => {
       'Diagnostics',
       'Stats',
       'Sniffer',
+      'tabs.channeldata',
       'RF',
       'Graph',
     ]);
@@ -80,7 +81,7 @@ describe('SectionHeader', () => {
       />,
     );
     await user.click(screen.getByRole('tab', { name: 'RF' }));
-    expect(onTabSelect).toHaveBeenCalledWith(monitor.tabs[3]?.tabIndex);
+    expect(onTabSelect).toHaveBeenCalledWith(monitor.tabs[4]?.tabIndex);
   });
 
   it('moves between tabs with arrow keys, Home and End', () => {
@@ -181,5 +182,26 @@ describe('SectionHeader', () => {
     );
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('wraps tablist onto a full-width scrollable strip on narrow viewports and scrolls active tab into view', () => {
+    const monitor = sectionById('monitor');
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    render(
+      <SectionHeader
+        section={monitor}
+        sectionLabel="Monitor"
+        activeTabIndex={monitor.tabs[4]?.tabIndex ?? -1}
+        badgeCounts={{}}
+        onTabSelect={vi.fn()}
+      />,
+    );
+    const header = screen.getByRole('banner');
+    expect(header.className).toContain('flex-wrap');
+    const tablist = screen.getByRole('tablist', { name: 'Monitor panels' });
+    expect(tablist.className).toContain('overflow-x-auto');
+    expect(tablist.className).toContain('w-full');
+    expect(scrollIntoView).toHaveBeenCalledWith({ inline: 'nearest', block: 'nearest' });
   });
 });

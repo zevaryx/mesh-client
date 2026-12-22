@@ -376,6 +376,8 @@ describe('renderer preference recovery', () => {
       reticulumRmapHeightMeters: '0',
       notificationSounds: '{"test":false}',
       meshtasticOwnNodeNumsByPublicKey: '{"key":7}',
+      displayUnits:
+        '{"system":"metric","distance":"km","temperature":"c","wind":"kmh","precip":"mm"}',
       meshcoreLastSelfNodeId: '222',
       reticulumLastSelfLxmfHash: 'new',
       'meshcoreRoomSync:7': '{"enabled":true}',
@@ -390,6 +392,13 @@ describe('renderer preference recovery', () => {
       reticulumRmapHeightMeters: 0,
       notificationSounds: { test: false },
       meshtasticOwnNodeNumsByPublicKey: { key: 7 },
+      displayUnits: {
+        system: 'metric',
+        distance: 'km',
+        temperature: 'c',
+        wind: 'kmh',
+        precip: 'mm',
+      },
       'meshcoreRoomSync:7': '{"enabled":true}',
     });
     expect(localStorage.getItem('mesh-client:meshcoreLastSelfNodeId')).toBe('111');
@@ -679,5 +688,60 @@ describe('renderer preference recovery', () => {
       expect(database[DATABASE_KEY]).not.toContain('PRIVATE-INVALID-SHAPE');
       expect(localStorage.getItem(key)).toBe(JSON.stringify(value));
     }
+  });
+
+  it('keeps plain scalar preference strings without logging JSON SyntaxErrors', async () => {
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    localStorage.setItem('mesh-client:launcherSection', 'general');
+    localStorage.setItem('mesh-client:notificationFilter', 'mentions');
+    localStorage.setItem('mesh-client:rrcNickname', 'NV0N-Joey');
+    localStorage.setItem('mesh-client:protocol', 'meshtastic');
+    await boot();
+    expect(localStorage.getItem('mesh-client:rrcNickname')).toBe('NV0N-Joey');
+    expect(localStorage.getItem('mesh-client:protocol')).toBe('meshtastic');
+    expect(
+      debug.mock.calls.some((args) =>
+        args.some((arg) => arg instanceof SyntaxError || String(arg).includes('is not valid JSON')),
+      ),
+    ).toBe(false);
+  });
+
+  it('migrates existing canonical envelopes containing newly separately-owned unread/CU keys without blocking startup', async () => {
+    database[DATABASE_KEY] = JSON.stringify({
+      legacyAliasesImported: true,
+      values: {
+        'mesh-client:rrcNickname': 'Upgrader',
+        'mesh-client:meshtasticChatUnread': '3',
+        'mesh-client:meshcoreChatUnread': '1',
+        'mesh-client:meshcoreRoomsUnread': '0',
+        'mesh-client:rrcUnread': '2',
+        'mesh-client:cuHistorySnapshot': { v: 1, savedAt: 1000, entries: [] },
+      },
+    });
+    const prefs = await import('./rendererPreferences');
+    await prefs.hydrateRendererPreferences(database);
+
+    expect(localStorage.getItem('mesh-client:rrcNickname')).toBe('Upgrader');
+    const persisted = JSON.parse(database[DATABASE_KEY]) as { values: Record<string, unknown> };
+    expect(persisted.values['mesh-client:rrcNickname']).toBe('Upgrader');
+    expect(persisted.values).not.toHaveProperty('mesh-client:meshtasticChatUnread');
+    expect(persisted.values).not.toHaveProperty('mesh-client:meshcoreChatUnread');
+    expect(persisted.values).not.toHaveProperty('mesh-client:meshcoreRoomsUnread');
+    expect(persisted.values).not.toHaveProperty('mesh-client:rrcUnread');
+    expect(persisted.values).not.toHaveProperty('mesh-client:cuHistorySnapshot');
+  });
+
+  it('still rejects arbitrary invalid keys or inline credentials alongside migrated keys', async () => {
+    database[DATABASE_KEY] = JSON.stringify({
+      legacyAliasesImported: true,
+      values: {
+        'mesh-client:meshtasticChatUnread': '1',
+        'not-mesh-client:evil': 'x',
+      },
+    });
+    const prefs = await import('./rendererPreferences');
+    await expect(prefs.hydrateRendererPreferences(database)).rejects.toThrow(
+      'Invalid renderer preference map',
+    );
   });
 });

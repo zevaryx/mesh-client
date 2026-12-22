@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import { type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from '../../shared/meshProtocol';
 import { defaultFirstRunSelection } from '../lib/firstRunWizard';
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import {
   acknowledgeMeshcomLicense,
   isMeshcomLicenseAcknowledged,
@@ -23,7 +24,7 @@ const PROTOCOL_NEEDS_KEY: Record<MeshProtocol, string> = {
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-interface Props {
+export interface Props {
   onContinue: (selected: MeshProtocol[]) => void;
   onSkip: () => void;
 }
@@ -151,7 +152,7 @@ export function FirstRunProtocolPicker({ onContinue, onSkip }: Props) {
                   <span className="min-w-0 space-y-0.5">
                     <span className="text-ink-200 block text-sm font-medium">{name}</span>
                     <span id={needsId} className="text-muted block text-xs leading-relaxed">
-                      {t(PROTOCOL_NEEDS_KEY[proto])}
+                      {t(asAppTranslationKey(PROTOCOL_NEEDS_KEY[proto]))}
                     </span>
                   </span>
                 </label>

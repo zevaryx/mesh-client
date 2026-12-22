@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { MAX_MESH_NEIGHBOR_REPORTERS } from '../lib/meshNeighborLimits';
+import {
+  MAX_MESH_ENTITY_CAP,
+  MAX_WAYPOINTS_PER_IDENTITY,
+  NODE_STORE_TRIM_SLACK,
+} from '../lib/sessionMemoryCaps';
 import {
   addTraceRoute,
   appendMeshcoreCliEntry,
@@ -326,6 +332,23 @@ describe('nodeStore Meshtastic packet operations', () => {
     expect(state.neighborInfo[ID][NODE].neighbors[0].nodeId).toBe(43);
   });
 
+  it('caps NeighborInfo reporters by freshness under rotating MQTT floods', () => {
+    for (let i = 1; i <= MAX_MESH_NEIGHBOR_REPORTERS + 25; i += 1) {
+      upsertNeighborInfo(ID, {
+        nodeId: i,
+        neighbors: [{ nodeId: 99, snr: 1, lastRxTime: i }],
+        timestamp: i,
+      });
+    }
+    const byReporter = useNodeStore.getState().neighborInfo[ID] ?? {};
+    const ids = Object.keys(byReporter)
+      .map(Number)
+      .sort((a, b) => a - b);
+    expect(ids).toHaveLength(MAX_MESH_NEIGHBOR_REPORTERS);
+    expect(ids[0]).toBe(26);
+    expect(ids[ids.length - 1]).toBe(MAX_MESH_NEIGHBOR_REPORTERS + 25);
+  });
+
   it('clears every identity-scoped node collection together', () => {
     upsertNodeRecord(ID, { nodeId: NODE });
     upsertWaypoint(ID, {
@@ -354,5 +377,126 @@ describe('nodeStore Meshtastic packet operations', () => {
     expect(state.traceRoutes[ID]).toBeUndefined();
     expect(state.waypoints[ID]).toBeUndefined();
     expect(state.neighborInfo[ID]).toBeUndefined();
+  });
+});
+
+describe('live upsert working-set trim', () => {
+  afterEach(() => {
+    useNodeStore.setState({ nodes: {}, traceRoutes: {}, waypoints: {}, neighborInfo: {} });
+  });
+
+  function seedBucket(count: number): void {
+    const bucket: Record<number, { nodeId: number; lastHeardAt: number }> = {};
+    for (let i = 1; i <= count; i += 1) bucket[i] = { nodeId: i, lastHeardAt: i };
+    useNodeStore.setState({
+      nodes: { [ID]: bucket },
+      traceRoutes: {},
+      waypoints: {},
+      neighborInfo: {},
+    });
+  }
+
+  const bucketSize = () => Object.keys(useNodeStore.getState().nodes[ID] ?? {}).length;
+
+  it.each([
+    [
+      'upsertNode',
+      (id: number) => {
+        upsertNode(ID, { nodeId: id, longName: 'x' });
+      },
+    ],
+    [
+      'upsertNodeRecord',
+      (id: number) => {
+        upsertNodeRecord(ID, { nodeId: id, longName: 'x' });
+      },
+    ],
+    [
+      'upsertNodeRecordsForIdentity',
+      (id: number) => {
+        upsertNodeRecordsForIdentity(ID, [{ nodeId: id, longName: 'x' }]);
+      },
+    ],
+    [
+      'updatePosition',
+      (id: number) => {
+        updatePosition(ID, { nodeId: id, latitude: 39.7, longitude: -105.0, timestamp: 1_000 });
+      },
+    ],
+    [
+      'updateTelemetry',
+      (id: number) => {
+        updateTelemetry(ID, { nodeId: id, batteryLevel: 80, timestamp: 1_000 });
+      },
+    ],
+    [
+      'updateMeshcoreOp',
+      (id: number) => {
+        updateMeshcoreOp(ID, id, { meshcoreCanPingTrace: true });
+      },
+    ],
+  ])('%s trims back to the cap once cap + slack is exceeded', (_name, upsert) => {
+    seedBucket(MAX_MESH_ENTITY_CAP + NODE_STORE_TRIM_SLACK);
+    // Exactly at cap + slack: a new node pushes it over and triggers the trim.
+    upsert(9_000_001);
+    expect(bucketSize()).toBe(MAX_MESH_ENTITY_CAP);
+  });
+
+  it('does not trim within the slack window', () => {
+    seedBucket(MAX_MESH_ENTITY_CAP);
+    upsertNodeRecord(ID, { nodeId: 9_000_001, longName: 'x' });
+    expect(bucketSize()).toBe(MAX_MESH_ENTITY_CAP + 1);
+  });
+
+  it('does not rescan when an upsert only updates an existing node', () => {
+    seedBucket(MAX_MESH_ENTITY_CAP + NODE_STORE_TRIM_SLACK + 5);
+    upsertNodeRecord(ID, { nodeId: 1, longName: 'updated' });
+    expect(bucketSize()).toBe(MAX_MESH_ENTITY_CAP + NODE_STORE_TRIM_SLACK + 5);
+  });
+
+  it('caps waypoints per identity to MAX_WAYPOINTS_PER_IDENTITY', () => {
+    for (let i = 1; i <= MAX_WAYPOINTS_PER_IDENTITY + 10; i += 1) {
+      upsertWaypoint(ID, {
+        id: i,
+        name: `WP-${i}`,
+        latitude: 39.7,
+        longitude: -105.0,
+        expire: i,
+        from: 1,
+        timestamp: i,
+      });
+    }
+    const waypoints = useNodeStore.getState().waypoints[ID];
+    expect(Object.keys(waypoints)).toHaveLength(MAX_WAYPOINTS_PER_IDENTITY);
+    expect(waypoints[MAX_WAYPOINTS_PER_IDENTITY + 10]).toBeDefined();
+  });
+
+  it('breaks equal-expiry waypoint ties by descending timestamp', () => {
+    for (let i = 1; i <= MAX_WAYPOINTS_PER_IDENTITY; i += 1) {
+      upsertWaypoint(ID, {
+        id: i,
+        name: `WP-${i}`,
+        latitude: 39.7,
+        longitude: -105.0,
+        expire: 0,
+        from: 1,
+        timestamp: i,
+      });
+    }
+    // Insert one more equal-expiry waypoint; oldest timestamp (id=1) should evict, newest (id=500) stays.
+    upsertWaypoint(ID, {
+      id: MAX_WAYPOINTS_PER_IDENTITY + 1,
+      name: 'Newest',
+      latitude: 39.7,
+      longitude: -105.0,
+      expire: 0,
+      from: 1,
+      timestamp: MAX_WAYPOINTS_PER_IDENTITY + 1,
+    });
+    const waypoints = useNodeStore.getState().waypoints[ID];
+    expect(Object.keys(waypoints)).toHaveLength(MAX_WAYPOINTS_PER_IDENTITY);
+    expect(waypoints[1]).toBeUndefined();
+    expect(waypoints[MAX_WAYPOINTS_PER_IDENTITY]).toBeDefined();
+    expect(waypoints[MAX_WAYPOINTS_PER_IDENTITY + 1]).toBeDefined();
   });
 });

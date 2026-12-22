@@ -9,15 +9,17 @@ import { meshcoreIncomingRow } from '../meshcore-backend/meshcoreBackground';
 import { persistMeshcoreMessage } from '../meshcoreMessageChannel';
 import { storedMeshcoreContactByPrefix } from './meshcoreBackgroundHost';
 
+const HOME = 'offline-meshcore';
+
 function db(): NodeSqliteDB {
   const d = new NodeSqliteDB(':memory:');
   runSchemaUpgrade(d);
   const insert = d.prepare(
-    'INSERT INTO meshcore_contacts (node_id, public_key, adv_name, contact_type, nickname) ' +
-      'VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO meshcore_contacts (identity_id, node_id, public_key, adv_name, contact_type, nickname) ' +
+      'VALUES (?, ?, ?, ?, ?, ?)',
   );
-  insert.run(0xb0b, 'B0B1B2B3B4B5' + '00'.repeat(26), 'Bob', 1, null);
-  insert.run(0xd00, 'd0d1d2d3d4d5' + '11'.repeat(26), 'Board', 3, ' Club board ');
+  insert.run(HOME, 0xb0b, 'B0B1B2B3B4B5' + '00'.repeat(26), 'Bob', 1, null);
+  insert.run(HOME, 0xd00, 'd0d1d2d3d4d5' + '11'.repeat(26), 'Board', 3, ' Club board ');
   return d;
 }
 
@@ -36,6 +38,12 @@ describe('MeshCore background storage (headless)', () => {
       contactType: 3,
     });
     expect(storedMeshcoreContactByPrefix(d, '010203040506')).toBeNull();
+    // Another mesh profile's history has its own contacts.
+    d.prepare('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)').run(
+      'meshProfiles.activeId',
+      'travel',
+    );
+    expect(storedMeshcoreContactByPrefix(d, 'b0b1b2b3b4b5')).toBeNull();
     // Only hex reaches the LIKE pattern.
     expect(storedMeshcoreContactByPrefix(d, '%')).toBeNull();
     expect(storedMeshcoreContactByPrefix(null, 'b0b1')).toBeNull();

@@ -183,6 +183,8 @@ export interface MeshtasticRuntimeWireEffectsDeps {
   clearConfigureTimeout: () => void;
   /** True while reconnect owns the BLE open+configure attempt (90s budget is the stall ceiling). */
   isBleReconnectAttemptActive: () => boolean;
+  /** True when firmware PhoneAPI §14 MQTT Client Proxy owns broker uplinks/downlinks. */
+  isMqttProxyActive?: () => boolean;
   applyMeshtasticForeignLoraFromLog: (message: string) => void;
   emptyNode: (nodeId: number) => MeshNode;
   setMeshtasticIdentityId: Dispatch<SetStateAction<string | null>>;
@@ -535,6 +537,9 @@ export function attachMeshtasticRuntimeWireEffects(
       meshtasticIngestSessionRef.current?.setConfiguring(false);
       stopWatchdog();
       stopGpsInterval();
+      // cleanupSubscriptions nulls the shared identity ref, so capture it first for the
+      // per-identity config slices cleared below.
+      const disconnectedIdentityId = meshtasticIdentityIdRef.current;
       cleanupSubscriptions();
       setTraceRouteResults(new Map());
       setQueueStatus(null);
@@ -544,13 +549,13 @@ export function attachMeshtasticRuntimeWireEffects(
       setWaypoints(new Map());
       setModuleConfigs({});
       setSecurityConfig(null);
-      if (meshtasticIdentityIdRef.current) {
+      if (disconnectedIdentityId) {
         setMeshtasticConfigSlice(
-          meshtasticIdentityIdRef.current,
+          disconnectedIdentityId,
           MESHTASTIC_REGION_PRESETS_SLICE_KEY,
           undefined,
         );
-        setMeshtasticConfigSlice(meshtasticIdentityIdRef.current, 'lora', undefined);
+        setMeshtasticConfigSlice(disconnectedIdentityId, 'lora', undefined);
       }
       setLoraConfig(null);
       setConfigureTargetNodeNumState(null);
@@ -702,6 +707,7 @@ export function attachMeshtasticRuntimeWireEffects(
         getMqttStatus: () => mqttStatusRef.current,
         getChannelConfigs: () => channelConfigsRef.current,
         hasRfDevice: () => !!deviceRef.current,
+        isMqttProxyActive: deps.isMqttProxyActive,
         registerMqttEchoPacketId: (senderId, packetId) => {
           isDuplicate(senderId, packetId);
         },
@@ -960,6 +966,10 @@ export function attachMeshtasticRuntimeWireEffects(
   // Device log records → deviceStore via protocol; foreign-LoRa and SDK routing
   // error parsing run from the PacketRouter `device_log` listener attached above.
   // Main-process log lines are not a protocol event, so they stay subscribed here.
+  // Keep log:line interest while this subscriber is live (LogPanel alone is not enough).
+  void window.electronAPI.log.setLineInterest(1).catch((e: unknown) => {
+    console.debug('[meshtasticRuntimeWireEffects] setLineInterest failed ' + errLikeToLogString(e));
+  });
   const unsubForeignLoraLogLine = window.electronAPI.log.onLine((entry) => {
     if (isForeignLoraLogCandidate(entry.message)) {
       applyMeshtasticForeignLoraFromLog(entry.message);
@@ -967,7 +977,14 @@ export function attachMeshtasticRuntimeWireEffects(
     applySdkRoutingErrorFromLog(entry.message);
   });
   unsubscribesRef.current.push(
-    unsubForeignLoraLogLine,
+    () => {
+      unsubForeignLoraLogLine();
+      void window.electronAPI.log.setLineInterest(-1).catch((e: unknown) => {
+        console.debug(
+          '[meshtasticRuntimeWireEffects] clearLineInterest failed ' + errLikeToLogString(e),
+        );
+      });
+    },
     installMeshtasticSdkRoutingErrorConsoleHook(applySdkRoutingErrorFromLog),
     installMeshtasticSdkRoutingErrorUnhandledRejectionHandler(applySdkRoutingErrorFromRejection),
   );

@@ -92,6 +92,12 @@ pub async fn gatt_scan(
     }
 }
 
+/// Wake an in-flight GATT scan sleep and let the scan lease run `stop_scan` cleanup.
+pub async fn gatt_scan_stop(State(stack): State<Arc<StackHandle>>) -> Json<serde_json::Value> {
+    stack.gatt().cancel_scan();
+    Json(serde_json::json!({ "ok": true }))
+}
+
 /// Drop LoRa GATT sessions + btleplug CBCentralManager for RNode bond recovery.
 pub async fn gatt_release_central(
     State(stack): State<Arc<StackHandle>>,
@@ -113,7 +119,7 @@ pub async fn gatt_clear_bond_recovery(
     Json(serde_json::json!({ "ok": true }))
 }
 
-/// Windows in-app pairing state (`unsupported` on other platforms).
+/// In-app pairing state: WinRT on Windows, BlueZ D-Bus on Linux (`unsupported` on macOS).
 pub async fn gatt_pair_state(
     State(stack): State<Arc<StackHandle>>,
     Query(query): Query<PairAddressQuery>,
@@ -124,7 +130,8 @@ pub async fn gatt_pair_state(
     }
 }
 
-/// Pair with a user-entered PIN via WinRT custom pairing. The PIN is never logged.
+/// Pair with a user-entered PIN (WinRT custom pairing on Windows, a BlueZ agent on Linux).
+/// The PIN is never logged.
 pub async fn gatt_pair(
     State(stack): State<Arc<StackHandle>>,
     Json(body): Json<PairBody>,

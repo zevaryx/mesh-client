@@ -1,20 +1,31 @@
+import { KM_PER_MILE, kmToMiles } from '@/shared/distanceUnits';
+
+import { isDisplayableCoord } from '../coordUtils';
 import { haversineDistanceKm } from '../nodeStatus';
+import type { ProtocolCapabilities } from '../radio/BaseRadioProvider';
 import type { DiagnosticRemedy, MeshNode } from '../types';
 import { snrMeaningfulForNodeDiagnostics } from './snrMeaningfulForNodeDiagnostics';
 
 type ScenarioChecker = (
   node: MeshNode,
   homeNode: MeshNode | null,
-  distMiles: number | null,
+  distKm: number | null,
   duplicateRate: number | null,
+  capabilities?: ProtocolCapabilities,
 ) => DiagnosticRemedy | null;
+
+const ONE_MILE_KM = 1 * KM_PER_MILE;
+const FIVE_MILES_KM = 5 * KM_PER_MILE;
+const TEN_MILES_KM = 10 * KM_PER_MILE;
+const TWENTY_MILES_KM = 20 * KM_PER_MILE;
 
 const SCENARIOS: ScenarioChecker[] = [
   // Scenario W: Weak link on traced path (MeshCore per-hop SNR)
-  (node) => {
-    if (!snrMeaningfulForNodeDiagnostics(node)) return null;
-    if ((node.hops_away ?? 0) < 2) return null;
-    if (node.snr >= -5) return null;
+  (node, _home, _distKm, _duplicateRate, capabilities) => {
+    if (!snrMeaningfulForNodeDiagnostics(node, capabilities)) return null;
+    const hops = node.hops_away;
+    if (typeof hops !== 'number' || !Number.isFinite(hops) || hops < 2) return null;
+    if (!Number.isFinite(node.snr) || node.snr >= -5) return null;
     return {
       title: 'Add or reposition a relay on the weak hop',
       description: `Traced path contains a hop with SNR below -5 dB — placing a relay at the midpoint could stabilize the route.`,
@@ -25,11 +36,12 @@ const SCENARIOS: ScenarioChecker[] = [
     };
   },
   // Scenario C: Antenna/Polarization Mismatch (most specific — check first)
-  (node, _home, distMiles) => {
-    if (!snrMeaningfulForNodeDiagnostics(node)) return null;
-    if (distMiles === null || distMiles >= 1) return null;
-    if ((node.hops_away ?? 0) <= 2) return null;
-    if (node.snr >= -5) return null;
+  (node, _home, distKm, _duplicateRate, capabilities) => {
+    if (!snrMeaningfulForNodeDiagnostics(node, capabilities)) return null;
+    if (distKm === null || !Number.isFinite(distKm) || distKm >= ONE_MILE_KM) return null;
+    const hops = node.hops_away;
+    if (typeof hops !== 'number' || !Number.isFinite(hops) || hops <= 2) return null;
+    if (!Number.isFinite(node.snr) || node.snr >= -5) return null;
     return {
       title: 'Check Antenna: Verify LOS and Polarization',
       description: `Node is <1 mi away but SNR ${node.snr.toFixed(1)} dB — likely antenna null or polarization mismatch.`,
@@ -37,13 +49,15 @@ const SCENARIOS: ScenarioChecker[] = [
       severity: 'warning',
       titleKey: 'diagnosticsPanel.remedyScenario.antennaPolarizationTitle',
       descriptionKey: 'diagnosticsPanel.remedyScenario.antennaPolarizationDescription',
+      descriptionKeyKm: 'diagnosticsPanel.remedyScenario.antennaPolarizationKm',
       descriptionParams: { snr: node.snr.toFixed(1) },
     };
   },
   // Scenario D: MQTT Ghost (0 hops but far away)
-  (node, _home, distMiles) => {
-    if ((node.hops_away ?? -1) !== 0) return null;
-    if (distMiles === null || distMiles <= 20) return null;
+  (node, _home, distKm) => {
+    if (node.hops_away !== 0) return null;
+    if (distKm === null || !Number.isFinite(distKm) || distKm <= TWENTY_MILES_KM) return null;
+    const distMiles = kmToMiles(distKm);
     return {
       title: "MQTT Detected: Toggle 'Ignore MQTT' for this ID",
       description: `Node appears as 0 hops but is ${distMiles.toFixed(0)} mi away — likely bridged via MQTT, not RF.`,
@@ -51,29 +65,42 @@ const SCENARIOS: ScenarioChecker[] = [
       severity: 'info',
       titleKey: 'diagnosticsPanel.remedyScenario.mqttGhostTitle',
       descriptionKey: 'diagnosticsPanel.remedyScenario.mqttGhostDescription',
-      descriptionParams: { miles: distMiles.toFixed(0) },
+      descriptionKeyKm: 'diagnosticsPanel.remedyScenario.mqttGhostKm',
+      descriptionParams: {
+        miles: distMiles.toFixed(0),
+        distanceKm: distKm.toFixed(0),
+      },
     };
   },
   // Scenario A: High-Ground Config (chatty node)
-  (node, _home, distMiles) => {
-    if (!snrMeaningfulForNodeDiagnostics(node)) return null;
-    if (node.snr <= 8) return null;
-    if ((node.hops_away ?? 0) < 3) return null;
-    if (distMiles === null || distMiles >= 10) return null;
+  (node, _home, distKm, _duplicateRate, capabilities) => {
+    if (!snrMeaningfulForNodeDiagnostics(node, capabilities)) return null;
+    if (!Number.isFinite(node.snr) || node.snr <= 8) return null;
+    const hops = node.hops_away;
+    if (typeof hops !== 'number' || !Number.isFinite(hops) || hops < 3) return null;
+    if (distKm === null || !Number.isFinite(distKm) || distKm >= TEN_MILES_KM) return null;
     return {
       title: 'Notify Op: Reduce Hop Limit to 3',
-      description: `SNR ${node.snr.toFixed(1)} dB + ${node.hops_away ?? '?'} hops within 10 mi — node likely has hop limit set too high.`,
+      description: `SNR ${node.snr.toFixed(1)} dB + ${hops} hops within 10 mi — node likely has hop limit set too high.`,
       category: 'Configuration',
       severity: 'info',
       titleKey: 'diagnosticsPanel.remedyScenario.highGroundTitle',
       descriptionKey: 'diagnosticsPanel.remedyScenario.highGroundDescription',
-      descriptionParams: { snr: node.snr.toFixed(1), hops: node.hops_away ?? '?' },
+      descriptionKeyKm: 'diagnosticsPanel.remedyScenario.highGroundKm',
+      descriptionParams: { snr: node.snr.toFixed(1), hops },
     };
   },
   // Scenario B2: High duplication — suggest MQTT/RF overlap when mid-band (before B severity)
-  (_node, _home, distMiles, duplicateRate) => {
-    if (duplicateRate === null || duplicateRate < 0.35 || duplicateRate >= 0.5) return null;
-    if (distMiles === null || distMiles >= 5) return null;
+  (_node, _home, distKm, duplicateRate) => {
+    if (
+      duplicateRate === null ||
+      !Number.isFinite(duplicateRate) ||
+      duplicateRate < 0.35 ||
+      duplicateRate >= 0.5
+    ) {
+      return null;
+    }
+    if (distKm === null || !Number.isFinite(distKm) || distKm >= FIVE_MILES_KM) return null;
     return {
       title: 'Check MQTT / RF overlap',
       description: `${Math.round(duplicateRate * 100)}% packet duplication within 5 mi — gateway downlink or bridged paths may echo RF; try Ignore MQTT for affected nodes.`,
@@ -81,13 +108,16 @@ const SCENARIOS: ScenarioChecker[] = [
       severity: 'warning',
       titleKey: 'diagnosticsPanel.remedyScenario.mqttRfOverlapTitle',
       descriptionKey: 'diagnosticsPanel.remedyScenario.mqttRfOverlapDescription',
+      descriptionKeyKm: 'diagnosticsPanel.remedyScenario.mqttRfOverlapKm',
       descriptionParams: { percent: Math.round(duplicateRate * 100) },
     };
   },
   // Scenario B: RF Noise / Hidden Terminal (duplication-only; SNR not reliable multi-hop/MQTT)
-  (node, _home, distMiles, duplicateRate) => {
-    if (duplicateRate === null || duplicateRate < 0.5) return null;
-    if (distMiles === null || distMiles >= 5) return null;
+  (_node, _home, distKm, duplicateRate) => {
+    if (duplicateRate === null || !Number.isFinite(duplicateRate) || duplicateRate < 0.5) {
+      return null;
+    }
+    if (distKm === null || !Number.isFinite(distKm) || distKm >= FIVE_MILES_KM) return null;
     return {
       title: 'Check Placement: Move away from electronics/noise',
       description: `${Math.round(duplicateRate * 100)}% packet duplication within 5 mi — local RF interference suspected.`,
@@ -95,6 +125,7 @@ const SCENARIOS: ScenarioChecker[] = [
       severity: 'warning',
       titleKey: 'diagnosticsPanel.remedyScenario.duplicateInterferenceTitle',
       descriptionKey: 'diagnosticsPanel.remedyScenario.duplicateInterferenceDescription',
+      descriptionKeyKm: 'diagnosticsPanel.remedyScenario.duplicateInterferenceKm',
       descriptionParams: { percent: Math.round(duplicateRate * 100) },
     };
   },
@@ -104,18 +135,44 @@ export function getRecommendedAction(
   node: MeshNode,
   homeNode: MeshNode | null,
   packetStats: { total: number; duplicates: number } | undefined,
+  capabilities?: ProtocolCapabilities,
 ): DiagnosticRemedy | null {
-  const distMiles =
-    homeNode?.latitude && homeNode.longitude && node.latitude && node.longitude
-      ? haversineDistanceKm(homeNode.latitude, homeNode.longitude, node.latitude, node.longitude) *
-        0.621371
-      : null;
+  let distKm: number | null = null;
+  if (
+    homeNode?.latitude != null &&
+    homeNode.longitude != null &&
+    node.latitude != null &&
+    node.longitude != null &&
+    isDisplayableCoord(homeNode.latitude, homeNode.longitude) &&
+    isDisplayableCoord(node.latitude, node.longitude)
+  ) {
+    const km = haversineDistanceKm(
+      homeNode.latitude,
+      homeNode.longitude,
+      node.latitude,
+      node.longitude,
+    );
+    if (Number.isFinite(km)) {
+      distKm = km;
+    }
+  }
 
-  const duplicateRate =
-    packetStats && packetStats.total > 0 ? packetStats.duplicates / packetStats.total : null;
+  let duplicateRate: number | null = null;
+  if (
+    packetStats &&
+    Number.isFinite(packetStats.total) &&
+    packetStats.total > 0 &&
+    Number.isFinite(packetStats.duplicates) &&
+    packetStats.duplicates >= 0
+  ) {
+    const rate = packetStats.duplicates / packetStats.total;
+    if (Number.isFinite(rate)) {
+      duplicateRate = rate;
+    }
+  }
 
   for (const check of SCENARIOS) {
-    const result = check(node, homeNode, distMiles, duplicateRate);
+    const result = check(node, homeNode, distKm, duplicateRate, capabilities);
     if (result) return result;
   }
   return null;

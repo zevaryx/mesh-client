@@ -1,6 +1,13 @@
 import { expect, type Page, test } from '@playwright/test';
 
-import { launchApp, type LaunchedApp, openPanel, teardownApp } from './electronApp';
+import {
+  launchApp,
+  type LaunchedApp,
+  openPanel,
+  seedStaticGps,
+  teardownApp,
+  waitForStartupLocationPrompt,
+} from './electronApp';
 import {
   FAR_REPEATER_NAME,
   REPEATER_ADMIN_PASSWORD,
@@ -36,6 +43,9 @@ async function start(
   configure(radio);
   const launched = await launchApp();
   appToClose = launched;
+  // Static GPS pins `needsConfirm`. After connect that strip waits out the device-GPS grace, so
+  // `connect` waits for it and dismisses it before Repeaters row actions run.
+  await seedStaticGps(launched.page);
   await connect(launched.page, radio.port);
   return launched.page;
 }
@@ -55,13 +65,10 @@ async function connect(page: Page, port: number) {
   await page.locator('[data-setting-anchor="connection.radio.connect"]').click();
   await openPanel(page, 'Network', 'Repeaters');
   await page.getByRole('button', { name: `More actions for ${radio.repeaterName}` }).waitFor();
-  // Optional GPS prompt can cover the Repeaters table on hosts without a fix (seen on macOS CI).
-  await page
-    .getByRole('button', { name: 'Dismiss location prompt for this session' })
-    .click({ timeout: 2_000 })
-    .catch(() => {
-      // catch-no-log-ok location prompt is optional by host GPS state
-    });
+  // The 2s optional dismiss used to miss the strip: after connect it stays hidden for the 30s
+  // grace, then returns and covers the first Repeaters row under the sticky Actions header.
+  await waitForStartupLocationPrompt(page);
+  await page.getByRole('button', { name: 'Dismiss location prompt for this session' }).click();
 }
 
 /** Choose a row-menu request and answer the admin password dialog if it opens. */
@@ -115,6 +122,7 @@ async function expectNoRowError(page: Page, menuItem: 'Request status' | 'Neighb
 }
 
 test('status on a repeater that knows this companion sends no login and no flood', async () => {
+  test.setTimeout(120_000);
   const page = await start((fixture) => {
     fixture.setRepeaterClient({ admin: true, returnPath: 'good' });
   });
@@ -146,6 +154,121 @@ test('status recovers a zero-hop route whose return path went stale', async () =
     'status:direct',
     'reply:direct:status',
   ]);
+});
+
+/** Pick what a missed reply does for the repeater row (issue 1566). */
+async function chooseRouteMode(page: Page, mode: 'Auto' | 'Direct only' | 'Zero-hop') {
+  await page.getByRole('button', { name: `More actions for ${radio.repeaterName}` }).click();
+  await page
+    .getByRole('group', { name: 'When a reply is missed' })
+    .getByRole('menuitemradio', { name: mode })
+    .click();
+}
+
+test('Direct only resends a lost status on the same route and never floods', async () => {
+  // First reply window (poll to second lost) + second window (error UI) can each hit the 60s cap.
+  test.setTimeout(180_000);
+  const page = await start((fixture) => {
+    fixture.setRepeaterClient({ admin: true, returnPath: 'stale' });
+  });
+  await chooseRouteMode(page, 'Direct only');
+  await expect(page.locator('[data-route-mode-badge]')).toHaveText('Direct only');
+
+  const before = radio.events.length;
+  await startRequest(page, 'Request status', 'none');
+  // Fixture logs lost as soon as the second status is sent; the app still needs the reply window
+  // (up to the 60s admin cap, plus SENT/UI) before the row shows error.
+  await expect
+    .poll(() => trace(radio.events.slice(before)), {
+      timeout: 120_000,
+      message: `Direct only never finished two lost status attempts: ${trace(radio.events.slice(before)).join(', ')}`,
+    })
+    .toEqual(['status:direct', 'lost:direct', 'status:direct', 'lost:direct']);
+  await page.getByRole('button', { name: `More actions for ${radio.repeaterName}` }).click();
+  await expect(page.getByRole('menuitem', { name: 'Request status' })).toContainText(/error/i, {
+    timeout: 60_000,
+  });
+  await page.keyboard.press('Escape');
+  expect(trace(radio.events.slice(before))).toEqual([
+    'status:direct',
+    'lost:direct',
+    'status:direct',
+    'lost:direct',
+  ]);
+  expect(radio.getContactPathLen()).toBe(0);
+});
+
+test('Zero-hop points a flooding contact at the repeater before the status request', async () => {
+  test.setTimeout(120_000);
+  const page = await start((fixture) => {
+    fixture.setRepeaterClient({ admin: true, returnPath: 'good' });
+    fixture.setContactPathLen(-1);
+  });
+  await chooseRouteMode(page, 'Zero-hop');
+
+  expect(await request(page, 'Request status', 'status', 'none')).toEqual([
+    'contactUpdate',
+    'status:direct',
+    'reply:direct:status',
+  ]);
+  expect(radio.getContactPathLen()).toBe(0);
+});
+
+test('Zero-hop leaves a 2-byte path hash contact that is already zero hops alone', async () => {
+  test.setTimeout(120_000);
+  const page = await start(
+    (fixture) => {
+      fixture.setRepeaterClient({ admin: true, returnPath: 'good' });
+      fixture.setContactPathLen(0x40); // zero hops, 2-byte hashes
+    },
+    { pathHashMode: 1 },
+  );
+  await chooseRouteMode(page, 'Zero-hop');
+
+  expect(await request(page, 'Request status', 'status', 'none')).toEqual([
+    'status:direct',
+    'reply:direct:status',
+  ]);
+  expect(radio.getContactPathLen()).toBe(0x40);
+});
+
+test('Zero-hop keeps the 2-byte path hash size of a contact routed through a relay', async () => {
+  test.setTimeout(120_000);
+  const page = await start(
+    (fixture) => {
+      fixture.setRepeaterClient({ admin: true, returnPath: 'good' });
+      fixture.setContactPathLen(0x41); // one hop, 2-byte hashes
+    },
+    { pathHashMode: 1 },
+  );
+  await chooseRouteMode(page, 'Zero-hop');
+
+  expect(await request(page, 'Request status', 'status', 'none')).toEqual([
+    'contactUpdate',
+    'status:direct',
+    'reply:direct:status',
+  ]);
+  expect(radio.getContactPathLen()).toBe(0x40);
+});
+
+test('Zero-hop sends nothing when the radio refuses the route write', async () => {
+  test.setTimeout(120_000);
+  const page = await start((fixture) => {
+    fixture.setRepeaterClient({ admin: true, returnPath: 'good' });
+    fixture.setContactPathLen(-1);
+    fixture.setRefuseContactUpdates(true);
+  });
+  await chooseRouteMode(page, 'Zero-hop');
+
+  const before = radio.events.length;
+  await startRequest(page, 'Request status', 'none');
+  await page.getByRole('button', { name: `More actions for ${radio.repeaterName}` }).click();
+  await expect(page.getByRole('menuitem', { name: 'Request status' })).toContainText(/error/i, {
+    timeout: 30_000,
+  });
+  await page.keyboard.press('Escape');
+  expect(trace(radio.events.slice(before))).toEqual(['contactUpdate']);
+  expect(radio.getContactPathLen()).toBe(-1);
 });
 
 for (const scenario of [
@@ -292,6 +415,7 @@ for (const scenario of [
 
     const { sent, lost } = await pingRepeater(page);
     // One trace straight to the repeater; nothing sent through the old relays.
+    // An answered hash-prefix direct does not escalate to a full-key (pathLen=8) trace.
     expect(lost).toEqual([]);
     expect(sent).toEqual([scenario.sent]);
   });

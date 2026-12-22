@@ -74,7 +74,7 @@ export function webTilesPathToMeshTilesUrl(pathname: string, search: string): st
  * Internet weather tiles (`mesh-weather://radar/…`, another desktop custom protocol) ride the
  * tile path and its cookie: `/tiles/@weather/radar/…`. `@` never starts a basemap source name.
  */
-export const WEB_BRIDGE_WEATHER_TILES_PREFIX = `${WEB_BRIDGE_TILES_PATH}/@weather/`;
+const WEB_BRIDGE_WEATHER_TILES_PREFIX = `${WEB_BRIDGE_TILES_PATH}/@weather/`;
 const MESH_WEATHER_SCHEME_PREFIX = 'mesh-weather://';
 
 /** `mesh-weather://radar/x/{z}/{x}/{y}.png` → `/tiles/@weather/radar/x/{z}/{x}/{y}.png`. */

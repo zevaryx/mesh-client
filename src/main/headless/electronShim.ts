@@ -18,7 +18,7 @@ import { type HeadlessIpcEvent, headlessIpcRegistry } from './ipcRegistry';
 export type IpcMainInvokeEvent = HeadlessIpcEvent;
 export type IpcMainEvent = HeadlessIpcEvent;
 
-interface HeadlessAppConfig {
+export interface HeadlessAppConfig {
   dataDir: string;
   version: string;
   /** Install root (`dist-headless/..`); `resources/reticulum-sidecar/` lives under it. */
@@ -35,7 +35,7 @@ export function configureHeadlessApp(config: HeadlessAppConfig): void {
   appConfig = { ...config };
 }
 
-type HeadlessPathName =
+export type HeadlessPathName =
   'userData' | 'appData' | 'logs' | 'temp' | 'home' | 'downloads' | 'documents' | 'sessionData';
 
 function getPath(name: HeadlessPathName): string {
@@ -56,7 +56,7 @@ function getPath(name: HeadlessPathName): string {
   }
 }
 
-interface HeadlessApp {
+export interface HeadlessApp {
   isPackaged: boolean;
   getVersion: () => string;
   getName: () => string;
@@ -93,7 +93,7 @@ export const ipcMain = {
   removeAllListeners: headlessIpcRegistry.removeAllListeners.bind(headlessIpcRegistry),
 };
 
-type HeadlessBroadcast = (channel: string, args: unknown[]) => void;
+export type HeadlessBroadcast = (channel: string, args: unknown[]) => void;
 
 /**
  * The one "window" of a headless server. `webContents.send` fans out to every authenticated
@@ -158,7 +158,7 @@ export function configureHeadlessSafeStorage(keyMaterial: string | null): void {
  * encryption is synchronous AES-GCM with the server's key, so these resolve at once. A key never
  * changes while the server runs, so nothing needs re-encrypting.
  */
-interface HeadlessAsyncSafeStorage extends HeadlessSafeStorage {
+export interface HeadlessAsyncSafeStorage extends HeadlessSafeStorage {
   isAsyncEncryptionAvailable: () => Promise<boolean>;
   encryptStringAsync: (plainText: string) => Promise<Buffer>;
   decryptStringAsync: (encrypted: Buffer) => Promise<{ result: string; shouldReEncrypt: boolean }>;
@@ -235,7 +235,7 @@ export const dialog = {
     return Promise.resolve({ canceled: false, filePath: call.stageDownload(name) });
   },
   showErrorBox: (title: string, content: string): void => {
-    console.error(`mcL1508 [headless] ${title}: ${content}`); // log-injection-ok fixed app-authored startup error text
+    console.error(`mcL9001 [headless] ${title}: ${content}`); // log-injection-ok fixed app-authored startup error text
   },
 };
 
@@ -250,7 +250,7 @@ export const net = {
     globalThis.fetch(input, init),
 };
 
-type ProtocolHandler = (request: Request) => Response | Promise<Response>;
+export type ProtocolHandler = (request: Request) => Response | Promise<Response>;
 const protocolHandlers = new Map<string, ProtocolHandler>();
 
 /**
@@ -283,5 +283,15 @@ export const shell = {
   /** Revealing a file on the server's desktop means nothing to a remote viewer. */
   showItemInFolder: (): never => {
     throw new Error('showing files in a folder is not available in headless mode');
+  },
+};
+
+/**
+ * Browser sessions exist only for Electron windows. The one user here is the desktop's radio web
+ * console window (`wadamesh-console.ts`); a browser tab opens the radio's page itself.
+ */
+export const session = {
+  fromPartition: (partition: string): never => {
+    throw new Error(`browser session '${partition}' is not available in headless mode`);
   },
 };

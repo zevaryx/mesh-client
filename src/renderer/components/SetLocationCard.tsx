@@ -8,10 +8,13 @@ import type { OurPosition } from '../lib/gpsSource';
 import type { LocationTrust } from '../lib/locationTrust';
 import {
   activateSavedLocation,
+  deactivateSavedLocation,
   type SavedLocation,
   saveNewLocation,
+  updateSavedLocation,
   useSavedLocations,
 } from '../lib/savedLocations';
+import type { Translate } from '../lib/translateTypes';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
 import { useLocationPromptStore } from '../stores/locationPromptStore';
 import { buttonClassName, IconButton } from './ui/Button';
@@ -19,25 +22,26 @@ import { INPUT_CLASS } from './ui/formClasses';
 
 export function savedLocationDisplayName(
   location: Pick<SavedLocation, 'name'>,
-  t: (key: string) => string,
+  t: Translate,
 ): string {
   return location.name.trim() || t('locationPrompt.defaultName');
 }
 
-interface LocationFormProps {
+export interface LocationFormProps {
   /** Prefill for the coordinates field (for example an approximate IP fix). */
   approximatePosition?: OurPosition | null;
   onSaved: (location: SavedLocation) => void;
   onCancel?: () => void;
 }
 
-/** Name + coordinates + "doesn't move" form; saving activates the new location. */
+/** Name + coordinates + "doesn't move" / prefer-over-radio form; saving activates the new location. */
 export function SavedLocationForm({ approximatePosition, onSaved, onCancel }: LocationFormProps) {
   const { t } = useTranslation();
   const idBase = useId();
   const [name, setName] = useState('');
   const [coords, setCoords] = useState('');
   const [fixed, setFixed] = useState(false);
+  const [preferOverDevice, setPreferOverDevice] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const save = () => {
@@ -47,7 +51,15 @@ export function SavedLocationForm({ approximatePosition, onSaved, onCancel }: Lo
       return;
     }
     setError(null);
-    onSaved(saveNewLocation({ name, lat: parsed.lat, lon: parsed.lon, fixed }));
+    onSaved(
+      saveNewLocation({
+        name,
+        lat: parsed.lat,
+        lon: parsed.lon,
+        fixed,
+        preferOverDevice,
+      }),
+    );
   };
 
   return (
@@ -117,6 +129,24 @@ export function SavedLocationForm({ approximatePosition, onSaved, onCancel }: Lo
           {t('locationPrompt.fixedLabel')}
         </label>
       </div>
+      <div className="flex items-center gap-2">
+        <input
+          id={`${idBase}-prefer-over-device`}
+          type="checkbox"
+          checked={preferOverDevice}
+          onChange={(e) => {
+            setPreferOverDevice(e.target.checked);
+          }}
+          aria-label={t('locationPrompt.preferStaticOverRadioLabel')}
+          className="accent-brand-green"
+        />
+        <label
+          htmlFor={`${idBase}-prefer-over-device`}
+          className="text-ink-300 text-body cursor-pointer"
+        >
+          {t('locationPrompt.preferStaticOverRadioLabel')}
+        </label>
+      </div>
       <div className="flex flex-wrap gap-2">
         <button
           type="submit"
@@ -155,7 +185,7 @@ export function SavedLocationForm({ approximatePosition, onSaved, onCancel }: Lo
   );
 }
 
-interface SetLocationCardProps {
+export interface SetLocationCardProps {
   ourPosition: OurPosition | null | undefined;
   trust: LocationTrust;
   /** Where the card renders: the startup strip can be dismissed; Diagnostics explains paused checks. */
@@ -178,20 +208,44 @@ export default function SetLocationCard({
 }: SetLocationCardProps) {
   const { t } = useTranslation();
   const headingId = useId();
+  const confirmOptsId = useId();
   const saved = useSavedLocations();
   const confirmLocation = useLocationPromptStore((s) => s.confirmLocation);
   const coordinateFormat = useCoordFormatStore((s) => s.coordinateFormat);
+  const active = saved.locations.find((l) => l.id === saved.activeId) ?? null;
   const [showForm, setShowForm] = useState(false);
+  const activeFixed = active?.fixed === true;
+  const activePrefer = active?.preferOverDevice === true;
+  const flagKey = `${active?.id ?? ''}:${activeFixed ? 1 : 0}:${activePrefer ? 1 : 0}`;
+  const [flagKeySeen, setFlagKeySeen] = useState(flagKey);
+  const [confirmFixed, setConfirmFixed] = useState(activeFixed);
+  const [confirmPreferOverDevice, setConfirmPreferOverDevice] = useState(activePrefer);
+  // Resync when the place or its saved flags change. Local toggles stay while the saved key is stable.
+  if (flagKey !== flagKeySeen) {
+    setFlagKeySeen(flagKey);
+    setConfirmFixed(activeFixed);
+    setConfirmPreferOverDevice(activePrefer);
+  }
 
   if (trust === 'trusted') return null;
-
-  const active = saved.locations.find((l) => l.id === saved.activeId) ?? null;
   const others = saved.locations.filter((l) => l.id !== saved.activeId);
   const confirming = trust === 'needsConfirm' && active != null && !showForm;
 
-  const selectLocation = (location: SavedLocation) => {
+  const selectLocation = (location: SavedLocation, opts?: { applyConfirmFlags?: boolean }) => {
     if (location.id !== saved.activeId) activateSavedLocation(location.id);
+    if (opts?.applyConfirmFlags) {
+      updateSavedLocation(location.id, {
+        fixed: confirmFixed,
+        preferOverDevice: confirmPreferOverDevice,
+      });
+    }
     confirmLocation(location.id);
+    setShowForm(false);
+    onLocationChanged?.();
+  };
+
+  const useRadioGps = () => {
+    deactivateSavedLocation();
     setShowForm(false);
     onLocationChanged?.();
   };
@@ -223,49 +277,100 @@ export default function SetLocationCard({
             {title}
           </h3>
           <p className="text-body text-orange-200">{body}</p>
+          {confirming && (
+            <p className="text-label text-orange-300">{t('locationPrompt.bodyConfirmHint')}</p>
+          )}
           {variant === 'diagnostics' && (
             <p className="text-label text-orange-300">{t('locationPrompt.diagnosticsPaused')}</p>
           )}
 
           {confirming ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  selectLocation(active);
-                }}
-                aria-label={t('locationPrompt.confirmYesAria', {
-                  name: savedLocationDisplayName(active, t),
-                })}
-                className={buttonClassName('primary', 'sm')}
-              >
-                {t('locationPrompt.confirmYes')}
-              </button>
-              {others.map((location) => (
+            <div className="space-y-2">
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    id={`${confirmOptsId}-fixed`}
+                    type="checkbox"
+                    checked={confirmFixed}
+                    onChange={(e) => {
+                      setConfirmFixed(e.target.checked);
+                    }}
+                    aria-label={t('locationPrompt.fixedLabel')}
+                    className="accent-brand-green"
+                  />
+                  <label
+                    htmlFor={`${confirmOptsId}-fixed`}
+                    className="text-body cursor-pointer text-orange-200"
+                  >
+                    {t('locationPrompt.fixedLabel')}
+                  </label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id={`${confirmOptsId}-prefer`}
+                    type="checkbox"
+                    checked={confirmPreferOverDevice}
+                    onChange={(e) => {
+                      setConfirmPreferOverDevice(e.target.checked);
+                    }}
+                    aria-label={t('locationPrompt.preferStaticOverRadioLabel')}
+                    className="accent-brand-green"
+                  />
+                  <label
+                    htmlFor={`${confirmOptsId}-prefer`}
+                    className="text-body cursor-pointer text-orange-200"
+                  >
+                    {t('locationPrompt.preferStaticOverRadioLabel')}
+                  </label>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  key={location.id}
                   type="button"
                   onClick={() => {
-                    selectLocation(location);
+                    selectLocation(active, { applyConfirmFlags: true });
                   }}
-                  aria-label={t('locationPrompt.switchTo', {
-                    name: savedLocationDisplayName(location, t),
+                  aria-label={t('locationPrompt.confirmYesAria', {
+                    name: savedLocationDisplayName(active, t),
                   })}
-                  className={buttonClassName('secondary', 'sm')}
+                  className={buttonClassName('primary', 'sm')}
                 >
-                  {savedLocationDisplayName(location, t)}
+                  {t('locationPrompt.confirmYes')}
                 </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => {
-                  setShowForm(true);
-                }}
-                aria-label={t('locationPrompt.newLocation')}
-                className={buttonClassName('ghost', 'sm')}
-              >
-                {t('locationPrompt.newLocation')}
-              </button>
+                {others.map((location) => (
+                  <button
+                    key={location.id}
+                    type="button"
+                    onClick={() => {
+                      selectLocation(location);
+                    }}
+                    aria-label={t('locationPrompt.switchTo', {
+                      name: savedLocationDisplayName(location, t),
+                    })}
+                    className={buttonClassName('secondary', 'sm')}
+                  >
+                    {savedLocationDisplayName(location, t)}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowForm(true);
+                  }}
+                  aria-label={t('locationPrompt.newLocation')}
+                  className={buttonClassName('ghost', 'sm')}
+                >
+                  {t('locationPrompt.newLocation')}
+                </button>
+                <button
+                  type="button"
+                  onClick={useRadioGps}
+                  aria-label={t('locationPrompt.useRadioGpsAria')}
+                  className={buttonClassName('ghost', 'sm')}
+                >
+                  {t('locationPrompt.useRadioGps')}
+                </button>
+              </div>
             </div>
           ) : (
             <>
@@ -302,6 +407,16 @@ export default function SetLocationCard({
                     : undefined
                 }
               />
+              {(trust === 'unknown' || trust === 'approximate') && saved.activeId != null && (
+                <button
+                  type="button"
+                  onClick={useRadioGps}
+                  aria-label={t('locationPrompt.useRadioGpsAria')}
+                  className={buttonClassName('ghost', 'sm')}
+                >
+                  {t('locationPrompt.useRadioGps')}
+                </button>
+              )}
             </>
           )}
         </div>

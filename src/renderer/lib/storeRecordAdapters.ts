@@ -1,16 +1,18 @@
 import {
-  formatMeshtasticNodeId,
   isMeshtasticBroadcastNodeNum,
   MESHTASTIC_BROADCAST_NODE_NUM,
 } from '@/shared/nodeNameUtils';
 import { MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } from '@/shared/reactionEmoji';
 import { parseReticulumCachedAttachmentsJson } from '@/shared/reticulumCachedAttachment';
 import { parseReticulumDeliveryMethod } from '@/shared/reticulumDeliveryMethod';
+import { canonicalizeReticulumDestinationHash } from '@/shared/reticulumDestinationHash';
 import { isAllowedReticulumReceivedVia } from '@/shared/reticulumMessageTransport';
 
 import type { MessageRecord, MessageTransport } from '../stores/messageStore';
 import type { NodeRecord } from '../stores/nodeStore';
+import { useReticulumIdentityStore } from '../stores/reticulumIdentityStore';
 import { observeSavedChatReceivedAt } from './chatReceiveOrder';
+import { capAndDedupeMeshNeighbors, capNeighborInfoReporters } from './meshNeighborLimits';
 import type { NeighborInfoEvent, TraceRouteEvent, WaypointEvent } from './protocols/Protocol';
 import {
   firstGraphemeCluster,
@@ -35,11 +37,24 @@ export interface ChatReactionRow {
   id?: number;
 }
 
+/** Register the outbound peer hash so a thread with no inbound row can still be cleared. */
+function registerOutboundReticulumToHash(toHash: string | null | undefined): void {
+  if (!toHash) return;
+  const canonical = canonicalizeReticulumDestinationHash(toHash);
+  if (!canonical) return;
+  const identity = useReticulumIdentityStore.getState().identity;
+  const ownLxmf = identity?.lxmf_hash
+    ? canonicalizeReticulumDestinationHash(identity.lxmf_hash)
+    : null;
+  const ownId = identity?.identity_hash
+    ? canonicalizeReticulumDestinationHash(identity.identity_hash)
+    : null;
+  if (canonical === ownLxmf || canonical === ownId) return;
+  registerReticulumDestinationHash(reticulumHashToNodeId(canonical), canonical);
+}
+
 /** Detect Reticulum LXMF tapback rows rehydrated from SQLite (emoji-only payload + parent hash). */
-export function isReticulumTapbackDbRow(row: {
-  reply_to_hash?: string | null;
-  payload: string;
-}): boolean {
+function isReticulumTapbackDbRow(row: { reply_to_hash?: string | null; payload: string }): boolean {
   if (!row.reply_to_hash) return false;
   const trimmed = row.payload.trim();
   if (!trimmed) return false;
@@ -122,12 +137,13 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
     : undefined;
   const reticulumReplyHash = record.reticulumReplyToHash;
   const rxHops = record.rxHops ?? record.hopCount;
+  // Bare hex (no Meshtastic `!`) — MessageRecord has no protocol; MeshCom/MeshCore must not show `!xxxxxxxx`.
+  const trimmedSender = record.senderName?.trim();
   return {
     ...(packetId != null ? { id: packetId } : {}),
     ...(packetId == null ? { storeId: record.id } : {}),
     sender_id: record.from,
-    sender_name:
-      record.senderName?.trim() || (record.from > 0 ? formatMeshtasticNodeId(record.from) : ''),
+    sender_name: trimmedSender || (record.from > 0 ? record.from.toString(16) : ''),
     payload: record.payload,
     channel: record.channelIndex,
     timestamp: record.timestamp,
@@ -154,6 +170,7 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
     replyPreviewText: record.replyPreviewText,
     replyPreviewSender: record.replyPreviewSender,
     ...(rxHops != null ? { rxHops } : {}),
+    ...(record.rxPathCallsigns?.length ? { rxPathCallsigns: [...record.rxPathCallsigns] } : {}),
     ...(record.rxPathHashSizeBytes === 1 ||
     record.rxPathHashSizeBytes === 2 ||
     record.rxPathHashSizeBytes === 3
@@ -169,6 +186,7 @@ export function messageRecordToChatMessage(record: MessageRecord): ChatMessage {
     ...(record.channelKey ? { channelKey: record.channelKey } : {}),
     ...(record.radioNodeId != null ? { radioNodeId: record.radioNodeId } : {}),
     ...(record.meshcoreDedupeKey ? { meshcoreDedupeKey: record.meshcoreDedupeKey } : {}),
+    ...(record.meshcoreWireText ? { meshcoreWireText: record.meshcoreWireText } : {}),
     ...(record.reticulumDeliveryMethod
       ? { reticulumDeliveryMethod: record.reticulumDeliveryMethod }
       : {}),
@@ -258,91 +276,162 @@ export function nodeRecordToMeshNode(record: NodeRecord): MeshNode {
     ...(record.reticulumDestinationHash
       ? { reticulum_destination_hash: record.reticulumDestinationHash }
       : {}),
+    ...(record.neighbors?.length ? { neighbors: capAndDedupeMeshNeighbors(record.neighbors) } : {}),
   };
 }
 
-/** Module cache for structural sharing across consecutive exports (App.tsx node map). */
-let prevNodeMapExport: Map<number, MeshNode> | null = null;
-let prevNodeRecordSnapshot: Map<number, NodeRecord> | null = null;
+/**
+ * `NodeRecord` objects and identity buckets (`Record<number, NodeRecord>`) are immutable once
+ * written to `nodeStore` (every upsert spreads a fresh record and a fresh identity bucket).
+ * WeakMaps turn repeated multi-protocol exports from O(n) into O(1) for unchanged buckets and
+ * O(changed rows) when a single node updates, while a bounded multi-slot snapshot ring preserves
+ * shallow-equal structural sharing across all 4 protocols without cross-protocol eviction.
+ */
+let meshNodeByRecord = new WeakMap<NodeRecord, MeshNode>();
+let meshNodeMapByBucket = new WeakMap<Record<number, NodeRecord>, Map<number, MeshNode>>();
+
+const MAX_NODE_MAP_EXPORT_SLOTS = 4;
+interface NodeMapExportSlot {
+  map: Map<number, MeshNode>;
+  snapshot: Map<number, NodeRecord>;
+}
+let nodeMapExportSlots: NodeMapExportSlot[] = [];
+
+/** Scalar fields that participate in structural sharing for the App node map. */
+const NODE_RECORD_COMPARE_KEYS = [
+  'nodeId',
+  'longName',
+  'shortName',
+  'hwModel',
+  'snr',
+  'rssi',
+  'batteryLevel',
+  'lastHeardAt',
+  'latitude',
+  'longitude',
+  'altitude',
+  'role',
+  'hopsAway',
+  'viaMqtt',
+  'hops',
+  'path',
+  'heardViaMqttOnly',
+  'heardViaMqtt',
+  'source',
+  'onRadio',
+  'favorited',
+  'voltage',
+  'channelUtilization',
+  'airUtilTx',
+  'temperature',
+  'relativeHumidity',
+  'barometricPressure',
+  'iaq',
+  'gasResistance',
+  'lux',
+  'windSpeed',
+  'windDirection',
+  'windGust',
+  'windLull',
+  'weight',
+  'rainfall1h',
+  'rainfall24h',
+  'lastPositionWarning',
+  'numPacketsRxBad',
+  'numRxDupe',
+  'numPacketsRx',
+  'numPacketsTx',
+  'noiseFloor',
+  'noiseFloorObservedAt',
+  'meshcoreLocalStats',
+  'publicKeyHex',
+  'reticulumDestinationHash',
+  'lightningStrikeCount1h',
+  'lightningDistanceKm',
+  'pm10Standard',
+  'pm25Standard',
+  'pm40Standard',
+  'pm100Standard',
+  'pmTemperature',
+  'pmHumidity',
+  'pmVocIdx',
+  'pmNoxIdx',
+  'mcuTemperature',
+  'co2',
+  'keyManuallyVerified',
+  'hasXeddsaSigned',
+  'firmwareVersion',
+  'neighbors',
+] as const satisfies readonly (keyof NodeRecord)[];
 
 function nodeRecordsShallowEqual(a: NodeRecord, b: NodeRecord): boolean {
-  return (
-    a.nodeId === b.nodeId &&
-    a.longName === b.longName &&
-    a.shortName === b.shortName &&
-    a.hwModel === b.hwModel &&
-    a.snr === b.snr &&
-    a.rssi === b.rssi &&
-    a.batteryLevel === b.batteryLevel &&
-    a.lastHeardAt === b.lastHeardAt &&
-    a.latitude === b.latitude &&
-    a.longitude === b.longitude &&
-    a.altitude === b.altitude &&
-    a.role === b.role &&
-    a.hopsAway === b.hopsAway &&
-    a.viaMqtt === b.viaMqtt &&
-    a.hops === b.hops &&
-    a.path === b.path &&
-    a.heardViaMqttOnly === b.heardViaMqttOnly &&
-    a.heardViaMqtt === b.heardViaMqtt &&
-    a.source === b.source &&
-    a.onRadio === b.onRadio &&
-    a.favorited === b.favorited &&
-    a.voltage === b.voltage &&
-    a.channelUtilization === b.channelUtilization &&
-    a.airUtilTx === b.airUtilTx &&
-    a.temperature === b.temperature &&
-    a.relativeHumidity === b.relativeHumidity &&
-    a.barometricPressure === b.barometricPressure &&
-    a.iaq === b.iaq &&
-    a.gasResistance === b.gasResistance &&
-    a.lux === b.lux &&
-    a.windSpeed === b.windSpeed &&
-    a.windDirection === b.windDirection &&
-    a.windGust === b.windGust &&
-    a.windLull === b.windLull &&
-    a.weight === b.weight &&
-    a.rainfall1h === b.rainfall1h &&
-    a.rainfall24h === b.rainfall24h &&
-    a.lastPositionWarning === b.lastPositionWarning &&
-    a.numPacketsRxBad === b.numPacketsRxBad &&
-    a.numRxDupe === b.numRxDupe &&
-    a.numPacketsRx === b.numPacketsRx &&
-    a.numPacketsTx === b.numPacketsTx &&
-    a.noiseFloor === b.noiseFloor &&
-    a.noiseFloorObservedAt === b.noiseFloorObservedAt &&
-    a.meshcoreLocalStats === b.meshcoreLocalStats &&
-    a.publicKeyHex === b.publicKeyHex &&
-    a.reticulumDestinationHash === b.reticulumDestinationHash &&
-    a.lightningStrikeCount1h === b.lightningStrikeCount1h &&
-    a.lightningDistanceKm === b.lightningDistanceKm &&
-    a.pm10Standard === b.pm10Standard &&
-    a.pm25Standard === b.pm25Standard &&
-    a.pm40Standard === b.pm40Standard &&
-    a.pm100Standard === b.pm100Standard &&
-    a.pmTemperature === b.pmTemperature &&
-    a.pmHumidity === b.pmHumidity &&
-    a.pmVocIdx === b.pmVocIdx &&
-    a.pmNoxIdx === b.pmNoxIdx &&
-    a.mcuTemperature === b.mcuTemperature &&
-    a.co2 === b.co2 &&
-    a.keyManuallyVerified === b.keyManuallyVerified &&
-    a.hasXeddsaSigned === b.hasXeddsaSigned &&
-    a.firmwareVersion === b.firmwareVersion
-  );
+  if (a === b) return true;
+  return NODE_RECORD_COMPARE_KEYS.every((key) => a[key] === b[key]);
+}
+
+export function nodeRecordToMeshNodeCached(record: NodeRecord): MeshNode {
+  const cached = meshNodeByRecord.get(record);
+  if (cached) return cached;
+  const node = nodeRecordToMeshNode(record);
+  meshNodeByRecord.set(record, node);
+  return node;
 }
 
 /** Reset export cache (tests only). */
 export function resetNodeRecordsToMeshNodeMapCacheForTests(): void {
-  prevNodeMapExport = null;
-  prevNodeRecordSnapshot = null;
+  meshNodeByRecord = new WeakMap<NodeRecord, MeshNode>();
+  meshNodeMapByBucket = new WeakMap<Record<number, NodeRecord>, Map<number, MeshNode>>();
+  nodeMapExportSlots = [];
+}
+
+function findMatchingNodeMapSlot(records: readonly NodeRecord[]): number {
+  for (let i = 0; i < nodeMapExportSlots.length; i++) {
+    const slot = nodeMapExportSlots[i];
+    if (slot.map.size !== records.length) continue;
+    if (records.length === 0 || slot.snapshot.has(records[0].nodeId)) {
+      return i;
+    }
+  }
+  if (records.length === 0) return -1;
+  // Growing or shrinking buckets should replace their protocol's existing slot instead of
+  // pinning up to MAX_NODE_MAP_EXPORT_SLOTS historical copies of the same table.
+  const sampleIds = [
+    records[0].nodeId,
+    records[Math.floor(records.length / 2)].nodeId,
+    records[records.length - 1].nodeId,
+  ];
+  const uniqueSamples = [...new Set(sampleIds)];
+  const minOverlap = uniqueSamples.length >= 2 ? 2 : 1;
+  for (let i = 0; i < nodeMapExportSlots.length; i++) {
+    const slot = nodeMapExportSlots[i];
+    if (slot.map.size === 0) continue;
+    const maxDelta = Math.max(64, Math.ceil(Math.max(slot.map.size, records.length) * 0.25));
+    if (Math.abs(slot.map.size - records.length) > maxDelta) continue;
+    let hits = 0;
+    for (const id of uniqueSamples) {
+      if (slot.snapshot.has(id)) hits += 1;
+    }
+    if (hits >= minOverlap) return i;
+  }
+  return -1;
+}
+
+function rememberNodeMapSlot(slotIndex: number, slot: NodeMapExportSlot): void {
+  if (slotIndex >= 0) {
+    nodeMapExportSlots.splice(slotIndex, 1);
+  } else if (nodeMapExportSlots.length >= MAX_NODE_MAP_EXPORT_SLOTS) {
+    nodeMapExportSlots.pop();
+  }
+  nodeMapExportSlots.unshift(slot);
 }
 
 export function nodeRecordsToMeshNodeMap(records: NodeRecord[]): Map<number, MeshNode> {
-  const prevMap = prevNodeMapExport;
-  const prevSnapshot = prevNodeRecordSnapshot;
-  if (prevMap && prevSnapshot && prevMap.size === records.length) {
-    let reuseEntireMap = true;
+  const slotIndex = findMatchingNodeMapSlot(records);
+  if (slotIndex >= 0) {
+    const slot = nodeMapExportSlots[slotIndex];
+    const prevMap = slot.map;
+    const prevSnapshot = slot.snapshot;
+    let reuseEntireMap = prevMap.size === records.length;
     const next = new Map<number, MeshNode>();
     for (const record of records) {
       const prevRecord = prevSnapshot.get(record.nodeId);
@@ -351,23 +440,45 @@ export function nodeRecordsToMeshNodeMap(records: NodeRecord[]): Map<number, Mes
         next.set(record.nodeId, prevNode);
       } else {
         reuseEntireMap = false;
-        next.set(record.nodeId, nodeRecordToMeshNode(record));
+        next.set(record.nodeId, nodeRecordToMeshNodeCached(record));
       }
     }
-    if (reuseEntireMap) {
+    if (reuseEntireMap && next.size === prevMap.size) {
+      if (slotIndex > 0) {
+        rememberNodeMapSlot(slotIndex, slot);
+      }
       return prevMap;
     }
-    prevNodeMapExport = next;
-    prevNodeRecordSnapshot = new Map(records.map((r) => [r.nodeId, r]));
+    rememberNodeMapSlot(slotIndex, {
+      map: next,
+      snapshot: new Map(records.map((r) => [r.nodeId, r])),
+    });
     return next;
   }
   const map = new Map<number, MeshNode>();
   for (const record of records) {
-    map.set(record.nodeId, nodeRecordToMeshNode(record));
+    map.set(record.nodeId, nodeRecordToMeshNodeCached(record));
   }
-  prevNodeMapExport = map;
-  prevNodeRecordSnapshot = new Map(records.map((r) => [r.nodeId, r]));
+  rememberNodeMapSlot(-1, {
+    map,
+    snapshot: new Map(records.map((r) => [r.nodeId, r])),
+  });
   return map;
+}
+
+/**
+ * O(1) cached export for an immutable `nodeStore` identity bucket (`s.nodes[identityId]`).
+ * Avoids `Object.values(byId)` and per-node scans whenever the bucket reference is unchanged.
+ */
+export function nodeRecordBucketToMeshNodeMap(
+  byId: Record<number, NodeRecord> | undefined,
+): Map<number, MeshNode> {
+  if (!byId) return new Map<number, MeshNode>();
+  const cached = meshNodeMapByBucket.get(byId);
+  if (cached) return cached;
+  const next = nodeRecordsToMeshNodeMap(Object.values(byId));
+  meshNodeMapByBucket.set(byId, next);
+  return next;
 }
 
 export function meshNodeToNodeRecord(node: MeshNode): NodeRecord {
@@ -440,6 +551,7 @@ export function meshNodeToNodeRecord(node: MeshNode): NodeRecord {
     hasXeddsaSigned: node.has_xeddsa_signed,
     reticulumDestinationHash: node.reticulum_destination_hash,
     firmwareVersion: node.firmware_version,
+    ...(node.neighbors?.length ? { neighbors: capAndDedupeMeshNeighbors(node.neighbors) } : {}),
   };
 }
 
@@ -473,14 +585,16 @@ export function neighborInfoEventsToRecordMap(
   byNode: Record<number, NeighborInfoEvent>,
 ): Map<number, NeighborInfoRecord> {
   const map = new Map<number, NeighborInfoRecord>();
-  for (const event of Object.values(byNode)) {
+  for (const event of Object.values(capNeighborInfoReporters(byNode))) {
     map.set(event.nodeId, {
       nodeId: event.nodeId,
-      neighbors: event.neighbors.map((n): MeshNeighbor => ({
-        nodeId: n.nodeId,
-        snr: n.snr,
-        lastRxTime: n.lastRxTime,
-      })),
+      neighbors: capAndDedupeMeshNeighbors(
+        event.neighbors.map((n): MeshNeighbor => ({
+          nodeId: n.nodeId,
+          snr: n.snr,
+          lastRxTime: n.lastRxTime,
+        })),
+      ),
       timestamp: event.timestamp,
     });
   }
@@ -530,6 +644,7 @@ export function chatMessageToMessageRecord(msg: ChatMessage): MessageRecord {
     replyPreviewText: msg.replyPreviewText,
     replyPreviewSender: msg.replyPreviewSender,
     ...(msg.rxHops != null ? { rxHops: msg.rxHops } : {}),
+    ...(msg.rxPathCallsigns?.length ? { rxPathCallsigns: [...msg.rxPathCallsigns] } : {}),
     ...(msg.rxPathHashSizeBytes === 1 ||
     msg.rxPathHashSizeBytes === 2 ||
     msg.rxPathHashSizeBytes === 3
@@ -548,6 +663,21 @@ export function chatMessageToMessageRecord(msg: ChatMessage): MessageRecord {
     ...(msg.channelKey ? { channelKey: msg.channelKey } : {}),
     ...(msg.radioNodeId != null ? { radioNodeId: msg.radioNodeId } : {}),
     ...(msg.meshcoreDedupeKey ? { meshcoreDedupeKey: msg.meshcoreDedupeKey } : {}),
+    ...(msg.meshcoreWireText ? { meshcoreWireText: msg.meshcoreWireText } : {}),
+    ...(msg.reticulumDeliveryMethod
+      ? { reticulumDeliveryMethod: msg.reticulumDeliveryMethod }
+      : {}),
+    ...(msg.reticulumAttachmentPath
+      ? { reticulumAttachmentPath: msg.reticulumAttachmentPath }
+      : {}),
+    ...(msg.reticulumAttachments?.length ? { reticulumAttachments: msg.reticulumAttachments } : {}),
+    ...(msg.reticulumAttachmentKind
+      ? { reticulumAttachmentKind: msg.reticulumAttachmentKind }
+      : {}),
+    ...(msg.reticulumAudioMode != null ? { reticulumAudioMode: msg.reticulumAudioMode } : {}),
+    ...(msg.reticulumAudioDurationSec != null
+      ? { reticulumAudioDurationSec: msg.reticulumAudioDurationSec }
+      : {}),
   };
 }
 
@@ -571,6 +701,7 @@ export function reticulumDbRowToMessageRecord(row: {
 }): MessageRecord {
   const from = reticulumHashToNodeId(row.sender_id);
   registerReticulumDestinationHash(from, row.sender_id);
+  registerOutboundReticulumToHash(row.to_hash);
   observeSavedChatReceivedAt(row.received_at);
   const messageHash =
     row.message_hash ?? computeReticulumMessageHash(row.sender_id, row.timestamp, row.payload);

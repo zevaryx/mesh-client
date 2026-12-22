@@ -13,14 +13,18 @@ import { Mesh } from '@meshtastic/protobufs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
+import { OFFLINE_MESHTASTIC_IDENTITY_ID } from '../../shared/offlineProtocolIdentityIds';
+
 vi.mock('electron', async () => import('./electronShim'));
 
 const { BrowserWindow, configureHeadlessApp } = await import('./electronShim');
+const { assertIpcSender } = await import('../validate-ipc-sender');
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
 const { createHeadlessWebServer } = await import('./webServer');
 const { closeDatabase, getDatabase, initDatabase } = await import('../database');
 const { registerMeshtasticDbIpcHandlers } = await import('../ipc/db-meshtastic-handlers');
-const { registerMeshcoreDbIpcHandlers } = await import('../ipc/db-meshcore-handlers');
+const { registerIdentityHydrationIpc, registerMeshcoreDbIpcHandlers } =
+  await import('../ipc/db-meshcore-handlers');
 const { destroyRegisteredTcpBridgeSockets, registerTcpBridgeIpcHandlers } =
   await import('../ipc/tcp-bridge');
 const { validateHttpHost } = await import('../httpHostValidation');
@@ -68,7 +72,7 @@ describe('headless Meshtastic link keeper', () => {
       (await headlessIpcRegistry.invoke(
         'db:getMessages',
         { senderFrame: { url: HEADLESS_SENDER_URL }, sender: { id: 99 }, reply: () => {} },
-        [0],
+        [OFFLINE_MESHTASTIC_IDENTITY_ID, 0],
       )) as { payload: string }[]
     ).map((m) => m.payload);
 
@@ -104,7 +108,8 @@ describe('headless Meshtastic link keeper', () => {
     initDatabase();
     registerMeshtasticDbIpcHandlers();
     // `db:getMessages` comes from the identity-hydration handlers registered here.
-    await registerMeshcoreDbIpcHandlers();
+    registerMeshcoreDbIpcHandlers();
+    await registerIdentityHydrationIpc();
     fs.writeFileSync(path.join(dataDir, 'index.html'), '<html><head></head></html>');
     fs.writeFileSync(path.join(dataDir, 'bridge.js'), '');
 
@@ -150,6 +155,7 @@ describe('headless Meshtastic link keeper', () => {
     });
     const window = new BrowserWindow(server.broadcast);
     registerTcpBridgeIpcHandlers({
+      assertIpcSender,
       getMainWindow: () => window,
       validateHost: validateHttpHost,
       meshtasticTap: backend.taps.tcp,

@@ -13,6 +13,7 @@ import {
   MESHCORE_ROOM_SYNC_SETTING_PREFIX,
   MESHTASTIC_REMOTE_ADMIN_KEY_SETTING_PREFIX,
 } from '../../shared/appSettingsKeyPrefixes';
+import { HOBBYIST_SETTING_KEYS } from '../../shared/hobbyistGapsContracts';
 import { PREVENT_SLEEP_SETTING_KEY } from '../../shared/powerSavePolicy';
 import {
   DURABLE_RENDERER_SETTING_MAX_LENGTH,
@@ -46,6 +47,7 @@ const APP_SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'storeForwardHistoryProfile',
   'reduceMotion',
   'use24HourTime',
+  'displayUnits',
   'notificationSounds',
   'alwaysShowMessageActions',
   'reticulumAutostart',
@@ -65,6 +67,9 @@ const APP_SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'meshtasticRemoteAdminKeyByNode',
   'scheduledBroadcastsEnabled',
   'meshcomCallsignWatchlist',
+  HOBBYIST_SETTING_KEYS.localApiEnabled,
+  HOBBYIST_SETTING_KEYS.localApiAuthEnabled,
+  HOBBYIST_SETTING_KEYS.localApiPort,
   // Keep the string literal so index.contract.test allowlist scanning sees it.
   'verboseLogging',
 ]);
@@ -121,10 +126,10 @@ export function registerAppSettingsIpcHandlers(deps: AppSettingsIpcDeps): void {
       throw new Error('IPC sender validation failed');
     }
     try {
-      const rows = deps.getDatabase().prepareOnce('SELECT key, value FROM app_settings').all() as {
+      const rows = deps.getDatabase().prepareOnce('SELECT key, value FROM app_settings').all<{
         key: string;
         value: string;
-      }[];
+      }>();
       const out: Record<string, string> = {};
       for (const row of rows) {
         // The AI provider config holds an API key: main reads it, renderers never do.

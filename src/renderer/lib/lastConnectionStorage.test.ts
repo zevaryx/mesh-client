@@ -8,12 +8,14 @@ vi.mock('./serialPortClaim', async (importOriginal) => {
 });
 
 import {
+  buildMeshcomConnectionParamsFromLastConnection,
   buildMeshcoreConnectionParamsFromLastConnection,
   buildMeshtasticConnectionParamsFromLastConnection,
   isMeshcomMeshtasticOnlyTcpLastConnection,
   type LastConnection,
   loadLastBleDeviceId,
   loadLastConnection,
+  rehydrateMeshcomConnectionParamsFromStorage,
   rehydrateMeshcoreConnectionParamsFromStorage,
   rehydrateMeshtasticConnectionParamsFromStorage,
   resolveLastBlePeripheralId,
@@ -154,6 +156,44 @@ describe('lastConnectionStorage reconnect rehydrate', () => {
     });
   });
 
+  it('builds and rehydrates MeshCom BLE/serial/KISS params from last connection', () => {
+    expect(
+      buildMeshcomConnectionParamsFromLastConnection({
+        type: 'ble',
+        bleDeviceId: 'aabbccddeeff00112233445566778899',
+      }),
+    ).toEqual({
+      rfType: 'ble',
+      blePeripheralId: 'aabbccddeeff00112233445566778899',
+    });
+    expect(
+      buildMeshcomConnectionParamsFromLastConnection({
+        type: 'serial',
+        serialPortId: 'cu.usbserial-meshcom',
+      }),
+    ).toEqual({
+      rfType: 'serial',
+      serialPortId: 'cu.usbserial-meshcom',
+    });
+    expect(
+      buildMeshcomConnectionParamsFromLastConnection({
+        type: 'http',
+        httpAddress: '192.168.1.20:8001',
+      }),
+    ).toEqual({
+      rfType: 'http',
+      httpAddress: '192.168.1.20:8001',
+    });
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcom',
+      JSON.stringify({ type: 'ble', bleDeviceId: 'aabbccddeeff00112233445566778899' }),
+    );
+    expect(rehydrateMeshcomConnectionParamsFromStorage()).toEqual({
+      rfType: 'ble',
+      blePeripheralId: 'aabbccddeeff00112233445566778899',
+    });
+  });
+
   it('returns null for malformed last-connection JSON', () => {
     localStorage.setItem('mesh-client:lastConnection:meshcore', '{not-json');
     expect(loadLastConnection('meshcore')).toBeNull();
@@ -213,6 +253,14 @@ describe('lastConnectionStorage reconnect rehydrate', () => {
       JSON.stringify({ type: 'serial', serialPortId: 'meshcom-usb-port' }),
     );
     expect(resolveLastSerialPortId('meshcom')).toBe('meshcom-usb-port');
+  });
+
+  it('resolveLastHttpAddress accepts netconsole for MeshCom NET Console reconnect', () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcom',
+      JSON.stringify({ type: 'netconsole', httpAddress: '192.168.1.20:2323' }),
+    );
+    expect(resolveLastHttpAddress('meshcom')).toBe('192.168.1.20:2323');
   });
 
   it('resolveLastHttpAddress accepts tcp type and ignores ble leftovers', () => {

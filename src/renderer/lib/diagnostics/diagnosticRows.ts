@@ -24,7 +24,7 @@ export const FOREIGN_LORA_RF_CONDITIONS = new Set([
  * RF conditions removed from the engine but that may still appear in persisted snapshots.
  * Drop on load so they no longer contribute to Diagnostics Attention.
  */
-export const RETIRED_RF_CONDITIONS = new Set(['Excessive Flooding']);
+const RETIRED_RF_CONDITIONS = new Set(['Excessive Flooding']);
 
 /** Remove RF rows for conditions the engine no longer emits. */
 export function filterRetiredRfDiagnosticRows(rows: DiagnosticRow[]): DiagnosticRow[] {
@@ -107,7 +107,7 @@ export function meshHasRoutingAnomaliesFromRows(rows: DiagnosticRow[]): boolean 
   return false;
 }
 
-export function rfDiagnosesToRows(nodeId: number, findings: RFDiagnosis[]): RfDiagnosticRow[] {
+function rfDiagnosesToRows(nodeId: number, findings: RFDiagnosis[]): RfDiagnosticRow[] {
   const now = Date.now();
   return findings.map((f) => ({
     kind: 'rf' as const,
@@ -136,7 +136,7 @@ export function replaceRoutingRowsFromMap(
 }
 
 /**
- * Remove telemetry-driven RF rows for nodeId, preserve Foreign LoRa rows for that node, then append new findings.
+ * Remove telemetry-driven RF rows for nodeId, preserve Foreign LoRa and Reticulum rows for that node, then append new findings.
  */
 export function replaceRfRowsForNode(
   current: DiagnosticRow[],
@@ -144,7 +144,42 @@ export function replaceRfRowsForNode(
   findings: RFDiagnosis[],
 ): DiagnosticRow[] {
   const withoutRf = current.filter(
-    (r) => r.kind !== 'rf' || r.nodeId !== nodeId || FOREIGN_LORA_RF_CONDITIONS.has(r.condition),
+    (r) =>
+      r.kind !== 'rf' ||
+      r.nodeId !== nodeId ||
+      FOREIGN_LORA_RF_CONDITIONS.has(r.condition) ||
+      isReticulumDiagnosticRow(r),
   );
   return [...withoutRf, ...rfDiagnosesToRows(nodeId, findings)];
+}
+
+/**
+ * Single-pass O(R + N) batch replacement of telemetry-driven RF rows across many remote nodes
+ * (avoids repeated O(N * R) array filtering inside `runReanalysis`).
+ */
+export function replaceRfRowsForNodes(
+  current: DiagnosticRow[],
+  findingsByNode: ReadonlyMap<number, RFDiagnosis[] | null>,
+  preserveRestoredRf: boolean,
+): DiagnosticRow[] {
+  if (findingsByNode.size === 0) return current;
+  const replaceNodeIds = new Set<number>();
+  const appended: RfDiagnosticRow[] = [];
+  for (const [nodeId, findings] of findingsByNode) {
+    if (findings && findings.length > 0) {
+      replaceNodeIds.add(nodeId);
+      appended.push(...rfDiagnosesToRows(nodeId, findings));
+    } else if (!preserveRestoredRf) {
+      replaceNodeIds.add(nodeId);
+    }
+  }
+  if (replaceNodeIds.size === 0) return current;
+  const withoutRf = current.filter(
+    (r) =>
+      r.kind !== 'rf' ||
+      !replaceNodeIds.has(r.nodeId) ||
+      FOREIGN_LORA_RF_CONDITIONS.has(r.condition) ||
+      isReticulumDiagnosticRow(r),
+  );
+  return appended.length > 0 ? [...withoutRf, ...appended] : withoutRf;
 }

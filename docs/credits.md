@@ -19,6 +19,18 @@
 - [W0RMT](https://github.com/RobertMTalbot)
 - [cappuccinocosmico](https://github.com/cappuccinocosmico/) - NixOS and Nix Flake Packaging
 
+## Boundary pack data
+
+Boundary packs are user-imported and are not bundled. The builder supports these sources; packs carry their own licence and attribution:
+
+- U.S. Census Bureau TIGER/Line (public domain)
+- Statistics Canada census subdivisions (Statistics Canada Open Licence)
+- Québec MRNF administrative boundaries (CC-BY 4.0) and Ontario municipal boundaries (Open Government Licence – Ontario)
+- Office for National Statistics / OS Boundary-Line (Open Government Licence v3)
+- Eurostat GISCO LAU (free reuse with attribution; verify redistribution terms)
+- Land Information New Zealand (CC BY 4.0)
+- OpenStreetMap administrative boundaries (ODbL 1.0, © OpenStreetMap contributors) — ODbL packs stay separate from the GPL application and from other sources
+
 ## Colorado Mesh
 
 Thanks to the [Colorado Mesh](https://coloradomesh.org) community for fostering open-source Meshtastic, MeshCore, and Reticulum development in Colorado.
@@ -30,6 +42,7 @@ We were inspired by features from these projects:
 - [Meshtastic](https://github.com/meshtastic): Open-source, off-grid mesh communication ecosystem
 - [MeshCore](https://github.com/meshcore-dev): Lightweight hybrid routing mesh protocol for packet radios
 - [Reticulum](https://reticulum.network/): Cryptographic mesh networking stack; mesh-client integrates via rsReticulum/rsLXMF sidecar
+- [rngit-rs](https://github.com/rettui-dev/rngit-rs): Git over Reticulum client and hosting library embedded in the Reticulum sidecar (Reticulum License)
 - [meshcore-open](https://github.com/zjs81/meshcore-open): Flutter client for MeshCore devices
 - [meshtastic-cli](https://github.com/statico/meshtastic-cli): Terminal UI for monitoring Meshtastic mesh networks
 - [Mesh Monitor](https://meshmonitor.org/): Web-based mesh network monitoring dashboard
@@ -39,6 +52,13 @@ We were inspired by features from these projects:
 - [MECP](https://mecp.radio/) ([protocol](https://github.com/mecp-org/MECP), [engine/app](https://github.com/mecp-org/mecp-app)): Mesh Emergency Communication Protocol — structured emergency text for LoRa mesh (engine GPLv3; language packs CC BY 4.0; protocol CC0)
 - [MeshCoreTracker](https://github.com/CopIXus/MeshCoreTracker): GPS tracker firmware for MeshCore radios; inspired parsing of compact tracker-fix messages (`!MT1`) with role tags and rename-safe, identity-based TAK marker IDs
 - [MeshcoreToTAK](https://github.com/CopIXus/MeshcoreToTAK): MeshCore-to-TAK gateway firmware; inspired role-based CoT styling, ordered unit-name filters, MeshCore channel to TAK GeoChat mirroring, and MIL-STD-2525 contact symbology
+- [MeshcomWebDesk](https://github.com/DH1FR/MeshcomWebDesk): MeshCom desktop companion; EXTUDP + KISS/TCP, NET Console, and HMAC challenge-response auth
+- [gomeshcom-client](https://github.com/logocomune/gomeshcom-client): MeshCom web companion; EXTUDP / serial / NETConsole protocol docs and transport behavior
+- [Live Mesh Map World](https://github.com/sauveteur71/live-mesh-map-world): Self-hosted Meshtastic/MeshCore live map; inspired measured RF links, hot corridors, terrain coverage, packet replay, alert sectors, and crisis map mode
+- [Meshpoint](https://github.com/KMX415/meshpoint): LoRa concentrator gateway dashboard; inspired Topology Links / weak-link styling, measured RSSI hearability circles, and unplotted-node map chrome
+- [MESHTop](https://github.com/HamRadioDude/MESHTop): MeshCore desk map/messenger; inspired watched-node glance, day/night basemap, live rate chrome, who-can-hear-me overlay, Live traffic watch-from-hop, and regional Chatter feed
+- [NOTORYX / MeshMayhem SARNEG](https://meshmayhem.org/sarneg/): Field digit code (SARNEG) and SARDOT bearing/distance overlay for mesh chat; inspired NOTORYX-compatible `[SARNEG]` / `SARNEG1:` wire format and chat encode/decode UX
+- [wadamesh](https://github.com/ALLFATHER-BV/wadamesh): Touch-UI MeshCore firmware for ESP32 handhelds; inspired PMTiles offline-map archives, cross-client MeshCore reaction interop, offline place naming, the mesh radar (constellation) view, per-node traffic reporting, contact-card chat messages, message route replay, radio health history, path-hash collision reporting, Link Test / Rep Check, the mesh analytics views (traffic mix, hops, path-hash widths, adverts, heard repeaters, links, route flap, SNR, DX), the MeshCore terminal, and the WADAMESH device bridge (WebSocket companion transport plus separate web-console window)
 
 ### Bundled binaries
 
@@ -58,15 +78,16 @@ Application source (Electron main / preload / renderer) is **GPL-3.0-or-later**;
 
 ### Vendored
 
-| Source / file                                                                                                                                                                                                                          | License           | Role                                                                                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `micron-parser-js`                                                                                                                                                                                                                     | MIT               | Nomad Micron (.mu) → HTML (RFnexus)                                                                                                                              |
-| `src/renderer/lib/mecp/engine/` ([mecp-org/mecp-app](https://github.com/mecp-org/mecp-app); freetext from [mecp-org/MECP](https://github.com/mecp-org/MECP) 1.4.1)                                                                     | GPLv3             | MECP encode/decode engine                                                                                                                                        |
-| `src/renderer/lib/mecp/languages/*.json`                                                                                                                                                                                               | CC BY 4.0         | MECP localized code/category strings (see upstream `LICENSE-LANGUAGES`)                                                                                          |
-| `resources/geo/cities15000.tsv` ([GeoNames](https://www.geonames.org/))                                                                                                                                                                | CC BY 4.0         | Offline place lookup for weather forecasts on the map (`scripts/build-geo-gazetteer.mjs`)                                                                        |
-| `reticulum-sidecar/vendor/ratspeak_vault.rs` ([ratspeak/Ratspeak](https://github.com/ratspeak/Ratspeak))                                                                                                                               | AGPL-3.0-or-later | Ratspeak identity vault (Argon2id passcode sealing); upstream commit cited in the file header                                                                    |
-| `src/renderer/lib/reticulum/lxmface.ts` ([ratspeak/LXMFace](https://github.com/ratspeak/LXMFace), adapted from [download13/blockies](https://github.com/download13/blockies))                                                          | MIT               | Deterministic identicon SVG for LXMF destination hashes                                                                                                          |
-| `src/renderer/lib/flasher/` `rnode.ts`, `nrf52DfuFlasher.ts`, `binaryUtils.ts`, `displayUtils.ts`, `md5.ts`, `firmwareConfigs.ts`, `firmwareDownloadUrls.ts` ([liamcottle/rnode-flasher](https://github.com/liamcottle/rnode-flasher)) | MIT               | RNode KISS protocol, nRF52 DFU flasher, helpers and product catalog ported from rnode-flasher ([license](../src/renderer/lib/flasher/LICENSE-rnode-flasher.txt)) |
+| Source / file                                                                                                                                                                                                                          | License           | Role                                                                                                                                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `micron-parser-js`                                                                                                                                                                                                                     | MIT               | Nomad Micron (.mu) → HTML (RFnexus)                                                                                                                                                                |
+| `src/renderer/lib/mecp/engine/` ([mecp-org/mecp-app](https://github.com/mecp-org/mecp-app); freetext from [mecp-org/MECP](https://github.com/mecp-org/MECP) 1.5.0)                                                                     | GPLv3             | MECP encode/decode engine                                                                                                                                                                          |
+| `src/renderer/lib/mecp/languages/*.json`                                                                                                                                                                                               | CC BY 4.0         | MECP localized code/category strings (see upstream `LICENSE-LANGUAGES`)                                                                                                                            |
+| `resources/geo/cities15000.tsv` ([GeoNames](https://www.geonames.org/))                                                                                                                                                                | CC BY 4.0         | Offline place lookup for weather forecasts on the map (`scripts/build-geo-gazetteer.mjs`)                                                                                                          |
+| `reticulum-sidecar/vendor/ratspeak_vault.rs` ([ratspeak/ratspeak-core](https://github.com/ratspeak/ratspeak-core))                                                                                                                     | AGPL-3.0-or-later | Ratspeak identity vault (Argon2id passcode sealing); upstream commit cited in the file header                                                                                                      |
+| `src/renderer/lib/reticulum/lxmface.ts` ([ratspeak/LXMFace](https://github.com/ratspeak/LXMFace), adapted from [download13/blockies](https://github.com/download13/blockies))                                                          | MIT               | Deterministic identicon SVG for LXMF destination hashes                                                                                                                                            |
+| `src/renderer/lib/flasher/` `rnode.ts`, `nrf52DfuFlasher.ts`, `binaryUtils.ts`, `displayUtils.ts`, `md5.ts`, `firmwareConfigs.ts`, `firmwareDownloadUrls.ts` ([liamcottle/rnode-flasher](https://github.com/liamcottle/rnode-flasher)) | MIT               | RNode KISS protocol, nRF52 DFU flasher, helpers and product catalog ported from rnode-flasher ([license](../src/renderer/lib/flasher/LICENSE-rnode-flasher.txt))                                   |
+| `src/renderer/lib/meshcoreMqttIataAirports.json` (derived subset of [michaelhart/iata](https://github.com/michaelhart/iata) `airports.csv`; GitHub SPDX [CC-BY-SA-4.0](https://github.com/michaelhart/iata))                           | CC-BY-SA-4.0      | Compact MeshCore MQTT Area IATA picklist (code/name/city/lat/lon). Regenerated via `pnpm run docs:iata-airports`; includes documented coordinate overrides (e.g. JUH) when upstream rows are wrong |
 
 ### Chat translation
 

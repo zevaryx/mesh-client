@@ -1,7 +1,9 @@
 import type { RefObject } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  buildChatMessageVirtualizerKeys,
+  buildRoomPostVirtualizerKeys,
   CHAT_LINK_PREVIEW_ESTIMATE_PX,
   CHAT_UNREAD_DIVIDER_ESTIMATE_EXTRA_PX,
   createChatScrollAdjustPredicate,
@@ -12,10 +14,10 @@ import {
   findMessageIndexByKey,
   findMessageIndexByReticulumHash,
   getChatDayKey,
-  getChatMessageVirtualizerKey,
+  pruneVirtualizerItemSizeCache,
   revealElementWithinContainer,
   roomPostRowKey,
-  roomPostVirtualizerKey,
+  scheduleVirtualRowRemeasure,
   scrollElementWithinContainer,
 } from './chatScrollUtils';
 import type { ChatMessage } from './types';
@@ -87,7 +89,7 @@ describe('createChatScrollAdjustPredicate', () => {
 
   it('returns false when scrolling backward', () => {
     const adjust = makePredicate();
-    expect(adjust(item, 0, mockInstance('backward', true) as never)).toBe(false);
+    expect(adjust(item, 0, mockInstance('backward', true))).toBe(false);
   });
 
   it.each(['backward', 'forward', null] as const)(
@@ -95,53 +97,43 @@ describe('createChatScrollAdjustPredicate', () => {
     (dir) => {
       const adjust = makePredicate({ isPinned: false });
       expect(
-        adjust(
-          item,
-          -37,
-          mockInstance(dir, false, { measured: false, scrollOffset: 1000 }) as never,
-        ),
+        adjust(item, -37, mockInstance(dir, false, { measured: false, scrollOffset: 1000 })),
       ).toBe(true);
     },
   );
 
   it('does not compensate a re-measured row above the fold while scrolling backward', () => {
     const adjust = makePredicate({ isPinned: false });
-    expect(
-      adjust(item, -37, mockInstance('backward', false, { scrollOffset: 1000 }) as never),
-    ).toBe(false);
+    expect(adjust(item, -37, mockInstance('backward', false, { scrollOffset: 1000 }))).toBe(false);
   });
 
   it('does not compensate first measurement of a row below the fold while scrolling backward', () => {
     const adjust = makePredicate({ isPinned: false });
     expect(
-      adjust(
-        item,
-        -37,
-        mockInstance('backward', false, { measured: false, scrollOffset: 0 }) as never,
-      ),
+      adjust(item, -37, mockInstance('backward', false, { measured: false, scrollOffset: 0 })),
     ).toBe(false);
   });
 
   it('returns false when virtualizer is no longer at end (stale pin ref)', () => {
     const adjust = makePredicate({ isPinned: true });
-    expect(adjust(item, 0, mockInstance('forward', false) as never)).toBe(false);
-    expect(adjust(item, 0, mockInstance(null, false) as never)).toBe(false);
+    expect(adjust(item, 0, mockInstance('forward', false))).toBe(false);
+    expect(adjust(item, 0, mockInstance(null, false))).toBe(false);
   });
 
   it('returns false at unread divider index', () => {
     const adjust = makePredicate({ unreadStartIndex: 2 });
-    expect(adjust(item, 0, mockInstance('forward', true) as never)).toBe(false);
+    expect(adjust(item, 0, mockInstance('forward', true))).toBe(false);
   });
 
   it('returns false when not pinned to bottom', () => {
     const adjust = makePredicate({ isPinned: false });
-    expect(adjust(item, 0, mockInstance('forward', true) as never)).toBe(false);
+    expect(adjust(item, 0, mockInstance('forward', true))).toBe(false);
   });
 
   it('returns true when pinned, at end, and not on unread divider', () => {
     const adjust = makePredicate();
-    expect(adjust(item, 0, mockInstance('forward', true) as never)).toBe(true);
-    expect(adjust(item, 0, mockInstance(null, true) as never)).toBe(true);
+    expect(adjust(item, 0, mockInstance('forward', true))).toBe(true);
+    expect(adjust(item, 0, mockInstance(null, true))).toBe(true);
   });
 });
 
@@ -226,19 +218,35 @@ describe('findIndexByRowKey', () => {
   });
 });
 
-describe('getChatMessageVirtualizerKey', () => {
-  it('keeps keys unique when timestamp and packetId match at different indices', () => {
-    const msg = makeMsg({ timestamp: 1000, packetId: 42 });
-    expect(getChatMessageVirtualizerKey(msg, 0)).not.toBe(getChatMessageVirtualizerKey(msg, 1));
+describe('buildChatMessageVirtualizerKeys', () => {
+  it('keeps keys unique when timestamp and packetId match in the same list', () => {
+    const a = makeMsg({ timestamp: 1000, packetId: 42 });
+    const b = makeMsg({ timestamp: 1000, packetId: 42 });
+    const keys = buildChatMessageVirtualizerKeys([a, b]);
+    expect(keys[0]).not.toBe(keys[1]);
   });
 
-  it('uses db id prefix when message has SQLite id', () => {
-    const msg = makeMsg({ id: 7, timestamp: 1000, packetId: 42 });
-    expect(getChatMessageVirtualizerKey(msg, 3)).toBe('db-7-3');
+  it('uses stable db id key independent of list index across ring-buffer eviction', () => {
+    const first = makeMsg({ id: 6, timestamp: 900, packetId: 41 });
+    const second = makeMsg({ id: 7, timestamp: 1000, packetId: 42 });
+    const third = makeMsg({ id: 8, timestamp: 1100, packetId: 43 });
+    const beforeEvict = buildChatMessageVirtualizerKeys([first, second]);
+    const afterEvict = buildChatMessageVirtualizerKeys([second, third]);
+    expect(beforeEvict[1]).toBe('db-7');
+    expect(afterEvict[0]).toBe('db-7');
+  });
+
+  it('prefers storeId over timestamp fallback so Reticulum rows with colliding timestamps keep stable keys across eviction', () => {
+    const first = makeMsg({ timestamp: 1000, sender_id: 99, storeId: 'rns-hash-1' });
+    const second = makeMsg({ timestamp: 1000, sender_id: 99, storeId: 'rns-hash-2' });
+    const beforeEvict = buildChatMessageVirtualizerKeys([first, second]);
+    expect(beforeEvict).toEqual(['store-rns-hash-1', 'store-rns-hash-2']);
+    const afterEvict = buildChatMessageVirtualizerKeys([second]);
+    expect(afterEvict).toEqual(['store-rns-hash-2']);
   });
 });
 
-describe('roomPostVirtualizerKey', () => {
+describe('buildRoomPostVirtualizerKeys', () => {
   it('content row key tells two same-second posts from one sender apart by their text', () => {
     const ts = 1_710_000_000_500;
     const a = makeMsg({ timestamp: ts, sender_id: 99, payload: 'hi', roomServerId: 1 });
@@ -246,14 +254,45 @@ describe('roomPostVirtualizerKey', () => {
     expect(roomPostRowKey(a)).not.toBe(roomPostRowKey(b));
   });
 
-  it('virtualizer keys stay unique for colliding content keys (same text, same second)', () => {
+  it('virtualizer keys stay unique for colliding content keys without embedding full payload or shifting on eviction', () => {
     const ts = 1_710_000_000_500;
+    const bigPayload = 'x'.repeat(512);
     const posts = [
-      makeMsg({ timestamp: ts, sender_id: 99, payload: 'hi', roomServerId: 1 }),
-      makeMsg({ timestamp: ts + 100, sender_id: 99, payload: 'hi', roomServerId: 1 }),
+      makeMsg({ timestamp: ts, sender_id: 99, payload: bigPayload, roomServerId: 1 }),
+      makeMsg({ timestamp: ts + 100, sender_id: 99, payload: bigPayload, roomServerId: 1 }),
+      makeMsg({ timestamp: ts + 2000, sender_id: 100, payload: 'later', roomServerId: 1 }),
     ];
     expect(roomPostRowKey(posts[0])).toBe(roomPostRowKey(posts[1]));
-    expect(roomPostVirtualizerKey(posts[0], 0)).not.toBe(roomPostVirtualizerKey(posts[1], 1));
+    const keys = buildRoomPostVirtualizerKeys(posts);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys[0].length).toBeLessThan(80);
+    // Remaining distinct post keeps its exact key when older posts evict.
+    const shifted = buildRoomPostVirtualizerKeys([posts[2]]);
+    expect(shifted[0]).toBe(keys[2]);
+  });
+});
+
+describe('pruneVirtualizerItemSizeCache', () => {
+  it('evicts keys no longer in the live list once cache grows past threshold', () => {
+    const itemSizeCache = new Map<unknown, number>();
+    for (let i = 0; i < 600; i++) {
+      itemSizeCache.set(`old-${i}`, 80);
+    }
+    itemSizeCache.set('live-1', 96);
+    itemSizeCache.set('live-2', 110);
+    pruneVirtualizerItemSizeCache({ itemSizeCache }, ['live-1', 'live-2']);
+    expect(itemSizeCache.size).toBe(2);
+    expect(itemSizeCache.get('live-1')).toBe(96);
+    expect(itemSizeCache.get('live-2')).toBe(110);
+  });
+
+  it('is a no-op while cache stays below threshold', () => {
+    const itemSizeCache = new Map<unknown, number>([
+      ['old-1', 80],
+      ['live-1', 96],
+    ]);
+    pruneVirtualizerItemSizeCache({ itemSizeCache }, ['live-1']);
+    expect(itemSizeCache.size).toBe(2);
   });
 });
 
@@ -384,6 +423,56 @@ describe('createStableChatMeasureElement', () => {
       mockMeasureInstance({ scrollDirection: 'forward', cachedSize: 180 }) as never,
     );
     expect(size).toBe(180);
+  });
+});
+
+describe('scheduleVirtualRowRemeasure', () => {
+  function setVisibility(state: DocumentVisibilityState): void {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => state,
+    });
+  }
+
+  afterEach(() => {
+    setVisibility('visible');
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('schedules a visible-row remeasure on the next animation frame', () => {
+    setVisibility('visible');
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const container = document.createElement('div');
+    container.innerHTML = '<div data-index="2"></div>';
+    const measure = vi.fn();
+
+    const cancel = scheduleVirtualRowRemeasure(measure, container, 2);
+    expect(measure).not.toHaveBeenCalled();
+    frames.shift()?.(0);
+    expect(measure).toHaveBeenCalledWith(container.querySelector('[data-index="2"]'));
+    cancel();
+  });
+
+  it('uses a timer instead of leaving a paused frame callback queued while hidden', () => {
+    vi.useFakeTimers();
+    setVisibility('hidden');
+    const raf = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', raf);
+    const container = document.createElement('div');
+    container.innerHTML = '<div data-index="1"></div>';
+    const measure = vi.fn();
+
+    scheduleVirtualRowRemeasure(measure, container, 1);
+    expect(raf).not.toHaveBeenCalled();
+    expect(measure).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    expect(measure).toHaveBeenCalledWith(container.querySelector('[data-index="1"]'));
   });
 });
 

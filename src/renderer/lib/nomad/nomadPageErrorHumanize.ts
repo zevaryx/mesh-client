@@ -1,5 +1,8 @@
 /** Map sidecar Nomad page/file error codes to i18n keys / display text. */
 
+import { asAppTranslationKey } from '../i18nKeys';
+import type { Translate as NomadPageErrorTranslateFn } from '../translateTypes';
+
 /** Optional path/link diagnostics from the sidecar Nomad fetch response. */
 export interface NomadPageErrorDiag {
   forcePathOk?: boolean | null;
@@ -10,7 +13,8 @@ export interface NomadPageErrorDiag {
 }
 
 /** i18next-compatible translator (interpolation optional). */
-export type NomadPageErrorTranslateFn = (key: string, options?: Record<string, unknown>) => string;
+
+export type { NomadPageErrorTranslateFn };
 
 const NOMAD_ERROR_I18N_KEYS: Record<string, string> = {
   path_timeout: 'nomadNetwork.errors.pathTimeout',
@@ -33,6 +37,14 @@ const NOMAD_ERROR_I18N_KEYS: Record<string, string> = {
   watcher_init_failed: 'nomadNetwork.serving.watcherDegraded',
   content_source_update_failed: 'nomadNetwork.serving.contentSourceFailed',
   content_source_not_from_picker: 'nomadNetwork.serving.contentSourceNotFromPicker',
+  content_source_change_requires_stopped_server: 'nomadNetwork.serving.contentSourceFailed',
+  picker_capability_denied: 'nomadNetwork.serving.contentSourceNotFromPicker',
+  picker_capability_required: 'nomadNetwork.serving.contentSourceFailed',
+  capability_path_invalid: 'nomadNetwork.serving.contentSourceFailed',
+  capability_path_changed: 'nomadNetwork.serving.contentSourceFailed',
+  capability_path_symlink_denied: 'nomadNetwork.serving.contentSourceFailed',
+  capability_path_missing: 'nomadNetwork.serving.contentSourceFailed',
+  capability_path_type_mismatch: 'nomadNetwork.serving.contentSourceFailed',
   // Local page authoring (My Pages editor) — codes from nomad_server.rs page_error_code.
   page_too_large: 'nomadNetwork.serving.pageTooLarge',
   page_not_found: 'nomadNetwork.serving.pageNotFound',
@@ -172,7 +184,7 @@ export function humanizeNomadPageError(
     const ifaces = (diag?.triedInterfaces ?? []).filter((n) => n.trim().length > 0).join(', ');
     return t(key, { ifaces: ifaces || '—' });
   }
-  return t(key);
+  return t(asAppTranslationKey(key));
 }
 
 /** Build diag from a Nomad page/file API response for humanize / store. */

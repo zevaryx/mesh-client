@@ -2,7 +2,7 @@
  * Headless Reticulum RRC startup: hub auto-join + /list + room auto-join.
  * Mounted from App so RRC connects without opening the RRC panel.
  */
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { RETICULUM_CONFIGURED_EVENT } from '@/renderer/lib/reticulum/reticulumConfiguredEvent';
@@ -16,6 +16,10 @@ import {
   isReticulumSidecarRunning,
 } from '@/renderer/lib/reticulum/reticulumSidecarReads';
 import {
+  type LocalRrcHubHostState,
+  resolveLocalRrcHubHostState,
+} from '@/renderer/lib/rrc/rrcHubHostApi';
+import {
   isRrcHubAutoJoinBlocked,
   isRrcLinkProofNotReadyError,
   isRrcLiveNotReadyError,
@@ -25,7 +29,7 @@ import {
 import { isRrcHubDisconnectSuppressed } from '@/renderer/lib/rrcHubDisconnectSuppress';
 import { loadRrcHubAutoJoin } from '@/renderer/lib/rrcHubPrefs';
 import { isRrcHubLinked } from '@/renderer/lib/rrcHubSession';
-import { resolveRrcJoinRoomName } from '@/renderer/lib/rrcRoomName';
+import { resolveRrcJoinRoomName, rrcRoomMatchKey } from '@/renderer/lib/rrcRoomName';
 import { loadRrcAutoJoinRooms } from '@/renderer/lib/rrcRoomPrefs';
 import {
   MAX_RRC_HUB_SESSIONS,
@@ -39,7 +43,6 @@ export const RRC_AUTO_CONNECT_FAST_MS = MS_PER_SECOND / 2;
 /** Steady poll once hubs are linked (or none configured). */
 export const RRC_AUTO_CONNECT_STEADY_MS = 4 * MS_PER_SECOND;
 
-export { RETICULUM_CONFIGURED_EVENT };
 let hubAutoConnectBusy = false;
 
 function isRrcHubLinkedNow(hub: string): boolean {
@@ -71,8 +74,21 @@ function clearRrcHubIfStillConnecting(hub: string, err: string): void {
   }
 }
 
+async function localRrcHubHostState(hub: string): Promise<LocalRrcHubHostState> {
+  try {
+    return await resolveLocalRrcHubHostState(hub);
+  } catch (e: unknown) {
+    console.debug('[useRrcStartupAutoConnect] local hub status ' + errLikeToLogString(e));
+    return 'remote';
+  }
+}
+
 /** Connect one hub. Returns false when the session cap blocks further attempts. */
-async function connectRrcHubForAutoJoin(hub: string, nickname: string): Promise<boolean> {
+async function connectRrcHubForAutoJoin(
+  hub: string,
+  nickname: string,
+  isTransportReady: () => Promise<boolean>,
+): Promise<boolean> {
   const session = useRrcSessionStore.getState();
   if (isRrcHubLinkedNow(hub)) return true;
   // Manual Disconnect suppress — do not clear; only explicit Connect clears it.
@@ -84,9 +100,21 @@ async function connectRrcHubForAutoJoin(hub: string, nickname: string): Promise<
     useRrcSessionStore.getState().setFocusedHub(hub);
   }
 
-  const path = await probeReticulumRrcPathReady(hub);
-  if (!path.ready) {
+  const host = await localRrcHubHostState(hub);
+  if (host === 'local-stopped') {
+    // Hosted hub is enabled but not up yet (or failed); retry on the next poll instead of
+    // falling through to network path discovery for a destination only this sidecar serves.
+    console.debug(`[useRrcStartupAutoConnect] local hosted hub not running yet: ${hub}`);
     return true;
+  }
+  if (host !== 'local-running') {
+    if (!(await isTransportReady())) {
+      return true;
+    }
+    const path = await probeReticulumRrcPathReady(hub);
+    if (!path.ready) {
+      return true;
+    }
   }
 
   useRrcSessionStore.getState().applyStatus('connecting', hub, null);
@@ -126,21 +154,22 @@ async function connectRrcHubForAutoJoin(hub: string, nickname: string): Promise<
 /** Connect hubs marked for auto-join (no focus steal). Safe to call from panel + App. */
 export async function runRrcHubAutoConnectBatch(nickname: string): Promise<void> {
   if (hubAutoConnectBusy) return;
-  const rnsReady = await isReticulumRnsLiveReady();
-  if (!rnsReady) {
-    return;
-  }
-  const transport = await probeReticulumRrcTransportReady();
-  if (!transport.ready) {
-    return;
-  }
-  const pending = pendingRrcAutoJoinHubs();
-  if (pending.length === 0) return;
-
   hubAutoConnectBusy = true;
   try {
+    const rnsReady = await isReticulumRnsLiveReady();
+    if (!rnsReady) {
+      return;
+    }
+    const pending = pendingRrcAutoJoinHubs();
+    if (pending.length === 0) return;
+
+    let transportProbe: Promise<{ ready: boolean }> | null = null;
+    const isTransportReady = (): Promise<boolean> => {
+      transportProbe ??= probeReticulumRrcTransportReady();
+      return transportProbe.then((transport) => transport.ready);
+    };
     for (const hub of pending) {
-      const canContinue = await connectRrcHubForAutoJoin(hub, nickname);
+      const canContinue = await connectRrcHubForAutoJoin(hub, nickname, isTransportReady);
       if (!canContinue) break;
     }
   } finally {
@@ -166,6 +195,63 @@ export function useRrcStartupAutoConnect(): void {
   const sessionsByHub = useRrcSessionStore((s) => s.sessionsByHub);
   const listSentForHubRef = useRef(new Set<string>());
   const roomAutoJoinDoneRef = useRef(new Set<string>());
+
+  const attemptStartupListAndJoins = useCallback(() => {
+    const sessions = useRrcSessionStore.getState().sessionsByHub;
+    for (const [hub, session] of sessions) {
+      if (session.status !== 'active') continue;
+      if (!listSentForHubRef.current.has(hub)) {
+        listSentForHubRef.current.add(hub);
+        void window.electronAPI.reticulum.rrc
+          .send({
+            hub_dest_hash: hub,
+            body: '/list',
+            type: 'msg',
+          })
+          .then((res) => {
+            if (!res.ok) {
+              listSentForHubRef.current.delete(hub);
+              console.debug('[useRrcStartupAutoConnect] auto /list not ok ' + (res.error ?? ''));
+            }
+          })
+          .catch((e: unknown) => {
+            listSentForHubRef.current.delete(hub);
+            console.debug('[useRrcStartupAutoConnect] auto /list ' + errLikeToLogString(e));
+          });
+      }
+      const roomsToJoin = loadRrcAutoJoinRooms(hub);
+      const hubSession = useRrcSessionStore.getState().sessionsByHub.get(hub);
+      for (const room of roomsToJoin) {
+        const resolved = resolveRrcJoinRoomName(room, {
+          listed: hubSession?.listedRooms ?? [],
+          joined: hubSession ? [...hubSession.rooms.values()] : [],
+        });
+        // `/list` can change the wire spelling (`lobby` vs `#lobby`) while a join is in flight.
+        const roomKey = `${hub}\0${rrcRoomMatchKey(room)}`;
+        if (roomAutoJoinDoneRef.current.has(roomKey)) continue;
+        roomAutoJoinDoneRef.current.add(roomKey);
+        void window.electronAPI.reticulum.rrc
+          .join({ hub_dest_hash: hub, room: resolved })
+          .then((res) => {
+            if (!res.ok) {
+              roomAutoJoinDoneRef.current.delete(roomKey);
+              console.debug('[useRrcStartupAutoConnect] auto-join not ok ' + (res.error ?? ''));
+            }
+          })
+          .catch((e: unknown) => {
+            roomAutoJoinDoneRef.current.delete(roomKey);
+            console.debug('[useRrcStartupAutoConnect] auto-join ' + errLikeToLogString(e));
+          });
+      }
+    }
+    for (const hub of listSentForHubRef.current) {
+      if (!sessions.has(hub)) listSentForHubRef.current.delete(hub);
+    }
+    for (const roomKey of roomAutoJoinDoneRef.current) {
+      const hub = roomKey.slice(0, roomKey.indexOf('\0'));
+      if (!sessions.has(hub)) roomAutoJoinDoneRef.current.delete(roomKey);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -197,6 +283,7 @@ export function useRrcStartupAutoConnect(): void {
         console.debug('[useRrcStartupAutoConnect] ' + errLikeToLogString(e));
       }
       if (cancelled) return;
+      attemptStartupListAndJoins();
       const pending = pendingRrcAutoJoinHubs();
       // Fast retry while waiting for live attach / first successful hub link.
       schedule(pending.length > 0 ? RRC_AUTO_CONNECT_FAST_MS : RRC_AUTO_CONNECT_STEADY_MS);
@@ -214,68 +301,9 @@ export function useRrcStartupAutoConnect(): void {
       clearTimer();
       window.removeEventListener(RETICULUM_CONFIGURED_EVENT, onConfigured);
     };
-  }, []);
+  }, [attemptStartupListAndJoins]);
 
   useEffect(() => {
-    for (const [hub, session] of sessionsByHub) {
-      if (session.status !== 'active') continue;
-      if (!listSentForHubRef.current.has(hub)) {
-        listSentForHubRef.current.add(hub);
-        void window.electronAPI.reticulum.rrc
-          .send({
-            hub_dest_hash: hub,
-            body: '/list',
-            type: 'msg',
-          })
-          .then((res) => {
-            if (!res.ok) {
-              listSentForHubRef.current.delete(hub);
-              console.debug('[useRrcStartupAutoConnect] auto /list not ok ' + (res.error ?? ''));
-            }
-          })
-          .catch((e: unknown) => {
-            listSentForHubRef.current.delete(hub);
-            console.debug('[useRrcStartupAutoConnect] auto /list ' + errLikeToLogString(e));
-          });
-      }
-      if (!roomAutoJoinDoneRef.current.has(hub)) {
-        roomAutoJoinDoneRef.current.add(hub);
-        const roomsToJoin = loadRrcAutoJoinRooms(hub);
-        const hubSession = useRrcSessionStore.getState().sessionsByHub.get(hub);
-        let anyJoinFailed = false;
-        const joinTasks = roomsToJoin.map((room) => {
-          const resolved = resolveRrcJoinRoomName(room, {
-            listed: hubSession?.listedRooms ?? [],
-            joined: hubSession ? [...hubSession.rooms.values()] : [],
-          });
-          return window.electronAPI.reticulum.rrc
-            .join({ hub_dest_hash: hub, room: resolved })
-            .then((res) => {
-              if (!res.ok) {
-                anyJoinFailed = true;
-                console.debug('[useRrcStartupAutoConnect] auto-join not ok ' + (res.error ?? ''));
-              }
-            })
-            .catch((e: unknown) => {
-              anyJoinFailed = true;
-              console.debug('[useRrcStartupAutoConnect] auto-join ' + errLikeToLogString(e));
-            });
-        });
-        void Promise.all(joinTasks)
-          .then(() => {
-            if (anyJoinFailed) roomAutoJoinDoneRef.current.delete(hub);
-          })
-          .catch((e: unknown) => {
-            roomAutoJoinDoneRef.current.delete(hub);
-            console.debug('[useRrcStartupAutoConnect] auto-join batch ' + errLikeToLogString(e));
-          });
-      }
-    }
-    for (const hub of listSentForHubRef.current) {
-      if (!sessionsByHub.has(hub)) listSentForHubRef.current.delete(hub);
-    }
-    for (const hub of roomAutoJoinDoneRef.current) {
-      if (!sessionsByHub.has(hub)) roomAutoJoinDoneRef.current.delete(hub);
-    }
-  }, [sessionsByHub]);
+    attemptStartupListAndJoins();
+  }, [attemptStartupListAndJoins, sessionsByHub]);
 }

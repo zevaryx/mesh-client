@@ -23,6 +23,8 @@ export interface ReticulumStackSettingsPayload {
   enforce_stamps: boolean;
   /** Link MTU discovery; on when the sidecar omits the key. */
   link_mtu_discovery: boolean;
+  /** Duplicate-packet hashlist cap; 0 keeps the upstream default (1,000,000). */
+  hashlist_maxsize: number;
 }
 
 /** Coerce announce interval from stack settings JSON; preserves explicit `0`. */
@@ -89,11 +91,24 @@ export function parseReticulumStackSettingsPayload(raw: unknown): ReticulumStack
     slow_rf_announce_filter:
       obj.slow_rf_announce_filter === undefined ? true : Boolean(obj.slow_rf_announce_filter),
     autoconnect_unverified_implementations: Boolean(obj.autoconnect_unverified_implementations),
-    enable_stamping: Boolean(obj.enable_stamping),
+    // Default on: Reticulum 1.6.1+ stamps announces/path requests and 1.6.2
+    // transport nodes enforce stamps. Older sidecars omit the key entirely.
+    enable_stamping: obj.enable_stamping === undefined ? true : Boolean(obj.enable_stamping),
     enforce_stamps: Boolean(obj.enforce_stamps),
     link_mtu_discovery:
       obj.link_mtu_discovery === undefined ? true : Boolean(obj.link_mtu_discovery),
+    hashlist_maxsize: clampHashlistMaxsize(
+      typeof obj.hashlist_maxsize === 'number'
+        ? obj.hashlist_maxsize
+        : Number(obj.hashlist_maxsize) || 0,
+    ),
   };
+}
+
+/** Duplicate-packet hashlist cap: 0 = upstream default; otherwise 1k–50M. */
+export function clampHashlistMaxsize(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(50_000_000, Math.max(1_000, Math.round(value)));
 }
 
 export type ReticulumStackSettingsPatch = Partial<ReticulumStackSettingsPayload>;
@@ -128,6 +143,9 @@ export async function patchReticulumStackSettings(
   if (patch.enable_stamping !== undefined) body.enable_stamping = patch.enable_stamping;
   if (patch.enforce_stamps !== undefined) body.enforce_stamps = patch.enforce_stamps;
   if (patch.link_mtu_discovery !== undefined) body.link_mtu_discovery = patch.link_mtu_discovery;
+  if (patch.hashlist_maxsize !== undefined) {
+    body.hashlist_maxsize = clampHashlistMaxsize(patch.hashlist_maxsize);
+  }
   return (await window.electronAPI.reticulum.proxyPut('/api/v1/stack/settings', body)) as {
     ok?: boolean;
     error?: string;

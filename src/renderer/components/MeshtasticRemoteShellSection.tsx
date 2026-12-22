@@ -14,10 +14,11 @@ import {
   useRemoteShellStore,
 } from '@/renderer/stores/remoteShellStore';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { Button } from './ui/Button';
 import { INPUT_CLASS } from './ui/formClasses';
 
-interface Props {
+export interface Props {
   /** Protocol exception: REMOTE_SHELL_APP is a Meshtastic firmware port only. */
   capabilities?: ProtocolCapabilities;
   /** Radio link is up (the shell needs the local radio to relay frames). */
@@ -183,7 +184,7 @@ export default function MeshtasticRemoteShellSection({
         </p>
         {errorCode && (
           <p className="text-xs text-red-400" role="alert" data-testid="remote-shell-error">
-            {t(ERROR_KEYS[errorCode])}
+            {t(asAppTranslationKey(ERROR_KEYS[errorCode]))}
             {errorDetail ? `: ${errorDetail}` : ''}
           </p>
         )}

@@ -27,7 +27,10 @@ import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { rttToSignalLevel } from '@/renderer/lib/hostLinkQuality';
 import { DetailsChevron } from '@/renderer/lib/icons/detailsChevron';
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
-import { restartReticulumStack } from '@/renderer/lib/reticulum/restartReticulumStack';
+import {
+  humanizeReticulumStackRestartError,
+  restartReticulumStack,
+} from '@/renderer/lib/reticulum/restartReticulumStack';
 import { isReticulumBleRnodeInterfaceRow } from '@/renderer/lib/reticulum/reticulumBleAdapterConflict';
 import {
   fetchReticulumConfigAudit,
@@ -54,6 +57,7 @@ import type {
 } from '@/renderer/lib/reticulum/reticulumInterfaceCatalog';
 import {
   RETICULUM_IFACE_UI_TYPES,
+  reticulumCatalogFieldLabelKey,
   reticulumCatalogFields,
 } from '@/renderer/lib/reticulum/reticulumInterfaceCatalog';
 import {
@@ -75,6 +79,10 @@ import {
   deriveReticulumInterfaceName,
   isReticulumRnodeCallsignType,
 } from '@/renderer/lib/reticulum/reticulumInterfaceName';
+import {
+  formatBitrate,
+  reticulumInterfaceRfDetail,
+} from '@/renderer/lib/reticulum/reticulumInterfaceRfDetail';
 import { reticulumInterfaceChangeRequiresStackRestart } from '@/renderer/lib/reticulum/reticulumInterfaceStackRestart';
 import {
   classifyReticulumLocalInterface,
@@ -103,12 +111,14 @@ import type {
   ReticulumInterfaceRow,
   ReticulumSerialPortOption,
 } from '@/renderer/lib/reticulum/useReticulumInterfaceSnapshot';
+import type { Translate } from '@/renderer/lib/translateTypes';
 import { useReticulumUiStore } from '@/renderer/stores/reticulumUiStore';
 import {
   formatConnectHostLiteral,
   isValidConnectHost,
   stripConnectHostBrackets,
 } from '@/shared/connectHost';
+import { regionFromLocales } from '@/shared/localeRegion';
 import {
   isDecommissionedReticulumTcpInterfaceRow,
   RETICULUM_BACKBONE_DIRECTORY_URL,
@@ -117,7 +127,20 @@ import {
   countEnabledLocallyConnectedSerialInterfaces,
   isReticulumLocallyConnectedSerialInterface,
 } from '@/shared/reticulumLocalRnodePrimary';
-import { forceApplyReticulumRnodePresetDefaults } from '@/shared/reticulumRnodeRfProfiles';
+import {
+  defaultReticulumRnodePresetForRegion,
+  forceApplyReticulumRnodePresetDefaults,
+  parseAntennaGainDbiField,
+  readAntennaGainDbiFromExtraConfig,
+  reticulumRnodePresetMaxEirpDbm,
+  RNODE_ANTENNA_GAIN_DBI_EXTRA_CONFIG_KEY,
+  rnodeRfEirpValidationErrorKey,
+} from '@/shared/reticulumRnodeRfProfiles';
+
+import { asAppTranslationKey } from '../../lib/i18nKeys';
+
+const DEFAULT_RNODE_PRESET_FOR_LOCALE =
+  defaultReticulumRnodePresetForRegion(regionFromLocales()) || 'rnode_us';
 import { clampTcpPort } from '@/shared/tcpPort';
 
 import { ConfirmModal } from '../ConfirmModal';
@@ -126,6 +149,7 @@ import SignalBars from '../SignalBars';
 import { INPUT_BOX_CLASS, SELECT_BOX_CLASS, TEXTAREA_BOX_SM_CLASS } from '../ui/formClasses';
 import { ReticulumInterfaceDevicePickerModal } from './ReticulumInterfaceDevicePickerModal';
 import {
+  defaultAntennaGainDbiForPreset,
   hzToKhzFieldValue,
   hzToMhzFieldValue,
   parseKhzFieldToHz,
@@ -180,6 +204,8 @@ export interface ReticulumInterfacesPanelProps {
   sidecarApiReady: boolean;
   /** Sidecar process up — BLE RNode RSSI polls during connect, not only when API-ready. */
   sidecarRunning?: boolean;
+  /** Pause BLE RSSI scans and TCP RTT probes when the panel is parked hidden. */
+  isActive?: boolean;
   connecting: boolean;
   identityConfigured?: boolean;
   identityDisplayName?: string | null;
@@ -198,6 +224,7 @@ export interface ReticulumInterfacesPanelProps {
 export function ReticulumInterfacesPanel({
   sidecarApiReady,
   sidecarRunning,
+  isActive = true,
   connecting,
   identityConfigured = true,
   identityDisplayName = null,
@@ -230,7 +257,7 @@ export function ReticulumInterfacesPanel({
     fallback: [],
     legacy: [],
   });
-  const [selectedPreset, setSelectedPreset] = useState('rnode_us');
+  const [selectedPreset, setSelectedPreset] = useState(DEFAULT_RNODE_PRESET_FOR_LOCALE);
   const [addRfFields, setAddRfFields] = useState<RnodeRfFieldValues>(defaultAddRnodeRfFields);
   // RF interfaces default flow control on (TX ready-gate). BLE releases the
   // permit after a short READY wait so FC paces without freezing.
@@ -331,11 +358,7 @@ export function ReticulumInterfacesPanel({
       return;
     }
     if (!result.ok) {
-      setInterfaceError(
-        t('connectionPanel.reticulumInterfaces.restartStackFailed', {
-          message: result.message,
-        }),
-      );
+      setInterfaceError(humanizeReticulumStackRestartError(result.message, t));
       setRestartStackHint(true);
       return;
     }
@@ -388,6 +411,7 @@ export function ReticulumInterfacesPanel({
       spreadingFactor: String(defaults.spreading_factor),
       codingRate: String(defaults.coding_rate),
       txpower: String(defaults.txpower),
+      antennaGainDbi: defaultAntennaGainDbiForPreset(value),
     });
   }, []);
 
@@ -441,10 +465,13 @@ export function ReticulumInterfacesPanel({
       if (catalogFields.length > 0) {
         const invalid = firstReticulumCatalogFieldError(catalogFields, catalogFieldValues);
         if (invalid) {
-          const label = t(`connectionPanel.reticulumInterfaces.field.${invalid.field.key}`, {
-            defaultValue: invalid.field.key,
-          });
-          setInterfaceError(`${label}: ${t(invalid.errorKey)}`);
+          const label = t(
+            asAppTranslationKey(`connectionPanel.reticulumInterfaces.field.${invalid.field.key}`),
+            {
+              defaultValue: invalid.field.key,
+            },
+          );
+          setInterfaceError(`${label}: ${t(asAppTranslationKey(invalid.errorKey))}`);
           return;
         }
         applyReticulumCatalogFieldsToBody(body, catalogFields, catalogFieldValues);
@@ -459,7 +486,9 @@ export function ReticulumInterfacesPanel({
         } else {
           const i2pErrorKey = validateReticulumI2pPeers(ifaceHost);
           if (i2pErrorKey) {
-            setInterfaceError(t(i2pErrorKey, { max: RETICULUM_I2P_PEERS_MAX_LENGTH }));
+            setInterfaceError(
+              t(asAppTranslationKey(i2pErrorKey), { max: RETICULUM_I2P_PEERS_MAX_LENGTH }),
+            );
             return;
           }
           body.host = ifaceHost.trim();
@@ -497,19 +526,28 @@ export function ReticulumInterfacesPanel({
           return;
         }
         const presetId =
-          selectedPreset || (ifaceType === 'rnode' && rnodeTransport === 'ble' ? 'rnode_us' : '');
+          selectedPreset ||
+          (ifaceType === 'rnode' && rnodeTransport === 'ble'
+            ? DEFAULT_RNODE_PRESET_FOR_LOCALE
+            : '');
         if (!presetId) {
           setInterfaceError(t('connectionPanel.reticulumInterfaces.rnodePresetRequired'));
+          return;
+        }
+        const eirpErrorKey = rnodeRfEirpValidationErrorKey(presetId, addRfFields);
+        if (eirpErrorKey) {
+          const maxEirp = reticulumRnodePresetMaxEirpDbm(presetId) ?? 14;
+          setInterfaceError(rnodeRfEirpErrorMessage(t, eirpErrorKey, maxEirp));
           return;
         }
         const presetDefaults = forceApplyReticulumRnodePresetDefaults(presetId);
         const rfForAdd: RnodeRfFieldValues = presetDefaults
           ? {
+              ...addRfFields,
               frequencyMhz: hzToMhzFieldValue(presetDefaults.frequency),
               bandwidthKhz: hzToKhzFieldValue(presetDefaults.bandwidth),
               spreadingFactor: String(presetDefaults.spreading_factor),
               codingRate: String(presetDefaults.coding_rate),
-              txpower: String(presetDefaults.txpower),
             }
           : addRfFields;
         appendRnodeRfFieldsToBody(body, {
@@ -858,7 +896,9 @@ export function ReticulumInterfacesPanel({
     } else if (patchType === 'i2p') {
       const i2pErrorKey = validateReticulumI2pPeers(patchHost);
       if (i2pErrorKey) {
-        setInterfaceError(t(i2pErrorKey, { max: RETICULUM_I2P_PEERS_MAX_LENGTH }));
+        setInterfaceError(
+          t(asAppTranslationKey(i2pErrorKey), { max: RETICULUM_I2P_PEERS_MAX_LENGTH }),
+        );
         return;
       }
     } else if (patchType === 'rnode' && isReticulumTcpRnodeSerialPort(patchSerialPort)) {
@@ -1018,6 +1058,7 @@ export function ReticulumInterfacesPanel({
         effectivePrimaryLocalSerialInterfaceId={effectivePrimaryLocalSerialInterfaceId}
         sidecarReady={sidecarApiReady}
         sidecarRunning={sidecarRunningForRssi}
+        isActive={isActive}
         actionsDisabled={actionsDisabled}
         ifaceType={ifaceType}
         ifaceMode={ifaceMode}
@@ -1061,6 +1102,10 @@ export function ReticulumInterfacesPanel({
         onRnodeWifiHostChange={setRnodeWifiHost}
         onRnodeWifiPortChange={setRnodeWifiPort}
         onSeedAddressesChange={setSeedAddresses}
+        addRnodeRfFields={addRfFields}
+        onAddRnodeRfFieldsChange={(patch) => {
+          setAddRfFields((prev) => ({ ...prev, ...patch }));
+        }}
         onPickDevice={(mode, onSelect) => {
           void devicePicker.openPicker({
             mode,
@@ -1215,20 +1260,44 @@ export function ReticulumInterfacesPanel({
  * before the `kiss` / `tcp` / `rnode` catch-alls (`ax25kiss` contains "kiss",
  * and `LocalInterface` must not fall through to `auto` silently).
  */
+const UI_TYPE_MATCHERS: readonly [RegExp, ReticulumIfaceUiType][] = [
+  [/^udp$|udpinterface/, 'udp'],
+  [/^ax25kiss$|ax25/, 'ax25kiss'],
+  [/^kiss$|kiss/, 'kiss'],
+  [/^pipe$|pipe/, 'pipe'],
+  [/^i2p$|i2p/, 'i2p'],
+  [/^rnode_multi$|rnodemulti/, 'rnode_multi'],
+  [/^ble_peer$|blepeer/, 'ble_peer'],
+  [/^local$|localinterface/, 'local'],
+  [/^serial$|serialinterface/, 'serial'],
+  [/^backbone$|backboneinterface/, 'backbone'],
+  [/tcp/, 'tcp'],
+  [/rnode/, 'rnode'],
+];
+
 function uiTypeFromRow(type: string): ReticulumIfaceUiType {
   const normalized = type.toLowerCase();
-  if (normalized === 'udp' || normalized.includes('udpinterface')) return 'udp';
-  if (normalized === 'ax25kiss' || normalized.includes('ax25')) return 'ax25kiss';
-  if (normalized === 'kiss' || normalized.includes('kiss')) return 'kiss';
-  if (normalized === 'pipe' || normalized.includes('pipe')) return 'pipe';
-  if (normalized === 'i2p' || normalized.includes('i2p')) return 'i2p';
-  if (normalized === 'rnode_multi' || normalized.includes('rnodemulti')) return 'rnode_multi';
-  if (normalized === 'ble_peer' || normalized.includes('blepeer')) return 'ble_peer';
-  if (normalized === 'local' || normalized.includes('localinterface')) return 'local';
-  if (normalized === 'serial' || normalized.includes('serialinterface')) return 'serial';
-  if (normalized.includes('tcp') || normalized === 'tcpclient') return 'tcp';
-  if (normalized.includes('rnode')) return 'rnode';
+  for (const [pattern, result] of UI_TYPE_MATCHERS) {
+    if (pattern.test(normalized)) return result;
+  }
   return 'auto';
+}
+
+function rnodeRfEirpErrorMessage(
+  t: ReturnType<typeof useTranslation>['t'],
+  errorKey: NonNullable<ReturnType<typeof rnodeRfEirpValidationErrorKey>>,
+  maxEirp: number,
+): string {
+  switch (errorKey) {
+    case 'krEirpExceedsCap':
+      return t('connectionPanel.reticulumInterfaces.krEirpExceedsCap', { maxEirp });
+    case 'krAntennaGainInvalid':
+      return t('connectionPanel.reticulumInterfaces.krAntennaGainInvalid');
+    case 'krTxPowerRequired':
+      return t('connectionPanel.reticulumInterfaces.krTxPowerRequired');
+    case 'krTxPowerBelowMinimum':
+      return t('connectionPanel.reticulumInterfaces.krTxPowerBelowMinimum');
+  }
 }
 
 function appendRnodeRfFieldsToBody(
@@ -1249,10 +1318,20 @@ function appendRnodeRfFieldsToBody(
   if (Number.isFinite(spreadingFactor)) body.spreading_factor = spreadingFactor;
   if (Number.isFinite(codingRate)) body.coding_rate = codingRate;
   if (Number.isFinite(txpower)) body.txpower = txpower;
+  if (reticulumRnodePresetMaxEirpDbm(draft.preset) != null) {
+    const gain = parseAntennaGainDbiField(draft.rf.antennaGainDbi);
+    if (gain !== null) {
+      const existing = (body.extra_config as Record<string, string> | undefined) ?? {};
+      body.extra_config = {
+        ...existing,
+        [RNODE_ANTENNA_GAIN_DBI_EXTRA_CONFIG_KEY]: String(gain),
+      };
+    }
+  }
 }
 
 function defaultAddRnodeRfFields(): RnodeRfFieldValues {
-  const defaults = forceApplyReticulumRnodePresetDefaults('rnode_us');
+  const defaults = forceApplyReticulumRnodePresetDefaults(DEFAULT_RNODE_PRESET_FOR_LOCALE);
   if (!defaults) {
     return {
       frequencyMhz: '',
@@ -1260,14 +1339,17 @@ function defaultAddRnodeRfFields(): RnodeRfFieldValues {
       spreadingFactor: '',
       codingRate: '5',
       txpower: '17',
+      antennaGainDbi: '0',
     };
   }
+  const presetId = DEFAULT_RNODE_PRESET_FOR_LOCALE;
   return {
     frequencyMhz: hzToMhzFieldValue(defaults.frequency),
     bandwidthKhz: hzToKhzFieldValue(defaults.bandwidth),
     spreadingFactor: String(defaults.spreading_factor),
     codingRate: String(defaults.coding_rate),
     txpower: String(defaults.txpower),
+    antennaGainDbi: defaultAntennaGainDbiForPreset(presetId),
   };
 }
 
@@ -1301,6 +1383,21 @@ function seedCatalogFieldValues(
     }
   }
   return values;
+}
+
+/** Catalog fields own their keys; hide them from the raw extra_config editor so
+ *  the two editors cannot silently overwrite each other. */
+function extraConfigWithoutCatalogKeys(
+  extra: Record<string, string> | null | undefined,
+  fields: readonly ReticulumCatalogField[],
+): Record<string, string> | undefined {
+  if (!extra) return undefined;
+  const catalogKeys = new Set(fields.map((field) => field.key));
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extra)) {
+    if (!catalogKeys.has(key)) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function buildInterfaceEditPatch(draft: {
@@ -1362,12 +1459,16 @@ function buildInterfaceEditPatch(draft: {
   if (draft.type === 'pipe') {
     body.command = draft.pipeCommand.trim() || null;
   }
-  body.network_name = draft.networkName.trim() || null;
-  body.passphrase = draft.passphrase.trim() || null;
+  // Send empty string (not null) when cleared so sidecar config.rs Option<String> clears IFAC.
+  body.network_name = draft.networkName.trim();
+  body.passphrase = draft.passphrase.trim();
   // Catalog-declared keys win over the raw extra_config editor for the same key,
-  // otherwise editing e.g. `ssid` in the form would be silently reverted.
+  // otherwise editing e.g. `ssid` in the form would be silently reverted. Keys
+  // are removed from the raw map first, so clearing an optional catalog field
+  // (e.g. `client_limit`) cannot restore its previous value.
+  const rawExtra = extraConfigWithoutCatalogKeys(draft.extraConfig, catalogFields);
   body.extra_config = {
-    ...draft.extraConfig,
+    ...(rawExtra ?? {}),
     ...(body.extra_config ?? {}),
   };
   const trimmedMode = draft.mode.trim();
@@ -1577,6 +1678,7 @@ function rfFieldsFromInterface(iface: ReticulumInterfaceRow): RnodeRfFieldValues
     spreadingFactor: iface.spreading_factor != null ? String(iface.spreading_factor) : '',
     codingRate: iface.coding_rate != null ? String(iface.coding_rate) : '5',
     txpower: iface.txpower != null ? String(iface.txpower) : '17',
+    antennaGainDbi: readAntennaGainDbiFromExtraConfig(iface.extra_config, iface.preset ?? ''),
   };
 }
 
@@ -1685,10 +1787,12 @@ function InterfaceEditPanel({
   // RF-only TX ready-gate; default on when the stored row omits the key.
   const [flowControl, setFlowControl] = useState<boolean>(() => iface.flow_control ?? true);
   const [bootstrapOnly, setBootstrapOnly] = useState<boolean>(() => iface.bootstrap_only === true);
-  const [advancedText, setAdvancedText] = useState(() =>
-    formatInterfaceExtraConfig(iface.extra_config ?? undefined),
-  );
   const editCatalogFields = reticulumCatalogFields(uiType);
+  const [advancedText, setAdvancedText] = useState(() =>
+    formatInterfaceExtraConfig(
+      extraConfigWithoutCatalogKeys(iface.extra_config, editCatalogFields),
+    ),
+  );
   // Seed the generic field set from the stored row: bound fields from their
   // typed slot, unbound ones from extra_config.
   const [catalogFieldValues, setCatalogFieldValues] = useState<Record<string, string>>(() =>
@@ -1850,6 +1954,7 @@ function InterfaceEditPanel({
                     spreadingFactor: String(defaults.spreading_factor),
                     codingRate: String(defaults.coding_rate),
                     txpower: String(defaults.txpower),
+                    antennaGainDbi: defaultAntennaGainDbiForPreset(value),
                   });
                 }}
                 presets={presets}
@@ -1859,6 +1964,7 @@ function InterfaceEditPanel({
             </label>
             <RnodeRfParamFields
               idPrefix={`edit-${iface.id}`}
+              presetId={preset || undefined}
               values={rfFields}
               onChange={(patch) => {
                 setRfFields((prev) => ({ ...prev, ...patch }));
@@ -2014,6 +2120,40 @@ function InterfaceEditPanel({
                 'error',
               );
             }
+            // Catalog inputs own their keys; reject raw Advanced entries so a
+            // cleared field cannot be overridden (or silently reverted).
+            const catalogFieldByKey = new Map(editCatalogFields.map((field) => [field.key, field]));
+            const catalogOwnedKeys = Object.keys(parsedExtra.extraConfig).filter((key) =>
+              catalogFieldByKey.has(key),
+            );
+            if (catalogOwnedKeys.length > 0) {
+              for (const key of catalogOwnedKeys) {
+                const field = catalogFieldByKey.get(key);
+                const label = field
+                  ? t(asAppTranslationKey(reticulumCatalogFieldLabelKey(field)), {
+                      defaultValue: key,
+                    })
+                  : key;
+                addToast(
+                  t('connectionPanel.reticulumInterfaces.advancedCatalogKeyReserved', {
+                    key,
+                    field: label,
+                  }),
+                  'error',
+                );
+              }
+              return;
+            }
+            const eirpErrorKey = rnodeRfEirpValidationErrorKey(preset, rfFields, {
+              fallbackConductedTxpowerDbm: iface.txpower,
+              presetChangeForcesPresetTxpower:
+                uiType === 'rnode' && preset !== (iface.preset ?? ''),
+            });
+            if (eirpErrorKey) {
+              const maxEirp = reticulumRnodePresetMaxEirpDbm(preset) ?? 14;
+              addToast(rnodeRfEirpErrorMessage(t, eirpErrorKey, maxEirp), 'error');
+              return;
+            }
             const patch = buildInterfaceEditPatch({
               name,
               type: uiType,
@@ -2040,9 +2180,14 @@ function InterfaceEditPanel({
               );
               addToast(
                 fieldError
-                  ? `${t(`connectionPanel.reticulumInterfaces.field.${fieldError.field.key}`, {
-                      defaultValue: fieldError.field.key,
-                    })}: ${t(fieldError.errorKey)}`
+                  ? `${t(
+                      asAppTranslationKey(
+                        `connectionPanel.reticulumInterfaces.field.${fieldError.field.key}`,
+                      ),
+                      {
+                        defaultValue: fieldError.field.key,
+                      },
+                    )}: ${t(asAppTranslationKey(fieldError.errorKey))}`
                   : t('connectionPanel.reticulumInterfaces.invalidMode'),
                 'error',
               );
@@ -2066,11 +2211,8 @@ function InterfaceEditPanel({
   );
 }
 
-function interfaceListGroupLabel(
-  t: (key: string) => string,
-  groupId: ReticulumInterfaceListGroupId,
-): string {
-  return t(reticulumInterfaceListGroupLabelKey(groupId));
+function interfaceListGroupLabel(t: Translate, groupId: ReticulumInterfaceListGroupId): string {
+  return t(asAppTranslationKey(reticulumInterfaceListGroupLabelKey(groupId)));
 }
 
 function InterfacesSection({
@@ -2080,6 +2222,7 @@ function InterfacesSection({
   effectivePrimaryLocalSerialInterfaceId,
   sidecarReady,
   sidecarRunning,
+  isActive = true,
   actionsDisabled,
   ifaceType,
   ifaceMode,
@@ -2119,6 +2262,8 @@ function InterfacesSection({
   onRnodeWifiHostChange,
   onRnodeWifiPortChange,
   onSeedAddressesChange,
+  addRnodeRfFields,
+  onAddRnodeRfFieldsChange,
   onPickDevice,
   onAdd,
   onToggle,
@@ -2151,6 +2296,7 @@ function InterfacesSection({
   effectivePrimaryLocalSerialInterfaceId: string | null;
   sidecarReady: boolean;
   sidecarRunning: boolean;
+  isActive?: boolean;
   actionsDisabled: boolean;
   ifaceType: ReticulumIfaceUiType;
   ifaceMode: string;
@@ -2170,6 +2316,8 @@ function InterfacesSection({
   rnodeWifiHost: string;
   rnodeWifiPort: string;
   seedAddresses: string;
+  addRnodeRfFields: RnodeRfFieldValues;
+  onAddRnodeRfFieldsChange: (patch: Partial<RnodeRfFieldValues>) => void;
   catalogFieldValues: Readonly<Record<string, string>>;
   onCatalogFieldChange: (key: string, value: string) => void;
   addFlowControl: boolean;
@@ -2221,8 +2369,8 @@ function InterfacesSection({
 }) {
   const { t } = useTranslation();
   const purposeIconTrigger = useIconTrigger();
-  const bleRnodeRssiByAddress = useReticulumBleRnodeRssiMap(interfaces, sidecarRunning);
-  const tcpRttById = useReticulumTcpLinkQualityMap(interfaces, sidecarReady);
+  const bleRnodeRssiByAddress = useReticulumBleRnodeRssiMap(interfaces, sidecarRunning && isActive);
+  const tcpRttById = useReticulumTcpLinkQualityMap(interfaces, sidecarReady, isActive);
   const enabledLocalSerialCount = countEnabledLocallyConnectedSerialInterfaces(interfaces);
   const enabledDefaultBackboneCount = countEnabledDefaultHubPresets(interfaces);
   const interfaceGroups = groupReticulumInterfacesByHubRegion(interfaces);
@@ -2470,6 +2618,18 @@ function InterfacesSection({
                 ariaLabel={t('connectionPanel.reticulumInterfaces.preset')}
               />
             </label>
+            {reticulumRnodePresetMaxEirpDbm(selectedPreset) != null ? (
+              <RnodeRfParamFields
+                idPrefix="add-rnode-rf"
+                presetId={selectedPreset}
+                fieldsScope="eirpPowerOnly"
+                values={addRnodeRfFields}
+                disabled={actionsDisabled}
+                onChange={(patch) => {
+                  onAddRnodeRfFieldsChange(patch);
+                }}
+              />
+            ) : null}
           </>
         ) : null}
         {showHostPort ? (
@@ -2868,7 +3028,7 @@ function InterfacesSection({
                                 </span>
                               ) : null}
                               <HelpTooltip
-                                text={t(help.purposeKey)}
+                                text={t(asAppTranslationKey(help.purposeKey))}
                                 ariaLabel={t('connectionPanel.reticulumInterfaces.purposeAria', {
                                   name: iface.name,
                                 })}
@@ -2908,6 +3068,44 @@ function InterfacesSection({
                                 })}
                               </span>
                             ) : null}
+                            {(() => {
+                              const rfDetail = reticulumInterfaceRfDetail(iface);
+                              if (!rfDetail) return null;
+                              return (
+                                <span
+                                  className="text-muted text-2xs mt-0.5 flex flex-wrap gap-x-3"
+                                  data-testid={`reticulum-rf-detail-${iface.id}`}
+                                >
+                                  {rfDetail.bitrateBps != null ? (
+                                    <span>
+                                      {t('connectionPanel.reticulumInterfaces.rfBitrate', {
+                                        rate: formatBitrate(rfDetail.bitrateBps),
+                                      })}
+                                    </span>
+                                  ) : null}
+                                  {rfDetail.txQueue ? (
+                                    <span
+                                      className={
+                                        rfDetail.txQueue.nearlyFull ? 'text-orange-300' : undefined
+                                      }
+                                    >
+                                      {rfDetail.txQueue.nearlyFull
+                                        ? t(
+                                            'connectionPanel.reticulumInterfaces.rfTxQueueNearlyFull',
+                                            {
+                                              used: rfDetail.txQueue.used,
+                                              max: rfDetail.txQueue.max,
+                                            },
+                                          )
+                                        : t('connectionPanel.reticulumInterfaces.rfTxQueue', {
+                                            used: rfDetail.txQueue.used,
+                                            max: rfDetail.txQueue.max,
+                                          })}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              );
+                            })()}
                             {rowReason ? (
                               <span className="mt-0.5 block text-xs text-red-300/90">
                                 {rowReason}
@@ -2923,10 +3121,15 @@ function InterfacesSection({
                                       : 'text-indigo-300/80'
                                 }`}
                               >
-                                {t(`diagnosticsPanel.reticulum.audit.${primaryAudit.kind}`, {
-                                  name: primaryAudit.interface_name ?? iface.name,
-                                  message: primaryAudit.message,
-                                })}
+                                {t(
+                                  asAppTranslationKey(
+                                    `diagnosticsPanel.reticulum.audit.${primaryAudit.kind}`,
+                                  ),
+                                  {
+                                    name: primaryAudit.interface_name ?? iface.name,
+                                    message: primaryAudit.message,
+                                  },
+                                )}
                               </span>
                             ) : null}
                           </span>

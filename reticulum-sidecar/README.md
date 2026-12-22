@@ -4,7 +4,7 @@ Headless Reticulum/LXMF daemon spawned by mesh-client Electron main process.
 
 ## Prerequisites
 
-Install Rust (**1.88+**, edition 2024). Prefer [rustup](https://rustup.rs/). See [docs/development-environment.md](../docs/development-environment.md#reticulum-sidecar-optional).
+Install Rust (**1.89+**, edition 2024). Prefer [rustup](https://rustup.rs/). See [docs/development-environment.md](../docs/development-environment.md#reticulum-sidecar-optional).
 
 ## Build
 
@@ -42,7 +42,6 @@ Prefer `./scripts/clone-ratspeak-stack.sh` (or `./scripts/ensure-rsReticulum-pat
 ./scripts/apply-rsReticulum-auto-beacon-utun.sh
 ./scripts/apply-rsReticulum-ble-rnode-pairing-transition-debounce.sh
 ./scripts/apply-rsReticulum-discovery-announce-egress.sh
-./scripts/apply-rsLXMF-propagation-sync-peering.sh
 ./scripts/apply-rsLXMF-propagation-node-policy-setters.sh
 ./scripts/apply-rsLXMF-propagation-node-deferred-messagestore-load.sh
 ```
@@ -99,3 +98,4 @@ Install coverage tooling once: `cargo install cargo-llvm-cov`.
 ## License
 
 AGPL-3.0-or-later (separate process from GPL-3.0-or-later mesh-client app).
+The optional `rns-stack` build also links [rngit-rs](https://github.com/rettui-dev/rngit-rs) v0.5.0 under the Reticulum License (see `docs/license.md`); its client and host code runs in this sidecar process.

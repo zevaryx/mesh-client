@@ -53,9 +53,8 @@ ENV NODE_ENV=production \
   MESH_CLIENT_DATA_DIR=/data \
   MESH_CLIENT_WEB_HOST=0.0.0.0 \
   MESH_CLIENT_WEB_PORT=8080
-# libdbus for the sidecar's BLE (btleplug talks to the host's BlueZ over the system D-Bus). PIN
-# pairing talks to the same BlueZ over D-Bus from the server (dbus-next, bundled), so no
-# bluetoothctl. No Bluetooth service runs in the container.
+# libdbus for the sidecar's BLE: scanning, connections and PIN pairing all go through the host's
+# BlueZ over the system D-Bus. No Bluetooth service runs in the container.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends libdbus-1-3 \
   && rm -rf /var/lib/apt/lists/*

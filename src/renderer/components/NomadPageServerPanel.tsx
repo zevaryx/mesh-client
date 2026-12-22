@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { isValidMicronPageName } from '@/renderer/lib/nomad/micronPageName';
+import {
+  isValidMicronPageName,
+  normalizeMicronPageNameInput,
+} from '@/renderer/lib/nomad/micronPageName';
 import { humanizeNomadPageError } from '@/renderer/lib/nomad/nomadPageErrorHumanize';
 import {
   planServingListsApply,
@@ -19,8 +22,10 @@ import {
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import type { NomadServingPageEntry, NomadServingStatus } from '@/shared/nomad-types';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import MicronPageEditor from './MicronPageEditor';
 import NomadPageAccessDialog from './NomadPageAccessDialog';
+import { PromptModal } from './PromptModal';
 import { INPUT_BOX_CLASS } from './ui/formClasses';
 import { Switch } from './ui/Switch';
 
@@ -54,11 +59,13 @@ export default function NomadPageServerPanel({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [editorTarget, setEditorTarget] = useState<EditorTarget | null>(null);
+  const [newPagePromptOpen, setNewPagePromptOpen] = useState(false);
   /** Content-relative path awaiting delete confirmation, if any. */
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   /** Page whose `.allowed` access list is open for editing, if any. */
   const [accessTarget, setAccessTarget] = useState<string | null>(null);
   const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
   const refreshSeqRef = useRef(0);
   /** Prefer local edits over poll/status refresh until Start/Stop serving succeeds. */
   const displayNameDirtyRef = useRef(false);
@@ -77,47 +84,57 @@ export default function NomadPageServerPanel({
   );
 
   const refresh = useCallback(async () => {
-    if (refreshInFlightRef.current) return;
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
     refreshInFlightRef.current = true;
-    const seq = ++refreshSeqRef.current;
+    let seq = 0;
     try {
-      const statusRes = await getServingStatus();
-      if (seq !== refreshSeqRef.current) return;
+      for (;;) {
+        refreshQueuedRef.current = false;
+        seq = ++refreshSeqRef.current;
+        const statusRes = await getServingStatus();
+        if (seq !== refreshSeqRef.current) return;
 
-      const statusPlan = planServingStatusApply(statusRes, displayNameDirtyRef.current);
-      if (statusPlan.kind === 'sidecar_down') {
-        setSidecarRunning(false);
-        return;
-      }
-      setSidecarRunning(true);
-      if (statusPlan.kind === 'status') {
-        setStatus(statusPlan.serving as NomadServingStatus);
-        if (statusPlan.displayName !== undefined) {
-          setDisplayName(statusPlan.displayName);
+        const statusPlan = planServingStatusApply(statusRes, displayNameDirtyRef.current);
+        if (statusPlan.kind === 'sidecar_down') {
+          setSidecarRunning(false);
+          return;
         }
-        if (statusPlan.statusError) {
-          applyStatusError(statusPlan.serving as NomadServingStatus);
-        } else if (statusPlan.clearHostingErrorLog) {
-          lastLoggedHostingError = null;
+        setSidecarRunning(true);
+        if (statusPlan.kind === 'status') {
+          setStatus(statusPlan.serving as NomadServingStatus);
+          if (statusPlan.displayName !== undefined) {
+            setDisplayName(statusPlan.displayName);
+          }
+          if (statusPlan.statusError) {
+            applyStatusError(statusPlan.serving as NomadServingStatus);
+          } else if (statusPlan.clearHostingErrorLog) {
+            lastLoggedHostingError = null;
+          }
+        } else if (statusPlan.kind === 'status_error') {
+          setError(humanizeNomadPageError(statusPlan.error, t));
         }
-      } else if (statusPlan.kind === 'status_error') {
-        setError(humanizeNomadPageError(statusPlan.error, t));
-      }
 
-      const pagesRes = await listServingPages();
-      if (seq !== refreshSeqRef.current) return;
-      const listsPlan = planServingListsApply(statusRes, pagesRes);
-      if (listsPlan.pages) {
-        setPages(listsPlan.pages as NomadServingPageEntry[]);
-      }
-      if (listsPlan.clearError) {
-        setError(null);
-      } else if (listsPlan.pagesError) {
-        setError(humanizeNomadPageError(listsPlan.pagesError, t));
+        const pagesRes = await listServingPages();
+        if (seq !== refreshSeqRef.current) return;
+        const listsPlan = planServingListsApply(statusRes, pagesRes);
+        if (listsPlan.pages) {
+          setPages(listsPlan.pages as NomadServingPageEntry[]);
+        }
+        if (listsPlan.clearError) {
+          setError(null);
+        } else if (listsPlan.pagesError) {
+          setError(humanizeNomadPageError(listsPlan.pagesError, t));
+        }
+        if (seq !== refreshSeqRef.current) return;
+        if (!refreshQueuedRef.current) break;
       }
     } finally {
       if (seq === refreshSeqRef.current) {
         refreshInFlightRef.current = false;
+        refreshQueuedRef.current = false;
       }
     }
   }, [applyStatusError, t]);
@@ -142,6 +159,7 @@ export default function NomadPageServerPanel({
       cancelled = true;
       refreshSeqRef.current += 1;
       refreshInFlightRef.current = false;
+      refreshQueuedRef.current = false;
       unsub();
     };
   }, [isActive, refresh]);
@@ -157,7 +175,7 @@ export default function NomadPageServerPanel({
       try {
         const body = await fn();
         if (!body.ok) {
-          setError(humanizeNomadPageError(body.error, t) || t(failKey));
+          setError(humanizeNomadPageError(body.error, t) || t(asAppTranslationKey(failKey)));
         } else {
           if (body.serving) {
             setStatus(body.serving);
@@ -169,7 +187,7 @@ export default function NomadPageServerPanel({
       } catch (e) {
         console.debug('[renderer/components/NomadPageServerPanel] catch:', e);
 
-        setError(humanizeNomadPageError(String(e), t) || t(failKey));
+        setError(humanizeNomadPageError(String(e), t) || t(asAppTranslationKey(failKey)));
       } finally {
         setBusy(false);
       }
@@ -237,16 +255,25 @@ export default function NomadPageServerPanel({
   };
 
   const newPage = () => {
-    const name = window.prompt(t('nomadNetwork.serving.newPageName'), 'index.mu');
-    if (name == null) return;
-    const trimmed = name.trim();
-    if (!isValidMicronPageName(trimmed)) {
-      setError(t('nomadNetwork.serving.invalidPageName'));
-      return;
-    }
     setError(null);
-    setEditorTarget({ path: trimmed, content: NEW_PAGE_TEMPLATE, existing: false });
+    setNewPagePromptOpen(true);
   };
+
+  const validateNewPageName = useCallback(
+    (raw: string): string | null => {
+      const normalized = normalizeMicronPageNameInput(raw);
+      return isValidMicronPageName(normalized) ? null : t('nomadNetwork.serving.invalidPageName');
+    },
+    [t],
+  );
+
+  const submitNewPage = useCallback((raw: string) => {
+    const normalized = normalizeMicronPageNameInput(raw);
+    if (!isValidMicronPageName(normalized)) return;
+    setNewPagePromptOpen(false);
+    setError(null);
+    setEditorTarget({ path: normalized, content: NEW_PAGE_TEMPLATE, existing: false });
+  }, []);
 
   const editPage = async (entry: NomadServingPageEntry) => {
     setBusy(true);
@@ -555,6 +582,21 @@ export default function NomadPageServerPanel({
         </ul>
       </div>
 
+      {newPagePromptOpen ? (
+        <PromptModal
+          title={t('nomadNetwork.serving.newPage')}
+          label={t('nomadNetwork.serving.newPageName')}
+          hint={t('nomadNetwork.serving.newPageHint')}
+          defaultValue={pages.some((p) => p.path === 'index.mu') ? '' : 'index.mu'}
+          placeholder={t('nomadNetwork.serving.newPagePlaceholder')}
+          confirmLabel={t('nomadNetwork.serving.newPageConfirm')}
+          validate={validateNewPageName}
+          onSubmit={submitNewPage}
+          onCancel={() => {
+            setNewPagePromptOpen(false);
+          }}
+        />
+      ) : null}
       {editorTarget ? (
         <MicronPageEditor
           path={editorTarget.path}

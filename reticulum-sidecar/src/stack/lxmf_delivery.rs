@@ -15,12 +15,10 @@ use bytes::Bytes;
 use lxmf_core::handlers::get_announce_app_data;
 use lxmf_core::message::LxMessage;
 use lxmf_core::router::LxmRouter;
-use rns_identity::announce::AnnounceData;
 use rns_identity::identity::Identity;
 use rns_runtime::link_manager::{LinkManager, register_destination};
 use rns_transport::messages::{OutboundRequest, TransportMessage};
-use rns_wire::context::PacketContext;
-use rns_wire::flags::{DestinationType, HeaderType, PacketFlags, PacketType, TransportType};
+use rns_wire::flags::PacketType;
 use rns_wire::header::PacketHeader;
 use tokio::sync::{Mutex as TokioMutex, RwLock, mpsc};
 
@@ -28,6 +26,7 @@ use super::config;
 use super::live_tasks::LiveTasks;
 use super::lxmf_reception::LxmfReception;
 use super::persistence::PersistedState;
+use super::stamped_announce;
 
 pub const LXMF_APP: &str = "lxmf.delivery";
 
@@ -87,42 +86,45 @@ fn mark_announce_sent(last_at: &Arc<Mutex<Option<Instant>>>) {
     }
 }
 
-/// Build a broadcast LXMF delivery announce packet (lxmd `create_announce_packet` shape).
-pub fn build_lxmf_delivery_announce_packet(
-    identity: &Identity,
-    lxmf_dest_hash: [u8; 16],
-    display_name: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let app_data = get_announce_app_data(display_name, None);
-    let announce = AnnounceData::create(identity, LXMF_APP, Some(app_data.as_slice()), None)
-        .map_err(|e| format!("Failed to create LXMF announce: {e}"))?;
-    let flags = PacketFlags {
-        header_type: HeaderType::Header1,
-        context_flag: false,
-        transport_type: TransportType::Broadcast,
-        destination_type: DestinationType::Single,
-        packet_type: PacketType::Announce,
-    };
-    let header = PacketHeader {
-        flags,
-        hops: 0,
-        transport_id: None,
-        destination_hash: lxmf_dest_hash,
-        context: PacketContext::None,
-    };
-    let mut raw = header.pack();
-    raw.extend_from_slice(&announce.pack());
-    Ok(raw)
-}
-
-/// Queue an LXMF delivery announce on the transport outbound channel.
+/// Build broadcast LXMF delivery announce bytes and queue them on the transport.
+///
+/// The packet goes through the destination stamper so Reticulum 1.6.2 peers can
+/// validate the announce (`Transport.STAMPS_ENFORCED`); with stamping configured
+/// off the wire format is unchanged. A display name that no longer fits with the
+/// stamp extension is retried without it instead of dropping the announce.
 pub async fn send_lxmf_delivery_announce(
     transport_tx: &mpsc::Sender<TransportMessage>,
     identity: &Identity,
     lxmf_dest_hash: [u8; 16],
     display_name: Option<&str>,
 ) -> Result<(), String> {
-    let raw = build_lxmf_delivery_announce_packet(identity, lxmf_dest_hash, display_name)?;
+    let app_data = get_announce_app_data(display_name, None);
+    let raw = match stamped_announce::build_stamped_announce(
+        identity,
+        LXMF_APP,
+        lxmf_dest_hash,
+        Some(&app_data),
+    )
+    .await
+    {
+        Ok(raw) => raw,
+        Err(e) if e.is_too_large() && display_name.is_some() => {
+            tracing::warn!(
+                error = %e,
+                "LXMF delivery announce too large with display name; retrying without it"
+            );
+            let app_data = get_announce_app_data(None, None);
+            stamped_announce::build_stamped_announce(
+                identity,
+                LXMF_APP,
+                lxmf_dest_hash,
+                Some(&app_data),
+            )
+            .await
+            .map_err(|e| format!("Failed to send LXMF announce: {e}"))?
+        }
+        Err(e) => return Err(format!("Failed to send LXMF announce: {e}")),
+    };
     transport_tx
         .send(TransportMessage::Outbound(OutboundRequest {
             raw: Bytes::from(raw),
@@ -286,11 +288,11 @@ pub fn spawn_lxmf_inbound_receiver(
 /// Wire outbound Direct-link backchannel DATA into the shared link unpack path.
 ///
 /// Returns the sender to install on the outbound driver's `set_inbound_packet_sender`
-/// (`LinkDeliveryManager::set_inbound_packet_sender`). Peer replies on our outbound-initiated
+/// (`DeliveryLinks::set_inbound_packet_sender`). Peer replies on our outbound-initiated
 /// reusable Direct links are Ack'd (LinkProof) even when this sender is unset — without
 /// wiring, Chat never sees those payloads.
 ///
-/// LinkDeliveryManager requires [`mpsc::UnboundedSender`]; we bridge into a bounded worker
+/// DeliveryLinks requires [`mpsc::UnboundedSender`]; we bridge into a bounded worker
 /// queue and drop newest on saturation (same policy as opportunistic inbound raw).
 pub fn spawn_lxmf_outbound_backchannel(
     tasks: &LiveTasks,
@@ -328,7 +330,7 @@ pub fn spawn_lxmf_outbound_backchannel(
     outer_tx
 }
 
-/// Bounded worker capacity behind the UnboundedSender API required by LinkDeliveryManager.
+/// Bounded worker capacity behind the UnboundedSender API required by DeliveryLinks.
 pub(crate) const OUTBOUND_BACKCHANNEL_CAPACITY: usize = 256;
 
 /// Capacity for opportunistic inbound raw frames (`LinkManager` `try_send`s into this queue).
@@ -417,7 +419,7 @@ async fn deliver_unpacked_lxmf(router: &Arc<TokioMutex<LxmRouter>>, msg: &LxMess
 /// Unpack a decrypted link payload and invoke the router delivery callback.
 ///
 /// Shared by peer-initiated `lxmf.delivery` links and outbound Direct backchannels
-/// (`LinkDeliveryManager::set_inbound_packet_sender` / [`spawn_lxmf_outbound_backchannel`]).
+/// (`DeliveryLinks::set_inbound_packet_sender` / [`spawn_lxmf_outbound_backchannel`]).
 pub(crate) async fn handle_link_delivered_data(
     router: &Arc<TokioMutex<LxmRouter>>,
     lxmf_dest_hash: [u8; 16],
@@ -471,9 +473,40 @@ mod tests {
     use crate::stack::lxmf_compose;
     use lxmf_core::constants::DeliveryMethod;
     use lxmf_core::router::RouterConfig;
+    use rns_identity::announce::AnnounceData;
     use rns_identity::destination::Destination;
     use rns_identity::identity::Identity;
-    use rns_wire::flags::PacketType;
+    use rns_wire::context::PacketContext;
+    use rns_wire::flags::{DestinationType, HeaderType, PacketFlags, PacketType, TransportType};
+
+    /// Unstamped announce bytes for wire-shape tests. Production appends the
+    /// Reticulum 1.6 stamp extension via [`super::stamped_announce`].
+    fn build_lxmf_delivery_announce_packet(
+        identity: &Identity,
+        lxmf_dest_hash: [u8; 16],
+        display_name: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let app_data = get_announce_app_data(display_name, None);
+        let announce = AnnounceData::create(identity, LXMF_APP, Some(app_data.as_slice()), None)
+            .map_err(|e| format!("Failed to create LXMF announce: {e}"))?;
+        let flags = PacketFlags {
+            header_type: HeaderType::Header1,
+            context_flag: false,
+            transport_type: TransportType::Broadcast,
+            destination_type: DestinationType::Single,
+            packet_type: PacketType::Announce,
+        };
+        let header = PacketHeader {
+            flags,
+            hops: 0,
+            transport_id: None,
+            destination_hash: lxmf_dest_hash,
+            context: PacketContext::None,
+        };
+        let mut raw = header.pack();
+        raw.extend_from_slice(&announce.pack());
+        Ok(raw)
+    }
 
     fn opportunistic_data_header(destination_hash: [u8; 16]) -> PacketHeader {
         PacketHeader {
@@ -777,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn outbound_backchannel_consumer_delivers_consecutive_stripped_bodies() {
         // Production wiring: spawn_lxmf_outbound_backchannel → handle_link_delivered_data.
-        // LinkDeliveryManager forwards decrypted stripped LXM bodies on this channel.
+        // DeliveryLinks forwards decrypted stripped LXM bodies on this channel.
         let recipient = Identity::new();
         let sender = Identity::new();
         let lxmf_hash = Destination::hash_from_name_and_identity(LXMF_APP, Some(&recipient.hash));
@@ -978,7 +1011,7 @@ mod tests {
         );
         assert!(
             outbound.contains("self.link_delivery.set_inbound_packet_sender(tx)"),
-            "outbound driver must forward to LinkDeliveryManager"
+            "outbound driver must forward to DeliveryLinks"
         );
         assert!(
             live.contains("spawn_lxmf_outbound_backchannel"),

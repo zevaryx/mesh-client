@@ -1,10 +1,10 @@
-import { ChevronDown } from 'lucide-react-motion';
+import { Check, ChevronDown } from 'lucide-react-motion';
 import type { KeyboardEvent, ReactNode, RefObject } from 'react';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { ICON_MD } from '@/renderer/lib/icons/iconClass';
-import { Z_POPOVER_MENU } from '@/renderer/lib/modalZIndex';
+import { getTopmostAriaModal, Z_POPOVER_MENU } from '@/renderer/lib/modalZIndex';
 
 import { Button, type ButtonVariant, IconButton } from './Button';
 
@@ -16,14 +16,28 @@ export interface MenuItem {
   icon?: ReactNode;
   tone?: 'default' | 'danger';
   disabled?: boolean;
+  /** Set on items of a {@link MenuGroup}: renders `menuitemradio` with `aria-checked`. */
+  checked?: boolean;
   onSelect: () => void;
 }
 
-export type MenuEntry = MenuItem | 'separator';
+/** A labelled set of choices (`role="group"`); give its items `checked` to make them radios. */
+export interface MenuGroup {
+  id: string;
+  label: string;
+  items: readonly MenuItem[];
+}
+
+export type MenuEntry = MenuItem | MenuGroup | 'separator';
+
+const MENU_ITEM_SELECTOR =
+  '[role="menuitem"]:not([disabled]), [role="menuitemradio"]:not([disabled])';
 
 interface MenuPosition {
   top: number;
   left: number;
+  /** Set when the menu fits on neither side: it scrolls within the roomier side. */
+  maxHeight?: number;
 }
 
 const MENU_GAP = 4;
@@ -40,15 +54,22 @@ function computePosition(
   let left = align === 'end' ? a.right - width : a.left;
   left = Math.max(VIEWPORT_MARGIN, Math.min(left, window.innerWidth - width - VIEWPORT_MARGIN));
   const below = a.bottom + MENU_GAP;
-  const fitsBelow = below + height <= window.innerHeight - VIEWPORT_MARGIN;
-  const top = fitsBelow ? below : Math.max(VIEWPORT_MARGIN, a.top - MENU_GAP - height);
-  return { top, left };
+  const roomBelow = window.innerHeight - VIEWPORT_MARGIN - below;
+  const roomAbove = a.top - MENU_GAP - VIEWPORT_MARGIN;
+  if (height <= roomBelow) return { top: below, left };
+  if (height <= roomAbove) return { top: a.top - MENU_GAP - height, left };
+  // Fits on neither side: cap it to the roomier one and scroll, so it never covers its trigger.
+  if (roomBelow >= roomAbove) return { top: below, left, maxHeight: Math.max(0, roomBelow) };
+  return { top: VIEWPORT_MARGIN, left, maxHeight: roomAbove };
 }
 
 export interface MenuProps {
   id?: string;
   open: boolean;
-  /** Called on Escape, Tab, outside click, scroll, resize, or after an item is chosen. */
+  /**
+   * Called on Escape, Tab, outside click, resize, when the trigger scrolls out of view, or after
+   * an item is chosen. Scrolls that keep the trigger on screen move the menu with it.
+   */
   onClose: () => void;
   anchorRef: RefObject<HTMLElement | null>;
   entries: readonly MenuEntry[];
@@ -61,6 +82,8 @@ export interface MenuProps {
 /**
  * Popup menu (`role="menu"`) portaled to `document.body` so card `overflow-hidden` never clips it.
  * Arrow keys, Home and End move between items; Escape closes and returns focus to the trigger.
+ * A scroll that moves the trigger drags the menu with it, so an unrelated list re-render (a
+ * spinner unmounting, a clamped scroll offset) cannot close a menu the user just opened.
  */
 export function Menu({
   id,
@@ -76,21 +99,26 @@ export function Menu({
   const menuDomId = id ?? fallbackId;
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<MenuPosition | null>(null);
+  /** Trigger viewport rect at open / at the last follow, to tell scrolls from layout shifts. */
+  const anchorRectRef = useRef<DOMRect | null>(null);
 
   const itemButtons = () =>
-    Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ??
-        [],
-    );
+    Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>(MENU_ITEM_SELECTOR) ?? []);
 
   useLayoutEffect(() => {
     if (!open) return;
     const anchor = anchorRef.current;
     const menu = menuRef.current;
     if (!anchor || !menu) return;
+    anchorRectRef.current = anchor.getBoundingClientRect();
     setPosition(computePosition(anchor, menu, align));
     // With every item disabled, focus the menu itself so Escape and Tab still reach its handler.
     (itemButtons()[0] ?? menu).focus();
+    // Forget the placement on close: the next open must measure the menu without an old cap.
+    return () => {
+      anchorRectRef.current = null;
+      setPosition(null);
+    };
   }, [open, align, anchorRef]);
 
   useEffect(() => {
@@ -103,13 +131,78 @@ export function Menu({
     const onDismiss = () => {
       onClose();
     };
+    /**
+     * Follow the trigger instead of closing: closing here lost the menu to scroll events that no
+     * user caused (a delayed dispatch of the scroll that revealed the trigger, or a container
+     * re-clamping its offset when a pending row spinner unmounts). Only a trigger that leaves the
+     * window detaches the menu.
+     */
+    const followAnchor = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) {
+        onClose();
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const onScreen =
+        rect.bottom > 0 &&
+        rect.right > 0 &&
+        rect.top < window.innerHeight &&
+        rect.left < window.innerWidth;
+      if (!onScreen) {
+        onClose();
+        return;
+      }
+      const prev = anchorRectRef.current;
+      anchorRectRef.current = rect;
+      if (!prev) return;
+      const dx = rect.left - prev.left;
+      const dy = rect.top - prev.top;
+      if (dx === 0 && dy === 0) return;
+      setPosition((cur) => (cur ? { ...cur, left: cur.left + dx, top: cur.top + dy } : cur));
+    };
+    // A menu capped to the window scrolls its own items; that scroll must not move the menu.
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) return;
+      followAnchor();
+    };
+    const focusAnchorIfSafe = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const topModal = getTopmostAriaModal();
+      if (topModal && !topModal.contains(anchor)) return;
+      anchor.focus();
+    };
+    // Capture Escape before underlying modal keydown listeners so closing a menu inside a modal
+    // never dismisses the parent dialog underneath. If an external modal opened above this menu
+    // owns focus, close the background menu quietly without swallowing Escape or stealing focus.
+    const onKeyDownCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const menuEl = menuRef.current;
+      const activeEl = document.activeElement instanceof Node ? document.activeElement : null;
+      const focusInMenu = Boolean(menuEl && activeEl && menuEl.contains(activeEl));
+      const topModal = getTopmostAriaModal();
+      const modalOutsideMenu = Boolean(
+        topModal && (!anchorRef.current || !topModal.contains(anchorRef.current)),
+      );
+      if (modalOutsideMenu && !focusInMenu) {
+        onClose();
+        return;
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
+      focusAnchorIfSafe();
+    };
+    document.addEventListener('keydown', onKeyDownCapture, true);
     document.addEventListener('mousedown', onPointerDown);
     window.addEventListener('resize', onDismiss);
-    window.addEventListener('scroll', onDismiss, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
+      document.removeEventListener('keydown', onKeyDownCapture, true);
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('resize', onDismiss);
-      window.removeEventListener('scroll', onDismiss, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [open, onClose, anchorRef]);
 
@@ -117,7 +210,11 @@ export function Menu({
 
   const closeAndRefocus = () => {
     onClose();
-    anchorRef.current?.focus();
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    const topModal = getTopmostAriaModal();
+    if (topModal && !topModal.contains(anchor)) return;
+    anchor.focus();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -129,8 +226,10 @@ export function Menu({
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = buttons.length - 1;
     else if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation();
       closeAndRefocus();
       return;
     } else if (e.key === 'Tab') {
@@ -142,11 +241,52 @@ export function Menu({
     buttons[next]?.focus();
   };
 
+  const renderItem = (entry: MenuItem) => {
+    const isRadio = entry.checked !== undefined;
+    return (
+      <button
+        key={entry.id}
+        type="button"
+        role={isRadio ? 'menuitemradio' : 'menuitem'}
+        aria-checked={isRadio ? entry.checked : undefined}
+        aria-label={entry.label}
+        aria-describedby={entry.description ? `${menuDomId}-${entry.id}-desc` : undefined}
+        disabled={entry.disabled}
+        onClick={() => {
+          closeAndRefocus();
+          entry.onSelect();
+        }}
+        className={`text-body rounded-badge flex w-full items-start gap-2.5 px-2.5 py-2 text-left transition-colors outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+          entry.tone === 'danger'
+            ? 'text-red-400 hover:bg-red-400/10 focus-visible:bg-red-400/10'
+            : 'hover:bg-sidebar-active-bg focus-visible:bg-sidebar-active-bg text-ink-200'
+        }`}
+      >
+        {isRadio ? (
+          <span className="mt-px flex w-4 shrink-0" aria-hidden="true">
+            {entry.checked ? <Check className={ICON_MD} size={16} /> : null}
+          </span>
+        ) : (
+          entry.icon && <span className="mt-px flex shrink-0">{entry.icon}</span>
+        )}
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className="font-medium">{entry.label}</span>
+          {entry.description && (
+            <span id={`${menuDomId}-${entry.id}-desc`} className="text-meta text-ink-300">
+              {entry.description}
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  };
+
   return createPortal(
     <div
       ref={menuRef}
       id={id}
       role="menu"
+      data-popup-menu-open=""
       aria-label={ariaLabel}
       tabIndex={-1}
       onKeyDown={handleKeyDown}
@@ -156,46 +296,35 @@ export function Menu({
         maxWidth: `calc(100vw - ${VIEWPORT_MARGIN * 2}px)`,
         top: position?.top ?? -9999,
         left: position?.left ?? -9999,
+        ...(position?.maxHeight != null
+          ? { maxHeight: `${position.maxHeight}px`, overflowY: 'auto' as const }
+          : {}),
       }}
       className="border-secondary-dark bg-deep-black rounded-card shadow-level-2 fixed border p-1"
     >
-      {entries.map((entry, index) =>
-        entry === 'separator' ? (
-          <div
-            key={`separator-${index}`}
-            role="separator"
-            className="bg-ink-800 mx-1.5 my-1 h-px"
-          />
-        ) : (
-          <button
-            key={entry.id}
-            type="button"
-            role="menuitem"
-            aria-label={entry.label}
-            aria-describedby={entry.description ? `${menuDomId}-${entry.id}-desc` : undefined}
-            disabled={entry.disabled}
-            onClick={() => {
-              closeAndRefocus();
-              entry.onSelect();
-            }}
-            className={`text-body rounded-badge flex w-full items-start gap-2.5 px-2.5 py-2 text-left transition-colors outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
-              entry.tone === 'danger'
-                ? 'text-red-400 hover:bg-red-400/10 focus-visible:bg-red-400/10'
-                : 'hover:bg-sidebar-active-bg focus-visible:bg-sidebar-active-bg text-ink-200'
-            }`}
-          >
-            {entry.icon && <span className="mt-px flex shrink-0">{entry.icon}</span>}
-            <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="font-medium">{entry.label}</span>
-              {entry.description && (
-                <span id={`${menuDomId}-${entry.id}-desc`} className="text-meta text-ink-300">
-                  {entry.description}
-                </span>
-              )}
-            </span>
-          </button>
-        ),
-      )}
+      {entries.map((entry, index) => {
+        if (entry === 'separator') {
+          return (
+            <div
+              key={`separator-${index}`}
+              role="separator"
+              className="bg-ink-800 mx-1.5 my-1 h-px"
+            />
+          );
+        }
+        if ('items' in entry) {
+          const labelId = `${menuDomId}-${entry.id}-label`;
+          return (
+            <div key={entry.id} role="group" aria-labelledby={labelId}>
+              <div id={labelId} className="text-meta text-ink-300 px-2.5 pt-1.5 pb-1 font-medium">
+                {entry.label}
+              </div>
+              {entry.items.map((item) => renderItem(item))}
+            </div>
+          );
+        }
+        return renderItem(entry);
+      })}
     </div>,
     document.body,
   );

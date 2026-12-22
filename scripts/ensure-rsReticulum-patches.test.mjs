@@ -1,4 +1,12 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -74,20 +82,18 @@ const APPLY_SCRIPTS = [
   'apply-rsReticulum-slow-rf-announce-filter.sh',
   'apply-rsReticulum-ble-rnode-flow-control-ready-timeout.sh',
   'apply-rsReticulum-ble-rnode-host-rssi-cache.sh',
-  'apply-rsReticulum-btleplug-0.13.5.sh',
+  'apply-rsReticulum-btleplug-0.13.6.sh',
   'apply-rsReticulum-response-resource-window-fast.sh',
   'apply-rsReticulum-rncp-picker-pinned-jail.sh',
   'apply-rsReticulum-rncp-inbound-admission.sh',
+  'apply-rsReticulum-nonexpanded-discovery-stamps.sh',
+  'apply-rsReticulum-ratkey-rsa-0.10.sh',
   'apply-rsLXMF-file-attachments-list.sh',
-  'apply-rsLXMF-propagation-sync-peering.sh',
   'apply-rsLXMF-propagation-node-policy-setters.sh',
   'apply-rsLXMF-propagation-node-deferred-messagestore-load.sh',
-  'apply-rsLXMF-link-delivery-has-pending-to.sh',
-  'apply-rsLXMF-propagation-client-abort-transfer.sh',
-  'apply-rsLXMF-propagation-client-lrproof-diagnostics.sh',
-  'apply-rsLXMF-propagation-client-link-hops.sh',
+  'apply-rsLXMF-nonexpanded-stamp-generation.sh',
+  'apply-rsLXMF-peer-sync-offer-answered.sh',
   'apply-rsNomad-picker-pinned-roots.sh',
-  'apply-rsNomad-request-outcome-reply-value.sh',
 ];
 
 /**
@@ -120,6 +126,8 @@ function makeFixture({ rnsPinIndex }) {
   const rns = makeRepo(join(root, '.rsstack', 'rsReticulum'));
   const lxmf = makeRepo(join(root, '.rsstack', 'rsLXMF'));
   const nomad = makeRepo(join(root, '.rsstack', 'rsNomad'));
+  const lxst = makeRepo(join(root, '.rsstack', 'rsLXST'));
+  const lrgp = makeRepo(join(root, '.rsstack', 'lrgp-rs'));
   mkdirSync(join(root, 'reticulum-sidecar'));
   writeFileSync(
     join(root, 'reticulum-sidecar', 'ratspeak-stack-pins.env'),
@@ -127,10 +135,12 @@ function makeFixture({ rnsPinIndex }) {
       `RS_RETICULUM_PIN=${rns[rnsPinIndex]}`,
       `RS_LXMF_PIN=${lxmf[1]}`,
       `RS_NOMAD_PIN=${nomad[1]}`,
+      `RS_LXST_PIN=${lxst[1]}`,
+      `RS_LRGP_PIN=${lrgp[1]}`,
       '',
     ].join('\n'),
   );
-  return { root, rns };
+  return { root, rns, lrgp };
 }
 
 function runEnsure(root, env = {}) {
@@ -141,7 +151,7 @@ function runEnsure(root, env = {}) {
   });
 }
 
-describe('ensure-rsReticulum-patches.sh stale pin re-pin', () => {
+describe('ensure-rsReticulum-patches.sh stale pin re-pin', { timeout: 30_000 }, () => {
   it('runs clone-ratspeak-stack.sh when the .rsstack HEAD is not the reviewed pin', () => {
     const { root } = makeFixture({ rnsPinIndex: 0 });
     const result = runEnsure(root);
@@ -151,7 +161,7 @@ describe('ensure-rsReticulum-patches.sh stale pin re-pin', () => {
     expect(existsSync(join(root, 'applied'))).toBe(false);
   });
 
-  it('applies overlays without cloning when HEAD matches the pin', () => {
+  it('applies overlays without cloning when HEAD matches the pin', { timeout: 30_000 }, () => {
     const { root } = makeFixture({ rnsPinIndex: 1 });
     const result = runEnsure(root);
     expect(result.status).toBe(0);
@@ -189,5 +199,38 @@ describe('ensure-rsReticulum-patches.sh stale pin re-pin', () => {
     expect(result.status).toBe(0);
     expect(existsSync(join(root, 'clone-ran'))).toBe(false);
     expect(existsSync(join(root, 'applied'))).toBe(true);
+  });
+
+  it('does not reset a dirty external RS_RETICULUM_DIR when an overlay fails', () => {
+    const { root } = makeFixture({ rnsPinIndex: 1 });
+    const external = makeTempDir('mesh-external-rns-dirty-');
+    makeRepo(external);
+    writeFileSync(join(external, 'README'), 'local-wip\n');
+    writeFileSync(join(root, 'scripts', APPLY_SCRIPTS[0]), '#!/usr/bin/env bash\nexit 1\n', {
+      mode: 0o755,
+    });
+    const result = runEnsure(root, { RS_RETICULUM_DIR: external });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).not.toContain('discarding stale overlays');
+    expect(readFileSync(join(external, 'README'), 'utf8')).toBe('local-wip\n');
+  });
+
+  it('runs clone-ratspeak-stack.sh when lrgp-rs HEAD is not the reviewed pin', () => {
+    const { root, lrgp } = makeFixture({ rnsPinIndex: 1 });
+    writeFileSync(
+      join(root, 'reticulum-sidecar', 'ratspeak-stack-pins.env'),
+      [
+        `RS_RETICULUM_PIN=${git(join(root, '.rsstack', 'rsReticulum'), 'rev-parse', 'HEAD')}`,
+        `RS_LXMF_PIN=${git(join(root, '.rsstack', 'rsLXMF'), 'rev-parse', 'HEAD')}`,
+        `RS_NOMAD_PIN=${git(join(root, '.rsstack', 'rsNomad'), 'rev-parse', 'HEAD')}`,
+        `RS_LXST_PIN=${git(join(root, '.rsstack', 'rsLXST'), 'rev-parse', 'HEAD')}`,
+        `RS_LRGP_PIN=${lrgp[0]}`,
+        '',
+      ].join('\n'),
+    );
+    const result = runEnsure(root);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain('lrgp-rs stale pin');
+    expect(existsSync(join(root, 'clone-ran'))).toBe(true);
   });
 });

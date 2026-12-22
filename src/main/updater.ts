@@ -9,13 +9,28 @@ import {
   pickLatestPublishedRelease,
   semverGt,
 } from '@/shared/githubReleaseVersion';
+import { formatLogId, type LogMessageId } from '@/shared/logMessageIds';
 import { isNetworkClassFailure } from '@/shared/networkFailure';
+import {
+  isUpdateManifestError,
+  UPDATE_MANIFEST_STATE_SETTING_KEY,
+  type UpdateErrorPayload,
+  UpdateManifestError,
+  type UpdateManifestErrorCode,
+} from '@/shared/updateManifestProtocol';
 
 import { remapAppImageLauncherEnv } from './appImageLauncherEnv';
-import { getDatabase } from './database';
-import { sanitizeLogMessage } from './log-service';
+import type * as DatabaseMod from './database';
+import {
+  advanceUpdateManifestWatermarkViaSibling,
+  loadVerifiedUpdateManifestViaSibling,
+  requireManifestForDownloadViaSibling,
+  verifyDownloadedUpdateForVersionViaSibling,
+} from './loadUpdateManifest';
 import type { RendererWindowTarget } from './rendererPushTarget';
-import { assertIpcSender } from './validate-ipc-sender';
+import { sanitizeLogMessage } from './sanitize-log-message';
+import type { VerifiedUpdateManifest } from './updateManifest';
+import type * as ValidateIpcSenderMod from './validate-ipc-sender';
 
 // electron-updater is a runtime dependency only in the packaged app path
 // We do a dynamic require so the dev path still works without it installed
@@ -27,6 +42,53 @@ let checkFromMenu: (() => void) | null = null;
 
 /** Last app release page URL (GitHub); set on update:available for download / macOS open-in-browser. */
 let lastAppReleaseUrl: string | null = null;
+/** Prevents duplicate IPC handler / autoUpdater listener / interval registration across macOS activate. */
+let updaterInitialized = false;
+let currentGetMainWindow: (() => RendererWindowTarget | null) | null = null;
+let checkIntervalHandle: ReturnType<typeof setInterval> | null = null;
+
+interface VerifiedDownload {
+  filePath: string;
+  version: string;
+  expiresAt: string;
+  manifest: VerifiedUpdateManifest;
+}
+
+interface ActiveDownload {
+  manifest: VerifiedUpdateManifest;
+  version: string;
+}
+
+/** Electron-updater path only: latest signature-verified manifest and download state. */
+let currentVerifiedManifest: VerifiedUpdateManifest | null = null;
+let offeredVersion: string | null = null;
+let verifiedDownload: VerifiedDownload | null = null;
+let activeDownload: ActiveDownload | null = null;
+let offeredVersionFromEvent: string | null = null;
+let downloadInProgress = false;
+/** Increments on every check; stale async manifest/download work checks ownership before emitting. */
+let updateCheckEpoch = 0;
+
+/** Test-only reset for unit suites that exercise multiple updater modes in one process. */
+export function resetUpdaterForTest(): void {
+  updaterInitialized = false;
+  currentGetMainWindow = null;
+  checkNow = null;
+  checkFromMenu = null;
+  lastAppReleaseUrl = null;
+  currentVerifiedManifest = null;
+  offeredVersion = null;
+  verifiedDownload = null;
+  activeDownload = null;
+  offeredVersionFromEvent = null;
+  downloadInProgress = false;
+  updateCheckEpoch += 1;
+  runtimeDeps = null;
+  if (checkIntervalHandle) {
+    clearInterval(checkIntervalHandle);
+    checkIntervalHandle = null;
+  }
+}
 
 /** Menu “Check for Updates…” — shows footer progress + optional OS notify when settled. */
 export function getCheckNowFromMenu(): (() => void) | null {
@@ -41,15 +103,72 @@ export const AUTO_UPDATE_DOWNLOAD_SETTING_KEY = 'autoUpdateDownloadEnabled';
 
 type SendFn = (channel: string, payload?: unknown) => void;
 
+export interface UpdaterRuntimeDeps {
+  getDatabase: typeof DatabaseMod.getDatabase;
+  assertIpcSender: typeof ValidateIpcSenderMod.assertIpcSender;
+}
+
+let runtimeDeps: UpdaterRuntimeDeps | null = null;
+
+/** Injected by index.ts so this module can ship as a sibling without duplicating DB/IPC singletons. */
+export function configureUpdaterRuntime(deps: UpdaterRuntimeDeps): void {
+  runtimeDeps = deps;
+}
+
+/** LinuxUpdater escapes POSIX shell metacharacters in `installerPath` for shell spawn. */
+export function linuxShellEscapedInstallerPath(rawPath: string): string {
+  return rawPath
+    .replace(/\\/g, '\\\\')
+    .replace(/([`$!" ;|&()<>])/g, '\\$1')
+    .replace(/[\r\n]/g, '');
+}
+
+/**
+ * File `quitAndInstall` will run. `downloadedUpdateHelper.file` is the real filesystem path;
+ * Linux overrides `installerPath` with a shell-escaped form of that same path. Windows/Linux
+ * `BaseUpdater` exposes `installerPath`, while `MacUpdater` relies on the helper file.
+ */
+function updaterExecutablePath(updater: AppUpdater): string | null {
+  const candidate = updater as AppUpdater & {
+    readonly installerPath?: unknown;
+    readonly downloadedUpdateHelper?: { readonly file?: unknown } | null;
+  };
+  const installerPath =
+    typeof candidate.installerPath === 'string' && candidate.installerPath.length > 0
+      ? candidate.installerPath
+      : null;
+  const helperFile = candidate.downloadedUpdateHelper?.file;
+  if (typeof helperFile === 'string' && helperFile.length > 0) {
+    if (
+      installerPath === null ||
+      installerPath === helperFile ||
+      installerPath === linuxShellEscapedInstallerPath(helperFile)
+    ) {
+      return helperFile;
+    }
+    // A different installerPath means electron-updater would run an unverified file.
+    return installerPath;
+  }
+  return installerPath;
+}
+
+function requireUpdaterRuntime(): UpdaterRuntimeDeps {
+  if (!runtimeDeps) {
+    throw new Error('Updater runtime dependencies are not configured');
+  }
+  return runtimeDeps;
+}
+
 /**
  * Whether packaged builds may auto-download update artifacts after a check. Persisted by the
  * renderer so package-manager deployments can keep the app quiet; manual "Download" still works.
  */
 function readAutoUpdateDownloadEnabled(): boolean {
   try {
-    const row = getDatabase()
+    const row = requireUpdaterRuntime()
+      .getDatabase()
       .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-      .get(AUTO_UPDATE_DOWNLOAD_SETTING_KEY) as { value: string } | undefined;
+      .get<{ value: string }>(AUTO_UPDATE_DOWNLOAD_SETTING_KEY);
     return autoUpdateDownloadEnabledFromStored(row?.value);
   } catch (e) {
     // A read error is not a stored "on" value; leave auto-download off.
@@ -63,6 +182,121 @@ function readAutoUpdateDownloadEnabled(): boolean {
 
 function releaseUrlForVersion(version: string): string {
   return `${RELEASES_URL}/tag/v${version}`;
+}
+
+function readUpdateManifestWatermarkRaw(): string | null {
+  let row: { value?: unknown } | undefined;
+  try {
+    row = requireUpdaterRuntime()
+      .getDatabase()
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get<{ value?: unknown }>(UPDATE_MANIFEST_STATE_SETTING_KEY);
+  } catch (error: unknown) {
+    throw new UpdateManifestError(
+      'MANIFEST_STATE_UNREADABLE',
+      'Stored update verification state could not be read',
+      error,
+    );
+  }
+  if (!row) return null;
+  if (typeof row.value !== 'string') {
+    throw new UpdateManifestError(
+      'MANIFEST_STATE_UNREADABLE',
+      'Stored update verification state is invalid',
+    );
+  }
+  return row.value;
+}
+
+function writeUpdateManifestWatermarkRaw(serialized: string): void {
+  let result: { changes?: number } | undefined;
+  try {
+    result = requireUpdaterRuntime()
+      .getDatabase()
+      .prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)')
+      .run(UPDATE_MANIFEST_STATE_SETTING_KEY, serialized) as { changes?: number } | undefined;
+  } catch (error: unknown) {
+    throw new UpdateManifestError(
+      'MANIFEST_STATE_PERSIST_FAILED',
+      'Update verification state could not be persisted',
+      error,
+    );
+  }
+  if (result?.changes !== 1) {
+    throw new UpdateManifestError(
+      'MANIFEST_STATE_PERSIST_FAILED',
+      'Update verification state was not persisted',
+    );
+  }
+}
+
+/**
+ * Accept a verified manifest only when its revision is monotonic. A same-revision
+ * manifest must be byte-identical; a newer revision is persisted before use.
+ */
+function acceptVerifiedUpdateManifest(verified: VerifiedUpdateManifest): void {
+  const next = advanceUpdateManifestWatermarkViaSibling(verified, readUpdateManifestWatermarkRaw());
+  if (next !== null) {
+    writeUpdateManifestWatermarkRaw(next);
+  }
+}
+
+function manifestErrorCode(
+  error: unknown,
+  fallback: UpdateManifestErrorCode,
+): UpdateManifestErrorCode {
+  return isUpdateManifestError(error) ? error.code : fallback;
+}
+
+function reportManifestFailure(
+  send: SendFn,
+  error: unknown,
+  fallbackCode: UpdateManifestErrorCode,
+  logId: LogMessageId,
+  warnPrefix: string,
+): void {
+  const code = manifestErrorCode(error, fallbackCode);
+  const safe = sanitizeLogMessage(error instanceof Error ? error.message : String(error));
+  if (isNetworkClassFailure(error)) {
+    emitOffline(send, safe);
+    return;
+  }
+  console.warn(formatLogId(logId, `${warnPrefix} ${safe}`));
+  const payload: UpdateErrorPayload = { message: safe, code };
+  send('update:error', payload);
+}
+
+function announceAvailableUpdate(send: SendFn, version: string, epoch: number): void {
+  if (epoch !== updateCheckEpoch) return;
+  const releaseUrl = releaseUrlForVersion(version);
+  lastAppReleaseUrl = releaseUrl;
+  send('update:available', {
+    version,
+    releaseUrl,
+    isPackaged: true,
+    isMac: process.platform === 'darwin',
+  });
+  void (async () => {
+    try {
+      const releases = await fetchGithubReleases();
+      if (epoch !== updateCheckEpoch) return;
+      const match = pickLatestPublishedRelease(releases);
+      if (match?.version === version) {
+        lastAppReleaseUrl = match.releaseUrl;
+        send('update:available', {
+          version: match.version,
+          releaseUrl: match.releaseUrl,
+          isPackaged: true,
+          isMac: process.platform === 'darwin',
+        });
+      }
+    } catch (e: unknown) {
+      console.debug(
+        '[updater] release URL enrichment skipped:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
+  })();
 }
 
 async function fetchGithubReleases(): Promise<GithubReleaseRow[]> {
@@ -153,19 +387,19 @@ function registerGithubReleaseApiHandlers(send: SendFn, uiReportsPackaged: boole
   };
 
   ipcMain.handle('update:check', async (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:check');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:check');
     if (!beginCheckOrOffline(send, false)) return;
     await doCheck();
   });
 
   ipcMain.handle('update:download', async (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:download');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:download');
     if (!uiReportsPackaged) return;
     await openAppReleasePage(send);
   });
 
   ipcMain.handle('update:install', (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:install');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:install');
     /* no-op — no downloaded artifact in this path */
   });
 }
@@ -192,53 +426,67 @@ function registerElectronUpdaterHandlers(send: SendFn): boolean {
     return false;
   }
 
-  // Download in the background after every startup/periodic check. Installation
-  // stays user-controlled so active radio sessions are never interrupted. The
-  // App → Updates toggle can disable the auto-download for package-manager users.
-  updater.autoDownload = readAutoUpdateDownloadEnabled();
+  // Never let electron-updater start a download before our signed-manifest and
+  // release-version checks pass. Auto-download is triggered explicitly in doCheck.
+  updater.autoDownload = false;
   updater.autoInstallOnAppQuit = false;
 
-  updater.on('update-available', (info: { version: string }) => {
-    const releaseUrl = releaseUrlForVersion(info.version);
-    lastAppReleaseUrl = releaseUrl;
-    send('update:available', {
-      version: info.version,
-      releaseUrl,
-      isPackaged: true,
-      isMac: process.platform === 'darwin',
-    });
-    void (async () => {
-      try {
-        const releases = await fetchGithubReleases();
-        const match = pickLatestPublishedRelease(releases);
-        if (match?.version === info.version) {
-          lastAppReleaseUrl = match.releaseUrl;
-          send('update:available', {
-            version: match.version,
-            releaseUrl: match.releaseUrl,
-            isPackaged: true,
-            isMac: process.platform === 'darwin',
-          });
-        }
-      } catch (e: unknown) {
-        console.debug(
-          '[updater] release URL enrichment skipped:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-      }
-    })();
-  });
+  const verifyDownloadedEvent = async (info: {
+    version?: unknown;
+    downloadedFile?: unknown;
+  }): Promise<void> => {
+    const session = activeDownload;
+    const version = typeof info?.version === 'string' ? info.version : null;
+    const filePath = typeof info?.downloadedFile === 'string' ? info.downloadedFile : '';
+    try {
+      const verified = await verifyDownloadedUpdateForVersionViaSibling(
+        session?.manifest ?? null,
+        session?.version ?? null,
+        version,
+        filePath,
+        Date.now(),
+      );
+      if (activeDownload !== session) return;
+      activeDownload = null;
+      verifiedDownload = {
+        filePath,
+        version: verified.manifest.releaseVersion,
+        expiresAt: verified.manifest.expiresAt,
+        manifest: verified,
+      };
+      send('update:downloaded');
+    } catch (e: unknown) {
+      // catch-no-log-ok superseded verification is discarded; other failures go through reportManifestFailure
+      if (activeDownload !== session) return;
+      activeDownload = null;
+      verifiedDownload = null;
+      const error = isUpdateManifestError(e)
+        ? e
+        : new UpdateManifestError(
+            'DOWNLOADED_FILE_UNVERIFIED',
+            'Downloaded update file could not be verified',
+            e,
+          );
+      reportManifestFailure(
+        send,
+        error,
+        error.code,
+        'mcL1644',
+        '[updater] downloaded update verification failed:',
+      );
+    }
+  };
 
-  updater.on('update-not-available', () => {
-    send('update:not-available');
+  updater.on('update-available', (info: { version?: unknown }) => {
+    offeredVersionFromEvent = typeof info?.version === 'string' ? info.version : null;
   });
 
   updater.on('download-progress', (progress: { percent: number }) => {
     send('update:progress', { percent: Math.round(progress.percent) });
   });
 
-  updater.on('update-downloaded', () => {
-    send('update:downloaded');
+  updater.on('update-downloaded', (info: { version?: unknown; downloadedFile?: unknown }) => {
+    void verifyDownloadedEvent(info);
   });
 
   updater.on('error', (err: Error) => {
@@ -255,35 +503,80 @@ function registerElectronUpdaterHandlers(send: SendFn): boolean {
       emitOffline(send, 'net.isOnline()===false');
       return;
     }
-    // Re-read each time so an App → Updates toggle change applies without an app restart.
-    updater.autoDownload = readAutoUpdateDownloadEnabled();
+    const epoch = ++updateCheckEpoch;
+    currentVerifiedManifest = null;
+    offeredVersion = null;
+    offeredVersionFromEvent = null;
+    lastAppReleaseUrl = null;
     try {
+      const verified = await loadVerifiedUpdateManifestViaSibling();
+      acceptVerifiedUpdateManifest(verified);
+      if (epoch !== updateCheckEpoch) return;
+      currentVerifiedManifest = verified;
+
       const result: unknown = await updater.checkForUpdates();
-      const download =
-        result &&
-        typeof result === 'object' &&
-        'downloadPromise' in result &&
-        result.downloadPromise instanceof Promise
-          ? result.downloadPromise
-          : undefined;
-      if (download) {
+      if (epoch !== updateCheckEpoch) return;
+      const resultObj =
+        result && typeof result === 'object'
+          ? (result as { isUpdateAvailable?: unknown; updateInfo?: { version?: unknown } })
+          : null;
+      const offeredFromResult =
+        typeof resultObj?.updateInfo?.version === 'string' ? resultObj.updateInfo.version : null;
+      const version = offeredFromResult ?? offeredVersionFromEvent;
+      const available =
+        resultObj?.isUpdateAvailable === true ||
+        (resultObj?.isUpdateAvailable !== false && version != null);
+      if (!available) {
+        send('update:not-available');
+        return;
+      }
+      if (!version || version !== verified.manifest.releaseVersion) {
+        throw new UpdateManifestError(
+          'UPDATE_VERSION_MISMATCH',
+          'Offered update version does not match the signed release manifest',
+        );
+      }
+      offeredVersion = version;
+      announceAvailableUpdate(send, version, epoch);
+
+      if (!downloadInProgress && activeDownload === null && readAutoUpdateDownloadEnabled()) {
+        const session: ActiveDownload = { manifest: verified, version };
         try {
-          await download;
+          requireManifestForDownloadViaSibling(verified, version, Date.now());
+          verifiedDownload = null;
+          activeDownload = session;
+          downloadInProgress = true;
+          try {
+            await updater.downloadUpdate();
+          } catch (e: unknown) {
+            if (activeDownload === session) activeDownload = null;
+            throw e;
+          } finally {
+            downloadInProgress = false;
+          }
         } catch (e: unknown) {
+          if (activeDownload === session) activeDownload = null;
+          if (isUpdateManifestError(e)) {
+            reportManifestFailure(send, e, e.code, 'mcL1645', '[updater] update download blocked:');
+            return;
+          }
           console.debug(
             '[main/updater] catch:',
             sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
           );
-
           reportCheckFailure(send, e, '[updater] auto-download failed:');
         }
       }
     } catch (e: unknown) {
+      if (epoch !== updateCheckEpoch) return;
+      if (isUpdateManifestError(e)) {
+        reportManifestFailure(send, e, e.code, 'mcL1643', '[updater] update verification failed:');
+        return;
+      }
       console.debug(
         '[main/updater] catch:',
         sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
       );
-
       reportCheckFailure(send, e, '[updater] checkForUpdates failed:');
     }
   };
@@ -297,28 +590,128 @@ function registerElectronUpdaterHandlers(send: SendFn): boolean {
   };
 
   ipcMain.handle('update:check', async (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:check');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:check');
     if (!beginCheckOrOffline(send, false)) return;
     await doCheck();
   });
 
   ipcMain.handle('update:download', async (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:download');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:download');
+    if (downloadInProgress || activeDownload !== null) return;
     try {
-      await updater.downloadUpdate();
+      const verified = requireManifestForDownloadViaSibling(
+        currentVerifiedManifest,
+        offeredVersion,
+        Date.now(),
+      );
+      const session: ActiveDownload = {
+        manifest: verified,
+        version: verified.manifest.releaseVersion,
+      };
+      verifiedDownload = null;
+      activeDownload = session;
+      downloadInProgress = true;
+      try {
+        await updater.downloadUpdate();
+      } catch (e: unknown) {
+        if (activeDownload === session) activeDownload = null;
+        throw e;
+      } finally {
+        downloadInProgress = false;
+      }
     } catch (e: unknown) {
+      if (isUpdateManifestError(e)) {
+        reportManifestFailure(send, e, e.code, 'mcL1645', '[updater] update download blocked:');
+        return;
+      }
       console.debug(
         '[main/updater] catch:',
         sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
       );
-
       reportCheckFailure(send, e, '[updater] update:download failed:');
     }
   });
 
-  ipcMain.handle('update:install', (event: IpcMainInvokeEvent) => {
-    assertIpcSender(event, 'update:install');
-    updater.quitAndInstall(false, true);
+  ipcMain.handle('update:install', async (event: IpcMainInvokeEvent) => {
+    requireUpdaterRuntime().assertIpcSender(event, 'update:install');
+    const ready = verifiedDownload;
+    if (!ready) {
+      reportManifestFailure(
+        send,
+        new UpdateManifestError(
+          'UPDATE_NOT_VERIFIED',
+          'No verified update download is ready to install',
+        ),
+        'UPDATE_NOT_VERIFIED',
+        'mcL1646',
+        '[updater] update install blocked:',
+      );
+      return;
+    }
+    const expiresMs = Date.parse(ready.expiresAt);
+    if (!Number.isFinite(expiresMs) || Date.now() >= expiresMs) {
+      verifiedDownload = null;
+      reportManifestFailure(
+        send,
+        new UpdateManifestError('MANIFEST_EXPIRED', 'Update manifest has expired'),
+        'MANIFEST_EXPIRED',
+        'mcL1646',
+        '[updater] update install blocked:',
+      );
+      return;
+    }
+    const installerPath = updaterExecutablePath(updater);
+    if (verifiedDownload !== ready) return;
+    if (installerPath == null || installerPath !== ready.filePath) {
+      verifiedDownload = null;
+      reportManifestFailure(
+        send,
+        new UpdateManifestError(
+          'UPDATE_NOT_VERIFIED',
+          'Update installer does not match the verified download',
+        ),
+        'UPDATE_NOT_VERIFIED',
+        'mcL1646',
+        '[updater] update install blocked:',
+      );
+      return;
+    }
+    try {
+      await verifyDownloadedUpdateForVersionViaSibling(
+        ready.manifest,
+        ready.version,
+        ready.version,
+        installerPath,
+        Date.now(),
+      );
+    } catch (e: unknown) {
+      // catch-no-log-ok reportManifestFailure logs and sends update:error
+      if (verifiedDownload !== ready) return;
+      verifiedDownload = null;
+      const error = isUpdateManifestError(e)
+        ? e
+        : new UpdateManifestError(
+            'DOWNLOADED_FILE_UNVERIFIED',
+            'Downloaded update file could not be verified',
+            e,
+          );
+      reportManifestFailure(
+        send,
+        error,
+        error.code,
+        'mcL1646',
+        '[updater] update install blocked:',
+      );
+      return;
+    }
+    if (verifiedDownload !== ready) return;
+    try {
+      verifiedDownload = null;
+      updater.quitAndInstall(false, true);
+    } catch (e: unknown) {
+      // catch-no-log-ok reportCheckFailure logs and sends update:error
+      reportCheckFailure(send, e, '[updater] quitAndInstall failed:');
+    }
   });
 
   return true;
@@ -332,9 +725,17 @@ export interface InitUpdaterOptions {
   releaseCheckOnly?: boolean;
 }
 
-export function initUpdater(win: RendererWindowTarget, options: InitUpdaterOptions = {}): void {
+export function initUpdater(
+  winOrGetter: RendererWindowTarget | (() => RendererWindowTarget | null),
+  options: InitUpdaterOptions = {},
+): void {
+  currentGetMainWindow = typeof winOrGetter === 'function' ? winOrGetter : () => winOrGetter;
+  if (updaterInitialized) return;
+  updaterInitialized = true;
+
   const send = (channel: string, payload?: unknown) => {
-    if (win.isDestroyed()) return;
+    const win = currentGetMainWindow?.();
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed?.()) return;
     win.webContents.send(channel, payload);
   };
 
@@ -351,13 +752,16 @@ export function initUpdater(win: RendererWindowTarget, options: InitUpdaterOptio
   }
 
   const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
-  setInterval(() => {
-    if (!net.isOnline()) return;
+  checkIntervalHandle = setInterval(() => {
+    // Do not reset manifest/download ownership while an update is offered, downloading,
+    // or verified ready to install; explicit user checks still start a fresh check.
+    if (!net.isOnline() || downloadInProgress || verifiedDownload != null) return;
     checkNow?.();
-  }, CHECK_INTERVAL_MS).unref();
+  }, CHECK_INTERVAL_MS);
+  checkIntervalHandle.unref();
 
   ipcMain.handle('update:open-releases', async (event: IpcMainInvokeEvent, url?: string) => {
-    assertIpcSender(event, 'update:open-releases');
+    requireUpdaterRuntime().assertIpcSender(event, 'update:open-releases');
     try {
       console.debug('[IPC] update:open-releases');
       let parsedUrl: URL | null = null;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { sanitizeLogMessage } from '@/main/sanitize-log-message';
 import { pushAppToast } from '@/renderer/components/Toast';
@@ -21,9 +21,11 @@ import {
 } from '@/renderer/lib/diagnostics/ReticulumDiagnosticEngine';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import i18n from '@/renderer/lib/i18n';
+import { asAppTranslationKey } from '@/renderer/lib/i18nKeys';
 import { flushNodeWrites } from '@/renderer/lib/ingest/coalescedNodeWrites';
 import {
   ingestReticulumLxmfPayloadWithSideEffects,
+  isReticulumLxmfSenderBlocked,
   type ReticulumLxmfPayload,
 } from '@/renderer/lib/ingest/reticulumIngest';
 import { handleRrcMecpInbound } from '@/renderer/lib/mecp/rrcMecpInbound';
@@ -64,9 +66,11 @@ import {
 import { cacheReticulumInboundAttachments } from '@/renderer/lib/reticulum/reticulumAttachmentCache';
 import { cacheReticulumInboundAudio } from '@/renderer/lib/reticulum/reticulumAudioAttachmentCache';
 import {
+  isReticulumProtocolVisible,
   RETICULUM_BACKGROUND_RESUME_COALESCE_MS,
   scaleReticulumBackgroundIntervalMs,
   shouldRunReticulumExpensiveBackgroundWork,
+  shouldRunReticulumForegroundResumeRefresh,
 } from '@/renderer/lib/reticulum/reticulumBackgroundPollGate';
 import { isReticulumBleRnodeInterfaceRow } from '@/renderer/lib/reticulum/reticulumBleAdapterConflict';
 import {
@@ -77,6 +81,7 @@ import {
   getReticulumBleBondDesyncActive,
   setReticulumBleBondDesyncActive,
 } from '@/renderer/lib/reticulum/reticulumBleBondDesync';
+import { getReticulumBleConnectGraceExpiresAt } from '@/renderer/lib/reticulum/reticulumBleConnectGrace';
 import { fetchReticulumConfigAudit } from '@/renderer/lib/reticulum/reticulumConfigAudit';
 import { RETICULUM_CONFIGURED_EVENT } from '@/renderer/lib/reticulum/reticulumConfiguredEvent';
 import {
@@ -91,6 +96,7 @@ import {
   noteReticulumEventsLagged,
   noteReticulumInboundCatchUp,
 } from '@/renderer/lib/reticulum/reticulumInboundLxmfDiagnostics';
+import { fetchReticulumInstanceStatus } from '@/renderer/lib/reticulum/reticulumInstanceStatus';
 import {
   isReticulumIpcSendTimeout,
   withReticulumIpcSendDeadline,
@@ -100,6 +106,7 @@ import {
   markLinkTimeoutDestProcessed,
   shouldSkipLinkTimeoutDest,
 } from '@/renderer/lib/reticulum/reticulumLinkTimeoutBridgeDedup';
+import { collectReticulumInterfaceAlerts } from '@/renderer/lib/reticulum/reticulumLocalInterfaceHealth';
 import {
   logReticulumInterfaceStateEvent,
   logReticulumLocalInterfaceHealthChanges,
@@ -130,6 +137,8 @@ import {
   resolveReticulumSelfFullLabel,
   resolveReticulumSelfHeaderLabel,
 } from '@/renderer/lib/reticulum/reticulumSelfNodeLabel';
+import { createReticulumSidecarDiagnosticsFeed } from '@/renderer/lib/reticulum/reticulumSidecarDiagnosticsFeed';
+import { reticulumSidecarProblemNeedsAttention } from '@/renderer/lib/reticulum/reticulumSidecarIssues';
 import {
   peersUpdatedRequiresFullRefresh,
   RETICULUM_PEER_REFRESH_STORM_COALESCE_MS,
@@ -160,6 +169,7 @@ import {
   tryReserveRncpLxmfControlHandled,
 } from '@/renderer/lib/rncpLxmfControlSideEffectDedup';
 import { consumeRncpReceiveDestSharePending } from '@/renderer/lib/rncpReceiveDestSharePending';
+import { isBlockedRrcInbound } from '@/renderer/lib/rrcBlocklist';
 import { applyRrcDirectMessageRoom } from '@/renderer/lib/rrcDirectMessageRoute';
 import {
   clearRrcHubAutoJoinBackoff,
@@ -181,7 +191,7 @@ import {
 } from '@/renderer/lib/sessionMemoryCaps';
 import { registerReticulumSession } from '@/renderer/lib/sessions/reticulumSession';
 import {
-  nodeRecordsToMeshNodeMap,
+  nodeRecordBucketToMeshNodeMap,
   reticulumDbRowToMessageRecord,
 } from '@/renderer/lib/storeRecordAdapters';
 import {
@@ -189,15 +199,21 @@ import {
   subscribeVisibleMeshProtocol,
 } from '@/renderer/lib/visibleMeshProtocolStore';
 import {
+  recordConnectionFailure,
+  recordConnectionTraceEvent,
+} from '@/renderer/stores/connectionDiagnosticsStore';
+import {
   type ReticulumIdentityStatus,
   useReticulumIdentityStore,
 } from '@/renderer/stores/reticulumIdentityStore';
 import { useReticulumPropagationStore } from '@/renderer/stores/reticulumPropagationStore';
+import { useReticulumStampActivityStore } from '@/renderer/stores/reticulumStampActivityStore';
 import type { ReticulumSidecarEvent, ReticulumWirePacketRow } from '@/shared/reticulum-types';
 import {
   lxmfBodyContainsRncpRequestEnable,
   parseRncpReceiveDestShare,
 } from '@/shared/rncpRequestEnable';
+import type { RrcHubInfo } from '@/shared/rrc-types';
 import { touch } from '@/shared/touch';
 import { parseVoiceAudioRequest } from '@/shared/voice-types';
 
@@ -213,7 +229,7 @@ import {
   parseRrcTopicNotice,
 } from '../lib/rrcNoticeParsers';
 import { rrcRoomsMatch } from '../lib/rrcRoomName';
-import type { DeviceState, MeshNode } from '../lib/types';
+import type { DeviceState } from '../lib/types';
 import { useBlockStore } from '../stores/blockStore';
 import { setConnection, useConnectionStore } from '../stores/connectionStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
@@ -251,7 +267,9 @@ import {
 import { useReticulumVoiceStore } from '../stores/reticulumVoiceStore';
 import { useRncpEnableRequestStore } from '../stores/rncpEnableRequestStore';
 import { useRncpTransferStore } from '../stores/rncpTransferStore';
+import { useRngitStore } from '../stores/rngitStore';
 import { useRnshSessionStore } from '../stores/rnshSessionStore';
+import { useRrcHubHostStore } from '../stores/rrcHubHostStore';
 import { useRrcHubStore } from '../stores/rrcHubStore';
 import { RRC_HUB_STREAM_ROOM, useRrcSessionStore } from '../stores/rrcSessionStore';
 import type { ProtocolRuntime } from './protocolRuntime';
@@ -298,6 +316,290 @@ function resolveRrcHubView(hubHash: string | undefined): {
 
 export type ReticulumRuntime = ReturnType<typeof useReticulumRuntime>;
 
+type RrcInboundKind = 'msg' | 'notice' | 'action' | 'error' | 'system';
+type RrcSessionState = ReturnType<typeof useRrcSessionStore.getState>;
+
+/** Chunked `/list` directory replies open/append/replace/close the listed-rooms directory. */
+function applyRrcListDirectoryNotice({
+  body,
+  hubDestHash,
+  session,
+}: {
+  body: string;
+  hubDestHash?: string;
+  session: RrcSessionState;
+}): void {
+  const listed = parseRrcListNotice(body);
+  if (listed?.action === 'begin') {
+    session.beginListedRoomsDirectory(hubDestHash);
+  } else if (listed?.action === 'replace') {
+    session.setListedRooms(listed.rooms, hubDestHash);
+  } else if (listed?.action === 'append') {
+    if (session.isListedRoomsDirectoryOpen(hubDestHash)) {
+      session.appendListedRooms(listed.rooms, hubDestHash);
+    }
+  } else if (listed?.action === 'end') {
+    session.endListedRoomsDirectory(hubDestHash);
+  } else if (session.isListedRoomsDirectoryOpen(hubDestHash) && !/^[ \t]/.test(body)) {
+    // Non-directory notice (join-info, /who, greeting) closes chunked /list.
+    session.endListedRoomsDirectory(hubDestHash);
+  }
+}
+
+/** Room topic and join-info membership; join-info may arrive without a usable JOINED list. */
+function applyRrcTopicAndJoinMembership({
+  body,
+  hubDestHash,
+  session,
+}: {
+  body: string;
+  hubDestHash?: string;
+  session: RrcSessionState;
+}): void {
+  const topic = parseRrcTopicNotice(body);
+  if (topic) session.setRoomTopic(topic.room, topic.topic || null, hubDestHash);
+  // Never treat synthetic `[hub]` / `@dm` names as hub JOIN targets.
+  if (!isRrcJoinInfoNotice(body) || !topic) return;
+  if (topic.room.startsWith('[') || topic.room.startsWith('@')) return;
+  session.roomJoined(topic.room, undefined, hubDestHash);
+  // When actor JOINED with full roster is dropped (oversize MDU), join-info still means we are
+  // in-room — seed ourselves so the nicklist is not blank.
+  const selfHash = session.localIdentityHash;
+  if (selfHash && selfHash.length >= 8) {
+    session.mergeRoomMembers(
+      topic.room,
+      [{ identity_hash: selfHash, nickname: session.nickname || null }],
+      'merge',
+      hubDestHash,
+    );
+  }
+}
+
+function resolveRrcWhoInbound({
+  body,
+  hubDestHash,
+  session,
+}: {
+  body: string;
+  hubDestHash?: string;
+  session: RrcSessionState;
+}): ReturnType<typeof applyRrcWhoInboundNotice> {
+  const hubKey = hubDestHash?.toLowerCase();
+  const hubSession = hubKey ? session.sessionsByHub.get(hubKey) : undefined;
+  // Materialize Map.keys() — one-shot iterators must not be re-walked.
+  const joinedRooms = hubDestHash
+    ? [...(hubSession?.rooms.keys() ?? [])]
+    : [...session.rooms.keys()];
+  return applyRrcWhoInboundNotice(body, joinedRooms, {
+    hubDestHash,
+    mergeRoomMembers: (whoRoom, members, mode, hub) => {
+      session.mergeRoomMembers(whoRoom, members, mode, hub);
+    },
+    consumeWhoTranscriptSlot: (whoRoom, hub) => session.consumeWhoTranscriptSlot(whoRoom, hub),
+    clearWhoReplyPending: (whoRoom, hub) => {
+      session.clearWhoReplyPending(whoRoom, hub);
+    },
+  });
+}
+
+/**
+ * Route an inbound RRC message to its transcript room and apply NOTICE side effects.
+ * Returns `null` when the message must be dropped instead of rendered.
+ */
+function applyRrcInboundRoomRouting({
+  body,
+  roomHint,
+  kind,
+  isDirect,
+  hubDestHash,
+  view,
+  session,
+  room: initialRoom,
+}: {
+  body: string;
+  roomHint?: string;
+  kind: RrcInboundKind;
+  isDirect: boolean;
+  hubDestHash?: string;
+  view: ReturnType<typeof resolveRrcHubView>;
+  session: RrcSessionState;
+  room: string;
+}): string | null {
+  let room = initialRoom;
+  if (kind === 'notice') {
+    applyRrcListDirectoryNotice({ body, hubDestHash, session });
+    const whoResult = resolveRrcWhoInbound({ body, hubDestHash, session });
+    applyRrcTopicAndJoinMembership({ body, hubDestHash, session });
+    if (isRrcModerationLanguage(body)) {
+      // Reserve kick/ban banner copy for moderation notices; transcript keeps hub text.
+      session.setModerationBanner('rrc.moderation.removedFromRoom', hubDestHash);
+    }
+    // Unmatched / nicklist-only `/who` must not reach addMessage or [hub] persistence.
+    if (whoResult.action === 'unjoined' || whoResult.action === 'nicklist-only') return null;
+    if (whoResult.action === 'transcript') {
+      room = whoResult.room;
+    } else if (!isDirect) {
+      // Hub-global slash replies (/list, usage, not authorized) use empty K_ROOM.
+      room = resolveRrcHubScopedNoticeRoom(roomHint, view.activeRoom);
+    }
+  } else if ((kind === 'error' || kind === 'system') && !isDirect) {
+    room = resolveRrcHubScopedNoticeRoom(roomHint, view.activeRoom);
+  }
+  return room;
+}
+
+interface RrcMessagePayload {
+  id?: string;
+  room?: string;
+  kind?: string;
+  body?: string;
+  sender_hash?: string | null;
+  nickname?: string | null;
+  timestamp?: number;
+  hub_dest_hash?: string | null;
+  dst_hash?: string | null;
+  react_to?: string | null;
+  react_op?: number | null;
+}
+
+function normalizeRrcInboundKind(kind?: string): RrcInboundKind {
+  return kind === 'notice' || kind === 'action' || kind === 'error' || kind === 'system'
+    ? kind
+    : 'msg';
+}
+
+function resolveRrcInboundMessageRoom({
+  p,
+  session,
+  view,
+  hubDestHash,
+  isDirect,
+}: {
+  p: RrcMessagePayload;
+  session: RrcSessionState;
+  view: ReturnType<typeof resolveRrcHubView>;
+  hubDestHash?: string;
+  isDirect: boolean;
+}): string {
+  if (!isDirect) return resolveRrcInboundChatRoom(typeof p.room === 'string' ? p.room : undefined);
+  return applyRrcDirectMessageRoom({
+    dst_hash: typeof p.dst_hash === 'string' ? p.dst_hash : null,
+    sender_hash: typeof p.sender_hash === 'string' ? p.sender_hash : null,
+    nickname: typeof p.nickname === 'string' ? p.nickname : null,
+    localIdentityHash: session.localIdentityHash,
+    hubDestHash,
+    fallbackRoom: view.activeRoom ?? RRC_HUB_STREAM_ROOM,
+    openDm: (peer, hub, openOpts) => {
+      session.openDm(peer, hub, openOpts);
+    },
+  });
+}
+
+/** Room chat reveals senders even before `/who` returns a roster. */
+function mergeRrcOpportunisticSender({
+  p,
+  kind,
+  isDirect,
+  room,
+  hubDestHash,
+  session,
+}: {
+  p: RrcMessagePayload;
+  kind: RrcInboundKind;
+  isDirect: boolean;
+  room: string;
+  hubDestHash?: string;
+  session: RrcSessionState;
+}): void {
+  if (kind !== 'msg' && kind !== 'action') return;
+  if (isDirect) return;
+  if (typeof p.sender_hash !== 'string' || p.sender_hash.length < 8) return;
+  if (room.startsWith('[') || room.startsWith('@')) return;
+  session.mergeRoomMembers(
+    room,
+    [
+      {
+        identity_hash: p.sender_hash.toLowerCase(),
+        nickname: typeof p.nickname === 'string' ? p.nickname : null,
+      },
+    ],
+    'merge',
+    hubDestHash,
+  );
+}
+
+function deliverRrcInboundMessage({
+  p,
+  body,
+  kind,
+  isDirect,
+  room,
+  hubDestHash,
+  view,
+  session,
+}: {
+  p: RrcMessagePayload;
+  body: string;
+  kind: RrcInboundKind;
+  isDirect: boolean;
+  room: string;
+  hubDestHash?: string;
+  view: ReturnType<typeof resolveRrcHubView>;
+  session: RrcSessionState;
+}): void {
+  const messageId = typeof p.id === 'string' ? p.id : `rrc-${Date.now()}`;
+  session.addMessage(
+    {
+      id: messageId,
+      room,
+      kind,
+      body,
+      sender_hash: p.sender_hash,
+      nickname: p.nickname,
+      timestamp: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
+      dst_hash: p.dst_hash,
+      ...(typeof p.react_to === 'string' ? { react_to: p.react_to } : {}),
+      ...(typeof p.react_op === 'number' ? { react_op: p.react_op } : {}),
+    },
+    {
+      bumpUnread:
+        Boolean(view.hub) &&
+        resolveRrcAlertType({
+          msg: { body, room, kind, dst_hash: p.dst_hash, react_to: p.react_to },
+          nickname: session.nickname,
+          notifyMode: isRrcUnreadAllRoomMessagesEnabled() ? 'all' : 'mentions',
+          muted: isRrcRoomMuted(view.hub!, room, loadMutedViews('reticulum')),
+        }) != null,
+      hubDestHash,
+    },
+  );
+  // MECP in RRC rooms is not on messageStore — bridge into incidents / rebroadcast.
+  // Prefer resolved session hub (view.hub) when the event omits hub_dest_hash.
+  const mecpHub =
+    typeof view.hub === 'string' && view.hub.length >= 8
+      ? view.hub
+      : typeof hubDestHash === 'string' && hubDestHash.length >= 8
+        ? hubDestHash
+        : null;
+  if (kind !== 'msg' || isDirect || !mecpHub) return;
+  void handleRrcMecpInbound({
+    messageId,
+    body,
+    room,
+    hubDestHash: mecpHub,
+    senderHash: typeof p.sender_hash === 'string' ? p.sender_hash : null,
+    nickname: typeof p.nickname === 'string' ? p.nickname : null,
+    localIdentityHash: session.localIdentityHash,
+    localNickname: session.nickname,
+    timestampMs: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
+  }).catch((err: unknown) => {
+    console.warn('mcL1373 [useReticulumRuntime] RRC MECP inbound failed', err);
+  });
+}
+
+/** Edge-triggered mirror of sidecar status into connectionDiagnosticsStore (one runtime mounted). */
+const reticulumSidecarDiagnosticsFeed = createReticulumSidecarDiagnosticsFeed();
+
 export function useReticulumRuntime(): ProtocolRuntime {
   const identityId =
     useIdentityStore(() => getIdentityIdForProtocol('reticulum')) ??
@@ -307,6 +609,9 @@ export function useReticulumRuntime(): ProtocolRuntime {
   const [selfLxmfHash, setSelfLxmfHash] = useState<string | null>(null);
   const [rawPackets, setRawPackets] = useState<ReticulumRawPacketEntry[]>([]);
   const [queueStatus, setQueueStatusState] = useState<ProtocolRuntime['queueStatus']>(null);
+  const [localInterfaceNeedsAttention, setLocalInterfaceNeedsAttention] = useState(false);
+  /** Sidecar issue or shared-instance conflict banner is showing on Connection (Device ZapOff). */
+  const [sidecarIssueNeedsAttention, setSidecarIssueNeedsAttention] = useState(false);
   const lastQueueStatusRef = useRef<ProtocolRuntime['queueStatus']>(null);
   const setQueueStatus = useCallback((next: ProtocolRuntime['queueStatus']) => {
     if (queueStatusEqual(lastQueueStatusRef.current, next)) return;
@@ -357,7 +662,11 @@ export function useReticulumRuntime(): ProtocolRuntime {
   const resumeGenerationRef = useRef(0);
   /** Bumped on disconnect/teardown so delayed interface refreshes cannot stamp stale queueStatus. */
   const queueRefreshGenerationRef = useRef(0);
+  /** Bumped on sidecar stop and disconnect so an in-flight instance-status read cannot re-arm attention. */
+  const sidecarLifecycleGenerationRef = useRef(0);
+  const sidecarDiagnosticsSyncSeqRef = useRef(0);
   const peerRefreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backgroundResumeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const diagnosticsRefreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localInterfaceBurstCancelRef = useRef<(() => void) | null>(null);
   const localInterfacePollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -376,15 +685,20 @@ export function useReticulumRuntime(): ProtocolRuntime {
   /** Bumped on identity change / tearDown / disconnect to abort stale bridge IIFEs. */
   const linkTimeoutBridgeGenerationRef = useRef(0);
   const identityIdRef = useRef(identityId);
+  const selfLxmfHashRef = useRef<string | null>(selfLxmfHash);
   const nodeStoreSlice = useNodeStore((s) => (identityId ? s.nodes[identityId] : undefined));
 
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     identityIdRef.current = identityId;
   }, [identityId]);
+
+  useLayoutEffect(() => {
+    selfLxmfHashRef.current = selfLxmfHash;
+  }, [selfLxmfHash]);
 
   useEffect(() => {
     processedLinkTimeoutDestsRef.current.clear();
@@ -397,10 +711,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
     [selfLxmfHash],
   );
 
-  const nodes = useMemo(() => {
-    if (!nodeStoreSlice) return new Map<number, MeshNode>();
-    return nodeRecordsToMeshNodeMap(Object.values(nodeStoreSlice));
-  }, [nodeStoreSlice]);
+  const nodes = useMemo(() => nodeRecordBucketToMeshNodeMap(nodeStoreSlice), [nodeStoreSlice]);
 
   const syncConnectionStore = useCallback(
     (patch: Partial<DeviceState>) => {
@@ -415,32 +726,39 @@ export function useReticulumRuntime(): ProtocolRuntime {
   );
 
   const applyContactNodesFromStore = useCallback(() => {
-    if (!identityId) return;
+    const activeIdentityId = identityIdRef.current;
+    if (!activeIdentityId) return;
+    const liveSelfHash =
+      selfLxmfHashRef.current ?? useReticulumIdentityStore.getState().identity?.lxmf_hash ?? null;
+    const liveSelfNodeId = liveSelfHash ? reticulumHashToNodeId(liveSelfHash) : selfNodeId;
     measureRendererTiming('reticulumApplyContacts', () => {
       const dismissed = useReticulumPeerStore.getState().dismissedContactHashes;
       const { contacts, history } = useReticulumPeerStore.getState();
-      const priorNodes = useNodeStore.getState().nodes[identityId] ?? {};
+      const priorNodes = useNodeStore.getState().nodes[activeIdentityId] ?? {};
       const nextSlice = buildReticulumContactNodeSlice({
         contacts: contacts.values(),
         history: history.values(),
         dismissed,
         prior: priorNodes,
-        selfNodeId,
+        selfNodeId: liveSelfNodeId,
       });
       // One setState: drop stale path-table peers and merge Contacts/History (avoids a double AppContent render).
       useNodeStore.setState((s) => {
-        const prior = s.nodes[identityId] ?? {};
+        const prior = s.nodes[activeIdentityId] ?? {};
         if (contactNodeSliceUnchanged(prior, nextSlice)) return s;
-        return { nodes: { ...s.nodes, [identityId]: nextSlice } };
+        return { nodes: { ...s.nodes, [activeIdentityId]: nextSlice } };
       });
     });
-  }, [identityId, selfNodeId]);
+  }, [selfNodeId]);
 
   const refreshContactsFromSidecar = useCallback(
     async (opts?: { forceRefresh?: boolean; skipNomad?: boolean }) => {
+      const generation = resumeGenerationRef.current;
       await measureRendererTimingAsync('reticulumRefresh:peers', () =>
         refreshReticulumPeersFromSidecar(opts),
       );
+      // Disconnect clears the peer store while this fetch is in flight.
+      if (resumeGenerationRef.current !== generation) return;
       applyContactNodesFromStore();
     },
     [applyContactNodesFromStore],
@@ -489,6 +807,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
         display_name: status.displayName,
       };
       useReticulumIdentityStore.getState().setIdentity(nextIdentity);
+      selfLxmfHashRef.current = status.lxmfHash;
       setSelfLxmfHash(status.lxmfHash);
       persistReticulumSelfLxmfHash(status.lxmfHash);
       syncSelfNodeFromIdentityStatus(status.lxmfHash, status.displayName);
@@ -521,7 +840,9 @@ export function useReticulumRuntime(): ProtocolRuntime {
   }, [identityId, selfLxmfHash, syncSelfNodeFromIdentityStatus]);
 
   const refreshLocalInterfacesFromSidecar = useCallback(async () => {
-    const generation = queueRefreshGenerationRef.current;
+    // Monotonic request id: only the latest refresh may write attention / queue / ref.
+    // On failure we do not write — existing attention is preserved.
+    const generation = ++queueRefreshGenerationRef.current;
     const [interfaces, osSerialPorts] = await Promise.all([
       fetchReticulumInterfaces(),
       fetchReticulumSerialPorts(),
@@ -535,13 +856,34 @@ export function useReticulumRuntime(): ProtocolRuntime {
       void clearReticulumBleBondIssuesForOnlineInterfaces(newlyOnlineBle);
     }
     setQueueStatus(aggregateReticulumLocalRfTxQueue(interfaces));
+    const bleConnectGraceExpiresAt = getReticulumBleConnectGraceExpiresAt();
+    setLocalInterfaceNeedsAttention(
+      collectReticulumInterfaceAlerts(interfaces, osSerialPorts, {
+        bleConnectGraceExpiresAt,
+        now: Date.now(),
+      }).length > 0,
+    );
     return { interfaces, osSerialPorts };
   }, [setQueueStatus]);
 
   const syncDiagnosticsFromSidecar = useCallback(
     async (prefetchedHealth?: Awaited<ReturnType<typeof refreshLocalInterfacesFromSidecar>>) => {
+      // Captured before any await: a stop/disconnect (generation) or a newer sync (sequence)
+      // during the diagnostics bundle or instance-status read makes this sync's attention stale.
+      const lifecycleGeneration = sidecarLifecycleGenerationRef.current;
+      const syncSequence = ++sidecarDiagnosticsSyncSeqRef.current;
+      const isCurrentAttentionSync = () =>
+        lifecycleGeneration === sidecarLifecycleGenerationRef.current &&
+        syncSequence === sidecarDiagnosticsSyncSeqRef.current;
       await measureRendererTimingAsync('reticulumRefresh:diagnostics', async () => {
         try {
+          // Mirror sidecar errors / hung-sidecar detection into the shared connection trace as soon
+          // as status arrives: the proxied reads below reject while the helper is down, which is
+          // exactly when `lastError` is set.
+          const statusPromise = window.electronAPI.reticulum.getStatus().then((status) => {
+            reticulumSidecarDiagnosticsFeed.observe(status);
+            return status;
+          });
           const [snapshot, health, auditIssues, sidecarStatus, stackRaw] = await Promise.all([
             window.electronAPI.reticulum.proxyGet('/api/v1/diagnostics') as Promise<
               Parameters<typeof buildReticulumDiagnosticRows>[0]
@@ -553,14 +895,37 @@ export function useReticulumRuntime(): ProtocolRuntime {
               console.debug('[useReticulumRuntime] config audit failed ' + String(e));
               return [];
             }),
-            window.electronAPI.reticulum.getStatus(),
+            statusPromise,
             window.electronAPI.reticulum.proxyGet('/api/v1/stack/settings').catch((e: unknown) => {
               console.debug('[renderer/runtime/useReticulumRuntime] catch:', e);
               return null;
             }),
           ]);
           const { interfaces, osSerialPorts } = health;
-          const selfNodeId = selfLxmfHash ? reticulumHashToNodeId(selfLxmfHash) : 0;
+          if (!sidecarStatus.running) {
+            if (isCurrentAttentionSync()) setSidecarIssueNeedsAttention(false);
+          } else {
+            // Failure keeps the last value: a missed read must not hide an active conflict.
+            const instanceStatus = await fetchReticulumInstanceStatus().catch((e: unknown) => {
+              console.debug('[useReticulumRuntime] instance status ' + errLikeToLogString(e));
+              return null;
+            });
+            // Stop/disconnect already cleared attention and a newer sync owns the result; drop stale replies.
+            if (instanceStatus != null && isCurrentAttentionSync()) {
+              setSidecarIssueNeedsAttention(
+                reticulumSidecarProblemNeedsAttention({
+                  alert: sidecarStatus.interfaceIssueAlert,
+                  interfaces,
+                  sharedInstanceConflict: instanceStatus.sharedInstanceConflict,
+                }),
+              );
+            }
+          }
+          const liveSelfHash =
+            selfLxmfHashRef.current ??
+            useReticulumIdentityStore.getState().identity?.lxmf_hash ??
+            null;
+          const selfNodeId = liveSelfHash ? reticulumHashToNodeId(liveSelfHash) : 0;
           const shareInstanceEnabled =
             stackRaw != null ? parseReticulumStackSettingsPayload(stackRaw).share_instance : false;
           const propState = useReticulumPropagationStore.getState();
@@ -597,7 +962,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
         }
       });
     },
-    [refreshLocalInterfacesFromSidecar, selfLxmfHash],
+    [refreshLocalInterfacesFromSidecar],
   );
 
   const scheduleLocalInterfaceStatusBurst = useCallback(() => {
@@ -608,12 +973,19 @@ export function useReticulumRuntime(): ProtocolRuntime {
   }, [refreshLocalInterfacesFromSidecar]);
 
   const scheduleFullPeerRefresh = useCallback(() => {
+    if (!shouldRunReticulumExpensiveBackgroundWork()) return;
     const peerCount = useReticulumPeerStore.getState().peers.size;
     const onRefresh = () => {
-      void refreshContactsFromSidecar().catch((e: unknown) => {
+      if (!shouldRunReticulumExpensiveBackgroundWork()) return;
+      const currentPeerCount = useReticulumPeerStore.getState().peers.size;
+      void refreshContactsFromSidecar({
+        skipNomad: currentPeerCount > LARGE_MESH_NODE_THRESHOLD,
+      }).catch((e: unknown) => {
         console.debug('[renderer/runtime/useReticulumRuntime] catch:', e);
       });
-      void syncDiagnosticsFromSidecar();
+      if (isReticulumProtocolVisible()) {
+        void syncDiagnosticsFromSidecar();
+      }
     };
     if (peerCount > LARGE_MESH_NODE_THRESHOLD) {
       scheduleTrailingOnlyRefresh({
@@ -685,8 +1057,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
   }, []);
 
   const hydrateRawPackets = useCallback(async () => {
+    const generation = resumeGenerationRef.current;
     try {
       await useReticulumPacketStore.getState().hydrateFromSidecar();
+      if (resumeGenerationRef.current !== generation) return;
       const fromStore = useReticulumPacketStore.getState().packets;
       setRawPackets(fromStore.slice(-MAX_RAW_PACKET_LOG_ENTRIES));
     } catch (e) {
@@ -701,14 +1075,19 @@ export function useReticulumRuntime(): ProtocolRuntime {
   }, []);
 
   const ingestLxmfPayload = useCallback(
+    // Uses live refs so WS ingest always sees fresh selfLxmfHash and identityId.
     (p: ReticulumLxmfPayload) => {
-      if (!identityId) return;
+      const activeIdentityId = identityIdRef.current;
+      if (!activeIdentityId) return;
       void (async () => {
         let attachmentPath: string | null = null;
         let attachments: Awaited<ReturnType<typeof cacheReticulumInboundAttachments>> | null = null;
         let attachmentKind: 'image' | 'audio' | undefined;
         let audioMode: number | null = null;
+        // A blocked sender must not land attachment bytes on disk before the drop.
+        const senderBlocked = isReticulumLxmfSenderBlocked(p.sender_hash);
         if (
+          !senderBlocked &&
           p.direction !== 'outbound' &&
           (p.attachment?.data_base64 ||
             (Array.isArray(p.attachment?.attachments) && p.attachment.attachments.length > 0))
@@ -716,11 +1095,11 @@ export function useReticulumRuntime(): ProtocolRuntime {
           attachments = await cacheReticulumInboundAttachments(p.attachment);
           attachmentPath = attachments[0]?.path ?? null;
           if (attachmentPath) attachmentKind = 'image';
-        } else if (p.audio?.data_base64) {
+        } else if (!senderBlocked && p.audio?.data_base64) {
           // Cache inbound always. For outbound echoes, fill a path when the optimistic
           // row lost the race with an early Completes (rename used to drop pending path).
           const known = p.message_hash
-            ? useMessageStore.getState().messages[identityId]?.[p.message_hash]
+            ? useMessageStore.getState().messages[activeIdentityId]?.[p.message_hash]
             : undefined;
           if (!known?.reticulumAttachmentPath) {
             attachmentPath = await cacheReticulumInboundAudio(p.audio);
@@ -730,16 +1109,22 @@ export function useReticulumRuntime(): ProtocolRuntime {
             }
           }
         }
+        // A block that lands while attachment bytes are caching must still skip RNCP.
+        const senderBlockedNow = isReticulumLxmfSenderBlocked(p.sender_hash);
         // Already-known rows (DB hydrate / prior session) must not re-fire RNCP
         // control side effects after a cold start clears the in-memory dedup map.
         const controlHashForKnown = resolveRncpLxmfControlMessageHash(p);
-        const knownBucket = useMessageStore.getState().messages[identityId] as
+        const knownBucket = useMessageStore.getState().messages[activeIdentityId] as
           Record<string, unknown> | undefined;
         const alreadyKnownControl = Boolean(
           controlHashForKnown && knownBucket && Object.hasOwn(knownBucket, controlHashForKnown),
         );
-        ingestReticulumLxmfPayloadWithSideEffects(identityId, p, {
-          selfLxmfHash: selfLxmfHash ?? undefined,
+        const liveSelfHash =
+          selfLxmfHashRef.current ??
+          useReticulumIdentityStore.getState().identity?.lxmf_hash ??
+          undefined;
+        ingestReticulumLxmfPayloadWithSideEffects(activeIdentityId, p, {
+          selfLxmfHash: liveSelfHash,
           attachmentPath,
           ...(attachments?.length ? { attachments } : {}),
           ...(attachmentKind ? { attachmentKind } : {}),
@@ -756,9 +1141,11 @@ export function useReticulumRuntime(): ProtocolRuntime {
             typeof p.ring_seq === 'number' ? p.ring_seq : null,
           );
         }
+        // A blocked LXMF peer gets no RNCP enable prompt or receive-dest share (its row is not stored).
         if (
           p.direction !== 'outbound' &&
           p.sender_hash &&
+          !senderBlockedNow &&
           lxmfBodyContainsRncpRequestEnable(p.text)
         ) {
           // Catch-up / WS duplicates must not re-open the enable modal or auto-share.
@@ -774,7 +1161,12 @@ export function useReticulumRuntime(): ProtocolRuntime {
             });
           }
         }
-        if (p.direction !== 'outbound' && p.sender_hash && parseRncpReceiveDestShare(p.text)) {
+        if (
+          p.direction !== 'outbound' &&
+          p.sender_hash &&
+          !senderBlockedNow &&
+          parseRncpReceiveDestShare(p.text)
+        ) {
           // Hydrated rows already in messageStore must not re-apply after cold start (empty
           // dedup map). upsert_failed releases leave a one-shot retry token so catch-up can
           // still re-apply even though ingest already stored the chat row.
@@ -829,32 +1221,40 @@ export function useReticulumRuntime(): ProtocolRuntime {
         );
       });
     },
-    [identityId, selfLxmfHash],
+    [],
   );
 
   const catchUpRecentInboundLxmf = useCallback(
     async (opts?: { sinceTs?: number; sinceSeq?: number; reason?: string }) => {
-      if (!identityId) return null;
+      const activeIdentityId = identityIdRef.current;
+      if (!activeIdentityId) return null;
       const outcome = await runInboundLxmfCatchUp({
-        identityId,
-        ingest: ingestLxmfPayload,
+        identityId: activeIdentityId,
+        ingest: (payload) => {
+          // Guard against active-identity changes while the catch-up fetch was
+          // in flight so rows deduplicated against the prior identity cannot be
+          // filed under the newly active identity.
+          if (identityIdRef.current !== activeIdentityId) return;
+          ingestLxmfPayload(payload);
+        },
         ...(opts?.sinceTs != null ? { sinceTs: opts.sinceTs } : {}),
         ...(opts?.sinceSeq != null ? { sinceSeq: opts.sinceSeq } : {}),
         ...(opts?.reason != null ? { reason: opts.reason } : {}),
       });
-      if (!outcome) return null;
+      if (!outcome || identityIdRef.current !== activeIdentityId) return null;
       noteReticulumInboundCatchUp(outcome.count);
       if (outcome.watermarkTs != null) {
         advanceReticulumInboundCatchUpWatermark(outcome.watermarkTs, outcome.watermarkSeq);
       }
       return outcome;
     },
-    [identityId, ingestLxmfPayload],
+    [ingestLxmfPayload],
   );
 
   const loadMessagesFromDb = useCallback(
     async (mode: 'replace' | 'merge') => {
       if (!identityId) return;
+      const generation = resumeGenerationRef.current;
       try {
         const rows = (await window.electronAPI.db.getReticulumMessages(identityId, 500)) as {
           sender_id: string;
@@ -868,6 +1268,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
           delivery_status?: string | null;
           attachment_path?: string | null;
         }[];
+        if (resumeGenerationRef.current !== generation) return;
         const records = rows.map((row) => reticulumDbRowToMessageRecord(row));
         if (mode === 'merge') {
           mergeMessageRecordsFromDbForIdentity(identityId, records);
@@ -909,812 +1310,831 @@ export function useReticulumRuntime(): ProtocolRuntime {
 
   const handleSidecarEvent = useCallback(
     (evt: ReticulumSidecarEvent) => {
-      if (evt.type === 'wire_packet' && evt.payload && typeof evt.payload === 'object') {
-        appendRawPacket(reticulumWireRowToEntry(evt.payload as ReticulumWirePacketRow));
-      }
-      if (evt.type === 'lxmf_message' && evt.payload && typeof evt.payload === 'object') {
-        ingestLxmfPayload(evt.payload);
-      }
-      if (evt.type === 'resource.received' && evt.payload && typeof evt.payload === 'object') {
-        ingestLxmfPayload(evt.payload);
-      }
-      if (evt.type === 'events_lagged') {
-        const skipped =
-          evt.payload && typeof evt.payload === 'object'
-            ? (evt.payload as { skipped?: number }).skipped
-            : undefined;
-        noteReticulumEventsLagged(skipped);
-        // Gate unknown identity-activity SQLite writes as soon as lag indicates pressure.
-        if (shouldEmitAnnounceBusPressure(undefined, getReticulumInboundLxmfDiagnostics())) {
-          setReticulumAnnounceBusPressureActive(true);
+      const handleSidecarEvent_rnsh_stdout = (evt: ReticulumSidecarEvent): void => {
+        if (evt.type === 'rnsh.stdout' || evt.type === 'rnsh.stderr') {
+          const p = evt.payload as { session_id?: string; data?: string } | undefined;
+          if (p?.session_id && typeof p.data === 'string') {
+            useRnshSessionStore
+              .getState()
+              .applyOutput(p.session_id, evt.type === 'rnsh.stdout' ? 'stdout' : 'stderr', p.data);
+          }
         }
-        console.warn(
-          `mcL1369 [useReticulumRuntime] sidecar WS lagged skipped=${skipped ?? '?'} — catching up inbound LXMF`,
-        );
-        void catchUpRecentInboundLxmf({ reason: 'events_lagged' }).catch((e: unknown) => {
-          console.warn(
-            'mcL1370 [useReticulumRuntime] catch-up after events_lagged failed ' +
-              errLikeToLogString(e),
-          );
-        });
-        void scheduleRrcSessionStatusReconcile('events_lagged');
-      }
-      if (evt.type === 'ws_connected' && evt.payload && typeof evt.payload === 'object') {
-        const reconnect = (evt.payload as { reconnect?: boolean }).reconnect === true;
-        if (reconnect) {
-          console.debug('[useReticulumRuntime] sidecar WS reconnected — catching up inbound LXMF');
-          void catchUpRecentInboundLxmf({ reason: 'ws_reconnect' }).catch((e: unknown) => {
-            console.warn(
-              'mcL1371 [useReticulumRuntime] catch-up after ws_reconnect failed ' +
-                errLikeToLogString(e),
-            );
-          });
-          void scheduleRrcSessionStatusReconcile('ws_reconnect');
-        }
-      }
-      if (evt.type === 'lxmf_outbound_status' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          message_hash?: string;
-          status?: string;
-          sent_via?: string;
-          delivery_method?: string;
-          delivery_attempts?: number;
-          error?: string;
-        };
-        if (identityId && p.message_hash && p.status) {
-          applyReticulumOutboundDeliveryStatus(identityId, p.message_hash, p.status, {
-            sentVia: p.sent_via,
-            deliveryMethod: p.delivery_method,
-            deliveryAttempts: p.delivery_attempts,
-            error: p.error,
-          });
-        }
-      }
-      if (
-        (evt.type === 'propagation_sync' || evt.type === 'propagation.sync_progress') &&
-        evt.payload &&
-        typeof evt.payload === 'object'
-      ) {
-        const p = evt.payload as { progress?: number; active?: boolean; message?: string | null };
-        const wasSyncActive = useReticulumPropagationStore.getState().sync.active;
-        applyPropagationSyncEvent(p);
-        scheduleDebouncedDiagnosticsRefresh();
-        // Sync Completes can leave inbound LXMF only in the sidecar ring until the next
-        // periodic catch-up — pull immediately so Chat updates without waiting ~60s.
-        const normalizedProgress = normalizePropagationSyncProgress(
-          typeof p.progress === 'number' ? p.progress : 0,
-        );
+      };
+      const handlePropagationSyncEvent = (evt: ReticulumSidecarEvent): void => {
         if (
-          wasSyncActive &&
-          p.active === false &&
-          normalizedProgress >= 100 &&
-          (p.message == null || p.message === '')
+          (evt.type === 'propagation_sync' || evt.type === 'propagation.sync_progress') &&
+          evt.payload &&
+          typeof evt.payload === 'object'
         ) {
-          void catchUpRecentInboundLxmf({ reason: 'propagation_sync' })
-            .then((outcome) => {
-              // null = empty ring / no watermark advance (HaveAll with no new mail).
-              const count = outcome?.count ?? 0;
-              console.debug(
-                `[useReticulumRuntime] propagation-retrieve catch-up after sync Completes count=${count}${
-                  outcome == null ? ' (empty ring)' : ''
-                }`,
-              );
-            })
-            .catch((e: unknown) => {
+          const p = evt.payload as {
+            progress?: number;
+            active?: boolean;
+            message?: string | null;
+          };
+          const wasSyncActive = useReticulumPropagationStore.getState().sync.active;
+          applyPropagationSyncEvent(p);
+          scheduleDebouncedDiagnosticsRefresh();
+          // Sync Completes can leave inbound LXMF only in the sidecar ring until the next
+          // periodic catch-up — pull immediately so Chat updates without waiting ~60s.
+          const normalizedProgress = normalizePropagationSyncProgress(
+            typeof p.progress === 'number' ? p.progress : 0,
+          );
+          if (
+            wasSyncActive &&
+            p.active === false &&
+            normalizedProgress >= 100 &&
+            (p.message == null || p.message === '')
+          ) {
+            void catchUpRecentInboundLxmf({ reason: 'propagation_sync' })
+              .then((outcome) => {
+                // null = empty ring / no watermark advance (HaveAll with no new mail).
+                const count = outcome?.count ?? 0;
+                console.debug(
+                  `[useReticulumRuntime] propagation-retrieve catch-up after sync Completes count=${count}${
+                    outcome == null ? ' (empty ring)' : ''
+                  }`,
+                );
+              })
+              .catch((e: unknown) => {
+                console.warn(
+                  'mcL1372 [useReticulumRuntime] propagation_sync catch-up failed ' +
+                    errLikeToLogString(e),
+                );
+              });
+          }
+        }
+      };
+      const earlyEventHandlers: Record<string, (evt: ReticulumSidecarEvent) => void> = {
+        wire_packet: (evt) => {
+          if (evt.type === 'wire_packet' && evt.payload && typeof evt.payload === 'object') {
+            appendRawPacket(reticulumWireRowToEntry(evt.payload as ReticulumWirePacketRow));
+          }
+        },
+        lxmf_message: (evt) => {
+          if (evt.type === 'lxmf_message' && evt.payload && typeof evt.payload === 'object') {
+            ingestLxmfPayload(evt.payload);
+          }
+        },
+        'resource.received': (evt) => {
+          if (evt.type === 'resource.received' && evt.payload && typeof evt.payload === 'object') {
+            ingestLxmfPayload(evt.payload);
+          }
+        },
+        events_lagged: (evt) => {
+          if (evt.type === 'events_lagged') {
+            const skipped =
+              evt.payload && typeof evt.payload === 'object'
+                ? (evt.payload as { skipped?: number }).skipped
+                : undefined;
+            noteReticulumEventsLagged(skipped);
+            // Gate unknown identity-activity SQLite writes as soon as lag indicates pressure.
+            if (shouldEmitAnnounceBusPressure(undefined, getReticulumInboundLxmfDiagnostics())) {
+              setReticulumAnnounceBusPressureActive(true);
+            }
+            console.warn(
+              `mcL1369 [useReticulumRuntime] sidecar WS lagged skipped=${skipped ?? '?'} — catching up inbound LXMF`,
+            );
+            void catchUpRecentInboundLxmf({ reason: 'events_lagged' }).catch((e: unknown) => {
               console.warn(
-                'mcL1372 [useReticulumRuntime] propagation_sync catch-up failed ' +
+                'mcL1370 [useReticulumRuntime] catch-up after events_lagged failed ' +
                   errLikeToLogString(e),
               );
             });
-        }
-      }
-      if (evt.type === 'propagation.discovered' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          destination_hash?: string;
-          identity_hash?: string | null;
-          public_key?: string | null;
-          display_name?: string | null;
-          hops?: number | null;
-          last_seen?: number | null;
-          node_state?: boolean;
-          peering_cost?: number;
-          medium?: string | null;
-        };
-        if (typeof p.destination_hash === 'string') {
-          useReticulumPropagationStore.getState().upsertDiscovered({
-            destination_hash: p.destination_hash,
-            identity_hash: p.identity_hash,
-            public_key: p.public_key,
-            display_name: p.display_name,
-            hops: p.hops,
-            last_seen: p.last_seen,
-            node_state: p.node_state !== false,
-            peering_cost: typeof p.peering_cost === 'number' ? p.peering_cost : 0,
-            medium: p.medium === 'rf' || p.medium === 'network' ? p.medium : null,
-          });
-        }
-      }
-      if (evt.type === 'rmap.discovery' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { discovered?: unknown };
-        if (Array.isArray(p.discovered)) {
-          useReticulumDiscoveryMapStore
-            .getState()
-            .setDiscovered(normalizeRmapDiscoveryRows(p.discovered));
-        }
-      }
-      if (evt.type === 'nomadnetwork.node') {
-        void useNomadNetworkStore.getState().refreshFromSidecar();
-        recordAnnounceActivity(evt.payload, 'nomadnetwork.node');
-      }
-      if (evt.type === 'nomad.page_progress' && evt.payload && typeof evt.payload === 'object') {
-        useNomadPageViewerStore.getState().applyPageProgress(evt.payload);
-      }
-      if (evt.type === 'rrc.hub' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          destination_hash?: string;
-          identity_hash?: string | null;
-          display_name?: string | null;
-          hops?: number | null;
-          source?: string;
-        };
-        if (typeof p.destination_hash === 'string') {
-          useRrcHubStore.getState().upsertFromEvent({
-            destination_hash: p.destination_hash,
-            identity_hash: p.identity_hash,
-            display_name: p.display_name,
-            hops: p.hops,
-            source: (p.source as 'discovered' | undefined) ?? 'discovered',
-            name_source: p.display_name ? 'announce' : undefined,
-          });
-        }
-      }
-      if (evt.type === 'rrc.connected' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          hub_dest_hash?: string;
-          hub_name?: string | null;
-          status?: string;
-          capabilities?: {
-            direct_notice?: boolean;
-            action?: boolean;
-            resource_envelope?: boolean;
-          };
-          limits?: {
-            max_nick_bytes?: number | null;
-            max_room_name_bytes?: number | null;
-            max_msg_body_bytes?: number | null;
-            max_rooms_per_session?: number | null;
-            rate_limit_msgs_per_minute?: number | null;
-          };
-        };
-        const hubDestHash = p.hub_dest_hash ?? undefined;
-        const st =
-          p.status === 'connecting'
-            ? 'connecting'
-            : p.status === 'active'
-              ? 'active'
-              : 'awaiting_welcome';
-        useRrcSessionStore.getState().applyStatus(st, hubDestHash ?? null, p.hub_name ?? null);
-        if (st === 'active') {
-          useRrcSessionStore.getState().setError(null, hubDestHash);
-          if (hubDestHash) clearRrcHubAutoJoinBackoff(hubDestHash);
-        }
-        if (p.capabilities) {
-          useRrcSessionStore.getState().setCapabilities(
-            {
-              direct_notice: Boolean(p.capabilities.direct_notice),
-              action: Boolean(p.capabilities.action),
-              resource_envelope: Boolean(p.capabilities.resource_envelope),
-            },
-            hubDestHash,
-          );
-        }
-        // Always apply: absent WELCOME limits normalize to {} and clear stale caps.
-        useRrcSessionStore.getState().setLimits(parseRrcHubLimits(p.limits), hubDestHash);
-        if (st === 'active' && hubDestHash && p.hub_name) {
-          useRrcHubStore.getState().applyWelcomeName(hubDestHash, p.hub_name);
-        }
-        void window.electronAPI.reticulum.rrc
-          .getStatus()
-          .then((snap) => {
-            if (typeof snap.identity_hash === 'string' && snap.identity_hash) {
-              useRrcSessionStore.getState().setLocalIdentityHash(snap.identity_hash);
+            void scheduleRrcSessionStatusReconcile('events_lagged');
+            void useRngitStore.getState().refreshAll();
+          }
+        },
+        ws_connected: (evt) => {
+          if (evt.type === 'ws_connected' && evt.payload && typeof evt.payload === 'object') {
+            const reconnect = (evt.payload as { reconnect?: boolean }).reconnect === true;
+            if (reconnect) {
+              console.debug(
+                '[useReticulumRuntime] sidecar WS reconnected — catching up inbound LXMF',
+              );
+              void catchUpRecentInboundLxmf({ reason: 'ws_reconnect' }).catch((e: unknown) => {
+                console.warn(
+                  'mcL1371 [useReticulumRuntime] catch-up after ws_reconnect failed ' +
+                    errLikeToLogString(e),
+                );
+              });
+              void scheduleRrcSessionStatusReconcile('ws_reconnect');
+              void useRngitStore.getState().refreshAll();
             }
-            const sessionSnap = hubDestHash
-              ? snap.sessions?.find(
-                  (s) => s.hub_dest_hash?.toLowerCase() === hubDestHash.toLowerCase(),
-                )
-              : undefined;
-            if (sessionSnap?.capabilities) {
+          }
+        },
+        lxmf_outbound_status: (evt) => {
+          if (
+            evt.type === 'lxmf_outbound_status' &&
+            evt.payload &&
+            typeof evt.payload === 'object'
+          ) {
+            const p = evt.payload as {
+              message_hash?: string;
+              status?: string;
+              sent_via?: string;
+              delivery_method?: string;
+              delivery_attempts?: number;
+              error?: string;
+            };
+            const activeIdentityId = identityIdRef.current;
+            if (activeIdentityId && p.message_hash && p.status) {
+              applyReticulumOutboundDeliveryStatus(activeIdentityId, p.message_hash, p.status, {
+                sentVia: p.sent_via,
+                deliveryMethod: p.delivery_method,
+                deliveryAttempts: p.delivery_attempts,
+                error: p.error,
+              });
+            }
+          }
+        },
+        propagation_sync: handlePropagationSyncEvent,
+        'propagation.sync_progress': handlePropagationSyncEvent,
+        'propagation.discovered': (evt) => {
+          if (
+            evt.type === 'propagation.discovered' &&
+            evt.payload &&
+            typeof evt.payload === 'object'
+          ) {
+            const p = evt.payload as {
+              destination_hash?: string;
+              identity_hash?: string | null;
+              public_key?: string | null;
+              display_name?: string | null;
+              hops?: number | null;
+              last_seen?: number | null;
+              node_state?: boolean;
+              peering_cost?: number;
+              medium?: string | null;
+            };
+            if (typeof p.destination_hash === 'string') {
+              useReticulumPropagationStore.getState().upsertDiscovered({
+                destination_hash: p.destination_hash,
+                identity_hash: p.identity_hash,
+                public_key: p.public_key,
+                display_name: p.display_name,
+                hops: p.hops,
+                last_seen: p.last_seen,
+                node_state: p.node_state !== false,
+                peering_cost: typeof p.peering_cost === 'number' ? p.peering_cost : 0,
+                medium: p.medium === 'rf' || p.medium === 'network' ? p.medium : null,
+              });
+            }
+          }
+        },
+        'rmap.discovery': (evt) => {
+          if (evt.type === 'rmap.discovery' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { discovered?: unknown };
+            if (Array.isArray(p.discovered)) {
+              useReticulumDiscoveryMapStore
+                .getState()
+                .setDiscovered(normalizeRmapDiscoveryRows(p.discovered));
+            }
+          }
+        },
+        'nomadnetwork.node': (evt) => {
+          if (evt.type === 'nomadnetwork.node') {
+            void useNomadNetworkStore.getState().refreshFromSidecar();
+            recordAnnounceActivity(evt.payload, 'nomadnetwork.node');
+          }
+        },
+        'nomad.page_progress': (evt) => {
+          if (
+            evt.type === 'nomad.page_progress' &&
+            evt.payload &&
+            typeof evt.payload === 'object'
+          ) {
+            useNomadPageViewerStore.getState().applyPageProgress(evt.payload);
+          }
+        },
+        'stamp.activity': (evt) => {
+          if (evt.type === 'stamp.activity') {
+            useReticulumStampActivityStore.getState().apply(evt.payload);
+          }
+        },
+        'rrc.hub': (evt) => {
+          if (evt.type === 'rrc.hub' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              destination_hash?: string;
+              identity_hash?: string | null;
+              display_name?: string | null;
+              hops?: number | null;
+              source?: string;
+              name_source?: string;
+              announce_stamped?: boolean | null;
+            };
+            if (typeof p.destination_hash === 'string') {
+              useRrcHubStore.getState().upsertFromEvent({
+                destination_hash: p.destination_hash,
+                identity_hash: p.identity_hash,
+                display_name: p.display_name,
+                hops: p.hops,
+                source: (p.source as 'discovered' | undefined) ?? 'discovered',
+                name_source:
+                  (p.name_source as RrcHubInfo['name_source']) ??
+                  (p.display_name ? 'announce' : undefined),
+                announce_stamped:
+                  typeof p.announce_stamped === 'boolean' ? p.announce_stamped : undefined,
+              });
+            }
+          }
+        },
+        'rrc.connected': (evt) => {
+          if (evt.type === 'rrc.connected' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              hub_dest_hash?: string;
+              hub_name?: string | null;
+              status?: string;
+              capabilities?: {
+                direct_notice?: boolean;
+                action?: boolean;
+                resource_envelope?: boolean;
+              };
+              limits?: {
+                max_nick_bytes?: number | null;
+                max_room_name_bytes?: number | null;
+                max_msg_body_bytes?: number | null;
+                max_rooms_per_session?: number | null;
+                rate_limit_msgs_per_minute?: number | null;
+              };
+            };
+            const hubDestHash = p.hub_dest_hash ?? undefined;
+            const st =
+              p.status === 'connecting'
+                ? 'connecting'
+                : p.status === 'active'
+                  ? 'active'
+                  : 'awaiting_welcome';
+            useRrcSessionStore.getState().applyStatus(st, hubDestHash ?? null, p.hub_name ?? null);
+            if (st === 'active') {
+              useRrcSessionStore.getState().setError(null, hubDestHash);
+              if (hubDestHash) clearRrcHubAutoJoinBackoff(hubDestHash);
+            }
+            if (p.capabilities) {
               useRrcSessionStore.getState().setCapabilities(
                 {
-                  direct_notice: Boolean(sessionSnap.capabilities.direct_notice),
-                  action: Boolean(sessionSnap.capabilities.action),
-                  resource_envelope: Boolean(sessionSnap.capabilities.resource_envelope),
+                  direct_notice: Boolean(p.capabilities.direct_notice),
+                  action: Boolean(p.capabilities.action),
+                  resource_envelope: Boolean(p.capabilities.resource_envelope),
                 },
                 hubDestHash,
               );
             }
-            if (sessionSnap) {
+            // Always apply: absent WELCOME limits normalize to {} and clear stale caps.
+            useRrcSessionStore.getState().setLimits(parseRrcHubLimits(p.limits), hubDestHash);
+            if (st === 'active' && hubDestHash && p.hub_name) {
+              useRrcHubStore.getState().applyWelcomeName(hubDestHash, p.hub_name);
+            }
+            void window.electronAPI.reticulum.rrc
+              .getStatus()
+              .then((snap) => {
+                if (typeof snap.identity_hash === 'string' && snap.identity_hash) {
+                  useRrcSessionStore.getState().setLocalIdentityHash(snap.identity_hash);
+                }
+                const sessionSnap = hubDestHash
+                  ? snap.sessions?.find(
+                      (s) => s.hub_dest_hash?.toLowerCase() === hubDestHash.toLowerCase(),
+                    )
+                  : undefined;
+                if (sessionSnap?.capabilities) {
+                  useRrcSessionStore.getState().setCapabilities(
+                    {
+                      direct_notice: Boolean(sessionSnap.capabilities.direct_notice),
+                      action: Boolean(sessionSnap.capabilities.action),
+                      resource_envelope: Boolean(sessionSnap.capabilities.resource_envelope),
+                    },
+                    hubDestHash,
+                  );
+                }
+                if (sessionSnap) {
+                  useRrcSessionStore
+                    .getState()
+                    .setLimits(parseRrcHubLimits(sessionSnap.limits), hubDestHash);
+                }
+              })
+              .catch((e: unknown) => {
+                console.debug(
+                  '[useReticulumRuntime] rrc getStatus identity ' + errLikeToLogString(e),
+                );
+              });
+          }
+        },
+        'rrc.disconnected': (evt) => {
+          if (evt.type === 'rrc.disconnected' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              reason?: string;
+              hub_dest_hash?: string | null;
+              will_reconnect?: boolean;
+            };
+            const hubDestHash = p.hub_dest_hash ?? undefined;
+            if (hubDestHash) {
+              const session = useRrcSessionStore.getState();
+              const hubSession = session.sessionsByHub.get(hubDestHash.toLowerCase());
+              const disconnectIntentForHub = hubSession?.disconnectIntent ?? false;
+              const willReconnect = p.will_reconnect === true;
+              console.debug(
+                '[useReticulumRuntime] rrc.disconnected hub=' +
+                  sanitizeLogMessage(hubDestHash) +
+                  ' reason=' +
+                  sanitizeLogMessage(p.reason ?? '') +
+                  ' will_reconnect=' +
+                  String(p.will_reconnect) +
+                  ' disconnectIntent=' +
+                  String(disconnectIntentForHub),
+              );
+              if (
+                p.reason === 'local_disconnect' ||
+                disconnectIntentForHub ||
+                p.will_reconnect === false
+              ) {
+                if (
+                  p.will_reconnect === false &&
+                  !disconnectIntentForHub &&
+                  isRrcAutoJoinBackoffWorthyReason(p.reason)
+                ) {
+                  // Initial handshake failed — back off hub auto-join so we do not thrash every ~21s.
+                  recordRrcHubAutoJoinFailure(hubDestHash);
+                }
+                session.clearHubSession(hubDestHash);
+              } else if (willReconnect || p.will_reconnect === undefined) {
+                // Sidecar auto-reconnects unintended drops; keep volatile rooms until reconnect settles.
+                // Older sidecars omit will_reconnect — treat as reconnecting unless local disconnect.
+                session.applyStatus('reconnecting', hubDestHash);
+                if (p.reason) session.setError(p.reason, hubDestHash);
+                session.setModerationBanner(null, hubDestHash);
+              } else {
+                session.clearHubSession(hubDestHash);
+              }
+            }
+          }
+        },
+        'rrc.room.joined': (evt) => {
+          if (evt.type === 'rrc.room.joined' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              room?: string;
+              members?: { identity_hash: string; nickname?: string | null }[];
+              hub_dest_hash?: string | null;
+            };
+            if (typeof p.room === 'string') {
               useRrcSessionStore
                 .getState()
-                .setLimits(parseRrcHubLimits(sessionSnap.limits), hubDestHash);
+                .roomJoined(p.room, p.members, p.hub_dest_hash ?? undefined);
             }
-          })
-          .catch((e: unknown) => {
-            console.debug('[useReticulumRuntime] rrc getStatus identity ' + errLikeToLogString(e));
-          });
-      }
-      if (evt.type === 'rrc.disconnected' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          reason?: string;
-          hub_dest_hash?: string | null;
-          will_reconnect?: boolean;
-        };
-        const hubDestHash = p.hub_dest_hash ?? undefined;
-        if (hubDestHash) {
-          const session = useRrcSessionStore.getState();
-          const hubSession = session.sessionsByHub.get(hubDestHash.toLowerCase());
-          const disconnectIntentForHub = hubSession?.disconnectIntent ?? false;
-          const willReconnect = p.will_reconnect === true;
-          console.debug(
-            '[useReticulumRuntime] rrc.disconnected hub=' +
-              sanitizeLogMessage(hubDestHash) +
-              ' reason=' +
-              sanitizeLogMessage(p.reason ?? '') +
-              ' will_reconnect=' +
-              String(p.will_reconnect) +
-              ' disconnectIntent=' +
-              String(disconnectIntentForHub),
-          );
+          }
+        },
+        'rrc.room.peer_parted': (evt) => {
           if (
-            p.reason === 'local_disconnect' ||
-            disconnectIntentForHub ||
-            p.will_reconnect === false
+            evt.type === 'rrc.room.peer_parted' &&
+            evt.payload &&
+            typeof evt.payload === 'object'
           ) {
-            if (
-              p.will_reconnect === false &&
-              !disconnectIntentForHub &&
-              isRrcAutoJoinBackoffWorthyReason(p.reason)
-            ) {
-              // Initial handshake failed — back off hub auto-join so we do not thrash every ~21s.
-              recordRrcHubAutoJoinFailure(hubDestHash);
-            }
-            session.clearHubSession(hubDestHash);
-          } else if (willReconnect || p.will_reconnect === undefined) {
-            // Sidecar auto-reconnects unintended drops; keep volatile rooms until reconnect settles.
-            // Older sidecars omit will_reconnect — treat as reconnecting unless local disconnect.
-            session.applyStatus('reconnecting', hubDestHash);
-            if (p.reason) session.setError(p.reason, hubDestHash);
-            session.setModerationBanner(null, hubDestHash);
-          } else {
-            session.clearHubSession(hubDestHash);
-          }
-        }
-      }
-      if (evt.type === 'rrc.room.joined' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          room?: string;
-          members?: { identity_hash: string; nickname?: string | null }[];
-          hub_dest_hash?: string | null;
-        };
-        if (typeof p.room === 'string') {
-          useRrcSessionStore.getState().roomJoined(p.room, p.members, p.hub_dest_hash ?? undefined);
-        }
-      }
-      if (evt.type === 'rrc.room.peer_parted' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          room?: string;
-          members?: { identity_hash: string; nickname?: string | null }[];
-          hub_dest_hash?: string | null;
-        };
-        if (typeof p.room === 'string' && Array.isArray(p.members)) {
-          const validMembers = p.members.flatMap((m) => {
-            if (m == null || typeof m !== 'object') return [];
-            const identity_hash = (m as { identity_hash?: unknown }).identity_hash;
-            if (typeof identity_hash !== 'string' || identity_hash.length === 0) return [];
-            const nickname = (m as { nickname?: unknown }).nickname;
-            return [
-              {
-                identity_hash,
-                nickname: typeof nickname === 'string' ? nickname : null,
-              },
-            ];
-          });
-          if (validMembers.length > 0) {
-            useRrcSessionStore
-              .getState()
-              .removeRoomMembers(p.room, validMembers, p.hub_dest_hash ?? undefined);
-          }
-        }
-      }
-      if (evt.type === 'rrc.room.parted' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { room?: string; hub_dest_hash?: string | null };
-        if (typeof p.room === 'string') {
-          const hubDestHash = p.hub_dest_hash ?? undefined;
-          const view = resolveRrcHubView(hubDestHash);
-          const session = useRrcSessionStore.getState();
-          const voluntary = [...view.partIntentRooms].some((k) => rrcRoomsMatch(k, p.room!));
-          const bannerKey = resolveRrcInvoluntaryPartBannerKey({
-            voluntary,
-            sessionStatus: view.status,
-          });
-          console.debug(
-            '[useReticulumRuntime] rrc.room.parted hub=' +
-              sanitizeLogMessage(hubDestHash ?? '') +
-              ' room=' +
-              sanitizeLogMessage(p.room) +
-              ' voluntary=' +
-              String(voluntary) +
-              ' status=' +
-              sanitizeLogMessage(view.status ?? '') +
-              ' banner=' +
-              sanitizeLogMessage(bannerKey ?? 'none'),
-          );
-          if (!voluntary) {
-            if (bannerKey) session.setModerationBanner(bannerKey, hubDestHash);
-            session.addMessage(
-              {
-                id: `part-${Date.now()}`,
-                room: view.activeRoom ?? RRC_HUB_STREAM_ROOM,
-                kind: 'system',
-                body: i18n.t('rrc.moderation.removedFromRoomSystem', { room: p.room }),
-                timestamp: Date.now(),
-              },
-              { hubDestHash },
-            );
-          }
-          session.roomParted(p.room, { forced: !voluntary }, hubDestHash);
-        }
-      }
-      if (evt.type === 'rrc.message' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          id?: string;
-          room?: string;
-          kind?: string;
-          body?: string;
-          sender_hash?: string | null;
-          nickname?: string | null;
-          timestamp?: number;
-          hub_dest_hash?: string | null;
-          dst_hash?: string | null;
-          react_to?: string | null;
-          react_op?: number | null;
-        };
-        if (typeof p.body === 'string') {
-          const hubDestHash = p.hub_dest_hash ?? undefined;
-          const view = resolveRrcHubView(hubDestHash);
-          const session = useRrcSessionStore.getState();
-          const kind =
-            p.kind === 'notice' || p.kind === 'action' || p.kind === 'error' || p.kind === 'system'
-              ? p.kind
-              : 'msg';
-          const isDirect = Boolean(p.dst_hash);
-          let room: string;
-          if (isDirect) {
-            room = applyRrcDirectMessageRoom({
-              dst_hash: typeof p.dst_hash === 'string' ? p.dst_hash : null,
-              sender_hash: typeof p.sender_hash === 'string' ? p.sender_hash : null,
-              nickname: typeof p.nickname === 'string' ? p.nickname : null,
-              localIdentityHash: session.localIdentityHash,
-              hubDestHash,
-              fallbackRoom: view.activeRoom ?? RRC_HUB_STREAM_ROOM,
-              openDm: (peer, hub, openOpts) => {
-                session.openDm(peer, hub, openOpts);
-              },
-            });
-          } else {
-            room = resolveRrcInboundChatRoom(typeof p.room === 'string' ? p.room : undefined);
-          }
-
-          if (kind === 'notice') {
-            const listed = parseRrcListNotice(p.body);
-            if (listed?.action === 'begin') {
-              session.beginListedRoomsDirectory(hubDestHash);
-            } else if (listed?.action === 'replace') {
-              session.setListedRooms(listed.rooms, hubDestHash);
-            } else if (listed?.action === 'append') {
-              if (session.isListedRoomsDirectoryOpen(hubDestHash)) {
-                session.appendListedRooms(listed.rooms, hubDestHash);
+            const p = evt.payload as {
+              room?: string;
+              members?: { identity_hash: string; nickname?: string | null }[];
+              hub_dest_hash?: string | null;
+            };
+            if (typeof p.room === 'string' && Array.isArray(p.members)) {
+              const validMembers = p.members.flatMap((m) => {
+                if (m == null || typeof m !== 'object') return [];
+                const identity_hash = (m as { identity_hash?: unknown }).identity_hash;
+                if (typeof identity_hash !== 'string' || identity_hash.length === 0) return [];
+                const nickname = (m as { nickname?: unknown }).nickname;
+                return [
+                  {
+                    identity_hash,
+                    nickname: typeof nickname === 'string' ? nickname : null,
+                  },
+                ];
+              });
+              if (validMembers.length > 0) {
+                useRrcSessionStore
+                  .getState()
+                  .removeRoomMembers(p.room, validMembers, p.hub_dest_hash ?? undefined);
               }
-            } else if (listed?.action === 'end') {
-              session.endListedRoomsDirectory(hubDestHash);
-            } else if (session.isListedRoomsDirectoryOpen(hubDestHash) && !/^[ \t]/.test(p.body)) {
-              // Non-directory notice (join-info, /who, greeting) closes chunked /list.
-              session.endListedRoomsDirectory(hubDestHash);
             }
-            const hubKey = hubDestHash?.toLowerCase();
-            const hubSession = hubKey ? session.sessionsByHub.get(hubKey) : undefined;
-            // Materialize Map.keys() — one-shot iterators must not be re-walked.
-            const joinedRooms = hubDestHash
-              ? [...(hubSession?.rooms.keys() ?? [])]
-              : [...session.rooms.keys()];
-            const whoResult = applyRrcWhoInboundNotice(p.body, joinedRooms, {
-              hubDestHash,
-              mergeRoomMembers: (whoRoom, members, mode, hub) => {
-                session.mergeRoomMembers(whoRoom, members, mode, hub);
-              },
-              consumeWhoTranscriptSlot: (whoRoom, hub) =>
-                session.consumeWhoTranscriptSlot(whoRoom, hub),
-              clearWhoReplyPending: (whoRoom, hub) => {
-                session.clearWhoReplyPending(whoRoom, hub);
-              },
-            });
-            const topic = parseRrcTopicNotice(p.body);
-            if (topic) session.setRoomTopic(topic.room, topic.topic || null, hubDestHash);
-            // rrcd may emit join-info NOTICE without a usable JOINED member list —
-            // treat it as membership so JOINED UI + `/who` can run.
-            // Never treat synthetic `[hub]` / `@dm` names as hub JOIN targets.
-            if (
-              isRrcJoinInfoNotice(p.body) &&
-              topic &&
-              !topic.room.startsWith('[') &&
-              !topic.room.startsWith('@')
-            ) {
-              session.roomJoined(topic.room, undefined, hubDestHash);
-              // When actor JOINED with full roster is dropped (oversize MDU), join-info
-              // still means we are in-room — seed ourselves so the nicklist is not blank.
-              const selfHash = session.localIdentityHash;
-              if (selfHash && selfHash.length >= 8) {
-                session.mergeRoomMembers(
-                  topic.room,
-                  [{ identity_hash: selfHash, nickname: session.nickname || null }],
-                  'merge',
-                  hubDestHash,
+          }
+        },
+        'rrc.room.parted': (evt) => {
+          if (evt.type === 'rrc.room.parted' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { room?: string; hub_dest_hash?: string | null };
+            if (typeof p.room === 'string') {
+              const hubDestHash = p.hub_dest_hash ?? undefined;
+              const view = resolveRrcHubView(hubDestHash);
+              const session = useRrcSessionStore.getState();
+              const voluntary = [...view.partIntentRooms].some((k) => rrcRoomsMatch(k, p.room!));
+              const bannerKey = resolveRrcInvoluntaryPartBannerKey({
+                voluntary,
+                sessionStatus: view.status,
+              });
+              console.debug(
+                '[useReticulumRuntime] rrc.room.parted hub=' +
+                  sanitizeLogMessage(hubDestHash ?? '') +
+                  ' room=' +
+                  sanitizeLogMessage(p.room) +
+                  ' voluntary=' +
+                  String(voluntary) +
+                  ' status=' +
+                  sanitizeLogMessage(view.status ?? '') +
+                  ' banner=' +
+                  sanitizeLogMessage(bannerKey ?? 'none'),
+              );
+              if (!voluntary) {
+                if (bannerKey) session.setModerationBanner(bannerKey, hubDestHash);
+                session.addMessage(
+                  {
+                    id: `part-${Date.now()}`,
+                    room: view.activeRoom ?? RRC_HUB_STREAM_ROOM,
+                    kind: 'system',
+                    body: i18n.t('rrc.moderation.removedFromRoomSystem', { room: p.room }),
+                    timestamp: Date.now(),
+                  },
+                  { hubDestHash },
+                );
+              }
+              session.roomParted(p.room, { forced: !voluntary }, hubDestHash);
+            }
+          }
+        },
+        'rrc.message': (evt) => {
+          if (!(evt.type === 'rrc.message' && evt.payload && typeof evt.payload === 'object')) {
+            return;
+          }
+          const p = evt.payload as RrcMessagePayload;
+          if (typeof p.body !== 'string') return;
+          const body = p.body;
+          const hubDestHash = p.hub_dest_hash ?? undefined;
+          const view = resolveRrcHubView(hubDestHash);
+          const session = useRrcSessionStore.getState();
+          const kind = normalizeRrcInboundKind(p.kind);
+          // Blocked RRC identity: dropped first, so a blocked sender's notice cannot drive room
+          // routing (who/topic/moderation state) and nothing is stored, counted, notified, or
+          // handed to MECP.
+          if (
+            isBlockedRrcInbound({
+              kind,
+              senderHash: p.sender_hash,
+              localIdentityHash: session.localIdentityHash,
+            })
+          ) {
+            return;
+          }
+          const isDirect = Boolean(p.dst_hash);
+          const room = resolveRrcInboundMessageRoom({ p, session, view, hubDestHash, isDirect });
+          const routedRoom = applyRrcInboundRoomRouting({
+            body,
+            roomHint: typeof p.room === 'string' ? p.room : undefined,
+            kind,
+            isDirect,
+            hubDestHash,
+            view,
+            session,
+            room,
+          });
+          if (routedRoom === null) return;
+          mergeRrcOpportunisticSender({
+            p,
+            kind,
+            isDirect,
+            room: routedRoom,
+            hubDestHash,
+            session,
+          });
+          // Empty notice/system/error would render as a lone IRC `*` — skip transcript.
+          if (shouldDropEmptyRrcInbound(kind, body)) return;
+          deliverRrcInboundMessage({
+            p,
+            body,
+            kind,
+            isDirect,
+            room: routedRoom,
+            hubDestHash,
+            view,
+            session,
+          });
+        },
+        'rrc.host.started': (evt) => {
+          if (evt.type === 'rrc.host.started') {
+            useRrcHubHostStore.getState().noteHostEvent(evt.type);
+          }
+        },
+        'rrc.host.stopped': (evt) => {
+          if (evt.type === 'rrc.host.stopped') {
+            useRrcHubHostStore.getState().noteHostEvent(evt.type);
+          }
+        },
+        'rrc.host.error': (evt) => {
+          if (evt.type === 'rrc.host.error') {
+            useRrcHubHostStore.getState().noteHostEvent(evt.type);
+          }
+        },
+        'rrc.error': (evt) => {
+          if (evt.type === 'rrc.error' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { message?: string; hub_dest_hash?: string | null };
+            if (typeof p.message === 'string') {
+              const hubDestHash = p.hub_dest_hash ?? undefined;
+              const view = resolveRrcHubView(hubDestHash);
+              const session = useRrcSessionStore.getState();
+              // Keep raw message; panel humanizes for display. Do not freeze UI on timeouts.
+              session.setError(p.message, hubDestHash);
+              if (isRrcModerationLanguage(p.message)) {
+                session.setModerationBanner('rrc.moderation.removedFromRoom', hubDestHash);
+              }
+              if (view.hub) {
+                session.addMessage(
+                  {
+                    id: `err-${Date.now()}`,
+                    room: resolveRrcHubScopedNoticeRoom(undefined, view.activeRoom),
+                    kind: 'error',
+                    body: p.message,
+                    timestamp: Date.now(),
+                  },
+                  { hubDestHash },
                 );
               }
             }
-            if (isRrcModerationLanguage(p.body)) {
-              // Reserve kick/ban banner copy for moderation notices; transcript keeps hub text.
-              session.setModerationBanner('rrc.moderation.removedFromRoom', hubDestHash);
-            }
-            // Unmatched / nicklist-only `/who` must not reach addMessage or [hub] persistence.
-            if (whoResult.action === 'unjoined' || whoResult.action === 'nicklist-only') {
-              return;
-            }
-            if (whoResult.action === 'transcript') {
-              room = whoResult.room;
-            } else if (!isDirect) {
-              // Hub-global slash replies (/list, usage, not authorized) use empty K_ROOM.
-              room = resolveRrcHubScopedNoticeRoom(
-                typeof p.room === 'string' ? p.room : undefined,
-                view.activeRoom,
-              );
-            }
-          } else if ((kind === 'error' || kind === 'system') && !isDirect) {
-            room = resolveRrcHubScopedNoticeRoom(
-              typeof p.room === 'string' ? p.room : undefined,
-              view.activeRoom,
-            );
           }
-
-          // Opportunistic nicklist: room chat reveals senders even before `/who`.
-          if (
-            (kind === 'msg' || kind === 'action') &&
-            !isDirect &&
-            typeof p.sender_hash === 'string' &&
-            p.sender_hash.length >= 8 &&
-            typeof room === 'string' &&
-            !room.startsWith('[') &&
-            !room.startsWith('@')
-          ) {
-            session.mergeRoomMembers(
-              room,
-              [
-                {
-                  identity_hash: p.sender_hash.toLowerCase(),
-                  nickname: typeof p.nickname === 'string' ? p.nickname : null,
-                },
-              ],
-              'merge',
-              hubDestHash,
-            );
+        },
+        'rnsh.stdout': handleSidecarEvent_rnsh_stdout,
+        'rnsh.stderr': handleSidecarEvent_rnsh_stdout,
+        'rnsh.status': (evt) => {
+          if (evt.type === 'rnsh.status' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              session_id?: string;
+              status?: 'connecting' | 'active' | 'closed' | 'error';
+              destination_hash?: string;
+            };
+            if (p.session_id && p.status) {
+              useRnshSessionStore
+                .getState()
+                .applyStatus(p.session_id, p.status, p.destination_hash);
+              if (p.status === 'active') {
+                useRnshSessionStore.getState().resetReconnectAttempts(p.session_id);
+              }
+            }
           }
-
-          // Empty notice/system/error would render as a lone IRC `*` — skip transcript.
-          if (shouldDropEmptyRrcInbound(kind, p.body)) {
-            return;
+        },
+        'rnsh.closed': (evt) => {
+          if (evt.type === 'rnsh.closed' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              session_id?: string;
+              return_code?: number | null;
+              reason_key?: string | null;
+            };
+            if (p.session_id) {
+              useRnshSessionStore.getState().applyClosed(p.session_id, p.return_code, p.reason_key);
+            }
           }
-
-          const messageId = typeof p.id === 'string' ? p.id : `rrc-${Date.now()}`;
-          session.addMessage(
-            {
-              id: messageId,
-              room,
-              kind,
-              body: p.body,
-              sender_hash: p.sender_hash,
-              nickname: p.nickname,
-              timestamp: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
-              dst_hash: p.dst_hash,
-              ...(typeof p.react_to === 'string' ? { react_to: p.react_to } : {}),
-              ...(typeof p.react_op === 'number' ? { react_op: p.react_op } : {}),
-            },
-            {
-              bumpUnread:
-                Boolean(view.hub) &&
-                resolveRrcAlertType({
-                  msg: { body: p.body, room, kind, dst_hash: p.dst_hash, react_to: p.react_to },
-                  nickname: session.nickname,
-                  notifyMode: isRrcUnreadAllRoomMessagesEnabled() ? 'all' : 'mentions',
-                  muted: isRrcRoomMuted(view.hub!, room, loadMutedViews('reticulum')),
-                }) != null,
-              hubDestHash,
-            },
-          );
-          // MECP in RRC rooms is not on messageStore — bridge into incidents / rebroadcast.
-          // Prefer resolved session hub (view.hub) when the event omits hub_dest_hash.
-          const mecpHub =
-            typeof view.hub === 'string' && view.hub.length >= 8
-              ? view.hub
-              : typeof hubDestHash === 'string' && hubDestHash.length >= 8
-                ? hubDestHash
-                : null;
-          if (kind === 'msg' && !isDirect && mecpHub) {
-            void handleRrcMecpInbound({
-              messageId,
-              body: p.body,
-              room,
-              hubDestHash: mecpHub,
-              senderHash: typeof p.sender_hash === 'string' ? p.sender_hash : null,
-              nickname: typeof p.nickname === 'string' ? p.nickname : null,
-              localIdentityHash: session.localIdentityHash,
-              localNickname: session.nickname,
-              timestampMs: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
-            }).catch((err: unknown) => {
-              console.warn('mcL1373 [useReticulumRuntime] RRC MECP inbound failed', err);
+        },
+        'rnsh.error': (evt) => {
+          if (evt.type === 'rnsh.error' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { session_id?: string; reason_key?: string; message?: string };
+            if (p.session_id) {
+              useRnshSessionStore
+                .getState()
+                .applyError(p.session_id, p.reason_key ?? 'error', p.message ?? '');
+            }
+          }
+        },
+        'voice.update': (evt) => {
+          if (evt.type === 'voice.update' && evt.payload && typeof evt.payload === 'object') {
+            useReticulumVoiceStore.getState().applyUpdate(evt.payload);
+          }
+        },
+        'voice.incoming': (evt) => {
+          if (evt.type === 'voice.incoming' && evt.payload && typeof evt.payload === 'object') {
+            useReticulumVoiceStore.getState().applyIncoming(evt.payload);
+          }
+        },
+        'voice.stats': (evt) => {
+          if (evt.type === 'voice.stats' && evt.payload && typeof evt.payload === 'object') {
+            useReticulumVoiceStore.getState().applyStats(evt.payload);
+          }
+        },
+        'voice.terminated': (evt) => {
+          if (evt.type === 'voice.terminated' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { link_id?: string; reason?: string | null };
+            handleReticulumVoiceTerminal({
+              linkId: p.link_id ?? null,
+              reason: p.reason ?? null,
+              callGeneration: useReticulumVoiceStore.getState().callGeneration,
             });
           }
-        }
-      }
-      if (evt.type === 'rrc.error' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { message?: string; hub_dest_hash?: string | null };
-        if (typeof p.message === 'string') {
-          const hubDestHash = p.hub_dest_hash ?? undefined;
-          const view = resolveRrcHubView(hubDestHash);
-          const session = useRrcSessionStore.getState();
-          // Keep raw message; panel humanizes for display. Do not freeze UI on timeouts.
-          session.setError(p.message, hubDestHash);
-          if (isRrcModerationLanguage(p.message)) {
-            session.setModerationBanner('rrc.moderation.removedFromRoom', hubDestHash);
+        },
+        'voice.error': (evt) => {
+          if (evt.type === 'voice.error' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              message?: string;
+              link_id?: string;
+              remote_identity?: string;
+            };
+            handleReticulumVoiceTerminal({
+              linkId: typeof p.link_id === 'string' ? p.link_id : null,
+              errorMessage:
+                typeof p.message === 'string' && p.message.trim() ? p.message : 'failed',
+              remoteIdentity: typeof p.remote_identity === 'string' ? p.remote_identity : null,
+              callGeneration: useReticulumVoiceStore.getState().callGeneration,
+            });
           }
-          if (view.hub) {
-            session.addMessage(
-              {
-                id: `err-${Date.now()}`,
-                room: resolveRrcHubScopedNoticeRoom(undefined, view.activeRoom),
-                kind: 'error',
-                body: p.message,
-                timestamp: Date.now(),
-              },
-              { hubDestHash },
+        },
+        'games.update': (evt) => {
+          if (evt.type === 'games.update' && evt.payload && typeof evt.payload === 'object') {
+            useReticulumGamesStore.getState().applyGamesUpdate(evt.payload);
+            maybeNotifyInboundGamesChallenge(evt.payload);
+          }
+        },
+        'rngit.job': (evt) => {
+          if (evt.type === 'rngit.job' && evt.payload && typeof evt.payload === 'object') {
+            useRngitStore.getState().applyJobEvent(evt.payload);
+          }
+        },
+        'rngit.nodes_updated': () => {
+          useRngitStore.getState().applyNodesUpdated();
+        },
+        'games.action_result': (evt) => {
+          if (
+            evt.type === 'games.action_result' &&
+            evt.payload &&
+            typeof evt.payload === 'object'
+          ) {
+            const p = evt.payload as { ok?: boolean };
+            useReticulumGamesStore.getState().applyActionResult(evt.payload);
+            // Sidecar may have rolled back state on failure — refresh so boards match.
+            if (p.ok === false) {
+              void refreshGamesSessions();
+            }
+          }
+        },
+        BleLtkDesync: (evt) => {
+          if (evt.type === 'BleLtkDesync' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              device_address?: string;
+              bond_purged?: boolean;
+              message?: string;
+            };
+            setReticulumBleBondDesyncActive(true);
+            pushAppToast(
+              p.bond_purged === true
+                ? i18n.t('connectionPanel.reticulumSidecarIssues.bleLtkDesyncPurged')
+                : i18n.t('connectionPanel.reticulumSidecarIssues.bleLtkDesyncManualForget'),
+              'error',
+              12_000,
             );
           }
-        }
-      }
-      if (evt.type === 'rnsh.stdout' || evt.type === 'rnsh.stderr') {
-        const p = evt.payload as { session_id?: string; data?: string } | undefined;
-        if (p?.session_id && typeof p.data === 'string') {
-          useRnshSessionStore
-            .getState()
-            .applyOutput(p.session_id, evt.type === 'rnsh.stdout' ? 'stdout' : 'stderr', p.data);
-        }
-      }
-      if (evt.type === 'rnsh.status' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          session_id?: string;
-          status?: 'connecting' | 'active' | 'closed' | 'error';
-          destination_hash?: string;
-        };
-        if (p.session_id && p.status) {
-          useRnshSessionStore.getState().applyStatus(p.session_id, p.status, p.destination_hash);
-          if (p.status === 'active') {
-            useRnshSessionStore.getState().resetReconnectAttempts(p.session_id);
+        },
+        'rncp.progress': (evt) => {
+          if (evt.type === 'rncp.progress' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { transfer_id?: string; progress?: number };
+            if (p.transfer_id && typeof p.progress === 'number') {
+              useRncpTransferStore.getState().applyProgress(p.transfer_id, p.progress);
+            }
           }
-        }
-      }
-      if (evt.type === 'rnsh.closed' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          session_id?: string;
-          return_code?: number | null;
-          reason_key?: string | null;
-        };
-        if (p.session_id) {
-          useRnshSessionStore.getState().applyClosed(p.session_id, p.return_code, p.reason_key);
-        }
-      }
-      if (evt.type === 'rnsh.error' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { session_id?: string; reason_key?: string; message?: string };
-        if (p.session_id) {
-          useRnshSessionStore
-            .getState()
-            .applyError(p.session_id, p.reason_key ?? 'error', p.message ?? '');
-        }
-      }
-      if (evt.type === 'voice.update' && evt.payload && typeof evt.payload === 'object') {
-        useReticulumVoiceStore.getState().applyUpdate(evt.payload);
-      }
-      if (evt.type === 'voice.incoming' && evt.payload && typeof evt.payload === 'object') {
-        useReticulumVoiceStore.getState().applyIncoming(evt.payload);
-      }
-      if (evt.type === 'voice.stats' && evt.payload && typeof evt.payload === 'object') {
-        useReticulumVoiceStore.getState().applyStats(evt.payload);
-      }
-      if (evt.type === 'voice.terminated' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { link_id?: string; reason?: string | null };
-        handleReticulumVoiceTerminal({
-          linkId: p.link_id ?? null,
-          reason: p.reason ?? null,
-          callGeneration: useReticulumVoiceStore.getState().callGeneration,
-        });
-      }
-      if (evt.type === 'voice.error' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          message?: string;
-          link_id?: string;
-          remote_identity?: string;
-        };
-        handleReticulumVoiceTerminal({
-          linkId: typeof p.link_id === 'string' ? p.link_id : null,
-          errorMessage: typeof p.message === 'string' && p.message.trim() ? p.message : 'failed',
-          remoteIdentity: typeof p.remote_identity === 'string' ? p.remote_identity : null,
-          callGeneration: useReticulumVoiceStore.getState().callGeneration,
-        });
-      }
-      if (evt.type === 'games.update' && evt.payload && typeof evt.payload === 'object') {
-        useReticulumGamesStore.getState().applyGamesUpdate(evt.payload);
-        maybeNotifyInboundGamesChallenge(evt.payload);
-      }
-      if (evt.type === 'games.action_result' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { ok?: boolean };
-        useReticulumGamesStore.getState().applyActionResult(evt.payload);
-        // Sidecar may have rolled back state on failure — refresh so boards match.
-        if (p.ok === false) {
-          void refreshGamesSessions();
-        }
-      }
-      if (evt.type === 'BleLtkDesync' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          device_address?: string;
-          bond_purged?: boolean;
-          message?: string;
-        };
-        setReticulumBleBondDesyncActive(true);
-        pushAppToast(
-          p.bond_purged === true
-            ? i18n.t('connectionPanel.reticulumSidecarIssues.bleLtkDesyncPurged')
-            : i18n.t('connectionPanel.reticulumSidecarIssues.bleLtkDesyncManualForget'),
-          'error',
-          12_000,
-        );
-      }
-      if (evt.type === 'rncp.progress' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { transfer_id?: string; progress?: number };
-        if (p.transfer_id && typeof p.progress === 'number') {
-          useRncpTransferStore.getState().applyProgress(p.transfer_id, p.progress);
-        }
-      }
-      if (evt.type === 'rncp.completed' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          transfer_id?: string;
-          file_name?: string;
-          bytes?: number;
-          path?: string;
-          destination_hash?: string;
-          identity_hash?: string | null;
-        };
-        if (typeof p.file_name === 'string' && typeof p.bytes === 'number') {
-          useRncpTransferStore.getState().applyCompleted({
-            transfer_id: p.transfer_id,
-            file_name: p.file_name,
-            bytes: p.bytes,
-            path: p.path,
-            destination_hash: p.destination_hash,
-            identity_hash: p.identity_hash,
-          });
-        }
-      }
-      if (evt.type === 'rncp.failed' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          transfer_id?: string;
-          error?: string;
-          reason?: string;
-          file_name?: string;
-          destination_hash?: string;
-          identity_hash?: string | null;
-        };
-        const errPart =
-          typeof p.error === 'string' && p.error.trim() ? sanitizeLogMessage(p.error.trim()) : '';
-        const reasonPart =
-          typeof p.reason === 'string' && p.reason.trim()
-            ? ' reason=' + sanitizeLogMessage(p.reason.trim())
-            : '';
-        const destPart =
-          typeof p.destination_hash === 'string' && p.destination_hash.trim()
-            ? ' dest=' + sanitizeLogMessage(p.destination_hash.trim().slice(0, 32))
-            : '';
-        console.warn(
-          `mcL1374 [useReticulumRuntime] rncp.failed${errPart ? ' ' + errPart : ''}${reasonPart}${destPart}`,
-        );
-        useRncpTransferStore.getState().applyFailed(p);
-      }
-      if (evt.type === 'rncp.cancelled' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as { transfer_id?: string; reason?: string };
-        if (p.transfer_id) {
-          useRncpTransferStore.getState().applyCancelled({
-            transfer_id: p.transfer_id,
-            reason: p.reason,
-          });
-        }
-      }
-      if (evt.type === 'rncp.offer' && evt.payload && typeof evt.payload === 'object') {
-        const p = evt.payload as {
-          transfer_id?: string;
-          file_name?: string;
-          bytes?: number;
-          identity_hash?: string | null;
-        };
-        if (p.transfer_id && typeof p.file_name === 'string' && typeof p.bytes === 'number') {
-          useRncpTransferStore.getState().applyOffer({
-            transfer_id: p.transfer_id,
-            file_name: p.file_name,
-            bytes: p.bytes,
-            identity_hash: p.identity_hash,
-          });
-          // Toast so offers are visible even when the user is not on Remote/Chat DM.
-          console.debug(
-            `[useReticulumRuntime] rncp.offer ${sanitizeLogMessage(p.file_name.slice(0, 200))}`,
-          );
-          try {
-            window.dispatchEvent(
-              new CustomEvent('mesh-client:rncp-offer', {
-                detail: { transfer_id: p.transfer_id, file_name: p.file_name },
-              }),
+        },
+        'rncp.completed': (evt) => {
+          if (evt.type === 'rncp.completed' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              transfer_id?: string;
+              file_name?: string;
+              bytes?: number;
+              path?: string;
+              destination_hash?: string;
+              identity_hash?: string | null;
+            };
+            if (typeof p.file_name === 'string' && typeof p.bytes === 'number') {
+              useRncpTransferStore.getState().applyCompleted({
+                transfer_id: p.transfer_id,
+                file_name: p.file_name,
+                bytes: p.bytes,
+                path: p.path,
+                destination_hash: p.destination_hash,
+                identity_hash: p.identity_hash,
+              });
+            }
+          }
+        },
+        'rncp.failed': (evt) => {
+          if (evt.type === 'rncp.failed' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              transfer_id?: string;
+              error?: string;
+              reason?: string;
+              file_name?: string;
+              destination_hash?: string;
+              identity_hash?: string | null;
+            };
+            const errPart =
+              typeof p.error === 'string' && p.error.trim()
+                ? sanitizeLogMessage(p.error.trim())
+                : '';
+            const reasonPart =
+              typeof p.reason === 'string' && p.reason.trim()
+                ? ' reason=' + sanitizeLogMessage(p.reason.trim())
+                : '';
+            const destPart =
+              typeof p.destination_hash === 'string' && p.destination_hash.trim()
+                ? ' dest=' + sanitizeLogMessage(p.destination_hash.trim().slice(0, 32))
+                : '';
+            console.warn(
+              `mcL1374 [useReticulumRuntime] rncp.failed${errPart ? ' ' + errPart : ''}${reasonPart}${destPart}`,
             );
-          } catch (e: unknown) {
-            console.debug('[renderer/runtime/useReticulumRuntime] catch:', e);
+            useRncpTransferStore.getState().applyFailed(p);
           }
-        }
-      }
+        },
+        'rncp.cancelled': (evt) => {
+          if (evt.type === 'rncp.cancelled' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as { transfer_id?: string; reason?: string };
+            if (p.transfer_id) {
+              useRncpTransferStore.getState().applyCancelled({
+                transfer_id: p.transfer_id,
+                reason: p.reason,
+              });
+            }
+          }
+        },
+        'rncp.offer': (evt) => {
+          if (evt.type === 'rncp.offer' && evt.payload && typeof evt.payload === 'object') {
+            const p = evt.payload as {
+              transfer_id?: string;
+              file_name?: string;
+              bytes?: number;
+              identity_hash?: string | null;
+            };
+            if (p.transfer_id && typeof p.file_name === 'string' && typeof p.bytes === 'number') {
+              useRncpTransferStore.getState().applyOffer({
+                transfer_id: p.transfer_id,
+                file_name: p.file_name,
+                bytes: p.bytes,
+                identity_hash: p.identity_hash,
+              });
+              // Toast so offers are visible even when the user is not on Remote/Chat DM.
+              console.debug(
+                `[useReticulumRuntime] rncp.offer ${sanitizeLogMessage(p.file_name.slice(0, 200))}`,
+              );
+              try {
+                window.dispatchEvent(
+                  new CustomEvent('mesh-client:rncp-offer', {
+                    detail: { transfer_id: p.transfer_id, file_name: p.file_name },
+                  }),
+                );
+              } catch (e: unknown) {
+                console.debug('[renderer/runtime/useReticulumRuntime] catch:', e);
+              }
+            }
+          }
+        },
+      };
+      earlyEventHandlers[evt.type]?.(evt);
+
       const refreshActions = reticulumSidecarEventRefreshActions(evt.type);
       if (refreshActions.interfaces) {
         logReticulumInterfaceStateEvent(evt.payload);
         invalidateReticulumInterfacesCache();
         void refreshLocalInterfacesFromSidecar();
       }
-      if (evt.type === 'stack_restart_requested') {
-        void restartStackRef.current?.().catch((e: unknown) => {
-          console.error(
-            'mcL1375 [useReticulumRuntime] stack_restart_requested failed ' + errLikeToLogString(e),
-          );
-        });
-      }
-      if (evt.type === 'announce.received') {
-        applyReticulumAnnounceReceivedOptimistic(evt.payload);
-        recordAnnounceActivity(evt.payload);
-        requestChatOutboxDrain('reticulum');
-        // Opt-in: a fresh announce means failed sends to that peer are worth one retry.
-        const autoResendEnabled = isReticulumAutoResendOnAnnounceEnabled();
-        if (autoResendEnabled) {
-          for (const destinationHash of announceDestinationHashes(evt.payload)) {
-            resendFailedReticulumForDestination({
-              identityId,
-              destinationHash,
-              enabled: autoResendEnabled,
-              send: (text, destination, retryOfStoreId) => {
-                sendMessageRef.current?.(text, destination, undefined, retryOfStoreId);
-              },
+      const lateEventHandlers: Record<string, (evt: ReticulumSidecarEvent) => void> = {
+        stack_restart_requested: (evt) => {
+          if (evt.type === 'stack_restart_requested') {
+            void restartStackRef.current?.().catch((e: unknown) => {
+              console.error(
+                'mcL1375 [useReticulumRuntime] stack_restart_requested failed ' +
+                  errLikeToLogString(e),
+              );
             });
           }
-        }
-      }
-      if (evt.type === 'peers_updated' && refreshActions.peerPatches) {
-        recordReticulumPeerInterfaceSamplesFromPeersUpdated(evt.payload);
-        if (peersUpdatedRequiresFullRefresh(evt.payload)) {
-          scheduleFullPeerRefresh();
-        } else {
-          applyReticulumPeersUpdatedPatches(evt.payload);
-        }
-      }
+        },
+        'announce.received': (evt) => {
+          if (evt.type === 'announce.received') {
+            applyReticulumAnnounceReceivedOptimistic(evt.payload);
+            recordAnnounceActivity(evt.payload);
+            requestChatOutboxDrain('reticulum');
+            // Opt-in: a fresh announce means failed sends to that peer are worth one retry.
+            const autoResendEnabled = isReticulumAutoResendOnAnnounceEnabled();
+            if (autoResendEnabled) {
+              const activeIdentityId = identityIdRef.current;
+              for (const destinationHash of announceDestinationHashes(evt.payload)) {
+                resendFailedReticulumForDestination({
+                  identityId: activeIdentityId,
+                  destinationHash,
+                  enabled: autoResendEnabled,
+                  send: (text, destination, retryOfStoreId) => {
+                    sendMessageRef.current?.(text, destination, undefined, retryOfStoreId);
+                  },
+                });
+              }
+            }
+          }
+        },
+        peers_updated: (evt) => {
+          if (evt.type === 'peers_updated' && refreshActions.peerPatches) {
+            recordReticulumPeerInterfaceSamplesFromPeersUpdated(evt.payload);
+            if (peersUpdatedRequiresFullRefresh(evt.payload)) {
+              scheduleFullPeerRefresh();
+            } else {
+              applyReticulumPeersUpdatedPatches(evt.payload);
+            }
+          }
+        },
+      };
+      lateEventHandlers[evt.type]?.(evt);
+
       if (refreshActions.peers) {
         scheduleFullPeerRefresh();
       } else if (refreshActions.diagnostics) {
@@ -1723,7 +2143,6 @@ export function useReticulumRuntime(): ProtocolRuntime {
     },
     [
       appendRawPacket,
-      identityId,
       ingestLxmfPayload,
       catchUpRecentInboundLxmf,
       recordAnnounceActivity,
@@ -1733,10 +2152,17 @@ export function useReticulumRuntime(): ProtocolRuntime {
     ],
   );
 
+  const handleSidecarEventRef = useRef(handleSidecarEvent);
+  useLayoutEffect(() => {
+    handleSidecarEventRef.current = handleSidecarEvent;
+  }, [handleSidecarEvent]);
+
   const subscribeSidecarEventBridges = useCallback(() => {
     unsubEventRef.current?.();
     unsubVoiceAudioRef.current?.();
-    unsubEventRef.current = window.electronAPI.reticulum.onEvent(handleSidecarEvent);
+    unsubEventRef.current = window.electronAPI.reticulum.onEvent((evt) => {
+      handleSidecarEventRef.current(evt);
+    });
     unsubVoiceAudioRef.current = window.electronAPI.reticulum.onVoiceAudio((evt) => {
       if (evt.type !== 'voice.audio' || !evt.payload || typeof evt.payload !== 'object') return;
       const p = evt.payload as { link_id?: string; channels?: number; samples_b64?: string };
@@ -1759,7 +2185,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
       const samples = decodeF32LeBase64(parsed.samples_b64);
       useReticulumVoiceStore.getState().emitAudio(parsed.channels, samples);
     });
-  }, [handleSidecarEvent]);
+  }, []);
 
   const tearDownFromSidecarStop = useCallback(() => {
     unsubEventRef.current?.();
@@ -1769,6 +2195,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
     localInterfacesRef.current = [];
     queueRefreshGenerationRef.current += 1;
     setQueueStatus(null);
+    setLocalInterfaceNeedsAttention(false);
+    sidecarLifecycleGenerationRef.current += 1;
+    setSidecarIssueNeedsAttention(false);
+    selfLxmfHashRef.current = null;
     setSelfLxmfHash(null);
     rawPacketAppenderRef.current?.clearPending();
     setRawPackets([]);
@@ -1779,13 +2209,20 @@ export function useReticulumRuntime(): ProtocolRuntime {
     setReticulumBleBondDesyncActive(false);
     bondRecoveryHoldAppliedRef.current = false;
     bondRecoveryGenerationRef.current += 1;
+    void window.electronAPI.clearGattBondRecoveryExclusive().catch((e: unknown) => {
+      console.debug(
+        '[useReticulumRuntime] clearGattBondRecoveryExclusive on stop ' + errLikeToLogString(e),
+      );
+    });
     setReticulumAnnounceBusPressureActive(false);
+    reticulumSidecarDiagnosticsFeed.reset();
     setState(INITIAL_STATE);
     syncConnectionStore(INITIAL_STATE);
   }, [setQueueStatus, syncConnectionStore]);
 
   useEffect(() => {
     const unsubStatus = window.electronAPI.reticulum.onStatus((status) => {
+      reticulumSidecarDiagnosticsFeed.observe(status);
       const bondRemoved = status.interfaceIssueAlert?.bleBondRemoved ?? [];
       // Peer-removed recovery needs exclusive adapter time on macOS. Dual LoRa GATT
       // centrals in the same sidecar precipitate repeated CBError 14 — pause LoRa BLE
@@ -1808,6 +2245,16 @@ export function useReticulumRuntime(): ProtocolRuntime {
               );
             }
             if (bondRecoveryGenerationRef.current !== recoveryGeneration) {
+              // Only clear shared GATT bond-recovery exclusivity when no newer
+              // recovery episode currently owns the hold.
+              if (!bondRecoveryHoldAppliedRef.current) {
+                void window.electronAPI.clearGattBondRecoveryExclusive().catch((e: unknown) => {
+                  console.debug(
+                    '[useReticulumRuntime] clearGattBondRecoveryExclusive on stale bond recovery ' +
+                      errLikeToLogString(e),
+                  );
+                });
+              }
               return;
             }
             try {
@@ -1949,6 +2396,11 @@ export function useReticulumRuntime(): ProtocolRuntime {
         stateRef.current.status === 'connected' ||
         stateRef.current.status === 'stale';
       if (wasActive) {
+        recordConnectionTraceEvent('reticulum', {
+          kind: 'stage',
+          stage: 'sidecar_stopped',
+          code: status.lastError ? 'sidecar_error' : undefined,
+        });
         tearDownFromSidecarStop();
         // Sticky until intentional connect() — do not clear here or power-resume /
         // later stop events can restart after a manual Disconnect/Stop.
@@ -1972,6 +2424,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
         clearTimeout(peerRefreshDebounceRef.current);
         peerRefreshDebounceRef.current = null;
       }
+      if (backgroundResumeDebounceRef.current) {
+        clearTimeout(backgroundResumeDebounceRef.current);
+        backgroundResumeDebounceRef.current = null;
+      }
       if (diagnosticsRefreshDebounceRef.current) {
         clearTimeout(diagnosticsRefreshDebounceRef.current);
         diagnosticsRefreshDebounceRef.current = null;
@@ -1993,6 +2449,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
 
   const connect = useCallback(
     async (opts?: { reuseIfRunning?: boolean }) => {
+      let startFailureRecorded = false;
       if (connectInFlightRef.current) {
         const pending = connectInFlightDoneRef.current;
         if (pending) {
@@ -2023,9 +2480,36 @@ export function useReticulumRuntime(): ProtocolRuntime {
       const generation = resumeGenerationRef.current;
       const reuseIfRunning = opts?.reuseIfRunning ?? true;
       const flight = (async () => {
+        recordConnectionTraceEvent('reticulum', {
+          kind: 'stage',
+          stage: 'sidecar_starting',
+        });
         setState((s) => ({ ...s, status: 'connecting', connectionType: null }));
         syncConnectionStore({ status: 'connecting', connectionType: null });
-        await window.electronAPI.reticulum.start({ reuseIfRunning });
+        let started;
+        try {
+          started = await window.electronAPI.reticulum.start({ reuseIfRunning });
+        } catch (e: unknown) {
+          startFailureRecorded = true;
+          recordConnectionFailure('reticulum', 'sidecar_start_failed', errLikeToLogString(e));
+          throw e;
+        }
+        if (!started.running) {
+          // Stop/quit aborted the start before a child existed — main resolves the idle
+          // status instead of rejecting, so exit is not reported as a connect failure.
+          console.debug('[useReticulumRuntime] connect aborted before the sidecar started');
+          recordConnectionTraceEvent('reticulum', {
+            kind: 'stage',
+            stage: 'start_aborted',
+          });
+          setState(INITIAL_STATE);
+          syncConnectionStore(INITIAL_STATE);
+          return;
+        }
+        recordConnectionTraceEvent('reticulum', {
+          kind: 'stage',
+          stage: 'sidecar_started',
+        });
         subscribeSidecarEventBridges();
         const lxmfHash = await refreshIdentityFromSidecar();
         const connectedNodeId = lxmfHash ? reticulumHashToNodeId(lxmfHash) : 0;
@@ -2041,6 +2525,12 @@ export function useReticulumRuntime(): ProtocolRuntime {
           );
           return;
         }
+        if (lxmfHash) {
+          recordConnectionTraceEvent('reticulum', {
+            kind: 'stage',
+            stage: 'identity_loaded',
+          });
+        }
         setState({ status: 'configured', myNodeNum: connectedNodeId, connectionType: null });
         syncConnectionStore({
           status: 'configured',
@@ -2051,24 +2541,30 @@ export function useReticulumRuntime(): ProtocolRuntime {
         void reconcileRncpListenerFromSidecar().catch((e: unknown) => {
           console.debug('[useReticulumRuntime] rncp reconcile ' + errLikeToLogString(e));
         });
+        recordConnectionTraceEvent('reticulum', {
+          kind: 'stage',
+          stage: 'configured',
+        });
         window.dispatchEvent(new CustomEvent(RETICULUM_CONFIGURED_EVENT));
         void (async () => {
           try {
-            await refreshContactsFromSidecar();
+            await Promise.all([
+              refreshContactsFromSidecar(),
+              refreshLocalInterfacesFromSidecar().then((health) =>
+                resumeGenerationRef.current === generation
+                  ? syncDiagnosticsFromSidecar(health)
+                  : undefined,
+              ),
+              hydrateRawPackets(),
+              (async () => {
+                if (!identityId) return;
+                await markStaleReticulumOutboundMessages(identityId, RETICULUM_STALE_OUTBOUND_MS);
+                if (resumeGenerationRef.current !== generation) return;
+                markStaleReticulumOutboundInStore(identityId, RETICULUM_STALE_OUTBOUND_MS);
+                await loadMessagesFromDb('merge');
+              })(),
+            ]);
             if (resumeGenerationRef.current !== generation) return;
-            await refreshLocalInterfacesFromSidecar();
-            if (resumeGenerationRef.current !== generation) return;
-            await syncDiagnosticsFromSidecar();
-            if (resumeGenerationRef.current !== generation) return;
-            await hydrateRawPackets();
-            if (resumeGenerationRef.current !== generation) return;
-            if (identityId) {
-              await markStaleReticulumOutboundMessages(identityId, RETICULUM_STALE_OUTBOUND_MS);
-              if (resumeGenerationRef.current !== generation) return;
-              markStaleReticulumOutboundInStore(identityId, RETICULUM_STALE_OUTBOUND_MS);
-              await loadMessagesFromDb('merge');
-              if (resumeGenerationRef.current !== generation) return;
-            }
             await catchUpRecentInboundLxmf({ reason: 'connect' });
           } catch (e: unknown) {
             console.debug(
@@ -2081,6 +2577,9 @@ export function useReticulumRuntime(): ProtocolRuntime {
       try {
         await flight;
       } catch (e) {
+        if (!startFailureRecorded) {
+          recordConnectionFailure('reticulum', 'connect_failed', errLikeToLogString(e));
+        }
         console.error('mcL1378 [useReticulumRuntime] connect failed ' + errLikeToLogString(e));
         setState(INITIAL_STATE);
         syncConnectionStore(INITIAL_STATE);
@@ -2116,6 +2615,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
       clearTimeout(peerRefreshDebounceRef.current);
       peerRefreshDebounceRef.current = null;
     }
+    if (backgroundResumeDebounceRef.current) {
+      clearTimeout(backgroundResumeDebounceRef.current);
+      backgroundResumeDebounceRef.current = null;
+    }
     if (diagnosticsRefreshDebounceRef.current) {
       clearTimeout(diagnosticsRefreshDebounceRef.current);
       diagnosticsRefreshDebounceRef.current = null;
@@ -2132,6 +2635,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
     localInterfacesRef.current = [];
     queueRefreshGenerationRef.current += 1;
     setQueueStatus(null);
+    setLocalInterfaceNeedsAttention(false);
+    sidecarLifecycleGenerationRef.current += 1;
+    setSidecarIssueNeedsAttention(false);
+    selfLxmfHashRef.current = null;
     setSelfLxmfHash(null);
     rawPacketAppenderRef.current?.clearPending();
     setRawPackets([]);
@@ -2142,7 +2649,15 @@ export function useReticulumRuntime(): ProtocolRuntime {
     setReticulumBleBondDesyncActive(false);
     bondRecoveryHoldAppliedRef.current = false;
     bondRecoveryGenerationRef.current += 1;
+    void window.electronAPI.clearGattBondRecoveryExclusive().catch((e: unknown) => {
+      console.debug(
+        '[useReticulumRuntime] clearGattBondRecoveryExclusive on disconnect ' +
+          errLikeToLogString(e),
+      );
+    });
     setReticulumAnnounceBusPressureActive(false);
+    reticulumSidecarDiagnosticsFeed.reset();
+    recordConnectionTraceEvent('reticulum', { kind: 'stage', stage: 'disconnected' });
     setState(INITIAL_STATE);
     syncConnectionStore(INITIAL_STATE);
   }, [setQueueStatus, syncConnectionStore]);
@@ -2165,6 +2680,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
     }
     if (resumeGenerationRef.current !== generation) return;
     connectInFlightRef.current = true;
+    recordConnectionTraceEvent('reticulum', {
+      kind: 'stage',
+      stage: 'stack_restart_requested',
+    });
     console.warn(
       'mcL1380 [useReticulumRuntime] soft-restarting live RNS (HTTP + LoRa GATT preserved)',
     );
@@ -2209,6 +2728,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
         connectionType: null,
         myNodeNum: connectedNodeId,
       });
+      recordConnectionTraceEvent('reticulum', {
+        kind: 'stage',
+        stage: 'stack_restarted',
+      });
       scheduleLocalInterfaceStatusBurst();
       void reconcileRncpListenerFromSidecar().catch((e: unknown) => {
         console.debug('[useReticulumRuntime] rncp reconcile ' + errLikeToLogString(e));
@@ -2219,6 +2742,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
       await flight;
     } catch (e) {
       if (resumeGenerationRef.current !== generation) return;
+      recordConnectionFailure('reticulum', 'stack_restart_failed', errLikeToLogString(e));
       console.error('mcL1381 [useReticulumRuntime] stack restart failed ' + errLikeToLogString(e));
       // Soft restart failed with process still up — do not tearDownFromSidecarStop
       // (that assumes a hard stop). Leave disconnected for a manual Start.
@@ -2361,6 +2885,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
         return;
       }
       if (!next?.lxmf_hash) return;
+      selfLxmfHashRef.current = next.lxmf_hash;
       setSelfLxmfHash(next.lxmf_hash);
       persistReticulumSelfLxmfHash(next.lxmf_hash);
       syncSelfNodeFromIdentityStatus(next.lxmf_hash, next.display_name?.trim() || null);
@@ -2411,12 +2936,15 @@ export function useReticulumRuntime(): ProtocolRuntime {
         try {
           // Propagate rate-limit so we can back off; other refreshLocalInterfaces
           // callers keep the cached-fallback default.
-          const generation = queueRefreshGenerationRef.current;
+          const generation = ++queueRefreshGenerationRef.current;
           const [interfaces, osSerialPorts] = await Promise.all([
             fetchReticulumInterfaces({ propagateRateLimit: true }),
             fetchReticulumSerialPorts({ propagateRateLimit: true }),
           ]);
-          if (cancelled || generation !== queueRefreshGenerationRef.current) {
+          if (cancelled) return;
+          // Superseded by a newer refresh: keep polling, but do not apply this response.
+          if (generation !== queueRefreshGenerationRef.current) {
+            scheduleNextPoll(scaleReticulumBackgroundIntervalMs(RETICULUM_LOCAL_HEALTH_POLL_MS));
             return;
           }
           localInterfacesRef.current = interfaces;
@@ -2426,6 +2954,13 @@ export function useReticulumRuntime(): ProtocolRuntime {
           }
           const queueAgg = aggregateReticulumLocalRfTxQueue(interfaces);
           setQueueStatus(queueAgg);
+          const bleConnectGraceExpiresAt = getReticulumBleConnectGraceExpiresAt();
+          setLocalInterfaceNeedsAttention(
+            collectReticulumInterfaceAlerts(interfaces, osSerialPorts, {
+              bleConnectGraceExpiresAt,
+              now: Date.now(),
+            }).length > 0,
+          );
           const health = { interfaces, osSerialPorts };
           const peerCount = useReticulumPeerStore.getState().peers.size;
           // Large meshes: rely on WS-debounced diagnostics; avoid pairing a heavy
@@ -2469,25 +3004,32 @@ export function useReticulumRuntime(): ProtocolRuntime {
     };
   }, [setQueueStatus, state.status, syncDiagnosticsFromSidecar]);
 
-  /** One coalesced full refresh when the window becomes visible or Reticulum becomes the active protocol. */
+  /** One coalesced full refresh when the window becomes visible on Reticulum or Reticulum becomes active. */
   useEffect(() => {
     if (state.status !== 'configured' && state.status !== 'connected' && state.status !== 'stale') {
       return;
     }
     const onResumeBackground = () => {
-      if (!shouldRunReticulumExpensiveBackgroundWork()) return;
+      if (!shouldRunReticulumForegroundResumeRefresh()) return;
+      // Dedicated timer ref so live WS peer events (which use peerRefreshDebounceRef and skip
+      // Nomad on large meshes) cannot cancel foreground Nomad reconciliation or interface rearm.
       scheduleTrailingOnlyRefresh({
-        timerRef: peerRefreshDebounceRef,
+        timerRef: backgroundResumeDebounceRef,
         onRefresh: () => {
-          if (!shouldRunReticulumExpensiveBackgroundWork()) return;
+          if (!shouldRunReticulumExpensiveBackgroundWork() || !isReticulumProtocolVisible()) return;
           void (async () => {
+            // Reconcile contacts + Nomad nodes once on foreground resume (500 ms trailing debounce
+            // after Reticulum is visible); live WS events do not catch up missed Nomad announces
+            // while minimized even on large meshes.
             await Promise.all([
               refreshContactsFromSidecar().catch((e: unknown) => {
                 console.debug('[renderer/runtime/useReticulumRuntime] catch:', e);
               }),
               syncDiagnosticsFromSidecar(),
             ]);
-            if (!shouldRunReticulumExpensiveBackgroundWork()) return;
+            if (!shouldRunReticulumExpensiveBackgroundWork() || !isReticulumProtocolVisible()) {
+              return;
+            }
             // Diagnostics already refreshed above — skip duplicate work on the rearmed tick.
             rearmLocalInterfacePollRef.current?.({ skipDiagnostics: true });
           })();
@@ -2496,7 +3038,9 @@ export function useReticulumRuntime(): ProtocolRuntime {
       });
     };
     const onVisibility = () => {
-      if (typeof document !== 'undefined' && !document.hidden) onResumeBackground();
+      // Only fire the full Reticulum resume burst when Reticulum is actually visible;
+      // unminimizing on MT/MC/CM must not start a Reticulum refresh storm right before a switch.
+      if (shouldRunReticulumForegroundResumeRefresh()) onResumeBackground();
     };
     document.addEventListener('visibilitychange', onVisibility);
     let previousVisible = getVisibleMeshProtocol();
@@ -2510,6 +3054,10 @@ export function useReticulumRuntime(): ProtocolRuntime {
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       unsubVisible();
+      if (backgroundResumeDebounceRef.current) {
+        clearTimeout(backgroundResumeDebounceRef.current);
+        backgroundResumeDebounceRef.current = null;
+      }
     };
   }, [state.status, refreshContactsFromSidecar, syncDiagnosticsFromSidecar]);
 
@@ -2623,7 +3171,7 @@ export function useReticulumRuntime(): ProtocolRuntime {
           const userMessage = errStr.includes('no_propagation_node')
             ? i18n.t('chatPanel.reticulumNoPropagationNode')
             : proxyKey
-              ? i18n.t(proxyKey)
+              ? i18n.t(asAppTranslationKey(proxyKey))
               : isReticulumIpcSendTimeout(e)
                 ? i18n.t('chatPanel.reticulumSendTimeout')
                 : i18n.t('chatPanel.reticulumSendFailed');
@@ -2788,6 +3336,8 @@ export function useReticulumRuntime(): ProtocolRuntime {
       selfNodeId,
       mqttStatus: null,
       mqttConnectionLoss: null,
+      localInterfaceNeedsAttention,
+      sidecarIssueNeedsAttention,
       messages: [],
       nodes,
       deviceOwner: null,
@@ -2838,6 +3388,8 @@ export function useReticulumRuntime(): ProtocolRuntime {
       state,
       identityId,
       selfNodeId,
+      localInterfaceNeedsAttention,
+      sidecarIssueNeedsAttention,
       nodes,
       connect,
       connectAutomatic,

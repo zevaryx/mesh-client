@@ -163,7 +163,15 @@ pub fn sync_slot_from_working(
     if !is_safe_slot_id(slot_id) {
         return Err("invalid identity_id".into());
     }
-    ensure_slot_layout(config_dir)?;
+    // Only run ensure_slot_layout when syncing the active slot; when staging a
+    // different slot, `working` already holds the new key and ensure_slot_layout
+    // would overwrite the previous active slot with it before active_identity moves.
+    if slot_id == read_active_id(config_dir) {
+        ensure_slot_layout(config_dir)?;
+    } else {
+        fs::create_dir_all(identities_root(config_dir))
+            .map_err(|e| format!("create identities dir: {e}"))?;
+    }
     let working = working_identity_path(config_dir);
     if !working.exists() {
         return Ok(());
@@ -372,7 +380,6 @@ pub fn set_active_slot_pointer(config_dir: &Path, identity_id: &str) -> Result<(
     if !is_safe_slot_id(identity_id) {
         return Err("invalid identity_id".into());
     }
-    ensure_slot_layout(config_dir)?;
     if !slot_dir(config_dir, identity_id).exists() {
         return Err("identity_not_found".into());
     }
@@ -419,7 +426,6 @@ fn list_configured_slot_ids(config_dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempConfig {
         root: PathBuf,
@@ -432,18 +438,11 @@ mod tests {
     }
 
     fn temp_config() -> (TempConfig, PathBuf) {
-        // A timestamp alone is not unique: concurrently starting tests can
-        // observe the same nanos and share (then mutually delete) one root.
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "mesh-id-slots-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+        let root = tempfile::Builder::new()
+            .prefix("mesh-id-slots-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         let config_dir = root.join("config");
         fs::create_dir_all(&config_dir).unwrap();
         (TempConfig { root }, config_dir)

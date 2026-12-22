@@ -1,11 +1,14 @@
 import type { RendererLivenessSnapshot } from '@/shared/electron-api.types';
+import type { ReticulumSidecarStatus } from '@/shared/reticulum-types';
 
 import { isMeshcoreRoomChatMessage } from '../hooks/meshcore/meshcoreHookPreamble';
+import { useConnectionDiagnosticsStore } from '../stores/connectionDiagnosticsStore';
 import type { ConnectionStatus } from '../stores/connectionStore';
 import { getConnection } from '../stores/connectionStore';
 import { useIdentityStore } from '../stores/identityStore';
 import { useMessageStore } from '../stores/messageStore';
 import { useNodeStore } from '../stores/nodeStore';
+import { NODES_PANEL_INDEX } from './appTabMappings';
 import {
   getSanitizedMeshcoreChatLastRead,
   getSanitizedMeshcoreRoomsLastRead,
@@ -16,6 +19,10 @@ import {
 import { chatReadOrderMs, isChatReadOrderPoisoned } from './chatReceiveOrder';
 import { computeChannelUnreadCounts, filterRegularChatMessages } from './chatUnreadCounts';
 import { type CoiMemorySnapshot, getCoiMemorySnapshot } from './coiMemorySampler';
+import {
+  buildConnectionTraceForSnapshot,
+  type ConnectionTraceSnapshot,
+} from './connectionTroubleshooter';
 import {
   type DebugSnapshotMeshcoreRadioContext,
   getDebugSnapshotMeshcoreRadioContext,
@@ -33,6 +40,7 @@ import {
   resolveIdentityIdForProtocol,
   resolvePrimaryIdentityIdForProtocol,
 } from './identityByProtocol';
+import { type MemoryProfile, resolveMemoryProfile } from './memoryProfile';
 import {
   fetchMeshcoreContactPathDiagnostics,
   type MeshcoreContactPathDiagnosticRow,
@@ -49,6 +57,7 @@ import {
   fetchReticulumDiagnosticSnapshot,
   type ReticulumDiagnosticSidecarSnapshot,
 } from './reticulum/reticulumDiagnosticSnapshot';
+import { MEGA_MESH_NODE_THRESHOLD } from './sessionMemoryCaps';
 import { getStoredMeshProtocol } from './storedMeshProtocol';
 import { messageRecordsToChatMessages, nodeRecordToMeshNode } from './storeRecordAdapters';
 import type { ChatMessage, IdentityId, MeshProtocol, MQTTStatus } from './types';
@@ -154,7 +163,24 @@ export type DebugSnapshotWarningCode =
   | 'windowHiddenOnChat'
   | 'lastReadSuppressesChannelUnread'
   | 'sidecarNotRunning'
-  | 'meshcoreFloodUnscoped';
+  | 'meshcoreFloodUnscoped'
+  | 'megaMeshScale';
+
+export interface DebugSnapshotScaleSummary {
+  nodesInMemory: number;
+  /** Present on async export after cheap `db:countNodes`; omitted from sync builders. */
+  nodesInDb?: number;
+  peersInMemory: number;
+  messagesInMemory: number;
+  mapMarkersRendered: number;
+  memoryProfile: MemoryProfile;
+  virtualizingNodeList?: boolean;
+}
+
+export interface AnalyzeDebugSnapshotOptions {
+  rendererTimings?: RendererTimingsSnapshot;
+  scaleSummary?: DebugSnapshotScaleSummary;
+}
 
 export interface DebugReticulumSnapshot extends ReticulumDiagnosticSidecarSnapshot {
   bucket: DebugIdentityBucketSnapshot;
@@ -169,6 +195,8 @@ export interface DebugSnapshotWarning {
 export interface DebugSnapshot {
   capturedAt: string;
   legend: string;
+  /** Bounded connection trace per protocol; see `connectionTroubleshooter.ts`. Absent in older snapshots. */
+  connectionTrace?: ConnectionTraceSnapshot;
   sessionSummary: {
     meshtastic: DebugSessionSummary;
     meshcore: DebugSessionSummary;
@@ -208,10 +236,14 @@ export interface DebugSnapshot {
       jsHeapBytes: number | null;
       totalJsHeapBytes: number | null;
       domNodes: number | null;
+      /** Count-only gauges for retained renderer collections (see memoryGaugeRegistry). */
+      gauges: Record<string, number> | null;
     }[];
   } | null;
   /** MeshCore SQLite contact hops + best path history bytes (redacted pubkeys). */
   meshcoreContactPathDiagnostics?: MeshcoreContactPathDiagnosticRow[];
+  /** Export-time in-memory scale counts (Support / developer bundles). */
+  scaleSummary?: DebugSnapshotScaleSummary;
   warnings: DebugSnapshotWarning[];
 }
 
@@ -328,6 +360,58 @@ function countIdentitiesForProtocol(
   protocol: MeshProtocol,
 ): number {
   return Object.values(identities).filter((i) => i.protocol.type === protocol).length;
+}
+
+function countNodeRecordsForProtocols(protocols: ReadonlySet<MeshProtocol>): number {
+  const { identities } = useIdentityStore.getState();
+  const nodes = useNodeStore.getState().nodes;
+  let total = 0;
+  for (const [identityId, identity] of Object.entries(identities)) {
+    const protocolType = identity.protocol.type as MeshProtocol;
+    if (!protocols.has(protocolType)) continue;
+    total += Object.keys(nodes[identityId] ?? {}).length;
+  }
+  return total;
+}
+
+function countAllMessagesInMemory(): number {
+  const messages = useMessageStore.getState().messages;
+  let total = 0;
+  for (const bucket of Object.values(messages)) {
+    total += Object.keys(bucket).length;
+  }
+  return total;
+}
+
+function inferVirtualizingNodeList(): boolean | undefined {
+  const ui = getDebugSnapshotUiContext();
+  if (ui.activePanelIndex !== NODES_PANEL_INDEX) return undefined;
+  const { identities, activeIdentityId } = useIdentityStore.getState();
+  const uiStoreIdentityId = resolveIdentityIdForProtocol(
+    identities,
+    activeIdentityId,
+    ui.activeProtocol,
+  );
+  if (!uiStoreIdentityId) return undefined;
+  const count = Object.keys(useNodeStore.getState().nodes[uiStoreIdentityId] ?? {}).length;
+  return count > 100;
+}
+
+/** Cheap in-memory counts for export-time Support triage. */
+export function buildDebugSnapshotScaleSummary(): DebugSnapshotScaleSummary {
+  const ui = getDebugSnapshotUiContext();
+  const summary: DebugSnapshotScaleSummary = {
+    nodesInMemory: countNodeRecordsForProtocols(new Set(['meshtastic', 'meshcore', 'meshcom'])),
+    peersInMemory: countNodeRecordsForProtocols(new Set(['reticulum'])),
+    messagesInMemory: countAllMessagesInMemory(),
+    mapMarkersRendered: ui.mapMarkersRendered ?? 0,
+    memoryProfile: resolveMemoryProfile(),
+  };
+  const virtualizingNodeList = ui.virtualizingNodeList ?? inferVirtualizingNodeList();
+  if (virtualizingNodeList !== undefined) {
+    summary.virtualizingNodeList = virtualizingNodeList;
+  }
+  return summary;
 }
 
 function buildConnectionSnapshot(
@@ -566,7 +650,7 @@ function analyzeReticulumSnapshot(reticulum: DebugReticulumSnapshot): DebugSnaps
     reticulum.bucket.hydrationSlotMessageCount > 0 || reticulum.bucket.uiStoreMessageCount > 0;
   const expectsSidecar = identityConfigured || hasLocalData || reticulum.bucket.liveSession;
 
-  if (!reticulum.sidecar.running && expectsSidecar) {
+  if (reticulum.sidecarStatusKnown !== false && !reticulum.sidecar.running && expectsSidecar) {
     warnings.push({
       code: 'sidecarNotRunning',
       protocol: 'reticulum',
@@ -631,6 +715,9 @@ function buildDebugSnapshotBase(
   return {
     capturedAt: new Date().toISOString(),
     legend: DEBUG_SNAPSHOT_ID_LEGEND,
+    connectionTrace: buildConnectionTraceForSnapshot(
+      useConnectionDiagnosticsStore.getState().byProtocol,
+    ),
     sessionSummary: {
       meshtastic: toSessionSummary(meshtastic),
       meshcore: toSessionSummary(meshcore),
@@ -657,6 +744,7 @@ function buildDebugSnapshotBase(
 /** Pure triage helper — flags common stuck-chat / UI failure signatures. */
 export function analyzeDebugSnapshot(
   snap: Omit<DebugSnapshot, 'warnings'>,
+  opts?: AnalyzeDebugSnapshotOptions,
 ): DebugSnapshotWarning[] {
   const warnings: DebugSnapshotWarning[] = [
     ...analyzeProtocolBucket('meshtastic', snap.meshtastic),
@@ -696,12 +784,38 @@ export function analyzeDebugSnapshot(
     });
   }
 
+  const scaleSummary = opts?.scaleSummary;
+  const timings = opts?.rendererTimings;
+  if (
+    scaleSummary &&
+    scaleSummary.nodesInMemory > MEGA_MESH_NODE_THRESHOLD &&
+    timings?.samples.some((sample) => sample.name === 'longTask')
+  ) {
+    warnings.push({
+      code: 'megaMeshScale',
+      detail: `In-memory node count ${scaleSummary.nodesInMemory} exceeds mega-mesh threshold and long tasks were recorded`,
+    });
+  }
+
   return warnings;
 }
 
+export interface BuildDebugSnapshotOptions {
+  /**
+   * Live sidecar status from the main process. When present, snapshot warnings can truthfully
+   * evaluate Reticulum sidecar health without doing the full async proxy fetch.
+   */
+  reticulumSidecarStatus?: ReticulumSidecarStatus;
+}
+
 /** Renderer-side support snapshot (sync — sidecar APIs omitted; use buildDebugSnapshotAsync for exports). */
-export function buildDebugSnapshot(): DebugSnapshot {
-  const base = buildDebugSnapshotBase(buildReticulumDiagnosticSnapshotSync());
+export function buildDebugSnapshot(opts?: BuildDebugSnapshotOptions): DebugSnapshot {
+  const sidecarSnapshot = buildReticulumDiagnosticSnapshotSync();
+  if (opts?.reticulumSidecarStatus) {
+    sidecarSnapshot.sidecar = opts.reticulumSidecarStatus;
+    sidecarSnapshot.sidecarStatusKnown = true;
+  }
+  const base = buildDebugSnapshotBase(sidecarSnapshot);
   return {
     ...base,
     warnings: analyzeDebugSnapshot(base),
@@ -734,20 +848,52 @@ export async function buildDebugSnapshotAsync(): Promise<DebugSnapshot> {
     );
   }
   const base = buildDebugSnapshotBase(reticulumSidecar);
-  const meshcoreContactPathDiagnostics = await fetchMeshcoreContactPathDiagnostics();
+  const activeProtocolIsMeshcore =
+    base.ui.activeProtocol === 'meshcore' || base.storedProtocol === 'meshcore';
+  const meshcoreContactPathDiagnostics = await fetchMeshcoreContactPathDiagnostics({
+    activeProtocolIsMeshcore,
+  });
+  const cappedMemoryDurable = capRendererMemoryDurableSamples(rendererMemoryDurable);
+  const rendererTimings = getRendererTimingsSnapshot();
+  const scaleSummary = buildDebugSnapshotScaleSummary();
+  try {
+    const nodesInDb = await window.electronAPI.db.countNodes();
+    if (typeof nodesInDb === 'number' && Number.isFinite(nodesInDb)) {
+      scaleSummary.nodesInDb = nodesInDb;
+    }
+  } catch (e: unknown) {
+    console.debug('[debugSnapshot] countNodes failed ' + errLikeToLogString(e));
+  }
   return {
     ...base,
     mainLiveness,
     rendererMemory: getCoiMemorySnapshot(),
-    rendererTimings: getRendererTimingsSnapshot(),
-    rendererMemoryDurable,
+    rendererTimings,
+    rendererMemoryDurable: cappedMemoryDurable,
     meshcoreContactPathDiagnostics,
-    warnings: analyzeDebugSnapshot(base),
+    scaleSummary,
+    warnings: analyzeDebugSnapshot(base, { rendererTimings, scaleSummary }),
   };
 }
 
+/** Compact JSON for zip/clipboard exports — pretty-print wasted ~30% on large contact dumps. */
+export function serializeDebugSnapshotForExport(snap: DebugSnapshot): string {
+  return JSON.stringify(snap);
+}
+
+const MAX_RENDERER_MEMORY_DURABLE_SAMPLES = 24;
+
+/** Cap exported sample rows only — preserve durable.count / firstAt / lastAt / min/max / spanMs. */
+export function capRendererMemoryDurableSamples(
+  durable: DebugSnapshot['rendererMemoryDurable'],
+): DebugSnapshot['rendererMemoryDurable'] {
+  if (!durable || durable.samples.length <= MAX_RENDERER_MEMORY_DURABLE_SAMPLES) return durable;
+  const samples = durable.samples.slice(-MAX_RENDERER_MEMORY_DURABLE_SAMPLES);
+  return { ...durable, samples };
+}
+
 export async function copyDebugSnapshotToClipboard(): Promise<boolean> {
-  const text = JSON.stringify(await buildDebugSnapshotAsync(), null, 2);
+  const text = serializeDebugSnapshotForExport(await buildDebugSnapshotAsync());
   await writeClipboardText(text);
   return true;
 }

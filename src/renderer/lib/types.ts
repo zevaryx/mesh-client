@@ -6,7 +6,6 @@ import {
 import type { MeshtasticLoraConfig } from '@/shared/meshtasticUrlEncoder';
 import type { ReticulumCachedAttachment } from '@/shared/reticulumCachedAttachment';
 import type { ReticulumDeliveryMethod } from '@/shared/reticulumDeliveryMethod';
-import type { TAKClientInfo, TAKServerStatus, TAKSettings } from '@/shared/tak-types';
 
 import type {
   MeshtasticAckProofStatus,
@@ -16,15 +15,13 @@ import type {
 export type { MeshProtocol };
 export { isMeshProtocol, REGISTERED_MESH_PROTOCOLS };
 
-export type { TAKClientInfo, TAKServerStatus, TAKSettings };
-
-export type ConnectionType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp';
+export type ConnectionType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp' | 'netconsole';
 
 export type ConnectionStatus =
   'disconnected' | 'connecting' | 'connected' | 'configured' | 'stale' | 'reconnecting';
 
 /** All transports the ConnectionDriver can manage. Superset of `ConnectionType`. */
-export type TransportType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp' | 'mqtt';
+export type TransportType = 'ble' | 'serial' | 'http' | 'tcp' | 'udp' | 'mqtt' | 'netconsole';
 
 export type TransportStatus =
   'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'stale';
@@ -32,10 +29,19 @@ export type TransportStatus =
 /** Transport-specific connect parameters. Open union — additional protocols add their own variants. */
 export type TransportParams =
   | { type: 'ble'; peripheralId?: string }
-  | { type: 'serial'; portSignature?: string }
+  | {
+      type: 'serial';
+      portSignature?: string;
+      /**
+       * When false, Web Serial auto-reconnect must not call `requestPort()` (needs a user
+       * gesture). MeshCom serial auto-connect / reconnect sets this; manual Connect omits it.
+       */
+      allowPortPicker?: boolean;
+    }
   | { type: 'http'; host: string }
   | { type: 'tcp'; host: string }
   | { type: 'udp'; host: string }
+  | { type: 'netconsole'; host: string }
   | { type: 'mqtt'; broker: string; topic?: string; pubkey?: string };
 
 export interface TransportRef {
@@ -59,6 +65,8 @@ export type AnomalyConfidence = 'proven' | 'heuristic';
 /** Optional i18n template for UI; English `description` / `cause` kept for search and persistence fallback. */
 export interface DiagnosticTextI18n {
   key: string;
+  /** Kilometer variant when the user's distance unit is km. */
+  keyKm?: string;
   params?: Record<string, string | number>;
 }
 
@@ -120,7 +128,7 @@ export interface RfDiagnosticRow {
 
 export type DiagnosticRow = RoutingDiagnosticRow | RfDiagnosticRow;
 
-export function routingRowId(nodeId: number): string {
+function routingRowId(nodeId: number): string {
   return `routing:${nodeId}`;
 }
 
@@ -348,6 +356,8 @@ export interface DiagnosticRemedy {
   severity: 'info' | 'warning' | 'critical';
   titleKey?: string;
   descriptionKey?: string;
+  /** Kilometer variant when the user's distance unit is km. */
+  descriptionKeyKm?: string;
   titleParams?: Record<string, string | number>;
   descriptionParams?: Record<string, string | number>;
 }
@@ -396,18 +406,6 @@ export interface MQTTSettings {
 }
 
 export type MQTTStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
-
-/** Node record from the main-process MQTT active node cache (getCachedNodes). */
-export interface CachedNode {
-  node_id: number;
-  long_name: string;
-  short_name: string;
-  hw_model: string;
-  last_heard: number;
-  latitude?: number | null;
-  longitude?: number | null;
-  altitude?: number | null;
-}
 
 export interface ChatMessage {
   id?: number;
@@ -477,6 +475,8 @@ export interface ChatMessage {
   isHistory?: boolean;
   /** Full raw line from device/MQTT for dedupe only (not persisted); avoids collapsing same-second identical payloads. */
   meshcoreDedupeKey?: string;
+  /** Exact MeshCore payload sent on air (reply prefix included); persisted for reaction hashes. */
+  meshcoreWireText?: string;
   /** CRC-32 RF packet fingerprint (8 hex), when persisted from capture metadata */
   rxPacketFingerprintHex?: string;
   /** Truncated text of the replied-to message (max 50 chars; persisted for reload) */
@@ -485,6 +485,11 @@ export interface ChatMessage {
   replyPreviewSender?: string;
   /** RF-derived hops away for this receive when known (Meshtastic hopStart−hopLimit; MeshCore path hops). */
   rxHops?: number;
+  /**
+   * MeshCom digipeater callsigns after the origin (chat hop-pill route tooltip).
+   * Empty/absent when heard direct or path not stored.
+   */
+  rxPathCallsigns?: string[];
   /** MeshCore on-air path hash width (1/2/3 bytes) for this receive when known. */
   rxPathHashSizeBytes?: 1 | 2 | 3;
   /** Signal measurements recorded for this message's RF reception, not current node telemetry. */
@@ -559,6 +564,9 @@ export interface DeviceState {
   myNodeNum: number;
   connectionType: ConnectionType | null;
   reconnectAttempt?: number;
+  /** Radio TX queue free slots and capacity, when the firmware reports them (Meshtastic / MeshCore). */
+  queueFree?: number;
+  queueMax?: number;
   lastDataReceived?: number;
   firmwareVersion?: string;
   /** Meshtastic: native Wi-Fi reported in DeviceMetadata. */
@@ -578,24 +586,12 @@ export interface DeviceState {
   batteryCharging?: boolean;
 }
 
-export type {
-  GattBleConnectResult,
-  GattBleDevice,
-  GattBleSessionId,
-} from '@/shared/electron-api.types';
-
 export interface SerialPortInfo {
   portId: string;
   displayName: string;
   portName: string;
   vendorId?: string;
   productId?: string;
-}
-
-export interface LinuxBleCapabilityStatus {
-  platform: 'linux' | 'other';
-  hasCapNetRaw: boolean;
-  detail: string;
 }
 
 /** Axis-aligned geofence box in degrees (Meshtastic 2.8 Waypoint.bounding_box). */

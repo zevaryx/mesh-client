@@ -5,6 +5,12 @@ import { axe } from 'vitest-axe';
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
 import type { CoiMemorySnapshot } from '@/renderer/lib/coiMemorySampler';
 import i18n from '@/renderer/lib/i18n';
+import {
+  recordConnectionFailure,
+  resetProtocolConnectionDiagnostics,
+} from '@/renderer/stores/connectionDiagnosticsStore';
+import { REGISTERED_MESH_PROTOCOLS } from '@/shared/meshProtocol';
+import type { SupportBundleMode } from '@/shared/support-bundle.types';
 
 import { AppSupportSection } from './AppSupportSection';
 
@@ -62,6 +68,66 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   expect(memory.listeners.size).toBe(0);
+});
+
+describe('App Support heap snapshot', () => {
+  function renderOpen() {
+    const { container } = render(<AppSupportSection exporting={null} onExport={vi.fn()} />);
+    openMemoryDetails(container);
+    return container;
+  }
+
+  it('asks for confirmation before capturing and lets the user cancel', () => {
+    renderOpen();
+    const capture = vi.mocked(window.electronAPI.app.captureRendererHeapSnapshot);
+    capture.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Capture heap snapshot…' }));
+    expect(screen.getByRole('group', { name: 'Capture a heap snapshot?' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('group', { name: 'Capture a heap snapshot?' })).toBeNull();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('captures, shows the saved path, and reveals it', async () => {
+    renderOpen();
+    const capture = vi.mocked(window.electronAPI.app.captureRendererHeapSnapshot);
+    capture.mockResolvedValueOnce({
+      ok: true,
+      filePath: '/tmp/x/renderer.heapsnapshot',
+      bytes: 5e6,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Capture heap snapshot…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Capture snapshot' }));
+    expect(await screen.findByText(/Saved 5 MB to \/tmp\/x\/renderer\.heapsnapshot/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Show in folder' }));
+    expect(window.electronAPI.app.revealRendererHeapSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['debugger-attached', /Close DevTools/],
+    ['insufficient-disk', /Not enough free disk space/],
+    ['busy', /already being captured/],
+    ['capture-failed', /snapshot failed/],
+  ] as const)('explains the %s failure', async (reason, text) => {
+    renderOpen();
+    vi.mocked(window.electronAPI.app.captureRendererHeapSnapshot).mockResolvedValueOnce({
+      ok: false,
+      reason,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Capture heap snapshot…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Capture snapshot' }));
+    expect(await screen.findByText(text)).toBeVisible();
+  });
+
+  it('treats an IPC rejection as unavailable', async () => {
+    renderOpen();
+    vi.mocked(window.electronAPI.app.captureRendererHeapSnapshot).mockRejectedValueOnce(
+      new Error('No handler registered'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Capture heap snapshot…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Capture snapshot' }));
+    expect(await screen.findByText(/unavailable right now/)).toBeVisible();
+  });
 });
 
 describe('App Support memory diagnostics', () => {
@@ -125,7 +191,7 @@ describe('App Support memory diagnostics', () => {
     };
     const { container } = render(<AppSupportSection exporting={null} onExport={vi.fn()} />);
     openMemoryDetails(container);
-    expect(screen.getByText(/Renderer process memory \(physical RAM\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Renderer process memory \(physical RAM/)).toBeInTheDocument();
     expect(screen.queryByText(/Browser estimates/)).not.toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Latest estimate: 120 MB');
     expect(screen.getAllByRole('listitem')).toHaveLength(1);
@@ -232,5 +298,102 @@ describe('App Support memory diagnostics', () => {
     const { container } = render(<AppSupportSection exporting={null} onExport={vi.fn()} />);
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  describe('connection debug capture prompt on GitHub export', () => {
+    const closedWindow = (startedAtMs: number, untilMs: number) => ({
+      active: false,
+      startedAtMs,
+      untilMs,
+      linesCaptured: 4,
+    });
+
+    afterEach(() => {
+      for (const protocol of REGISTERED_MESH_PROTOCOLS)
+        resetProtocolConnectionDiagnostics(protocol);
+    });
+
+    function openAndClickGithub(onExport: (mode: SupportBundleMode) => Promise<void>) {
+      const { container } = render(<AppSupportSection exporting={null} onExport={onExport} />);
+      const details = container.querySelector('details');
+      if (details instanceof HTMLDetailsElement) details.open = true;
+      fireEvent.click(screen.getByRole('button', { name: 'Export support bundle for GitHub' }));
+      return container;
+    }
+
+    it.each([...REGISTERED_MESH_PROTOCOLS])(
+      'prompts instead of exporting when %s failed outside any capture window',
+      async (protocol) => {
+        recordConnectionFailure(protocol, 'connect_failed', 'boom');
+        vi.mocked(window.electronAPI.log.getConnectionDebugCaptureStatus).mockResolvedValue(
+          closedWindow(1, 2),
+        );
+        const onExport = vi.fn().mockResolvedValue(undefined);
+        openAndClickGithub(onExport);
+        expect(
+          await screen.findByRole('group', { name: /may not include connection debug/i }),
+        ).toBeVisible();
+        expect(onExport).not.toHaveBeenCalled();
+
+        fireEvent.click(
+          screen.getByRole('button', {
+            name: 'Export the support bundle without a connection debug capture',
+          }),
+        );
+        expect(onExport).toHaveBeenCalledWith('github');
+      },
+    );
+
+    it('start capture from the prompt opens a window and hides the prompt', async () => {
+      recordConnectionFailure('meshtastic', 'connect_failed', 'boom');
+      vi.mocked(window.electronAPI.log.getConnectionDebugCaptureStatus).mockResolvedValue(
+        closedWindow(1, 2),
+      );
+      const onExport = vi.fn().mockResolvedValue(undefined);
+      openAndClickGithub(onExport);
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Start 10 minute connection debug capture before exporting',
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(window.electronAPI.log.startConnectionDebugCapture).toHaveBeenCalled();
+        expect(
+          screen.queryByRole('group', { name: /may not include connection debug/i }),
+        ).toBeNull();
+      });
+      expect(onExport).not.toHaveBeenCalled();
+    });
+
+    it('exports straight away when a capture window covers the failure', async () => {
+      recordConnectionFailure('meshcore', 'connect_failed', 'boom');
+      const now = Date.now();
+      vi.mocked(window.electronAPI.log.getConnectionDebugCaptureStatus).mockResolvedValue(
+        closedWindow(now - 60_000, now + 60_000),
+      );
+      const onExport = vi.fn().mockResolvedValue(undefined);
+      openAndClickGithub(onExport);
+      await vi.waitFor(() => {
+        expect(onExport).toHaveBeenCalledWith('github');
+      });
+      expect(screen.queryByRole('group', { name: /may not include connection debug/i })).toBeNull();
+    });
+
+    it('does not prompt when no connection failure was recorded', () => {
+      const onExport = vi.fn().mockResolvedValue(undefined);
+      openAndClickGithub(onExport);
+      expect(onExport).toHaveBeenCalledWith('github');
+    });
+
+    it('has no axe violations while the prompt is shown', async () => {
+      recordConnectionFailure('reticulum', 'connect_failed', 'boom');
+      vi.mocked(window.electronAPI.log.getConnectionDebugCaptureStatus).mockResolvedValue(
+        closedWindow(1, 2),
+      );
+      const container = openAndClickGithub(vi.fn().mockResolvedValue(undefined));
+      await screen.findByRole('group', { name: /may not include connection debug/i });
+      hydrateAxeThemeColors(container);
+      expect(await axe(container)).toHaveNoViolations();
+    });
   });
 });

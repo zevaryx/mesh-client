@@ -45,6 +45,7 @@ import { useBeaconTraffic } from '@/renderer/hooks/useBeaconTraffic';
 import { useMapBasemap } from '@/renderer/hooks/useMapBasemap';
 import { formatDisplayTime } from '@/renderer/lib/formatDisplayTime';
 import type { OurPosition } from '@/renderer/lib/gpsSource';
+import { isLiveTrafficChatterEvent } from '@/renderer/lib/map/liveTrafficChatter';
 import { liveTrafficLocalEmptyCopy } from '@/renderer/lib/map/liveTrafficEmptyState';
 import { groupLiveTrafficEvents, liveTrafficPointKey } from '@/renderer/lib/map/liveTrafficGroups';
 import {
@@ -55,6 +56,7 @@ import {
 import {
   buildLiveTrafficEvents,
   buildLiveTrafficNodeIndex,
+  buildMeshcomLiveTrafficEvents,
   buildMeshtasticLiveTrafficEvents,
   filterLiveTrafficEvents,
   LIVE_TRAFFIC_MAX_AGE_MS,
@@ -67,25 +69,38 @@ import {
   type LiveTrafficPoint,
   pointInLiveTrafficBounds,
 } from '@/renderer/lib/map/liveTrafficModel';
+import {
+  LIVE_TRAFFIC_OBSERVATION_MAX_AGE_MS,
+  type LiveTrafficObservationRow,
+} from '@/renderer/lib/map/liveTrafficObservationRing';
+import {
+  clampScrubTime,
+  isLiveScrubTip,
+  mergeLiveTrafficEventHistory,
+  observationsAsOf,
+} from '@/renderer/lib/map/liveTrafficScrub';
 import { useFloatingMapWindow } from '@/renderer/lib/map/useFloatingMapWindow';
 import {
   getMapOverlayColors,
   isValidMapBasemapId,
   MAP_BASEMAPS,
   MAP_MAX_ZOOM,
-  type MapBasemapId,
   meshTilesAvailable,
 } from '@/renderer/lib/mapBasemapUtils';
 import type { RxPacketEntry } from '@/renderer/lib/meshcore/meshcoreHookTypes';
-import type { MeshtasticRawPacketEntry } from '@/renderer/lib/rawPacketLogConstants';
-import { useCustomMapSourcesStore } from '@/renderer/stores/customMapSourcesStore';
+import type {
+  MeshcomRawPacketEntry,
+  MeshtasticRawPacketEntry,
+} from '@/renderer/lib/rawPacketLogConstants';
 import { useMapLayerStore } from '@/renderer/stores/mapLayerStore';
 import type { MapViewport } from '@/renderer/stores/mapViewportStore';
 import { useTimeFormatStore } from '@/renderer/stores/timeFormatStore';
+import { useWatchedNodesStore } from '@/renderer/stores/watchedNodesStore';
 import type { RegionalFeedProvider } from '@/shared/beacon';
 import type { LiveMapView } from '@/shared/liveMapWindow';
-import { MS_PER_SECOND } from '@/shared/timeConstants';
+import { MS_PER_MINUTE, MS_PER_SECOND } from '@/shared/timeConstants';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
 import { Button, IconButton } from '../ui/Button';
 import { CHECKBOX_CLASS, INPUT_BOX_SM_CLASS, SELECT_BOX_SM_CLASS } from '../ui/formClasses';
 import { BeaconConnectionControls } from './BeaconConnectionControls';
@@ -95,12 +110,15 @@ import {
   LiveTrafficCanvas,
   liveTrafficPacketColors,
 } from './LiveTrafficCanvas';
+import { MapBasemapControl } from './MapBasemapControl';
+import { BasemapZoomLimits } from './MeshMapShell';
 
 const MAX_FEED_EVENTS = 25;
 const MAX_MAP_MARKERS = 400;
 const MAX_INSPECTOR_LOCATIONS = 32;
 const EMPTY_MESHCORE_PACKETS: readonly RxPacketEntry[] = [];
 const EMPTY_MESHTASTIC_PACKETS: readonly MeshtasticRawPacketEntry[] = [];
+const EMPTY_MESHCOM_PACKETS: readonly MeshcomRawPacketEntry[] = [];
 const EMPTY_EVENTS: readonly LiveTrafficEvent[] = [];
 const EMPTY_NODE_INDEX = buildLiveTrafficNodeIndex(new Map());
 const INITIAL_CENTER: [number, number] = [20, 0];
@@ -111,6 +129,7 @@ export interface LiveTrafficPanelProps {
   myNodeNum: number;
   meshcorePackets?: readonly RxPacketEntry[];
   meshtasticPackets?: readonly MeshtasticRawPacketEntry[];
+  meshcomPackets?: readonly MeshcomRawPacketEntry[];
   pubKeyByNodeId?: ReadonlyMap<number, Uint8Array>;
   onNodeClick?: (id: number) => void;
   ourPosition?: OurPosition | null;
@@ -120,12 +139,13 @@ export interface LiveTrafficPanelProps {
   navView?: LiveMapView | null;
   /** Reports the current view so the other window can continue from it. */
   onViewChange?: (view: LiveMapView) => void;
-  /** Window controls at the end of the toolbar: open in a new window, return, keep on top. */
+  /** Window controls at the end of the toolbar: open in a new window, keep on top. */
   windowActions?: ReactNode;
 }
 
 function packetCategory(kind: string): 'message' | 'advert' | 'telemetry' | 'routing' | 'other' {
-  if (/TXT|TEXT|MESSAGE/i.test(kind)) return 'message';
+  // MeshCom sniffer kinds are `msg` / `msg/gw`; keep TXT|TEXT|MESSAGE for other protocols.
+  if (/^(msg(\/gw)?)$/i.test(kind) || /TXT|TEXT|MESSAGE/i.test(kind)) return 'message';
   if (/ADVERT|POSITION|NODEINFO/i.test(kind)) return 'advert';
   if (/TELEMETRY|STATUS/i.test(kind)) return 'telemetry';
   if (/ACK|TRACE|PATH|ROUT|REQ|RESP/i.test(kind)) return 'routing';
@@ -241,7 +261,7 @@ function TrafficZoomControls({ onFit }: { onFit: () => void }) {
   }, []);
   return (
     <div
-      className="border-ink-700 bg-deep-black/90 shadow-level-1 rounded-control absolute top-3 right-3 z-[500] flex flex-col overflow-hidden border"
+      className="border-ink-700 bg-deep-black/90 shadow-level-1 rounded-control absolute top-3 left-3 z-[500] flex flex-col overflow-hidden border"
       ref={containerRef}
       role="group"
       aria-label={t('liveTraffic.zoomControls')}
@@ -335,6 +355,7 @@ export default function LiveTrafficPanel({
   myNodeNum,
   meshcorePackets,
   meshtasticPackets,
+  meshcomPackets,
   pubKeyByNodeId,
   onNodeClick,
   ourPosition,
@@ -353,16 +374,18 @@ export default function LiveTrafficPanel({
   const sourcePopoverRef = useRef<HTMLDivElement>(null);
   const floatingFeed = useFloatingMapWindow(mapFrameRef, feedWindowRef, active);
   const use24Hour = useTimeFormatStore((state) => state.use24HourTime);
-  const savedBasemap = useMapLayerStore((state) => state.basemapId);
-  const customMapSources = useCustomMapSourcesStore((state) => state.sources);
+  const basemapId = useMapLayerStore((state) => state.basemapId);
+  const setBasemapId = useMapLayerStore((state) => state.setBasemapId);
   const meshtastic = meshtasticPackets !== undefined;
-  // Regional feeds carry MeshCore observations only; Meshtastic always starts on its own radio.
+  const meshcom = meshcomPackets !== undefined;
+  // Regional feeds are MeshCore-only; Meshtastic/MeshCom stay on the local radio.
+  const localOnly = meshtastic || meshcom;
   const [trafficSource, setTrafficSource] = useState<'local' | RegionalFeedProvider>(() =>
-    meshtastic ? 'local' : (initialView?.trafficSource ?? 'local'),
+    localOnly ? 'local' : (initialView?.trafficSource ?? 'local'),
   );
   const regional = trafficSource !== 'local';
   const provider = trafficSource === 'corescope' ? 'corescope' : 'beacon';
-  const beacon = useBeaconTraffic(!meshtastic && regional, provider, active);
+  const beacon = useBeaconTraffic(!localOnly && regional, provider, active);
   const [paused, setPaused] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
@@ -379,6 +402,8 @@ export default function LiveTrafficPanel({
   const [scope, setScope] = useState('');
   const [kind, setKind] = useState('all');
   const [speed, setSpeed] = useState(1);
+  const [scrubSlider, setScrubSlider] = useState(1000);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [hopTonesEnabled, setHopTonesEnabled] = useState(readLiveTrafficHopTonesEnabled);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [savedViewport, setSavedViewport] = useState<MapViewport | null>(() =>
@@ -386,23 +411,49 @@ export default function LiveTrafficPanel({
   );
   const [viewport, setViewport] = useState<LiveTrafficBounds | null>(null);
   const [focusRevision, setFocusRevision] = useState(0);
-  const [basemapId, setBasemapId] = useState<MapBasemapId>(() =>
-    initialView && isValidMapBasemapId(initialView.basemapId)
-      ? initialView.basemapId
-      : savedBasemap,
-  );
+  const [eventHistory, setEventHistory] = useState<readonly LiveTrafficEvent[]>([]);
+  const [frozenEvents, setFrozenEvents] = useState<readonly LiveTrafficEvent[]>([]);
+  const historyScopeKey = `${trafficSource}:${myNodeNum ?? ''}`;
+  const [seenHistoryScopeKey, setSeenHistoryScopeKey] = useState(historyScopeKey);
+  if (historyScopeKey !== seenHistoryScopeKey) {
+    setSeenHistoryScopeKey(historyScopeKey);
+    setEventHistory([]);
+    setFrozenEvents([]);
+  }
+  const appliedInitialBasemapRef = useRef(false);
+  useEffect(() => {
+    if (appliedInitialBasemapRef.current) return;
+    appliedInitialBasemapRef.current = true;
+    if (
+      initialView &&
+      isValidMapBasemapId(initialView.basemapId) &&
+      useMapLayerStore.getState().basemapId !== initialView.basemapId
+    ) {
+      setBasemapId(initialView.basemapId);
+    }
+  }, [initialView, setBasemapId]);
+  const lastNavBasemapViewRef = useRef<LiveMapView | null>(null);
+  useEffect(() => {
+    if (!navView || navView === lastNavBasemapViewRef.current) return;
+    lastNavBasemapViewRef.current = navView;
+    if (
+      isValidMapBasemapId(navView.basemapId) &&
+      useMapLayerStore.getState().basemapId !== navView.basemapId
+    ) {
+      setBasemapId(navView.basemapId);
+    }
+  }, [navView, setBasemapId]);
   /** The regional session this view connected, handed to the other window when it moves. */
   const [connectedFeed, setConnectedFeed] = useState<LiveMapView['feed']>(null);
   const [queuedFeed, setQueuedFeed] = useState<LiveMapView['feed']>(
-    meshtastic ? null : (initialView?.feed ?? null),
+    localOnly ? null : (initialView?.feed ?? null),
   );
   const consumedFeedKey = useRef<string | null>(null);
   const [seenNavView, setSeenNavView] = useState<LiveMapView | null>(null);
   if (navView && navView !== seenNavView) {
     setSeenNavView(navView);
     setSavedViewport({ center: navView.center, zoom: navView.zoom });
-    if (isValidMapBasemapId(navView.basemapId)) setBasemapId(navView.basemapId);
-    if (!meshtastic) {
+    if (!localOnly) {
       setTrafficSource(navView.trafficSource);
       const pushedFeed = navView.feed;
       const sameFeed =
@@ -412,7 +463,12 @@ export default function LiveTrafficPanel({
       if (pushedFeed && !sameFeed) setQueuedFeed(pushedFeed);
     }
   }
-  const [frozenEvents, setFrozenEvents] = useState<readonly LiveTrafficEvent[]>([]);
+  const resumeLive = useCallback(() => {
+    setPaused(false);
+    setScrubSlider(1000);
+    setScrubTime(null);
+    setFrozenEvents([]);
+  }, []);
   const [refreshTime, setRefreshTime] = useState(Date.now);
   useEffect(() => {
     if (!active || !sourceOpen || !regional) return;
@@ -456,8 +512,16 @@ export default function LiveTrafficPanel({
   const liveEvents = useMemo(() => {
     if (!active) return EMPTY_EVENTS;
     const now = refreshTime;
-    if (regional && !meshtastic)
+    if (regional && !localOnly)
       return beacon.events.filter((event) => now - event.ts <= LIVE_TRAFFIC_MAX_AGE_MS);
+    if (meshcom) {
+      return buildMeshcomLiveTrafficEvents(
+        meshcomPackets ?? EMPTY_MESHCOM_PACKETS,
+        index,
+        myNodeNum,
+        now,
+      );
+    }
     return meshtastic
       ? buildMeshtasticLiveTrafficEvents(
           meshtasticPackets ?? EMPTY_MESHTASTIC_PACKETS,
@@ -468,9 +532,12 @@ export default function LiveTrafficPanel({
       : buildLiveTrafficEvents(meshcorePackets ?? EMPTY_MESHCORE_PACKETS, index, myNodeNum, now);
   }, [
     active,
+    localOnly,
+    meshcom,
     meshtastic,
     meshcorePackets,
     meshtasticPackets,
+    meshcomPackets,
     index,
     myNodeNum,
     refreshTime,
@@ -487,7 +554,7 @@ export default function LiveTrafficPanel({
     return () => {
       cancelled = true;
     };
-  }, [active, meshcorePackets, meshtasticPackets, visible, beacon.events]);
+  }, [active, meshcorePackets, meshtasticPackets, meshcomPackets, visible, beacon.events]);
 
   useEffect(() => {
     ensureMapStyles();
@@ -510,10 +577,51 @@ export default function LiveTrafficPanel({
     };
   }, [active, paused, visible, liveEvents.length]);
 
-  const events = paused ? frozenEvents : liveEvents;
-  const localPacketLogCount = meshtastic
-    ? (meshtasticPackets?.length ?? 0)
-    : (meshcorePackets?.length ?? 0);
+  // Session 24h buffers for Replay — live display caps stay on LIVE_TRAFFIC_MAX_AGE_MS.
+  // Slider step across 24h is OBSERVATION_MAX/1000; selection window must cover that step.
+  const scrubSelectWindowMs = Math.max(
+    LIVE_TRAFFIC_MAX_AGE_MS,
+    Math.ceil(LIVE_TRAFFIC_OBSERVATION_MAX_AGE_MS / 1000),
+  );
+  const [mergedLiveEvents, setMergedLiveEvents] = useState<readonly LiveTrafficEvent[] | null>(
+    null,
+  );
+  if (active && liveEvents !== mergedLiveEvents) {
+    setMergedLiveEvents(liveEvents);
+    const mergeNow = liveEvents.reduce((m, e) => (e.ts > m ? e.ts : m), refreshTime);
+    setEventHistory((prev) => mergeLiveTrafficEventHistory(prev, liveEvents, mergeNow));
+  }
+
+  const observationRows = useMemo((): LiveTrafficObservationRow[] => {
+    const rows: LiveTrafficObservationRow[] = [];
+    for (const event of eventHistory) {
+      const nodeId = event.points.find((point) => point.nodeId != null)?.nodeId ?? 0;
+      rows.push({ id: event.id, ts: event.ts, nodeId });
+    }
+    return rows;
+  }, [eventHistory]);
+
+  const scrubbedEvents = useMemo(() => {
+    if (scrubTime == null) return null;
+    const tip = clampScrubTime(scrubTime, refreshTime);
+    const tipIds = new Set(
+      observationsAsOf(observationRows, tip, scrubSelectWindowMs).map((row) => row.id),
+    );
+    return eventHistory.filter((event) => tipIds.has(event.id));
+  }, [scrubTime, eventHistory, observationRows, refreshTime, scrubSelectWindowMs]);
+
+  const events =
+    scrubTime != null && scrubbedEvents != null
+      ? scrubbedEvents
+      : paused
+        ? frozenEvents
+        : liveEvents;
+  const displayPausedAt = scrubTime != null ? clampScrubTime(scrubTime, refreshTime) : pausedAt;
+  const localPacketLogCount = meshcom
+    ? (meshcomPackets?.length ?? 0)
+    : meshtastic
+      ? (meshtasticPackets?.length ?? 0)
+      : (meshcorePackets?.length ?? 0);
   const localEmptyCopy = liveTrafficLocalEmptyCopy(localPacketLogCount);
   const points = useMemo(
     () => (regional ? beacon.points : [...index.points.values()]),
@@ -532,29 +640,78 @@ export default function LiveTrafficPanel({
           : /^(?:0x)?[0-9a-f]{1,8}$/i.test(scope)
             ? Number.parseInt(scope.replace(/^0x/i, ''), 16)
             : -1;
+  const kindFilter = regional && !localOnly ? kind : kind === 'chatter' ? 'all' : kind;
+  const matchesKind = useCallback(
+    (event: LiveTrafficEvent) => {
+      if (kindFilter === 'chatter') return isLiveTrafficChatterEvent(event);
+      return kindFilter === 'all' || packetCategory(event.kind) === kindFilter;
+    },
+    [kindFilter],
+  );
   const canvasEvents = useMemo(
     () =>
       groupLiveTrafficEvents(
         filterLiveTrafficEvents(liveEvents, {
           bounds,
-          scope: meshtastic || regional ? 'all' : parsedScope,
-        }).filter((event) => kind === 'all' || packetCategory(event.kind) === kind),
+          scope: localOnly || regional ? 'all' : parsedScope,
+        }).filter(matchesKind),
         refreshTime,
       ),
-    [liveEvents, bounds, meshtastic, regional, parsedScope, kind, refreshTime],
+    [liveEvents, bounds, localOnly, regional, parsedScope, matchesKind, refreshTime],
+  );
+  const scrubbedGroups = useMemo(
+    () =>
+      scrubbedEvents == null
+        ? undefined
+        : groupLiveTrafficEvents(
+            filterLiveTrafficEvents(scrubbedEvents, {
+              bounds,
+              scope: localOnly || regional ? 'all' : parsedScope,
+            }).filter(matchesKind),
+            displayPausedAt,
+            scrubSelectWindowMs,
+          ),
+    [
+      scrubbedEvents,
+      bounds,
+      localOnly,
+      regional,
+      parsedScope,
+      matchesKind,
+      displayPausedAt,
+      scrubSelectWindowMs,
+    ],
   );
   const frozenGroups = useMemo(
     () =>
       groupLiveTrafficEvents(
         filterLiveTrafficEvents(frozenEvents, {
           bounds,
-          scope: meshtastic || regional ? 'all' : parsedScope,
-        }).filter((event) => kind === 'all' || packetCategory(event.kind) === kind),
+          scope: localOnly || regional ? 'all' : parsedScope,
+        }).filter(matchesKind),
         pausedAt,
       ),
-    [frozenEvents, bounds, meshtastic, regional, parsedScope, kind, pausedAt],
+    [frozenEvents, bounds, localOnly, regional, parsedScope, matchesKind, pausedAt],
   );
-  const filteredEvents = paused ? frozenGroups : canvasEvents;
+  const filteredEvents =
+    scrubTime != null && scrubbedGroups != null
+      ? scrubbedGroups
+      : paused
+        ? frozenGroups
+        : canvasEvents;
+  const packetsPerMinute = useMemo(() => {
+    const source = events;
+    const now = scrubTime != null || paused ? displayPausedAt : refreshTime;
+    const cutoff = now - MS_PER_MINUTE;
+    let count = 0;
+    for (const event of source) {
+      if (event.ts >= cutoff && event.ts <= now) count += 1;
+    }
+    return count;
+  }, [events, scrubTime, paused, displayPausedAt, refreshTime]);
+  const knownNodeCount = points.length;
+  const watchedNodeIds = useWatchedNodesStore((s) => s.watchedNodeIds);
+  const toggleWatch = useWatchedNodesStore((s) => s.toggleWatch);
   const trafficFocusPoints = useMemo(
     () => [
       ...new Map(
@@ -619,16 +776,16 @@ export default function LiveTrafficPanel({
       if (connected) {
         setConnectedFeed(region ? { baseUrl, region } : { baseUrl });
         setSavedViewport(null);
+        setEventHistory([]);
         closeSource();
         setRegionId('all');
         setSelectedId(null);
-        setPaused(false);
-        setFrozenEvents([]);
+        resumeLive();
         setFocusRevision((current) => current + 1);
       }
       return connected;
     },
-    [connectSource, closeSource],
+    [connectSource, closeSource, resumeLive],
   );
 
   // A session connected in the other window continues here without refitting the map.
@@ -717,7 +874,7 @@ export default function LiveTrafficPanel({
           >
             {t('liveTraffic.filters')}
           </Button>
-          {!meshtastic && (
+          {!localOnly && (
             <div className="flex items-center gap-1">
               <select
                 aria-label={t('liveTraffic.trafficSource')}
@@ -732,10 +889,12 @@ export default function LiveTrafficPanel({
                         ? 'beacon'
                         : 'local';
                   setTrafficSource(nextSource);
-                  setPaused(false);
+                  setEventHistory([]);
+                  resumeLive();
                   setSelectedId(null);
                   setScope('');
                   setRegionId('all');
+                  if (nextSource === 'local') setKind('all');
                   setSourceOpen(nextSource !== 'local');
                 }}
               >
@@ -806,11 +965,13 @@ export default function LiveTrafficPanel({
             aria-label={t(paused ? 'liveTraffic.resume' : 'liveTraffic.pause')}
             aria-pressed={paused}
             onClick={() => {
-              if (!paused) {
-                setFrozenEvents(events);
-                setPausedAt(Date.now());
+              if (paused) {
+                resumeLive();
+                return;
               }
-              setPaused(!paused);
+              setFrozenEvents(events);
+              setPausedAt(Date.now());
+              setPaused(true);
             }}
             icon={
               paused ? (
@@ -825,9 +986,46 @@ export default function LiveTrafficPanel({
           {windowActions}
         </div>
       </header>
+      <div className="border-ink-800 bg-app-bg flex flex-wrap items-center gap-3 border-b px-3 py-1.5">
+        <label className="text-muted flex min-w-[12rem] flex-1 items-center gap-2 text-xs sm:max-w-sm sm:flex-none">
+          <span className="shrink-0">{t('liveTraffic.scrub')}</span>
+          <input
+            type="range"
+            min={0}
+            max={1000}
+            step={1}
+            aria-label={t('liveTraffic.scrubAria')}
+            className="min-w-0 flex-1"
+            value={scrubSlider}
+            onChange={(event) => {
+              const v = Number(event.target.value);
+              setScrubSlider(v);
+              const now = Date.now();
+              setRefreshTime(now);
+              if (
+                v >= 999 ||
+                isLiveScrubTip(now - ((1000 - v) / 1000) * LIVE_TRAFFIC_OBSERVATION_MAX_AGE_MS, now)
+              ) {
+                resumeLive();
+                return;
+              }
+              const ageMs = ((1000 - v) / 1000) * LIVE_TRAFFIC_OBSERVATION_MAX_AGE_MS;
+              setScrubTime(now - ageMs);
+              setPaused(true);
+            }}
+          />
+          <span className="text-2xs shrink-0">
+            {scrubTime == null
+              ? t('liveTraffic.scrubLive')
+              : t('liveTraffic.scrubTip', {
+                  time: formatDisplayTime(displayPausedAt, { withSeconds: true, use24Hour }),
+                })}
+          </span>
+        </label>
+      </div>
       {filtersOpen && (
         <div className="border-ink-700 bg-deep-black shadow-level-2 flex flex-wrap items-end gap-3 border-b px-4 py-3">
-          {!meshtastic && !regional && (
+          {!localOnly && !regional && (
             <label className="text-muted flex min-w-36 flex-1 flex-col gap-1 text-xs sm:flex-none">
               {t('liveTraffic.transportScope')}
               <input
@@ -861,9 +1059,12 @@ export default function LiveTrafficPanel({
                 setKind(event.target.value);
               }}
             >
-              {['all', 'message', 'advert', 'telemetry', 'routing', 'other'].map((category) => (
+              {(regional && !localOnly
+                ? ['all', 'message', 'advert', 'telemetry', 'routing', 'other', 'chatter']
+                : ['all', 'message', 'advert', 'telemetry', 'routing', 'other']
+              ).map((category) => (
                 <option key={category} value={category}>
-                  {t(`liveTraffic.kinds.${category}`)}
+                  {t(asAppTranslationKey(`liveTraffic.kinds.${category}`))}
                 </option>
               ))}
             </select>
@@ -882,35 +1083,13 @@ export default function LiveTrafficPanel({
               <option value="2">{t('liveTraffic.speedFast')}</option>
             </select>
           </label>
-          <label className="text-muted flex flex-col gap-1 text-xs">
-            {t('liveTraffic.basemap')}
-            <select
-              aria-label={t('liveTraffic.basemap')}
-              value={basemapId}
-              onChange={(event) => {
-                setBasemapId(event.target.value as MapBasemapId);
-              }}
-              className={SELECT_BOX_SM_CLASS}
-            >
-              <option value="dark">{t('liveTraffic.darkMap')}</option>
-              <option value="osm">{t('liveTraffic.streetMap')}</option>
-              {localTiles && <option value="opentopo">{t('liveTraffic.opentopoMap')}</option>}
-              {localTiles && <option value="hot">{t('liveTraffic.hotMap')}</option>}
-              {localTiles && <option value="cyclosm">{t('liveTraffic.cyclosmMap')}</option>}
-              {localTiles && <option value="oepnv">{t('liveTraffic.oepnvMap')}</option>}
-              {localTiles && <option value="usgs-topo">{t('liveTraffic.topographicMap')}</option>}
-              {localTiles &&
-                customMapSources?.map((source) => (
-                  <option key={source.id} value={source.id}>
-                    {source.name}
-                  </option>
-                ))}
-            </select>
-          </label>
         </div>
       )}
       {active && (
         <div ref={mapFrameRef} className="relative min-h-0 flex-1">
+          <div className="absolute top-3 right-3 z-[650] flex flex-col items-end gap-2">
+            <MapBasemapControl includeLocalOnlyTiles={localTiles} />
+          </div>
           <div
             className="bg-app-bg relative isolate h-full min-h-0 overflow-hidden"
             aria-label={t('liveTraffic.mapAria')}
@@ -929,7 +1108,7 @@ export default function LiveTrafficPanel({
             >
               {(localTiles || previewTiles) && (
                 <TileLayer
-                  key={basemapId}
+                  key={`${basemap.id}:${basemap.tileClassName ?? ''}`}
                   url={tileUrl}
                   attribution={previewTiles ? MAP_BASEMAPS.dark.attribution : basemap.attribution}
                   maxNativeZoom={basemap.maxNativeZoom}
@@ -937,6 +1116,12 @@ export default function LiveTrafficPanel({
                 />
               )}
               <MapResizeInvalidator active />
+              <BasemapZoomLimits
+                basemapKey={`${basemap.id}:${basemap.minZoom ?? 0}:${basemap.bounds ? 'b' : ''}`}
+                minZoom={basemap.minZoom}
+                bounds={basemap.bounds}
+                skipInitialFit={savedViewport != null}
+              />
               <TrafficZoomControls
                 onFit={() => {
                   setFocusRevision((value) => value + 1);
@@ -953,11 +1138,14 @@ export default function LiveTrafficPanel({
                 pinnedView={navView}
               />
               <LiveTrafficCanvas
-                key={`${meshtastic ? 'meshtastic' : 'meshcore'}:${trafficSource}`}
+                key={`${meshcom ? 'meshcom' : meshtastic ? 'meshtastic' : 'meshcore'}:${trafficSource}`}
                 skipInitialAnimation
-                events={canvasEvents}
-                inspectionEvents={paused ? frozenGroups : undefined}
-                paused={paused || !visible}
+                events={scrubTime != null ? (scrubbedGroups ?? canvasEvents) : canvasEvents}
+                inspectionEvents={
+                  scrubTime != null ? scrubbedGroups : paused ? frozenGroups : undefined
+                }
+                showStaticAll={scrubTime != null}
+                paused={paused || scrubTime != null || !visible}
                 selectedId={selectedId ?? undefined}
                 speed={speed}
                 hopTonesEnabled={hopTonesEnabled}
@@ -995,7 +1183,7 @@ export default function LiveTrafficPanel({
                 </div>
               </div>
             )}
-            <div className="absolute bottom-7 left-3 z-[500] flex items-center gap-2">
+            <div className="absolute bottom-16 left-3 z-[500] flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2 sm:bottom-7">
               <IconButton
                 size="sm"
                 variant="ghost"
@@ -1010,6 +1198,19 @@ export default function LiveTrafficPanel({
               <span className="bg-deep-black/85 text-muted rounded-control px-2 py-1 text-xs">
                 {t('liveTraffic.observationCount', { count: filteredEvents.length })}
               </span>
+              <span
+                className="bg-deep-black/85 text-muted rounded-control px-2 py-1 text-xs"
+                title={t('liveTraffic.rateChipHint')}
+                aria-label={t('liveTraffic.rateChipAria', {
+                  ppm: packetsPerMinute,
+                  nodes: knownNodeCount,
+                })}
+              >
+                {t('liveTraffic.rateChip', {
+                  ppm: packetsPerMinute,
+                  nodes: knownNodeCount,
+                })}
+              </span>
               {infoOpen && (
                 <div
                   role="note"
@@ -1018,7 +1219,7 @@ export default function LiveTrafficPanel({
                 >
                   <p>
                     {t(
-                      meshtastic
+                      localOnly
                         ? 'liveTraffic.meshtasticDisclaimer'
                         : 'liveTraffic.animationDisclaimer',
                     )}
@@ -1037,7 +1238,7 @@ export default function LiveTrafficPanel({
               )}
             </div>
           </div>
-          {/* The height cap keeps the zoom controls above the feed reachable in short windows. */}
+          {/* The height cap keeps the Layers control above the feed reachable in short windows. */}
           <aside
             ref={feedWindowRef}
             aria-label={t('liveTraffic.feed')}
@@ -1051,7 +1252,7 @@ export default function LiveTrafficPanel({
                   }
                 : undefined
             }
-            className={`border-ink-700 bg-deep-black/85 rounded-card shadow-level-2 absolute right-3 bottom-8 z-[600] flex max-h-[calc(100%-9rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden border ${feedOpen ? (feedExpanded ? 'h-[32rem] w-[26rem]' : 'h-[20rem] w-[20rem]') : 'w-[20rem]'}`}
+            className={`border-ink-700 bg-deep-black/85 rounded-card shadow-level-2 absolute right-3 bottom-3 z-[600] flex max-h-[calc(100%-9rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden border sm:bottom-8 ${feedOpen ? (feedExpanded ? 'h-[32rem] w-[26rem]' : 'h-[20rem] w-[20rem]') : 'w-[min(20rem,calc(100%-1.5rem))] sm:w-[20rem]'}`}
           >
             <div
               className={`flex shrink-0 items-center gap-2 px-3 py-2 ${feedOpen ? 'border-ink-700 border-b' : ''}`}
@@ -1242,7 +1443,7 @@ export default function LiveTrafficPanel({
                             })
                           : t('liveTraffic.noSignal')}
                       </dd>
-                      {!meshtastic && !regional && (
+                      {!localOnly && !regional && (
                         <>
                           <dt className="text-muted">{t('liveTraffic.transportScope')}</dt>
                           <dd className="font-mono">
@@ -1316,14 +1517,55 @@ export default function LiveTrafficPanel({
                         <div className="flex flex-wrap gap-1.5">
                           {selected.points
                             .slice(0, MAX_INSPECTOR_LOCATIONS)
-                            .map((point, position) => (
-                              <span
-                                key={`${point.nodeId}:${position}`}
-                                className="bg-ink-800 rounded-control px-2 py-1"
-                              >
-                                {point.label}
-                              </span>
-                            ))}
+                            .map((point, position) => {
+                              const nodeId = point.nodeId;
+                              const canWatch = !regional && nodeId != null && nodeId > 0;
+                              const watching = canWatch && watchedNodeIds.has(nodeId);
+                              return (
+                                <span
+                                  key={`${point.nodeId}:${position}`}
+                                  className="bg-ink-800 rounded-control inline-flex items-center gap-1 px-2 py-1"
+                                >
+                                  {canWatch && onNodeClick ? (
+                                    <button
+                                      type="button"
+                                      className="hover:text-bright-green truncate"
+                                      aria-label={t('liveTraffic.openNodeAria', {
+                                        name: point.label,
+                                      })}
+                                      onClick={() => {
+                                        onNodeClick(nodeId);
+                                      }}
+                                    >
+                                      {point.label}
+                                    </button>
+                                  ) : (
+                                    point.label
+                                  )}
+                                  {canWatch ? (
+                                    <button
+                                      type="button"
+                                      className="text-muted hover:text-bright-green shrink-0 underline-offset-2 hover:underline"
+                                      aria-label={t(
+                                        watching
+                                          ? 'liveTraffic.unwatchNodeAria'
+                                          : 'liveTraffic.watchNodeAria',
+                                        { name: point.label },
+                                      )}
+                                      onClick={() => {
+                                        toggleWatch(nodeId);
+                                      }}
+                                    >
+                                      {t(
+                                        watching
+                                          ? 'liveTraffic.unwatchNode'
+                                          : 'liveTraffic.watchNode',
+                                      )}
+                                    </button>
+                                  ) : null}
+                                </span>
+                              );
+                            })}
                         </div>
                         {selected.points.length > MAX_INSPECTOR_LOCATIONS && (
                           <p className="text-muted mt-2">
@@ -1337,7 +1579,7 @@ export default function LiveTrafficPanel({
                     {selected.routeStatus !== 'estimated' && (
                       <p className="text-muted mt-3 text-xs leading-relaxed">
                         {t(
-                          meshtastic
+                          localOnly
                             ? 'liveTraffic.meshtasticInspector'
                             : 'liveTraffic.meshcoreInspector',
                         )}

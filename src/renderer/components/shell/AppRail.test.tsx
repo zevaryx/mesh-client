@@ -1,6 +1,5 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { TFunction } from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
@@ -12,9 +11,10 @@ import {
   RETICULUM_CAPABILITIES,
 } from '@/renderer/lib/radio/BaseRadioProvider';
 
+import type { Translate } from '../../lib/translateTypes';
 import { AppRail } from './AppRail';
 
-const identityT = ((key: string) => key) as TFunction;
+const identityT = ((key: string) => key) as unknown as Translate;
 const meshcoreSections = computeNavSections(
   computeTabMappings(identityT, 'meshcore', MESHCORE_CAPABILITIES),
   MESHCORE_CAPABILITIES,
@@ -53,7 +53,9 @@ describe('AppRail', () => {
     const scroll = nav.querySelector('[data-rail-scroll]');
     const footer = nav.querySelector('[data-rail-footer]');
     expect(scroll?.className).toContain('overflow-y-auto');
+    expect(scroll?.className).toContain('[scrollbar-width:thin]');
     expect(footer?.className).toContain('shrink-0');
+    expect(footer?.className).toContain('bg-deep-black');
     expect(footer?.className).not.toContain('overflow');
     const footerTitles = Array.from(footer?.querySelectorAll('button') ?? []).map((b) =>
       b.getAttribute('title'),
@@ -89,6 +91,91 @@ describe('AppRail', () => {
     );
     expect(screen.getByRole('button', { name: 'Device' })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('button', { name: 'Chat' })).not.toHaveAttribute('aria-current');
+  });
+
+  it('rolls a Connection firmware notice up to the Device rail item, beside ZapOff', () => {
+    const { container, rerender } = render(
+      <AppRail
+        sections={meshcoreSections}
+        activeSectionId="chat"
+        badgeCounts={{ Connection: 1 }}
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    const device = container.querySelector('[data-nav-section="device"]');
+    expect(device?.querySelector('[data-device-attention]')).toBeNull();
+    expect(device?.textContent).toContain('1');
+    expect(device?.querySelector('span.bg-orange-800')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /Device, update available/i })).toBeTruthy();
+
+    rerender(
+      <AppRail
+        sections={meshcoreSections}
+        activeSectionId="chat"
+        badgeCounts={{ Connection: 1 }}
+        deviceAttention
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    const both = container.querySelector('[data-nav-section="device"]');
+    expect(both?.querySelector('[data-device-attention]')).not.toBeNull();
+    expect(both?.querySelector('span.bg-orange-800')).not.toBeNull();
+    expect(
+      screen.getByRole('button', { name: /update available.*Connection needs attention/i }),
+    ).toBeTruthy();
+  });
+
+  it('shows no firmware notice on Reticulum when nothing is counted', () => {
+    const { container } = render(
+      <AppRail
+        sections={reticulumSections}
+        activeSectionId="chat"
+        badgeCounts={{}}
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    expect(container.querySelector('[data-nav-section="device"] span.bg-orange-800')).toBeNull();
+  });
+
+  it('shows a ZapOff attention marker on Device when deviceAttention is set', () => {
+    const { container, rerender } = render(
+      <AppRail
+        sections={meshcoreSections}
+        activeSectionId="chat"
+        badgeCounts={{}}
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    expect(
+      container.querySelector('[data-nav-section="device"] [data-device-attention]'),
+    ).toBeNull();
+    rerender(
+      <AppRail
+        sections={meshcoreSections}
+        activeSectionId="chat"
+        badgeCounts={{}}
+        deviceAttention
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    const device = container.querySelector('[data-nav-section="device"]');
+    expect(device?.querySelector('[data-device-attention]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /Connection needs attention/i })).toBeTruthy();
+  });
+
+  it('shows an IconWarning on Device when deviceFirmwareUpdate is set', () => {
+    const { container } = render(
+      <AppRail
+        sections={meshcoreSections}
+        activeSectionId="chat"
+        badgeCounts={{}}
+        deviceFirmwareUpdate
+        onSectionSelect={vi.fn()}
+      />,
+    );
+    const device = container.querySelector('[data-nav-section="device"]');
+    expect(device?.querySelector('[data-device-firmware-update]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /Firmware update available/i })).toBeTruthy();
   });
 
   it('calls onSectionSelect with the section id', async () => {
@@ -187,7 +274,7 @@ describe('AppRail', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it('gives Reticulum a Nomad Network entry between Map and Monitor', () => {
+  it('gives Reticulum an RRC entry and a Nomad Network entry between Map and Monitor', () => {
     render(
       <AppRail
         sections={reticulumSections}
@@ -198,7 +285,15 @@ describe('AppRail', () => {
     );
     const nav = screen.getByRole('navigation', { name: 'Application panels' });
     const names = Array.from(nav.querySelectorAll('button')).map((b) => b.getAttribute('title'));
-    expect(names.slice(0, 5)).toEqual(['Chat', 'Network', 'Map', 'Nomad Network', 'Monitor']);
+    expect(names.slice(0, 7)).toEqual([
+      'Chat',
+      'Network',
+      'Map',
+      'RRC',
+      'Nomad Network',
+      'Git',
+      'Monitor',
+    ]);
     // The 72px rail shows "Nomad" instead of a truncated "Nomad…"; the name stays in full.
     const nomad = screen.getByRole('button', { name: 'Nomad Network' });
     expect(nomad).toHaveTextContent(/^Nomad$/);

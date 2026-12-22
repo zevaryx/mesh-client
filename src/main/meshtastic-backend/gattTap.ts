@@ -6,7 +6,7 @@
 import type { TcpBridgeTap } from '../ipc/tcp-bridge';
 import { errorMessageText, sanitizeLogMessage } from '../sanitize-log-message';
 
-type GattSession = 'meshtastic' | 'meshcore';
+export type GattSession = 'meshtastic' | 'meshcore';
 
 /** The part of `GattSidecarProxy` this needs (lets tests use an EventEmitter). */
 export interface GattProxyLike {

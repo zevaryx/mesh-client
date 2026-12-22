@@ -10,7 +10,19 @@ import type {
   AiSummaryError,
   AiSummaryRequest,
 } from '../shared/ai-types';
+import type {
+  AppDataCleanupCategoryId,
+  AppDataCleanupResult,
+  AppDataCleanupSummary,
+} from '../shared/appDataCleanup';
 import type { BeaconConnectRequest, BeaconConnectResult, BeaconFeedUpdate } from '../shared/beacon';
+import type { ConnectionDebugCaptureStatus } from '../shared/connectionDebugCapture';
+import {
+  type ConnectionPreflightRequest,
+  type ConnectionPreflightResult,
+  SUBNET_MISMATCH_CHANNEL,
+  type SubnetMismatchEvent,
+} from '../shared/connectionPreflight';
 import type {
   BlePeripheralOwner,
   BleScanOwner,
@@ -53,7 +65,17 @@ import type {
   EnvironmentTelemetrySource,
 } from '../shared/environmentTelemetry';
 import type { FirmwareBackupSaveResult } from '../shared/firmwareBackup';
-import type { GeoResolvedPlace, GeoResolvePlaceRequest } from '../shared/geoPlace';
+import type {
+  BoundaryPackInfo,
+  BoundaryPackPickResult,
+  GeoLocatedPlace,
+  GeoLocatePointRequest,
+  GeoResolvedPlace,
+  GeoResolvePlaceRequest,
+  ImportBoundaryPackRequest,
+} from '../shared/geoPlace';
+import type { HeapSnapshotResult } from '../shared/heapSnapshot';
+import type { LocalApiStatus } from '../shared/hobbyistGapsContracts';
 import type { IncidentSnapshot } from '../shared/incidentTypes';
 import type {
   LiveMapNodeSelection,
@@ -63,16 +85,26 @@ import type {
   LiveMapWindowState,
 } from '../shared/liveMapWindow';
 import type { MapOverlayImportResult } from '../shared/mapOverlays/types';
+import type { MeshtasticWaypointInput } from '../shared/meshtasticMqttWaypoint';
+import type { MqttLinkStatsSnapshot } from '../shared/mqttLinkStats';
 import type {
   NotificationSoundEvent,
   NotificationSoundImport,
   NotificationSoundRecord,
 } from '../shared/notificationSounds';
-import type { MapSourceId, OfflineMapBasemapId } from '../shared/offlineMaps/basemapRegistry';
+import type { MapSourceId } from '../shared/offlineMaps/basemapRegistry';
 import type {
   AddXyzSourceRequest,
   ImportMbtilesRequest,
+  ImportPmtilesRequest,
+  SetAllowOfflineDownloadRequest,
 } from '../shared/offlineMaps/customMapSources';
+import type { LinkTestRun, RadioHealthSample } from '../shared/radioHealth';
+import type {
+  ReachCheckResult,
+  ReachCheckServerInfo,
+  ReachCheckSession,
+} from '../shared/reachCheck';
 import {
   RENDERER_MEMORY_AUTO_SAMPLE_CHANNEL,
   type RendererMemoryAutoSamplePayload,
@@ -84,6 +116,15 @@ import type {
   SystemReticulumInstance,
 } from '../shared/reticulum-types';
 import { throwIfReticulumProxyIpcError } from '../shared/reticulumProxyIpcError';
+import type {
+  SatellitePanelCommand,
+  SatellitePanelCommandAck,
+  SatellitePanelCommandAckPayload,
+  SatellitePanelCommandEvent,
+  SatellitePanelInit,
+  SatellitePanelSlot,
+  SatellitePanelState,
+} from '../shared/satellitePanel';
 import type {
   ScheduledBroadcastInput,
   ScheduledBroadcastLastResult,
@@ -120,6 +161,8 @@ import type {
   TranslationProgress,
   TranslationRequest,
 } from '../shared/translation-types';
+import type { UpdateErrorPayload } from '../shared/updateManifestProtocol';
+import type { WadameshWebSettingsRequest } from '../shared/wadameshWebSettings';
 import type {
   RadarFrames,
   WeatherGrid,
@@ -147,6 +190,19 @@ async function unwrapReticulumProxy<T = unknown>(result: Promise<unknown>): Prom
   return throwIfReticulumProxyIpcError(await result) as T;
 }
 
+/**
+ * Main resolves `'no-socket'` for expected disconnect races so Electron does not log handler
+ * [error]. Reject here so transports still see a failed write (never replay bytes).
+ */
+function resolveTcpWriteResult(channel: string, result: unknown): void {
+  if (result === 'no-socket') {
+    throw new Error(`${channel}: no active socket`);
+  }
+  if (result !== undefined) {
+    throw new Error(`${channel}: unexpected result`);
+  }
+}
+
 contextBridge.exposeInMainWorld('electronAPI', {
   beacon: {
     connect: (request: BeaconConnectRequest) =>
@@ -159,6 +215,31 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('beacon:update', handler);
       return () => ipcRenderer.removeListener('beacon:update', handler);
     },
+  },
+  connectionPreflight: {
+    runPreflight: (request: ConnectionPreflightRequest) =>
+      ipcRenderer.invoke('connDiag:runPreflight', request) as Promise<ConnectionPreflightResult>,
+    onSubnetMismatch: (callback: (event: SubnetMismatchEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: SubnetMismatchEvent): void => {
+        callback(payload);
+      };
+      ipcRenderer.on(SUBNET_MISMATCH_CHANNEL, handler);
+      return () => ipcRenderer.off(SUBNET_MISMATCH_CHANNEL, handler);
+    },
+  },
+  reachCheck: {
+    bootstrap: (origin: string) =>
+      ipcRenderer.invoke('reachCheck:bootstrap', origin) as Promise<
+        ReachCheckResult<ReachCheckServerInfo>
+      >,
+    createSession: (origin: string) =>
+      ipcRenderer.invoke('reachCheck:createSession', origin) as Promise<
+        ReachCheckResult<ReachCheckSession>
+      >,
+    getSession: (origin: string, id: string) =>
+      ipcRenderer.invoke('reachCheck:getSession', origin, id) as Promise<
+        ReachCheckResult<ReachCheckSession>
+      >,
   },
   liveMap: {
     // A pop-out is a separate OS window: none in the web UI (`electronRendererShim.ts` sets the
@@ -214,6 +295,68 @@ contextBridge.exposeInMainWorld('electronAPI', {
     setAlwaysOnTop: (value: boolean) =>
       ipcRenderer.invoke('liveMap:setAlwaysOnTop', value) as Promise<boolean>,
     dock: () => ipcRenderer.invoke('liveMap:dock') as Promise<void>,
+  },
+  satellitePanel: {
+    // Separate OS windows, like the live map pop-out: none in the web UI.
+    available:
+      typeof (globalThis as Record<string, unknown>)[WEB_BRIDGE_PLATFORM_GLOBAL] !== 'string',
+    open: (slot: SatellitePanelSlot) =>
+      ipcRenderer.invoke('satellitePanel:open', slot) as Promise<void>,
+    close: (slot: SatellitePanelSlot) =>
+      ipcRenderer.invoke('satellitePanel:close', slot) as Promise<void>,
+    getOpen: () => ipcRenderer.invoke('satellitePanel:getOpen') as Promise<SatellitePanelSlot[]>,
+    publish: (slot: SatellitePanelSlot, snapshot: unknown) => {
+      ipcRenderer.send('satellitePanel:publish', slot, snapshot);
+    },
+    onState: (callback: (state: SatellitePanelState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: SatellitePanelState): void => {
+        callback(state);
+      };
+      ipcRenderer.on('satellitePanel:state', handler);
+      return () => ipcRenderer.removeListener('satellitePanel:state', handler);
+    },
+    onCommand: (callback: (event: SatellitePanelCommandEvent) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        commandEvent: SatellitePanelCommandEvent,
+      ): void => {
+        callback(commandEvent);
+      };
+      ipcRenderer.on('satellitePanel:command', handler);
+      return () => ipcRenderer.removeListener('satellitePanel:command', handler);
+    },
+    init: () => ipcRenderer.invoke('satellitePanel:init') as Promise<SatellitePanelInit | null>,
+    onSnapshot: (callback: (snapshot: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, snapshot: unknown): void => {
+        callback(snapshot);
+      };
+      ipcRenderer.on('satellitePanel:snapshot', handler);
+      return () => ipcRenderer.removeListener('satellitePanel:snapshot', handler);
+    },
+    command: (command: SatellitePanelCommand) => {
+      ipcRenderer.send('satellitePanel:command', command);
+    },
+    commandWithAck: (command: SatellitePanelCommand) => {
+      const requestId = crypto.randomUUID().replace(/-/g, '').slice(0, 32);
+      const basePayload =
+        command.payload && typeof command.payload === 'object' && !Array.isArray(command.payload)
+          ? (command.payload as Record<string, unknown>)
+          : {};
+      const withId: SatellitePanelCommand = {
+        ...command,
+        payload: { ...basePayload, requestId },
+      };
+      return ipcRenderer.invoke(
+        'satellitePanel:commandWithAck',
+        withId,
+      ) as Promise<SatellitePanelCommandAck>;
+    },
+    ackCommand: (payload: SatellitePanelCommandAckPayload) => {
+      ipcRenderer.send('satellitePanel:commandAck', payload);
+    },
+    setAlwaysOnTop: (value: boolean) =>
+      ipcRenderer.invoke('satellitePanel:setAlwaysOnTop', value) as Promise<boolean>,
+    dock: () => ipcRenderer.invoke('satellitePanel:dock') as Promise<void>,
   },
   ai: {
     getHistory: (query: AiHistoryQuery) => ipcRenderer.invoke('ai:getHistory', query),
@@ -332,6 +475,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('db:removeTeamMemberLink', unitId, protocol, durableKey),
     clearTeamMembers: () => ipcRenderer.invoke('db:clearTeamMembers'),
     saveMessage: (message: {
+      identity_id?: string;
       sender_id: number;
       sender_name: string;
       payload: string;
@@ -340,12 +484,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
       to?: number;
     }) => ipcRenderer.invoke('db:saveMessage', message),
 
-    getMessages: (channel?: number, limit?: number) =>
-      ipcRenderer.invoke('db:getMessages', channel, limit),
-    getMeshtasticIdentityHydration: (messageLimit?: number) =>
-      ipcRenderer.invoke('db:getMeshtasticIdentityHydration', messageLimit),
-    listMeshtasticDmPeers: (ownNodeId: number, limit?: number) =>
-      ipcRenderer.invoke('db:listMeshtasticDmPeers', ownNodeId, limit),
+    getMessages: (identityId: string, channel?: number, limit?: number) =>
+      ipcRenderer.invoke('db:getMessages', identityId, channel, limit),
+    getMeshtasticIdentityHydration: (
+      identityId: string,
+      messageLimit?: number,
+      nodeLimit?: number,
+    ) =>
+      ipcRenderer.invoke('db:getMeshtasticIdentityHydration', identityId, messageLimit, nodeLimit),
+    claimLegacyMtMcIdentity: (protocol: 'meshtastic' | 'meshcore', identityId: string) =>
+      ipcRenderer.invoke('db:claimLegacyMtMcIdentity', protocol, identityId),
+    listMeshtasticDmPeers: (ownNodeId: number, limit?: number, identityId?: string) =>
+      ipcRenderer.invoke('db:listMeshtasticDmPeers', ownNodeId, limit, identityId),
 
     saveNode: (node: MeshNode) => ipcRenderer.invoke('db:saveNode', node),
     saveNodes: (nodes: MeshNode[]) => ipcRenderer.invoke('db:saveNodes', nodes),
@@ -353,17 +503,39 @@ contextBridge.exposeInMainWorld('electronAPI', {
     saveNodePath: (nodeId: number, lastHeard: number, buffer: Buffer) =>
       ipcRenderer.invoke('db:saveNodePath', nodeId, lastHeard, buffer),
 
-    getNodes: () => ipcRenderer.invoke('db:getNodes'),
+    getNodes: (limit?: number) => ipcRenderer.invoke('db:getNodes', limit),
+    countNodes: () => ipcRenderer.invoke('db:countNodes'),
+    countNodeListRows: (protocol: 'meshtastic' | 'meshcore', identityId?: string) =>
+      ipcRenderer.invoke('db:countNodeListRows', protocol, identityId),
+    getNodeById: (nodeId: number) => ipcRenderer.invoke('db:getNodeById', nodeId),
+    getNodesByIds: (nodeIds: number[]) => ipcRenderer.invoke('db:getNodesByIds', nodeIds),
 
-    clearMessages: () => ipcRenderer.invoke('db:clearMessages'),
+    clearMessages: (identityId: string) => ipcRenderer.invoke('db:clearMessages', identityId),
     clearNodes: () => ipcRenderer.invoke('db:clearNodes'),
     deleteNode: (nodeId: number) => ipcRenderer.invoke('db:deleteNode', nodeId),
     migrateMeshtasticNodeNum: (oldNodeId: number, newNodeId: number, publicKeyHex: string) =>
       ipcRenderer.invoke('db:migrateMeshtasticNodeNum', oldNodeId, newNodeId, publicKeyHex),
-    updateMessageStatus: (packetId: number, status: string, error?: string, mqttStatus?: string) =>
-      ipcRenderer.invoke('db:updateMessageStatus', packetId, status, error, mqttStatus),
-    updateMessagePacketId: (oldPacketId: number, newPacketId: number, senderId?: number) =>
-      ipcRenderer.invoke('db:updateMessagePacketId', oldPacketId, newPacketId, senderId),
+    updateMessageStatus: (
+      identityId: string,
+      packetId: number,
+      status: string,
+      error?: string,
+      mqttStatus?: string,
+    ) =>
+      ipcRenderer.invoke('db:updateMessageStatus', identityId, packetId, status, error, mqttStatus),
+    updateMessagePacketId: (
+      identityId: string,
+      oldPacketId: number,
+      newPacketId: number,
+      senderId?: number,
+    ) =>
+      ipcRenderer.invoke(
+        'db:updateMessagePacketId',
+        identityId,
+        oldPacketId,
+        newPacketId,
+        senderId,
+      ),
     exportDb: () => ipcRenderer.invoke('db:export'),
     importDb: () => ipcRenderer.invoke('db:import'),
     deleteNodesByAge: (days: number) => ipcRenderer.invoke('db:deleteNodesByAge', days),
@@ -414,8 +586,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     pruneReticulumIdentityActivityByAge: (days: number) =>
       ipcRenderer.invoke('db:pruneReticulumIdentityActivityByAge', days),
     deleteNodesBatch: (nodeIds: number[]) => ipcRenderer.invoke('db:deleteNodesBatch', nodeIds),
-    clearMessagesByChannel: (channel: number, radioNodeId?: number, channelKey?: string) =>
-      ipcRenderer.invoke('db:clearMessagesByChannel', channel, radioNodeId, channelKey),
+    clearMessagesByChannel: (
+      channel: number,
+      radioNodeId: number | undefined,
+      channelKey: string | undefined,
+      identityId: string,
+    ) =>
+      ipcRenderer.invoke('db:clearMessagesByChannel', channel, radioNodeId, channelKey, identityId),
+    clearMeshtasticDmMessages: (identityId: string, peerNodeId: number, ownNodeIds?: number[]) =>
+      ipcRenderer.invoke('db:clearMeshtasticDmMessages', identityId, peerNodeId, ownNodeIds),
     backfillChannelKeys: (
       protocol: 'meshtastic' | 'meshcore',
       radioNodeId: number,
@@ -435,7 +614,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
       jsHeapBytes?: number;
       totalJsHeapBytes?: number;
       domNodes?: number;
+      gauges?: Record<string, number>;
     }) => ipcRenderer.invoke('db:recordRendererMemorySample', sample),
+    annotateRendererMemorySample: (sample: {
+      capturedAt: number;
+      jsHeapBytes?: number;
+      totalJsHeapBytes?: number;
+      domNodes?: number;
+      gauges?: Record<string, number>;
+    }) => ipcRenderer.invoke('db:annotateRendererMemorySample', sample),
     getRendererMemorySampleSummary: () => ipcRenderer.invoke('db:getRendererMemorySampleSummary'),
     onRendererMemoryAutoSample: (callback: (sample: RendererMemoryAutoSamplePayload) => void) => {
       const handler = (
@@ -455,30 +642,47 @@ contextBridge.exposeInMainWorld('electronAPI', {
     prunePositionHistoryPerNode: (maxPerNode: number, exemptNodeIds?: string[]) =>
       ipcRenderer.invoke('db:prunePositionHistoryPerNode', maxPerNode, exemptNodeIds),
     clearNodePositions: () => ipcRenderer.invoke('db:clearNodePositions'),
-    updateMessageReceivedVia: (packetId: number, rxHops?: number | null) =>
-      ipcRenderer.invoke('db:updateMessageReceivedVia', packetId, rxHops),
+    updateMessageReceivedVia: (identityId: string, packetId: number, rxHops?: number | null) =>
+      ipcRenderer.invoke('db:updateMessageReceivedVia', identityId, packetId, rxHops),
 
-    getMeshcoreMessages: (channelIdx?: number, limit?: number) =>
-      ipcRenderer.invoke('db:getMeshcoreMessages', channelIdx, limit),
-    getMeshcoreMessagesForHydration: (limits?: {
-      globalLimit?: number;
-      perChannelLimit?: number;
-      roomLimit?: number;
-    }) => ipcRenderer.invoke('db:getMeshcoreMessagesForHydration', limits),
-    getMeshcoreIdentityHydration: (limits?: {
-      globalLimit?: number;
-      perChannelLimit?: number;
-      roomLimit?: number;
-    }) => ipcRenderer.invoke('db:getMeshcoreIdentityHydration', limits),
-    listMeshcoreDmPeers: (ownNodeId: number, limit?: number) =>
-      ipcRenderer.invoke('db:listMeshcoreDmPeers', ownNodeId, limit),
-    searchMessages: (query: string, limit?: number) =>
-      ipcRenderer.invoke('db:searchMessages', query, limit),
-    searchMeshcoreMessages: (query: string, limit?: number) =>
-      ipcRenderer.invoke('db:searchMeshcoreMessages', query, limit),
-    getMeshcoreContacts: () => ipcRenderer.invoke('db:getMeshcoreContacts'),
+    getMeshcoreMessages: (identityId: string, channelIdx?: number, limit?: number) =>
+      ipcRenderer.invoke('db:getMeshcoreMessages', identityId, channelIdx, limit),
+    getMeshcoreMessagesForHydration: (
+      identityId: string,
+      limits?: {
+        globalLimit?: number;
+        perChannelLimit?: number;
+        roomLimit?: number;
+      },
+    ) => ipcRenderer.invoke('db:getMeshcoreMessagesForHydration', identityId, limits),
+    getMeshcoreIdentityHydration: (
+      identityId: string,
+      limits?: {
+        globalLimit?: number;
+        perChannelLimit?: number;
+        roomLimit?: number;
+      },
+    ) => ipcRenderer.invoke('db:getMeshcoreIdentityHydration', identityId, limits),
+    listMeshcoreDmPeers: (ownNodeId: number, limit?: number, identityId?: string) =>
+      ipcRenderer.invoke('db:listMeshcoreDmPeers', ownNodeId, limit, identityId),
+    searchMessages: (identityId: string, query: string, limit?: number) =>
+      ipcRenderer.invoke('db:searchMessages', identityId, query, limit),
+    searchMeshcoreMessages: (identityId: string, query: string, limit?: number) =>
+      ipcRenderer.invoke('db:searchMeshcoreMessages', identityId, query, limit),
+    getMeshcoreContacts: (identityId: string) =>
+      ipcRenderer.invoke('db:getMeshcoreContacts', identityId),
     getMeshcomMessages: (identityId?: string, channelIdx?: number, limit?: number) =>
       ipcRenderer.invoke('db:getMeshcomMessages', identityId, channelIdx, limit),
+    searchMeshcomMessages: (identityId: string, query: string, limit?: number) =>
+      ipcRenderer.invoke('db:searchMeshcomMessages', identityId, query, limit),
+    getMeshcomMessageChannels: (identityId: string) =>
+      ipcRenderer.invoke('db:getMeshcomMessageChannels', identityId),
+    clearMeshcomMessages: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcomMessages', identityId),
+    clearMeshcomMessagesByChannel: (channelIdx: number, identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcomMessagesByChannel', channelIdx, identityId),
+    clearMeshcomDmMessages: (identityId: string, peerCallsigns: string[]) =>
+      ipcRenderer.invoke('db:clearMeshcomDmMessages', identityId, peerCallsigns),
     saveMeshcomMessage: (message: {
       identity_id?: string | null;
       msg_id?: string | null;
@@ -513,12 +717,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }) => ipcRenderer.invoke('db:saveMeshcomContact', contact),
     deleteMeshcomContact: (identityId: string, callsign: string) =>
       ipcRenderer.invoke('db:deleteMeshcomContact', identityId, callsign),
+    clearMeshcomContacts: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcomContacts', identityId),
+    rebindMeshcomIdentity: (fromId: string, toId: string) =>
+      ipcRenderer.invoke('db:rebindMeshcomIdentity', fromId, toId),
     updateMeshcoreMessageSender: (messageId: number, senderId: number, senderName: string) =>
       ipcRenderer.invoke('db:updateMeshcoreMessageSender', messageId, senderId, senderName),
     saveMeshcoreMessage: (message: {
       sender_id?: number | null;
       sender_name?: string | null;
       payload: string;
+      meshcore_wire_text?: string | null;
       channel_idx?: number;
       timestamp: number;
       status?: string;
@@ -533,6 +742,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
       rx_hops?: number | null;
       room_server_id?: number | null;
     }) => ipcRenderer.invoke('db:saveMeshcoreMessage', message),
+    saveMeshcoreMessages: (messages: Parameters<ElectronAPI['db']['saveMeshcoreMessages']>[0]) =>
+      ipcRenderer.invoke('db:saveMeshcoreMessages', messages),
+    saveMeshcoreMessagesSync: (
+      messages: Parameters<ElectronAPI['db']['saveMeshcoreMessagesSync']>[0],
+    ) =>
+      ipcRenderer.sendSync('db:saveMeshcoreMessagesSync', messages) as {
+        ok: boolean;
+        changes: number;
+      },
+    deleteUnresolvedMeshcoreRoomMessage: (
+      identityId: string,
+      key: { roomServerId: number; timestamp: number; payload: string },
+    ) => ipcRenderer.invoke('db:deleteUnresolvedMeshcoreRoomMessage', identityId, key),
     getReticulumMessages: (identityId: string, limit?: number) =>
       ipcRenderer.invoke('db:getReticulumMessages', identityId, limit),
     searchReticulumMessages: (identityId: string, query: string, limit?: number) =>
@@ -541,6 +763,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('db:deleteReticulumMessage', identityId, messageHash),
     clearReticulumMessages: (identityId: string) =>
       ipcRenderer.invoke('db:clearReticulumMessages', identityId),
+    clearReticulumDmMessages: (identityId: string, peerHashes: string[]) =>
+      ipcRenderer.invoke('db:clearReticulumDmMessages', identityId, peerHashes),
     clearReticulumContactDestinations: () =>
       ipcRenderer.invoke('db:clearReticulumContactDestinations'),
     saveReticulumMessage: (message: {
@@ -565,6 +789,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     markStaleReticulumOutbound: (identityId: string, staleAfterMs?: number) =>
       ipcRenderer.invoke('db:markStaleReticulumOutbound', identityId, staleAfterMs),
     vacuumReticulumTables: () => ipcRenderer.invoke('db:vacuumReticulumTables'),
+    runMaintenance: () => ipcRenderer.invoke('db:runMaintenance'),
     getReticulumDestinations: () => ipcRenderer.invoke('db:getReticulumDestinations'),
     deleteReticulumDestination: (destinationHash: string) =>
       ipcRenderer.invoke('db:deleteReticulumDestination', destinationHash),
@@ -636,8 +861,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteReticulumInboundPolicy: (identityHash: string) =>
       ipcRenderer.invoke('db:deleteReticulumInboundPolicy', identityHash),
     saveMeshcoreContact: (contact: {
+      identity_id: string;
       node_id: number;
       public_key: string;
+      /** Card import: reject a different persisted key for the same folded node id. */
+      create_only?: boolean;
       adv_name?: string | null;
       contact_type?: number;
       last_advert?: number | null;
@@ -668,20 +896,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
         on_radio?: number | null;
         last_synced_from_radio?: string | null;
       }[],
-      radioSnapshotBefore?: string,
-    ) => ipcRenderer.invoke('db:saveMeshcoreContactsBatch', contacts, radioSnapshotBefore),
+      radioSnapshotBefore: string | undefined,
+      identityId: string,
+    ) =>
+      ipcRenderer.invoke('db:saveMeshcoreContactsBatch', contacts, radioSnapshotBefore, identityId),
     updateMeshcoreContactRfTransport: (
+      identityId: string,
       nodeId: number,
       transportScope: number | null,
       transportReturn: number | null,
     ) =>
       ipcRenderer.invoke(
         'db:updateMeshcoreContactRfTransport',
+        identityId,
         nodeId,
         transportScope,
         transportReturn,
       ),
     updateMeshcoreContactAdvert: (
+      identityId: string,
       nodeId: number,
       lastAdvert: number | null,
       advLat: number | null,
@@ -690,17 +923,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ) =>
       ipcRenderer.invoke(
         'db:updateMeshcoreContactAdvert',
+        identityId,
         nodeId,
         lastAdvert,
         advLat,
         advLon,
         advName,
       ),
-    forgetMeshcoreContactAdvert: (nodeId: number, opts?: { clearPosition?: boolean }) =>
-      ipcRenderer.invoke('db:forgetMeshcoreContactAdvert', nodeId, opts),
-    updateMeshcoreContactType: (nodeId: number, contactType: number) =>
-      ipcRenderer.invoke('db:updateMeshcoreContactType', nodeId, contactType),
+    forgetMeshcoreContactAdvert: (
+      identityId: string,
+      nodeId: number,
+      opts?: { clearPosition?: boolean },
+    ) => ipcRenderer.invoke('db:forgetMeshcoreContactAdvert', identityId, nodeId, opts),
+    updateMeshcoreContactType: (identityId: string, nodeId: number, contactType: number) =>
+      ipcRenderer.invoke('db:updateMeshcoreContactType', identityId, nodeId, contactType),
     updateMeshcoreContactLastRf: (
+      identityId: string,
       nodeId: number,
       lastSnr: number,
       lastRssi: number,
@@ -709,17 +947,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ) =>
       ipcRenderer.invoke(
         'db:updateMeshcoreContactLastRf',
+        identityId,
         nodeId,
         lastSnr,
         lastRssi,
         hops,
         timestamp,
       ),
-    updateMeshcoreMessageStatus: (packetId: number, status: string) =>
-      ipcRenderer.invoke('db:updateMeshcoreMessageStatus', packetId, status),
-    deleteFailedOutboundMessage: (protocol: 'meshtastic' | 'meshcore', packetId: number) =>
-      ipcRenderer.invoke('db:deleteFailedOutboundMessage', protocol, packetId),
+    updateMeshcoreMessageStatus: (identityId: string, packetId: number, status: string) =>
+      ipcRenderer.invoke('db:updateMeshcoreMessageStatus', identityId, packetId, status),
+    deleteFailedOutboundMessage: (
+      protocol: 'meshtastic' | 'meshcore',
+      identityId: string,
+      packetId: number,
+    ) => ipcRenderer.invoke('db:deleteFailedOutboundMessage', protocol, identityId, packetId),
     updateMeshcoreMessageStatusByKey: (
+      identityId: string,
       senderId: number,
       timestamp: number,
       channelIdx: number,
@@ -728,47 +971,74 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ) =>
       ipcRenderer.invoke(
         'db:updateMeshcoreMessageStatusByKey',
+        identityId,
         senderId,
         timestamp,
         channelIdx,
         payload,
         status,
       ),
-    deleteMeshcoreContact: (nodeId: number) =>
-      ipcRenderer.invoke('db:deleteMeshcoreContact', nodeId),
-    clearMeshcoreMessages: () => ipcRenderer.invoke('db:clearMeshcoreMessages'),
+    deleteMeshcoreContact: (identityId: string, nodeId: number) =>
+      ipcRenderer.invoke('db:deleteMeshcoreContact', identityId, nodeId),
+    clearMeshcoreMessages: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcoreMessages', identityId),
     getMeshcoreMessageChannels: () => ipcRenderer.invoke('db:getMeshcoreMessageChannels'),
     clearMeshcoreMessagesByChannel: (
       channelIdx: number,
       radioNodeId: number,
-      channelKey?: string,
+      channelKey: string | undefined,
+      identityId: string,
     ) =>
-      ipcRenderer.invoke('db:clearMeshcoreMessagesByChannel', channelIdx, radioNodeId, channelKey),
-    clearMeshcoreContacts: () => ipcRenderer.invoke('db:clearMeshcoreContacts'),
+      ipcRenderer.invoke(
+        'db:clearMeshcoreMessagesByChannel',
+        channelIdx,
+        radioNodeId,
+        channelKey,
+        identityId,
+      ),
+    clearMeshcoreDmMessages: (identityId: string, peerNodeId: number, ownNodeIds?: number[]) =>
+      ipcRenderer.invoke('db:clearMeshcoreDmMessages', identityId, peerNodeId, ownNodeIds),
+    clearMeshcoreContacts: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcoreContacts', identityId),
+    clearAllProfilesChatHistory: (protocol: MeshProtocol) =>
+      ipcRenderer.invoke('db:clearAllProfilesChatHistory', protocol),
     deleteMeshcoreContactsNeverAdvertised: () =>
       ipcRenderer.invoke('db:deleteMeshcoreContactsNeverAdvertised'),
     deleteMeshcoreContactsByAge: (days: number) =>
       ipcRenderer.invoke('db:deleteMeshcoreContactsByAge', days),
     pruneMeshcoreContactsByCount: (maxCount: number) =>
       ipcRenderer.invoke('db:pruneMeshcoreContactsByCount', maxCount),
-    clearMeshcoreRepeaters: () => ipcRenderer.invoke('db:clearMeshcoreRepeaters'),
-    clearMeshcoreRooms: () => ipcRenderer.invoke('db:clearMeshcoreRooms'),
-    markAllMeshcoreContactsOffRadio: () => ipcRenderer.invoke('db:markAllMeshcoreContactsOffRadio'),
-    getMeshcoreContactCount: () => ipcRenderer.invoke('db:getMeshcoreContactCount'),
-    deleteMeshcoreContactsWithoutPubkey: () =>
-      ipcRenderer.invoke('db:deleteMeshcoreContactsWithoutPubkey'),
-    offloadAllMeshcoreContacts: () => ipcRenderer.invoke('db:offloadAllMeshcoreContacts'),
-    markMeshcoreContactOffRadio: (publicKeyHex: string) =>
-      ipcRenderer.invoke('db:markMeshcoreContactOffRadio', publicKeyHex),
-    getMeshcoreContactById: (nodeId: number) =>
-      ipcRenderer.invoke('db:getMeshcoreContactById', nodeId),
-    updateMeshcoreContactNickname: (nodeId: number, nickname: string | null) =>
-      ipcRenderer.invoke('db:updateMeshcoreContactNickname', nodeId, nickname),
+    clearMeshcoreRepeaters: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcoreRepeaters', identityId),
+    clearMeshcoreRooms: (identityId: string) =>
+      ipcRenderer.invoke('db:clearMeshcoreRooms', identityId),
+    markAllMeshcoreContactsOffRadio: (identityId: string) =>
+      ipcRenderer.invoke('db:markAllMeshcoreContactsOffRadio', identityId),
+    getMeshcoreContactCount: (identityId: string) =>
+      ipcRenderer.invoke('db:getMeshcoreContactCount', identityId),
+    deleteMeshcoreContactsWithoutPubkey: (identityId: string) =>
+      ipcRenderer.invoke('db:deleteMeshcoreContactsWithoutPubkey', identityId),
+    offloadAllMeshcoreContacts: (identityId: string) =>
+      ipcRenderer.invoke('db:offloadAllMeshcoreContacts', identityId),
+    markMeshcoreContactOffRadio: (identityId: string, publicKeyHex: string) =>
+      ipcRenderer.invoke('db:markMeshcoreContactOffRadio', identityId, publicKeyHex),
+    getMeshcoreContactById: (identityId: string | null, nodeId: number) =>
+      ipcRenderer.invoke('db:getMeshcoreContactById', identityId, nodeId),
+    updateMeshcoreContactNickname: (identityId: string, nodeId: number, nickname: string | null) =>
+      ipcRenderer.invoke('db:updateMeshcoreContactNickname', identityId, nodeId, nickname),
     updateMeshcoreContactFavorited: (
+      identityId: string,
       nodeId: number,
       favorited: boolean,
       publicKeyHex?: string | null,
-    ) => ipcRenderer.invoke('db:updateMeshcoreContactFavorited', nodeId, favorited, publicKeyHex),
+    ) =>
+      ipcRenderer.invoke(
+        'db:updateMeshcoreContactFavorited',
+        identityId,
+        nodeId,
+        favorited,
+        publicKeyHex,
+      ),
     savePositionHistory: (
       nodeId: number,
       lat: number,
@@ -801,6 +1071,35 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('db:claimLegacyEnvironmentTelemetryIdentity', protocol, identityId),
     clearEnvironmentTelemetry: () => ipcRenderer.invoke('db:clearEnvironmentTelemetry'),
     pruneEnvironmentTelemetry: () => ipcRenderer.invoke('db:pruneEnvironmentTelemetry'),
+    saveRadioHealthSample: (sample: RadioHealthSample) =>
+      ipcRenderer.invoke('db:saveRadioHealthSample', sample),
+    getRadioHealthSamples: (
+      protocol: MeshProtocol,
+      identityId: string,
+      radioId: number,
+      sinceMs: number,
+    ) => ipcRenderer.invoke('db:getRadioHealthSamples', protocol, identityId, radioId, sinceMs),
+    clearRadioHealth: () => ipcRenderer.invoke('db:clearRadioHealth'),
+    pruneRadioHealth: () => ipcRenderer.invoke('db:pruneRadioHealth'),
+    saveLinkTestRun: (run: Omit<LinkTestRun, 'id'>) =>
+      ipcRenderer.invoke('db:saveLinkTestRun', run),
+    saveLinkTestRunSync: (run: Omit<LinkTestRun, 'id'>) =>
+      ipcRenderer.sendSync('db:saveLinkTestRunSync', run) as { id: number | null },
+    getLinkTestRuns: (protocol: MeshProtocol, identityId: string, targetId: number | null) =>
+      ipcRenderer.invoke('db:getLinkTestRuns', protocol, identityId, targetId),
+    clearLinkTestRuns: () => ipcRenderer.invoke('db:clearLinkTestRuns'),
+    probeWadameshConsole: (url: string) => ipcRenderer.invoke('wadamesh:probeConsole', url), // ipc-contract-ok wadamesh-console.ts
+    openWadameshConsole: (url: string, tab: string) =>
+      ipcRenderer.invoke('wadamesh:openConsole', url, tab), // ipc-contract-ok wadamesh-console.ts
+    wadameshWebSettingsConnect: (url: string, clientId: string) =>
+      ipcRenderer.invoke('wadamesh:webSettingsConnect', url, clientId),
+    wadameshWebSettingsCode: (url: string, clientId: string, code: string) =>
+      ipcRenderer.invoke('wadamesh:webSettingsCode', url, clientId, code),
+    wadameshWebSettingsRequest: (
+      url: string,
+      clientId: string,
+      request: WadameshWebSettingsRequest,
+    ) => ipcRenderer.invoke('wadamesh:webSettingsRequest', url, clientId, request),
     saveMeshcoreHopHistory: (
       nodeId: number,
       timestamp: number,
@@ -877,26 +1176,78 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // ─── MQTT ──────────────────────────────────────────────────────
   mqtt: {
-    connect: (settings: MQTTSettings) => ipcRenderer.invoke('mqtt:connect', settings),
-    disconnect: (protocol?: MeshProtocol) => ipcRenderer.invoke('mqtt:disconnect', protocol),
+    connect: (
+      settings: MQTTSettings & {
+        connectionId?: string;
+        role?: 'chat' | 'feed';
+        publishJsonMirror?: boolean;
+      },
+    ) => ipcRenderer.invoke('mqtt:connect', settings),
+    disconnect: (protocol?: MeshProtocol, connectionId?: string) =>
+      ipcRenderer.invoke('mqtt:disconnect', protocol, connectionId),
     powerResume: () => ipcRenderer.invoke('mqtt:powerResume'),
     powerSuspend: () => ipcRenderer.invoke('mqtt:powerSuspend'),
-    onStatus: (cb: (payload: { status: MQTTStatus; protocol: MeshProtocol }) => void) => {
-      const handler = (_: unknown, payload: { status: MQTTStatus; protocol: MeshProtocol }) => {
+    onStatus: (
+      cb: (payload: {
+        status: MQTTStatus;
+        protocol: MeshProtocol;
+        connectionId?: string;
+        role?: 'chat' | 'feed';
+      }) => void,
+    ) => {
+      const handler = (
+        _: unknown,
+        payload: {
+          status: MQTTStatus;
+          protocol: MeshProtocol;
+          connectionId?: string;
+          role?: 'chat' | 'feed';
+        },
+      ) => {
         cb(payload);
       };
       ipcRenderer.on('mqtt:status', handler);
       return () => ipcRenderer.off('mqtt:status', handler);
     },
-    onError: (cb: (payload: { error: string; protocol: MeshProtocol }) => void) => {
-      const handler = (_: unknown, payload: { error: string; protocol: MeshProtocol }) => {
+    onError: (
+      cb: (payload: {
+        error: string;
+        protocol: MeshProtocol;
+        connectionId?: string;
+        role?: 'chat' | 'feed';
+      }) => void,
+    ) => {
+      const handler = (
+        _: unknown,
+        payload: {
+          error: string;
+          protocol: MeshProtocol;
+          connectionId?: string;
+          role?: 'chat' | 'feed';
+        },
+      ) => {
         cb(payload);
       };
       ipcRenderer.on('mqtt:error', handler);
       return () => ipcRenderer.off('mqtt:error', handler);
     },
-    onWarning: (cb: (payload: { warning: string; protocol: MeshProtocol }) => void) => {
-      const handler = (_: unknown, payload: { warning: string; protocol: MeshProtocol }) => {
+    onWarning: (
+      cb: (payload: {
+        warning: string;
+        protocol: MeshProtocol;
+        connectionId?: string;
+        role?: 'chat' | 'feed';
+      }) => void,
+    ) => {
+      const handler = (
+        _: unknown,
+        payload: {
+          warning: string;
+          protocol: MeshProtocol;
+          connectionId?: string;
+          role?: 'chat' | 'feed';
+        },
+      ) => {
         cb(payload);
       };
       ipcRenderer.on('mqtt:warning', handler);
@@ -948,15 +1299,38 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('mqtt:trace-route-reply', handler);
       return () => ipcRenderer.off('mqtt:trace-route-reply', handler);
     },
-    onClientId: (cb: (payload: { clientId: string; protocol: MeshProtocol }) => void) => {
-      const handler = (_: unknown, payload: { clientId: string; protocol: MeshProtocol }) => {
+    onClientId: (
+      cb: (payload: {
+        clientId: string;
+        protocol: MeshProtocol;
+        connectionId?: string;
+        role?: 'chat' | 'feed';
+      }) => void,
+    ) => {
+      const handler = (
+        _: unknown,
+        payload: {
+          clientId: string;
+          protocol: MeshProtocol;
+          connectionId?: string;
+          role?: 'chat' | 'feed';
+        },
+      ) => {
         cb(payload);
       };
       ipcRenderer.on('mqtt:clientId', handler);
       return () => ipcRenderer.off('mqtt:clientId', handler);
     },
-    getClientId: (protocol?: MeshProtocol): Promise<string> =>
-      ipcRenderer.invoke('mqtt:getClientId', protocol),
+    getClientId: (protocol?: MeshProtocol, connectionId?: string): Promise<string> =>
+      ipcRenderer.invoke('mqtt:getClientId', protocol, connectionId),
+    getLinkStats: (
+      protocol?: MeshProtocol,
+      connectionId?: string,
+    ): Promise<MqttLinkStatsSnapshot | null> =>
+      ipcRenderer.invoke('mqtt:getLinkStats', protocol, connectionId),
+    getAggregatedLinkStats: (protocol?: MeshProtocol): Promise<MqttLinkStatsSnapshot | null> =>
+      ipcRenderer.invoke('mqtt:getAggregatedLinkStats', protocol),
+    setBrokerRawInterest: (delta: 1 | -1) => ipcRenderer.invoke('mqtt:setBrokerRawInterest', delta),
     getCachedNodes: () => ipcRenderer.invoke('mqtt:getCachedNodes'),
     getChannelNameToIndex: () => ipcRenderer.invoke('mqtt:getChannelNameToIndex'),
     updateChannelKeys: (args: {
@@ -975,6 +1349,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       emoji?: number;
       replyId?: number;
       publishJsonMirror: boolean;
+      primaryOnly?: boolean;
     }) => ipcRenderer.invoke('mqtt:publish', args),
     publishProxy: (args: { topic: string; data?: Uint8Array; text?: string; retained?: boolean }) =>
       ipcRenderer.invoke('mqtt:publishProxy', args),
@@ -986,6 +1361,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       hwModel?: number;
       pskBase64?: string;
       publishJsonMirror: boolean;
+      feedsOnly?: boolean;
     }) => ipcRenderer.invoke('mqtt:publishNodeInfo', args),
     publishPosition: (args: {
       from: number;
@@ -996,6 +1372,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       altitude?: number;
       pskBase64?: string;
       publishJsonMirror: boolean;
+      feedsOnly?: boolean;
     }) => ipcRenderer.invoke('mqtt:publishPosition', args),
     publishWaypoint: (args: {
       from: number;
@@ -1004,26 +1381,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       channelName: string;
       pskBase64?: string;
       publishJsonMirror: boolean;
-      waypoint: {
-        id: number;
-        latitudeI: number;
-        longitudeI: number;
-        name: string;
-        description?: string;
-        icon?: number;
-        lockedTo?: number;
-        expire?: number;
-        geofenceRadius?: number;
-        boundingBox?: {
-          longitudeWestI: number;
-          latitudeSouthI: number;
-          longitudeEastI: number;
-          latitudeNorthI: number;
-        };
-        notifyOnEnter?: boolean;
-        notifyOnExit?: boolean;
-        notifyFavoritesOnly?: boolean;
-      };
+      waypoint: MeshtasticWaypointInput;
+      primaryOnly?: boolean;
     }) => ipcRenderer.invoke('mqtt:publishWaypoint', args),
     publishMeshcore: (args: {
       text: string;
@@ -1052,14 +1411,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.off('mqtt:meshcore-chat', handler);
     },
     refreshMeshcoreToken: (
-      serverHost: string,
+      connectionId: string,
     ): Promise<{ token: string; expiresAt: number } | null> =>
-      ipcRenderer.invoke('mqtt:refreshMeshcoreToken', serverHost),
-    updateMeshcoreToken: (token: string, expiresAt: number): Promise<void> =>
-      ipcRenderer.invoke('mqtt:updateMeshcoreToken', { token, expiresAt }),
-    onRequestTokenRefresh: (cb: (serverHost: string) => void): (() => void) => {
-      const handler = (_: unknown, serverHost: string) => {
-        cb(serverHost);
+      ipcRenderer.invoke('mqtt:refreshMeshcoreToken', connectionId),
+    updateMeshcoreToken: (
+      connectionId: string,
+      serverHost: string,
+      token: string,
+      expiresAt: number,
+    ): Promise<void> =>
+      ipcRenderer.invoke('mqtt:updateMeshcoreToken', {
+        connectionId,
+        serverHost,
+        token,
+        expiresAt,
+      }),
+    onRequestTokenRefresh: (
+      cb: (payload: { connectionId: string; serverHost: string }) => void,
+    ): (() => void) => {
+      const handler = (_: unknown, payload: { connectionId: string; serverHost: string }) => {
+        cb(payload);
       };
       ipcRenderer.on('mqtt:requestTokenRefresh', handler);
       return () => ipcRenderer.off('mqtt:requestTokenRefresh', handler);
@@ -1139,6 +1510,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('gatt:issue', handler);
     return () => ipcRenderer.off('gatt:issue', handler);
   },
+  onBleCoexistenceReleased: (cb: (payload: { reason: 'scan' | 'rnode-bond-recovery' }) => void) => {
+    const handler = (_: unknown, payload: { reason: 'scan' | 'rnode-bond-recovery' }) => {
+      cb(payload);
+    };
+    ipcRenderer.on('bleCoexistence:released', handler);
+    return () => ipcRenderer.off('bleCoexistence:released', handler);
+  },
   startGattScanning: (sessionId: GattBleSessionId, opts?: { timeoutSecs?: number }) =>
     ipcRenderer.invoke('gatt:start-scan', sessionId, opts),
   stopGattScanning: (sessionId: GattBleSessionId): Promise<void> =>
@@ -1180,58 +1558,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   cancelSerialSelection: () => {
     ipcRenderer.send('serial-port-cancelled');
-  },
-
-  // ─── Bluetooth pairing (Linux BlueZ D-Bus) ──────────────────────────
-  // Unpair a device via BlueZ RemoveDevice
-  bluetoothUnpair: (macAddress: string): Promise<void> =>
-    ipcRenderer.invoke('bluetooth-unpair', macAddress),
-
-  // Start BLE scan
-  bluetoothStartScan: (): Promise<void> => ipcRenderer.invoke('bluetooth-start-scan'),
-
-  // Stop BLE scan
-  bluetoothStopScan: (): Promise<void> => ipcRenderer.invoke('bluetooth-stop-scan'),
-
-  // Pair a device
-  bluetoothPair: (macAddress: string, pin?: string): Promise<void> =>
-    ipcRenderer.invoke('bluetooth-pair', macAddress, pin),
-
-  // Connect to a paired device
-  bluetoothConnect: (macAddress: string): Promise<void> =>
-    ipcRenderer.invoke('bluetooth-connect', macAddress),
-
-  // Untrust a device (best-effort, ignore failures)
-  bluetoothUntrust: (macAddress: string): Promise<void> =>
-    ipcRenderer.invoke('bluetooth-untrust', macAddress),
-
-  bluetoothGetInfo: (macAddress: string): Promise<string> =>
-    ipcRenderer.invoke('bluetooth-get-info', macAddress),
-
-  // Listen for PIN required event from main process
-  onBluetoothPinRequired: (callback: (data: { deviceId: string }) => void) => {
-    const handler = (_event: unknown, data: { deviceId: string }) => {
-      callback(data);
-    };
-    ipcRenderer.on('bluetooth-pin-required', handler);
-    return () => {
-      ipcRenderer.removeListener('bluetooth-pin-required', handler);
-    };
-  },
-
-  // Provide PIN for pairing
-  provideBluetoothPin: (pin: string) => {
-    ipcRenderer.send('bluetooth-provide-pin', pin);
-  },
-
-  // Cancel pending pairing
-  cancelBluetoothPairing: () => {
-    ipcRenderer.send('bluetooth-cancel-pairing');
-  },
-
-  // Reset pairing retry count (call before starting a new BLE connection)
-  resetBlePairingRetryCount: (sessionKind?: MeshProtocol) => {
-    ipcRenderer.send('ble-reset-pairing-retry-count', sessionKind ?? 'meshtastic');
   },
 
   // ─── Session management ────────────────────────────────────────
@@ -1294,8 +1620,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('update:downloaded', handler);
       return () => ipcRenderer.off('update:downloaded', handler);
     },
-    onError: (cb: (info: { message: string }) => void) => {
-      const handler = (_: unknown, info: { message: string }) => {
+    onError: (cb: (info: UpdateErrorPayload) => void) => {
+      const handler = (_: unknown, info: UpdateErrorPayload) => {
         cb(info);
       };
       ipcRenderer.on('update:error', handler);
@@ -1326,14 +1652,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
       bounds: { north: number; south: number; east: number; west: number };
       minZoom: number;
       maxZoom: number;
-      basemapId: OfflineMapBasemapId;
+      basemapId: MapSourceId;
       retina?: boolean;
     }) => ipcRenderer.invoke('offline-maps:estimate', req),
     download: (req: {
       bounds: { north: number; south: number; east: number; west: number };
       minZoom: number;
       maxZoom: number;
-      basemapId: OfflineMapBasemapId;
+      basemapId: MapSourceId;
       retina?: boolean;
     }) => ipcRenderer.invoke('offline-maps:download', req),
     cancel: (jobId: string) => ipcRenderer.invoke('offline-maps:cancel', jobId),
@@ -1342,15 +1668,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
     custom: {
       list: () => ipcRenderer.invoke('offline-maps:custom-list'),
       addXyz: (req: AddXyzSourceRequest) => ipcRenderer.invoke('offline-maps:custom-add-xyz', req),
+      setAllowOfflineDownload: (req: SetAllowOfflineDownloadRequest) =>
+        ipcRenderer.invoke('offline-maps:custom-set-allow-offline-download', req),
       remove: (id: string) => ipcRenderer.invoke('offline-maps:custom-remove', id),
       pickMbtiles: () => ipcRenderer.invoke('offline-maps:custom-pick-mbtiles'),
       importMbtiles: (req: ImportMbtilesRequest) =>
         ipcRenderer.invoke('offline-maps:custom-import-mbtiles', req),
+      pickPmtiles: () => ipcRenderer.invoke('offline-maps:custom-pick-pmtiles'),
+      importPmtiles: (req: ImportPmtilesRequest) =>
+        ipcRenderer.invoke('offline-maps:custom-import-pmtiles', req),
     },
     onProgress: (
       cb: (info: {
         jobId: string;
-        source: OfflineMapBasemapId;
+        source: MapSourceId;
         completed: number;
         total: number;
         failed: number;
@@ -1362,7 +1693,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
         _: unknown,
         info: {
           jobId: string;
-          source: OfflineMapBasemapId;
+          source: MapSourceId;
           completed: number;
           total: number;
           failed: number;
@@ -1419,8 +1750,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   notifyDeviceDisconnected: (source?: 'meshtastic' | 'meshcore') => {
     ipcRenderer.send('device-disconnected', source === 'meshcore' ? 'meshcore' : 'meshtastic');
   },
-  setTrayUnread: (count: number) => {
-    ipcRenderer.send('set-tray-unread', count);
+  setTrayUnread: (countOrStatus: number | { unread: number; connectionAttention?: boolean }) => {
+    ipcRenderer.send('set-tray-unread', countOrStatus);
   },
   quitApp: () => ipcRenderer.invoke('app:quit'),
   restartApp: () => ipcRenderer.invoke('app:relaunch'),
@@ -1467,6 +1798,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ─── System clipboard (main process; preload direct access is unreliable on macOS) ─
   clipboard: {
     writeText: (text: string): Promise<void> => ipcRenderer.invoke('clipboard:writeText', text),
+    readText: (): Promise<string> => ipcRenderer.invoke('clipboard:readText'),
   },
 
   // ─── Native OS notifications ───────────────────────────────────
@@ -1558,6 +1890,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getRendererLiveness: () => ipcRenderer.invoke('app:getRendererLiveness'),
     focusWindow: (): Promise<void> => ipcRenderer.invoke('app:focusWindow'),
     requestAttention: (): Promise<void> => ipcRenderer.invoke('app:requestAttention'),
+    captureRendererHeapSnapshot: (): Promise<HeapSnapshotResult> =>
+      ipcRenderer.invoke('app:captureRendererHeapSnapshot'),
+    revealRendererHeapSnapshot: (): Promise<boolean> =>
+      ipcRenderer.invoke('app:revealRendererHeapSnapshot'),
+  },
+  appData: {
+    cleanupSummary: (): Promise<AppDataCleanupSummary> =>
+      ipcRenderer.invoke('appData:cleanupSummary'),
+    cleanup: (categories: readonly AppDataCleanupCategoryId[]): Promise<AppDataCleanupResult> =>
+      ipcRenderer.invoke('appData:cleanup', { categories }),
   },
   onSpellcheckReplace: (cb: (payload: SpellcheckReplacePayload) => void) => {
     const handler = (_: unknown, payload: SpellcheckReplacePayload) => {
@@ -1572,7 +1914,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     tcp: {
       connect: (host: string, port: number) =>
         ipcRenderer.invoke('meshcore:tcp-connect', host, port),
-      write: (bytes: number[]) => ipcRenderer.invoke('meshcore:tcp-write', bytes),
+      write: async (bytes: number[]) => {
+        const result: unknown = await ipcRenderer.invoke('meshcore:tcp-write', bytes);
+        resolveTcpWriteResult('meshcore:tcp-write', result);
+      },
       disconnect: () => ipcRenderer.invoke('meshcore:tcp-disconnect'),
       onData: (cb: (bytes: Uint8Array) => void) => {
         const handler = (_: unknown, bytes: Uint8Array) => {
@@ -1589,6 +1934,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
         return () => ipcRenderer.off('meshcore:tcp-disconnected', handler);
       },
     },
+    ws: {
+      connect: (url: string) => ipcRenderer.invoke('meshcore:ws-connect', url),
+      write: async (bytes: number[]) => {
+        const result: unknown = await ipcRenderer.invoke('meshcore:ws-write', bytes);
+        resolveTcpWriteResult('meshcore:ws-write', result);
+      },
+      disconnect: () => ipcRenderer.invoke('meshcore:ws-disconnect'),
+      onData: (cb: (bytes: Uint8Array) => void) => {
+        const handler = (_: unknown, bytes: Uint8Array) => {
+          cb(bytes);
+        };
+        ipcRenderer.on('meshcore:ws-data', handler);
+        return () => ipcRenderer.off('meshcore:ws-data', handler);
+      },
+      onDisconnected: (cb: () => void) => {
+        const handler = () => {
+          cb();
+        };
+        ipcRenderer.on('meshcore:ws-disconnected', handler);
+        return () => ipcRenderer.off('meshcore:ws-disconnected', handler);
+      },
+    },
     openJsonFile: (): Promise<string | null> => ipcRenderer.invoke('meshcore:openJsonFile'),
   },
 
@@ -1598,6 +1965,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       connect: (host: string) => ipcRenderer.invoke('meshcom:udp-connect', host),
       write: (bytes: number[]) => ipcRenderer.invoke('meshcom:udp-write', bytes),
       disconnect: () => ipcRenderer.invoke('meshcom:udp-disconnect'),
+      getLinkMeter: (): Promise<{ rttMs: number | null }> =>
+        ipcRenderer.invoke('meshcom:udp-link-meter'),
       onData: (cb: (bytes: Uint8Array) => void) => {
         const handler = (_: unknown, bytes: number[] | Uint8Array) => {
           cb(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
@@ -1613,10 +1982,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
         return () => ipcRenderer.off('meshcom:udp-disconnected', handler);
       },
     },
+    openContactsImportFile: (): Promise<string | null> =>
+      ipcRenderer.invoke('meshcom:openContactsImportFile'),
     tcp: {
       connect: (host: string, port: number) =>
         ipcRenderer.invoke('meshcom:tcp-connect', host, port),
-      write: (bytes: number[]) => ipcRenderer.invoke('meshcom:tcp-write', bytes),
+      write: async (bytes: number[]) => {
+        const result: unknown = await ipcRenderer.invoke('meshcom:tcp-write', bytes);
+        resolveTcpWriteResult('meshcom:tcp-write', result);
+      },
       disconnect: () => ipcRenderer.invoke('meshcom:tcp-disconnect'),
       onData: (cb: (bytes: Uint8Array) => void) => {
         const handler = (_: unknown, bytes: Uint8Array) => {
@@ -1641,7 +2015,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('http:preflight', host, tls),
     connect: (host: string, tls: boolean): Promise<void> =>
       ipcRenderer.invoke('http:connect', host, tls),
-    write: (bytes: number[]): Promise<void> => ipcRenderer.invoke('http:write', bytes),
+    write: (bytes: number[] | Uint8Array): Promise<void> => ipcRenderer.invoke('http:write', bytes),
     disconnect: (): Promise<void> => ipcRenderer.invoke('http:disconnect'),
     onData: (cb: (bytes: Uint8Array) => void): (() => void) => {
       const handler = (_: unknown, bytes: Uint8Array) => {
@@ -1669,16 +2043,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     tcp: {
       connect: (host: string, port: number): Promise<void> =>
         ipcRenderer.invoke('meshtastic:tcp-connect', host, port),
-      write: async (bytes: number[]): Promise<void> => {
+      write: async (bytes: number[]) => {
         const result: unknown = await ipcRenderer.invoke('meshtastic:tcp-write', bytes);
-        // Main resolves 'no-socket' so Electron does not log handler [error].
-        // Reject here so TransportTcpIpc / the SDK see a failed write (do not replay bytes).
-        if (result === 'no-socket') {
-          throw new Error('meshtastic:tcp-write: no active socket');
-        }
-        if (result !== undefined) {
-          throw new Error('meshtastic:tcp-write: unexpected result');
-        }
+        resolveTcpWriteResult('meshtastic:tcp-write', result);
       },
       disconnect: (): Promise<void> => ipcRenderer.invoke('meshtastic:tcp-disconnect'),
       onData: (cb: (bytes: Uint8Array) => void): (() => void) => {
@@ -1710,6 +2077,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     start: (settings: TAKSettings): Promise<void> => ipcRenderer.invoke('tak:start', settings),
     stop: (): Promise<void> => ipcRenderer.invoke('tak:stop'),
     getStatus: (): Promise<TAKServerStatus> => ipcRenderer.invoke('tak:getStatus'),
+    getSettings: (): Promise<TAKSettings | null> => ipcRenderer.invoke('tak:getSettings'),
     getConnectedClients: (): Promise<TAKClientInfo[]> =>
       ipcRenderer.invoke('tak:getConnectedClients'),
     generateDataPackage: (): Promise<void> => ipcRenderer.invoke('tak:generateDataPackage'),
@@ -1872,6 +2240,56 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('reticulum:status', handler);
       return () => ipcRenderer.off('reticulum:status', handler);
     },
+    rrcHub: {
+      getStatus: () =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyGet', '/api/v1/rrc/hub/status')),
+      updateConfig: (config: unknown) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPut', '/api/v1/rrc/hub/config', config),
+        ),
+      setEnabled: (enabled: boolean) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPut', '/api/v1/rrc/hub/enabled', { enabled }),
+        ),
+      announceNow: () =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPost', '/api/v1/rrc/hub/announce', {}),
+        ),
+      regenerateIdentity: () =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPost', '/api/v1/rrc/hub/identity/regenerate', {}),
+        ),
+      listRooms: () =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyGet', '/api/v1/rrc/hub/rooms')),
+      upsertRoom: (room: unknown) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPut', '/api/v1/rrc/hub/rooms', room),
+        ),
+      deleteRoom: (name: string) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke(
+            'reticulum:proxyDelete',
+            `/api/v1/rrc/hub/rooms?name=${encodeURIComponent(name)}`,
+          ),
+        ),
+      listPeople: (query: string) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke(
+            'reticulum:proxyGet',
+            `/api/v1/rrc/hub/people?q=${encodeURIComponent(query)}`,
+          ),
+        ),
+      listBans: () =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyGet', '/api/v1/rrc/hub/bans')),
+      listAudit: () =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyGet', '/api/v1/rrc/hub/audit')),
+      clearAudit: () =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyDelete', '/api/v1/rrc/hub/audit')),
+      moderate: (request: unknown) =>
+        unwrapReticulumProxy(
+          ipcRenderer.invoke('reticulum:proxyPost', '/api/v1/rrc/hub/moderate', request),
+        ),
+    },
     rrc: {
       listHubs: () =>
         unwrapReticulumProxy(ipcRenderer.invoke('reticulum:proxyGet', '/api/v1/rrc/hubs')),
@@ -2026,6 +2444,29 @@ contextBridge.exposeInMainWorld('electronAPI', {
       revealInFolder: (path: string): Promise<{ ok: boolean; error?: string }> =>
         ipcRenderer.invoke('reticulum:revealInFolder', path),
     },
+    rngit: {
+      chooseCloneParent: (): Promise<{ canceled: boolean; path: string | null }> =>
+        ipcRenderer.invoke('reticulum:rngitChooseCloneParent'),
+      clone: (opts: { url: string; parent_dir: string; name?: string }) =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:rngitClone', opts)),
+      startJob: (opts: { kind: 'update' | 'push_all'; [key: string]: unknown }) =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:rngitJob', opts)),
+      chooseDownloadDir: (): Promise<{ canceled: boolean; path: string | null }> =>
+        ipcRenderer.invoke('reticulum:rngitChooseDownloadDir'),
+      downloadRelease: (opts: {
+        url: string;
+        tag: string;
+        artifact: string;
+        dest_dir: string;
+        expected_signer?: string;
+      }) => unwrapReticulumProxy(ipcRenderer.invoke('reticulum:rngitDownloadRelease', opts)),
+      chooseHostContentSource: (): Promise<{ canceled: boolean; path: string | null }> =>
+        ipcRenderer.invoke('reticulum:rngitChooseHostContentSource'),
+      setHostContentSource: (path: string) =>
+        unwrapReticulumProxy(ipcRenderer.invoke('reticulum:rngitSetHostContentSource', path)),
+      revealPath: (path: string): Promise<{ ok: boolean; error?: string }> =>
+        ipcRenderer.invoke('reticulum:rngitRevealPath', path),
+    },
     remote: {
       pathCapability: (opts: { destination_hash: string }) =>
         unwrapReticulumProxy(
@@ -2048,6 +2489,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   geo: {
     resolvePlace: (request: GeoResolvePlaceRequest) =>
       ipcRenderer.invoke('geo:resolvePlace', request) as Promise<GeoResolvedPlace | null>,
+    locatePoint: (request: GeoLocatePointRequest) =>
+      ipcRenderer.invoke('geo:locatePoint', request) as Promise<GeoLocatedPlace | null>,
+    boundaryPacks: {
+      list: () => ipcRenderer.invoke('geo:boundary-pack-list') as Promise<BoundaryPackInfo[]>,
+      pick: () => ipcRenderer.invoke('geo:boundary-pack-pick') as Promise<BoundaryPackPickResult>,
+      import: (request: ImportBoundaryPackRequest) =>
+        ipcRenderer.invoke('geo:boundary-pack-import', request) as Promise<BoundaryPackInfo>,
+      remove: (id: string) =>
+        ipcRenderer.invoke('geo:boundary-pack-remove', id) as Promise<{ ok: boolean }>,
+    },
   },
 
   weather: {
@@ -2211,6 +2662,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getPath: (): Promise<string> => ipcRenderer.invoke('log:getPath'),
     getRecentLines: (): Promise<{ ts: number; level: string; source: string; message: string }[]> =>
       ipcRenderer.invoke('log:getRecentLines'),
+    getBackupLogSummary: (
+      protocol: string,
+    ): Promise<{ errors: number; warnings: number; mcLSamples: string[] }> =>
+      ipcRenderer.invoke('log:getBackupLogSummary', protocol),
     clear: () => ipcRenderer.invoke('log:clear'),
     export: (): Promise<string | null> => ipcRenderer.invoke('log:export'),
     onLine: (
@@ -2226,6 +2681,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.off('log:line', handler);
     },
     isVerboseEnabled: (): Promise<boolean> => ipcRenderer.invoke('log:isVerboseEnabled'),
+    startConnectionDebugCapture: (durationMs?: number): Promise<ConnectionDebugCaptureStatus> =>
+      ipcRenderer.invoke('log:startConnectionDebugCapture', durationMs),
+    getConnectionDebugCaptureStatus: (): Promise<ConnectionDebugCaptureStatus> =>
+      ipcRenderer.invoke('log:getConnectionDebugCaptureStatus'),
+    setLineInterest: (delta: 1 | -1): Promise<number> =>
+      ipcRenderer.invoke('log:setLineInterest', delta),
     onVerboseChanged: (cb: (enabled: boolean) => void) => {
       const handler = (_: unknown, payload: { enabled?: boolean }) => {
         cb(payload?.enabled === true);
@@ -2234,5 +2695,95 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.off('log:verboseChanged', handler);
     },
     logDeviceConnection: (detail: string) => ipcRenderer.invoke('log:device-connection', detail),
+  },
+
+  // ─── Hobbyist gaps pack (handlers filled by feature workstreams) ─
+  meshProfiles: {
+    list: () => ipcRenderer.invoke('meshProfile:list'),
+    create: (name: string, notes?: string) => ipcRenderer.invoke('meshProfile:create', name, notes),
+    rename: (id: string, name: string) => ipcRenderer.invoke('meshProfile:rename', id, name),
+    archive: (id: string) => ipcRenderer.invoke('meshProfile:archive', id),
+    setActive: (id: string | null) => ipcRenderer.invoke('meshProfile:setActive', id),
+  },
+  deviceBackup: {
+    exportDialog: (payload) => ipcRenderer.invoke('deviceBackup:exportDialog', payload),
+    importDialog: () => ipcRenderer.invoke('deviceBackup:importDialog'),
+  },
+  localApi: {
+    getStatus: () => ipcRenderer.invoke('localApi:getStatus'),
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke('localApi:setEnabled', enabled),
+    setAuthEnabled: (enabled: boolean) => ipcRenderer.invoke('localApi:setAuthEnabled', enabled),
+    setCredentials: (creds: { userId: string; password: string }) =>
+      ipcRenderer.invoke('localApi:setCredentials', creds),
+    forgetCredentials: () => ipcRenderer.invoke('localApi:forgetCredentials'),
+    getListenInfo: () => ipcRenderer.invoke('localApi:getListenInfo'),
+    onStatus: (listener) => {
+      const channel = 'localApi:status';
+      const handler = (_event: Electron.IpcRendererEvent, status: LocalApiStatus) => {
+        listener(status);
+      };
+      ipcRenderer.on(channel, handler);
+      return () => {
+        ipcRenderer.removeListener(channel, handler);
+      };
+    },
+    onSendRequest: (listener) => {
+      const channel = 'localApi:bridgeSendRequest';
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: { id: string; body: { text: string; channel?: number; toNode?: number | null } },
+      ) => {
+        listener(payload);
+      };
+      ipcRenderer.on(channel, handler);
+      return () => {
+        ipcRenderer.removeListener(channel, handler);
+      };
+    },
+    respondSend: (id, result) => {
+      ipcRenderer.send('localApi:bridgeSendResponse', id, result);
+    },
+    pushEvent: (payload) => {
+      ipcRenderer.send('localApi:bridgePushEvent', payload);
+    },
+    reportFocus: (focus) => {
+      ipcRenderer.send('localApi:bridgeFocus', focus);
+    },
+  },
+  wardrive: {
+    start: (opts?: { label?: string; identityId?: string }) =>
+      ipcRenderer.invoke('wardrive:start', opts),
+    stop: () => ipcRenderer.invoke('wardrive:stop'),
+    list: () => ipcRenderer.invoke('wardrive:list'),
+    getActive: () => ipcRenderer.invoke('wardrive:getActive'),
+    getTrack: (sessionId: string) => ipcRenderer.invoke('wardrive:getTrack', sessionId),
+    recordPoint: (input: {
+      sessionId: string;
+      point: {
+        recordedAt: number;
+        lat: number;
+        lon: number;
+        altM?: number | null;
+        accuracyM?: number | null;
+      };
+    }) => ipcRenderer.invoke('wardrive:recordPoint', input),
+    recordPacket: (input: {
+      sessionId: string;
+      recordedAt: number;
+      protocol: string;
+      source: 'rf' | 'mqtt';
+      lat?: number | null;
+      lon?: number | null;
+      portLabel?: string;
+      fromNodeId?: number | null;
+      snr?: number | null;
+      rssi?: number | null;
+      packetId?: number | null;
+      hopsAway?: number | null;
+      payloadPreview?: string;
+    }) => ipcRenderer.invoke('wardrive:recordPacket', input),
+    export: (sessionId: string, format: 'gpx' | 'geojson' | 'csv' | 'zip') =>
+      ipcRenderer.invoke('wardrive:export', sessionId, format),
+    clearAll: () => ipcRenderer.invoke('wardrive:clearAll'),
   },
 } satisfies ElectronAPI);

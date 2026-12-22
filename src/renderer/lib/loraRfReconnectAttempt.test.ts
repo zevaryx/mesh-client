@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import {
+  resetProtocolConnectionDiagnostics,
+  selectProtocolConnectionDiagnostics,
+  useConnectionDiagnosticsStore,
+} from '../stores/connectionDiagnosticsStore';
 import { raceWithDeadline } from './bleReconnectHelper';
 import {
   type LoraRfReconnectAttemptDeps,
@@ -171,6 +176,34 @@ describe('runLoraRfReconnectAttempt', () => {
     expect(onExhausted).not.toHaveBeenCalled();
   });
 
+  it('mirrors attempt, backoff, and exhaustion progress to the diagnostics store when protocol is set', async () => {
+    resetProtocolConnectionDiagnostics('meshtastic');
+    const promise = runLoraRfReconnectAttempt(buildDeps({ protocol: 'meshtastic' }));
+    await vi.advanceTimersByTimeAsync(10);
+    const during = selectProtocolConnectionDiagnostics(
+      useConnectionDiagnosticsStore.getState(),
+      'meshtastic',
+    ).reconnect;
+    expect(during).toMatchObject({ attempt: 1, maxAttempts: 5, exhaustedReason: null });
+    expect(during?.nextRetryAtMs).toBeGreaterThan(Date.now());
+    await vi.advanceTimersByTimeAsync(2_500);
+    await promise;
+    // Attempt succeeded only if the controller ended the cycle; the mock runOpenAndAttach keeps
+    // it reconnecting, so progress stays set for the next attempt.
+    expect(
+      selectProtocolConnectionDiagnostics(useConnectionDiagnosticsStore.getState(), 'meshtastic')
+        .reconnect,
+    ).not.toBeNull();
+
+    attemptCounter.set(5);
+    await runLoraRfReconnectAttempt(buildDeps({ protocol: 'meshtastic' }));
+    expect(
+      selectProtocolConnectionDiagnostics(useConnectionDiagnosticsStore.getState(), 'meshtastic')
+        .reconnect,
+    ).toMatchObject({ attempt: 5, nextRetryAtMs: null });
+    resetProtocolConnectionDiagnostics('meshtastic');
+  });
+
   it('marks exhausted and calls onExhausted when attempt budget is spent', async () => {
     attemptCounter.set(5); // RF_MAX_RECONNECT_ATTEMPTS for tcp
     await runLoraRfReconnectAttempt(buildDeps());
@@ -190,21 +223,34 @@ describe('runLoraRfReconnectAttempt', () => {
     );
   });
 
-  it('skips overlapping open before beginOpening when overlapCheck is beforeOpening', async () => {
+  it('skips overlapping open before beginOpening when overlapCheck is beforeOpening and releases attemptActive', async () => {
     connectInFlight.set(true);
     await runAttempt();
     expect(runOpenAndAttach).not.toHaveBeenCalled();
     expect(deferredReconnect.get()).toBe(true);
     expect(controller.dirty).toBe(true);
+    expect(controller.attemptActive).toBe(false);
+    expect(controller.phase).toBe('idle');
+    // Subsequent scheduleOwner must not deadlock behind a leaked attemptActive=true.
+    const runs: number[] = [];
+    controller.scheduleOwner(() => runs.push(1));
+    for (const fn of microtasks.splice(0)) fn();
+    expect(runs).toEqual([1]);
   });
 
-  it('skips overlapping open after beginOpening when overlapCheck is afterOpening', async () => {
+  it('skips overlapping open after beginOpening when overlapCheck is afterOpening and releases attemptActive', async () => {
     connectInFlight.set(true);
     const beginOpeningSpy = vi.spyOn(controller, 'beginOpening');
     await runAttempt({ overlapCheck: 'afterOpening' });
     expect(beginOpeningSpy).toHaveBeenCalled();
     expect(runOpenAndAttach).not.toHaveBeenCalled();
     expect(deferredReconnect.get()).toBe(true);
+    expect(controller.attemptActive).toBe(false);
+    expect(controller.phase).toBe('idle');
+    const runs: number[] = [];
+    controller.scheduleOwner(() => runs.push(1));
+    for (const fn of microtasks.splice(0)) fn();
+    expect(runs).toEqual([1]);
   });
 
   it('delay abort with deferred restart schedules the next attempt', async () => {
@@ -220,16 +266,68 @@ describe('runLoraRfReconnectAttempt', () => {
     expect(runOpenAndAttach).not.toHaveBeenCalled();
   });
 
-  it('delay abort without deferred clears disconnected UI when cycle cancelled', async () => {
-    const delayPromise = runLoraRfReconnectAttempt(buildDeps());
-    await vi.advanceTimersByTimeAsync(100);
-    isReconnecting.set(false);
-    generation.set(generation.get() + 1);
-    await vi.advanceTimersByTimeAsync(2_500);
-    await delayPromise;
-    expect(setDisconnectedUi).toHaveBeenCalledWith({ connectionLoss: true });
-    expect(runOpenAndAttach).not.toHaveBeenCalled();
-  });
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    '%s: delay abort by manual Connect exits cleanly without clobbering UI to disconnected',
+    async (protocol) => {
+      const delayPromise = runLoraRfReconnectAttempt(buildDeps({ protocol }));
+      await vi.advanceTimersByTimeAsync(100);
+      // Manual Connect cancels reconnect and bumps generation while setting status='connecting'.
+      isReconnecting.set(false);
+      generation.set(generation.get() + 1);
+      controller.cancel();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await delayPromise;
+      expect(setDisconnectedUi).not.toHaveBeenCalled();
+      expect(runOpenAndAttach).not.toHaveBeenCalled();
+      expect(controller.attemptActive).toBe(false);
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    '%s: delay abort by clean manual Disconnect exits cleanly without setting connectionLoss',
+    async (protocol) => {
+      const delayPromise = runLoraRfReconnectAttempt(buildDeps({ protocol }));
+      await vi.advanceTimersByTimeAsync(100);
+      explicitDisconnect = true;
+      isReconnecting.set(false);
+      generation.set(generation.get() + 1);
+      controller.cancel();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await delayPromise;
+      expect(setDisconnectedUi).not.toHaveBeenCalled();
+      expect(runOpenAndAttach).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    '%s: superseded during windowsBleAutoReconnectSkip exits cleanly without clobbering UI',
+    async (protocol) => {
+      params = { type: 'ble', blePeripheralId: 'aa:bb:cc:dd:ee:ff' };
+      const { gattPairState } = stubBlePlatform('win32');
+      let resolvePair!: (v: { ok: true; paired: false }) => void;
+      gattPairState.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolvePair = resolve;
+          }),
+      );
+      const promise = runLoraRfReconnectAttempt(
+        buildDeps({
+          protocol,
+          getBlePeripheralId: (p) => (p.type === 'ble' ? p.blePeripheralId : undefined),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+      // Manual Connect supersedes while gattPairState IPC is still pending.
+      isReconnecting.set(false);
+      generation.set(generation.get() + 1);
+      controller.cancel();
+      resolvePair({ ok: true, paired: false });
+      await promise;
+      expect(setDisconnectedUi).not.toHaveBeenCalled();
+      expect(runOpenAndAttach).not.toHaveBeenCalled();
+    },
+  );
 
   it('cancels controller and clears UI when delay returns suspended', async () => {
     setSystemSuspended(true);
@@ -433,6 +531,111 @@ describe('runLoraRfReconnectAttempt', () => {
   });
 });
 
+describe('runLoraRfReconnectAttempt backoff wake', () => {
+  function makeDeps(
+    overrides: Partial<LoraRfReconnectAttemptDeps<{ type: 'serial' }>>,
+  ): LoraRfReconnectAttemptDeps<{ type: 'serial' }> {
+    const bool = (initial: boolean) => {
+      let v = initial;
+      return { get: () => v, set: (n: boolean) => void (v = n) };
+    };
+    const num = (initial: number) => {
+      let v = initial;
+      return { get: () => v, set: (n: number) => void (v = n) };
+    };
+    const controller = createRfReconnectController({
+      logTag: 'test',
+      scheduleMicrotask: (fn) => {
+        fn();
+      },
+    });
+    controller.onLinkLost();
+    return {
+      logTag: 'test',
+      controller,
+      getParams: () => ({ type: 'serial' }),
+      getTransportType: (p) => p.type,
+      isBle: () => false,
+      isExplicitDisconnect: () => false,
+      isReconnecting: bool(true),
+      generation: num(controller.generation),
+      attemptCounter: num(0),
+      deferredReconnect: bool(false),
+      connectInFlight: bool(false),
+      scheduleAttempt: vi.fn(),
+      setReconnectingUi: vi.fn(),
+      setDisconnectedUi: vi.fn(),
+      overlapCheck: 'beforeOpening',
+      disconnectIdentity: vi.fn().mockResolvedValue(undefined),
+      onExhausted: vi.fn().mockResolvedValue(undefined),
+      runOpenAndAttach: vi.fn().mockResolvedValue(undefined),
+      onAttemptError: vi.fn().mockResolvedValue('retry'),
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setSystemSuspended(false);
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    vi.mocked(raceWithDeadline).mockImplementation((work) => Promise.resolve(work));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('runs the open immediately when the hook wakes the backoff, and cleans the hook up', async () => {
+    const cleanup = vi.fn();
+    const runOpenAndAttach = vi.fn().mockResolvedValue(undefined);
+    const deps = makeDeps({
+      runOpenAndAttach,
+      onBackoffStart: ({ wake, attempt }) => {
+        expect(attempt).toBe(1);
+        setTimeout(wake, 600);
+        return cleanup;
+      },
+    });
+    const promise = runLoraRfReconnectAttempt(deps);
+    // Attempt 1 backs off 2s; the wake fires at 600ms and the 500ms slices notice by 1.1s.
+    await vi.advanceTimersByTimeAsync(1_200);
+    await promise;
+    expect(runOpenAndAttach).toHaveBeenCalledTimes(1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(deps.setDisconnectedUi).not.toHaveBeenCalled();
+  });
+
+  it('does not open or clobber UI on a wake once the cycle was cancelled mid-backoff', async () => {
+    const runOpenAndAttach = vi.fn().mockResolvedValue(undefined);
+    const deps = makeDeps({
+      runOpenAndAttach,
+      onBackoffStart: ({ wake }) => {
+        setTimeout(() => {
+          deps.isReconnecting.set(false);
+          wake();
+        }, 600);
+      },
+    });
+    const promise = runLoraRfReconnectAttempt(deps);
+    await vi.advanceTimersByTimeAsync(2_500);
+    await promise;
+    expect(runOpenAndAttach).not.toHaveBeenCalled();
+    expect(deps.setDisconnectedUi).not.toHaveBeenCalled();
+  });
+
+  it('keeps the full backoff when the hook never wakes', async () => {
+    const runOpenAndAttach = vi.fn().mockResolvedValue(undefined);
+    const deps = makeDeps({ runOpenAndAttach, onBackoffStart: () => () => {} });
+    const promise = runLoraRfReconnectAttempt(deps);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(runOpenAndAttach).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_500);
+    await promise;
+    expect(runOpenAndAttach).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('loraRfReconnectAttempt source contracts', () => {
   it('owns raceWithDeadline budget and finally schedule flush', () => {
     const source = loadRendererLibSource('loraRfReconnectAttempt.ts');
@@ -444,8 +647,8 @@ describe('loraRfReconnectAttempt source contracts', () => {
     expect(source).toContain('endAttempt');
     expect(source).toContain('scheduleAttempt()');
     expect(source).toContain('skip overlapping open');
-    expect(source).toMatch(
-      /delayResult === 'aborted'[\s\S]*?flushDeferredOrEnd[\s\S]*?setDisconnectedUi/,
-    );
+    expect(source).toMatch(/delayResult === 'aborted'[\s\S]*?flushDeferredOrEnd/);
+    expect(source).toMatch(/delayResult === 'suspended'[\s\S]*?setDisconnectedUi/);
+    expect(source).toContain('onBackoffStart');
   });
 });

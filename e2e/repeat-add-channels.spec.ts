@@ -1,6 +1,14 @@
 import { expect, test } from '@playwright/test';
 
-import { closeApp, launchApp, type LaunchedApp, openPanel, teardownApp } from './electronApp';
+import {
+  closeApp,
+  launchApp,
+  type LaunchedApp,
+  openPanel,
+  seedStaticGps,
+  teardownApp,
+  waitForStartupLocationPrompt,
+} from './electronApp';
 import { startMeshcoreRadio } from './fixtures/meshcore-radio';
 
 let launched: LaunchedApp;
@@ -15,6 +23,9 @@ test('repeat add channels: opt-in, private/public, duplicates, retries, busy gua
   radio = await startMeshcoreRadio();
   launched = await launchApp({ retainUserData: true });
   let page = launched.page;
+  // Static GPS pins `needsConfirm`. After connect the strip waits out the device-GPS grace, so
+  // wait for it before the dismiss click below.
+  await seedStaticGps(page);
   await page.getByRole('radio', { name: 'Switch to MeshCore' }).click();
   await openPanel(page, 'Device', 'Connection');
   await page.getByRole('radio', { name: 'TCP/IP', exact: true }).click();
@@ -24,6 +35,7 @@ test('repeat add channels: opt-in, private/public, duplicates, retries, busy gua
   await openPanel(page, 'Chat');
   const add = page.getByRole('button', { name: '+ Add Channel', exact: true });
   await expect(add).toBeEnabled();
+  await waitForStartupLocationPrompt(page);
   await page.getByRole('button', { name: 'Dismiss location prompt for this session' }).click();
   await add.click();
   const dialog = page.getByRole('dialog', { name: 'Add Channel' });

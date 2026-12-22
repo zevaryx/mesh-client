@@ -1,17 +1,21 @@
+import { bytesToHex } from '@/shared/hexBytes';
+
+import { getMeshcorePubKey } from './meshcore/meshcorePubKeyRegistry';
 import {
   getMeshcoreRepeaterCredential,
   listMeshcoreRepeaterCredentialNodeIds,
-  setMeshcoreRepeaterCredential,
+  patchMeshcoreRepeaterCredential,
+  setMeshcoreRepeaterReadOnlyPassword,
 } from './meshcoreRepeaterCredentialStorage';
 import {
   clearMeshcoreRepeaterEphemeralSecret,
-  forgetMeshcoreRepeaterSavedSecret,
   setMeshcoreRepeaterEphemeralSecret,
 } from './meshcoreRepeaterSavedSecrets';
 import { meshcoreRepeaterHasResolvablePassword } from './meshcoreRepeaterSession';
 import {
   getMeshcoreRoomCredential,
   listMeshcoreRoomCredentialNodeIds,
+  meshcoreRoomCredentialMatchesPubKey,
   meshcoreRoomHasSavedGuestCredential,
   setMeshcoreRoomCredential,
 } from './meshcoreRoomCredentialStorage';
@@ -58,6 +62,25 @@ export function hasResolvableAdminPassword(nodeId: number, hwModel: string | und
   return meshcoreRepeaterHasResolvablePassword(nodeId);
 }
 
+/** True when a saved v1.19 read-only password can satisfy repeater/sensor telemetry login. */
+export function hasResolvableReadOnlyPassword(
+  nodeId: number,
+  hwModel: string | undefined,
+): boolean {
+  if (isRoomHwModel(hwModel)) return false;
+  return !!getMeshcoreRepeaterCredential(nodeId)?.readOnlyPassword?.trim();
+}
+
+/** Saved read-only password for a repeater/sensor, or ''. */
+export function getReadOnlyPassword(nodeId: number): string {
+  return getMeshcoreRepeaterCredential(nodeId)?.readOnlyPassword ?? '';
+}
+
+/** Persist (or clear with a blank value) the v1.19 read-only password. Repeaters/sensors only. */
+export async function setReadOnlyPassword(nodeId: number, password: string): Promise<void> {
+  await setMeshcoreRepeaterReadOnlyPassword(nodeId, password);
+}
+
 /**
  * Set admin password for ops (Status/CLI/etc.).
  * Repeater: ephemeral always when non-empty; persist when `persist` is true.
@@ -79,11 +102,19 @@ export async function setAdminPassword(
     setRoomEphemeralAdminPassword(nodeId, trimmed);
     if (!persist) return;
     const prev = getMeshcoreRoomCredential(nodeId);
+    const currentKey = getMeshcorePubKey(nodeId);
+    const currentKeyHex = currentKey ? bytesToHex(currentKey).toLowerCase() : undefined;
+    const publicKeyHex = currentKeyHex ?? prev?.publicKeyHex;
+    // Keep an inherited guest only when its binding still matches the room key.
+    const guestBindingOk =
+      prev?.publicKeyHex == null
+        ? currentKeyHex == null
+        : currentKeyHex == null || prev.publicKeyHex === currentKeyHex;
+    const keepGuest = meshcoreRoomHasSavedGuestCredential(nodeId) && guestBindingOk;
     await setMeshcoreRoomCredential(nodeId, {
-      ...(meshcoreRoomHasSavedGuestCredential(nodeId)
-        ? { guestPassword: prev?.guestPassword ?? '' }
-        : {}),
+      ...(keepGuest ? { guestPassword: prev?.guestPassword ?? '' } : {}),
       adminPassword: trimmed,
+      ...(publicKeyHex ? { publicKeyHex } : {}),
     });
     return;
   }
@@ -92,7 +123,7 @@ export async function setAdminPassword(
     setMeshcoreRepeaterEphemeralSecret(nodeId, trimmed);
   }
   if (trimmed && persist) {
-    await setMeshcoreRepeaterCredential(nodeId, { password: trimmed });
+    await patchMeshcoreRepeaterCredential(nodeId, { password: trimmed });
   }
 }
 
@@ -112,13 +143,16 @@ export async function forgetAdminPassword(
     // Keep an explicit guestPassword (including remembered blank); only drop the whole
     // record when there is no guest field left after clearing admin.
     if (Object.prototype.hasOwnProperty.call(prev, 'guestPassword')) {
-      await setMeshcoreRoomCredential(nodeId, { guestPassword: prev.guestPassword ?? '' });
+      await setMeshcoreRoomCredential(nodeId, {
+        guestPassword: prev.guestPassword ?? '',
+        ...(prev.publicKeyHex ? { publicKeyHex: prev.publicKeyHex } : {}),
+      });
       return;
     }
     await setMeshcoreRoomCredential(nodeId, null);
     return;
   }
-  await forgetMeshcoreRepeaterSavedSecret(nodeId);
+  await patchMeshcoreRepeaterCredential(nodeId, { password: '' });
   clearMeshcoreRepeaterEphemeralSecret(nodeId);
 }
 
@@ -142,10 +176,21 @@ export function listSavedAdminPasswords(): MeshcoreInfraAdminPasswordEntry[] {
 /**
  * Resolve room admin password: live session → ephemeral ops → persisted credential.
  */
-export function resolveRoomAdminPassword(nodeId: number, sessionAdmin?: string): string {
+export function resolveRoomAdminPassword(
+  nodeId: number,
+  sessionAdmin?: string,
+  opts?: { includeSaved?: boolean; pubKey?: Uint8Array },
+): string {
   const fromSession = sessionAdmin?.trim() ?? '';
   if (fromSession) return fromSession;
   const ephemeral = roomEphemeralAdminPasswords.get(nodeId >>> 0)?.trim() ?? '';
   if (ephemeral) return ephemeral;
-  return getMeshcoreRoomCredential(nodeId)?.adminPassword?.trim() ?? '';
+  if (opts?.includeSaved === false) return '';
+  const cred = getMeshcoreRoomCredential(nodeId);
+  const saved = cred?.adminPassword?.trim() ?? '';
+  if (!saved) return '';
+  // Legacy unbound records are not trusted; only an explicit includeSaved opt-in may use them.
+  if (!cred?.publicKeyHex) return opts?.includeSaved === true ? saved : '';
+  if (opts?.pubKey && !meshcoreRoomCredentialMatchesPubKey(cred, opts.pubKey)) return '';
+  return saved;
 }

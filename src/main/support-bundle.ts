@@ -1,25 +1,35 @@
+import { randomUUID } from 'node:crypto';
+
 import { app } from 'electron';
+import { strToU8 } from 'fflate';
 import fs from 'fs';
-import JSZip from 'jszip';
 import path from 'path';
 
 import { buildInfoForManifest, getBuildInfo } from '../shared/buildInfo';
+import { redactMeshcomSecretsInText } from '../shared/meshcomCommandSecrets';
 import {
   redactMeshcoreCliSecretsInJsonText,
   redactMeshcoreCliSecretsInText,
 } from '../shared/meshcoreCliSecrets';
+import { joinUnderRoot } from '../shared/pathUnderRoot';
 import type { SupportBundleMode } from '../shared/support-bundle.types';
 import { exportDatabase } from './database';
-import { flushLogBeforeQuit, getLogPath } from './log-service';
+import {
+  flushLogBeforeQuit,
+  getConnectionDebugCaptureStatus,
+  getLogPath,
+  isVerboseLoggingEnabled,
+} from './log-service';
 import { resolveOsReleaseObservation } from './osReleaseTag';
 import { readUtf8FileBounded } from './reticulum-config-read';
 import { sanitizeLogMessage } from './sanitize-log-message';
+import { zipEntriesToBuffer } from './zip-async';
 
 export type { SupportBundleMode };
 
 const MAX_DEBUG_SNAPSHOT_JSON_BYTES = 5 * 1024 * 1024;
-/** Tail-cap for preserved/rotated `mesh-client.log.1` in support zips (full file can be ~100 MB). */
-const MAX_SUPPORT_BUNDLE_LOG_BACKUP_BYTES = 10 * 1024 * 1024;
+/** Tail-cap for current + rotated logs in support zips (verbose sessions can be huge). */
+const MAX_SUPPORT_BUNDLE_LOG_BYTES = 2 * 1024 * 1024;
 const LOG_BACKUP_FILENAME = 'mesh-client.log.1';
 const RETICULUM_CONFIG_REL = path.join('config', 'config');
 const RETICULUM_STACK_REL = path.join('storage', 'mesh_client_stack.json');
@@ -107,7 +117,19 @@ export function validateDebugSnapshotJson(debugSnapshotJson: string): Record<str
   return parsed as Record<string, unknown>;
 }
 
-function buildManifest(mode: SupportBundleMode): Record<string, unknown> {
+/** Counts debug and info lines (`[debug]` / `[info]`) in a log tail, for the export manifest. */
+export function countDebugInfoLogLines(log: Buffer): number {
+  let count = 0;
+  for (const line of log.toString('utf8').split('\n')) {
+    if (line.includes(' [debug] ') || line.includes(' [info] ')) count += 1;
+  }
+  return count;
+}
+
+function buildManifest(
+  mode: SupportBundleMode,
+  logTailDebugInfoLines: number,
+): Record<string, unknown> {
   const kind = mode === 'github' ? 'mesh-client-github-report' : 'mesh-client-developer-bundle';
   const stamped = buildInfoForManifest(getBuildInfo());
   const osObservation = resolveOsReleaseObservation();
@@ -136,6 +158,11 @@ function buildManifest(mode: SupportBundleMode): Record<string, unknown> {
   if (typeof flatpakId === 'string' && flatpakId.length > 0) {
     manifest.flatpakId = flatpakId;
   }
+  // Export-time check: did the user capture connection debug before reproducing? Triage reads
+  // this to decide whether the log has debug lines for the connection problem.
+  manifest.connectionDebugCapture = getConnectionDebugCaptureStatus();
+  manifest.verboseLogging = isVerboseLoggingEnabled();
+  manifest.logTailDebugInfoLines = logTailDebugInfoLines;
   return manifest;
 }
 
@@ -201,14 +228,15 @@ Contents:
 }
 
 /**
- * Scrub MeshCore CLI secrets (`set wifi.pwd`, `set pin`, `get wifi.pwd` replies, …) from a log
- * buffer. The renderer already redacts before logging; this catches older builds' lines. The
- * debug snapshot gets the JSON-string variant so it stays valid JSON.
+ * Scrub MeshCore CLI secrets (`set wifi.pwd`, `set pin`, `get wifi.pwd` replies, …) and MeshCom
+ * sensitive `--` args (`--passwd`, `--setpwd`, …) from a log buffer. The renderer already
+ * redacts before logging; this catches older builds' lines. The debug snapshot gets the
+ * MeshCore JSON-string variant so it stays valid JSON.
  */
 export function redactMeshcoreCliSecretsInLog(log: Buffer): Buffer {
   if (log.length === 0) return log;
   const text = log.toString('utf8');
-  const redacted = redactMeshcoreCliSecretsInText(text);
+  const redacted = redactMeshcomSecretsInText(redactMeshcoreCliSecretsInText(text));
   return redacted === text ? log : Buffer.from(redacted, 'utf8');
 }
 
@@ -256,32 +284,46 @@ export function extractLxmfOutboundLogSlice(...logChunks: Buffer[]): Buffer {
   return Buffer.from(capped.join('\n') + (capped.length ? '\n' : ''), 'utf8');
 }
 
-async function readFileOrEmpty(filePath: string): Promise<Buffer> {
-  try {
-    return await fs.promises.readFile(filePath);
-  } catch (e: unknown) {
-    console.debug(
-      '[main/support-bundle] catch:',
-      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-    );
-
-    return Buffer.alloc(0);
-  }
-}
-
-/** Read the last `maxBytes` of a file (or the whole file if smaller). */
+/**
+ * Read the last `maxBytes` of a file (or the whole file if smaller).
+ * When truncated, drop the partial first line so redaction sees complete command lines;
+ * if the tail has no newline, return empty.
+ */
 async function readFileTailOrEmpty(filePath: string, maxBytes: number): Promise<Buffer> {
   try {
     // Open first, then fstat/read via the same handle (avoids CodeQL js/file-system-race TOCTOU).
-    const fh = await fs.promises.open(filePath, 'r');
+    const fh = await fs.promises.open(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0),
+    );
     try {
       const st = await fh.stat();
       if (st.size <= maxBytes) {
-        return await fh.readFile();
+        const cap = Math.min(st.size, maxBytes);
+        const buf = Buffer.alloc(cap);
+        let offset = 0;
+        while (offset < cap) {
+          const { bytesRead } = await fh.read(buf, offset, cap - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        return buf.subarray(0, offset);
       }
+      const windowStart = st.size - maxBytes;
       const buf = Buffer.alloc(maxBytes);
-      const { bytesRead } = await fh.read(buf, 0, maxBytes, st.size - maxBytes);
-      return buf.subarray(0, bytesRead);
+      const { bytesRead } = await fh.read(buf, 0, maxBytes, windowStart);
+      const slice = buf.subarray(0, bytesRead);
+      // Preserve a window that already starts at a line boundary; otherwise drop the partial first line.
+      let beginsAtLineBoundary = windowStart === 0;
+      if (windowStart > 0) {
+        const prev = Buffer.alloc(1);
+        const { bytesRead: prevRead } = await fh.read(prev, 0, 1, windowStart - 1);
+        beginsAtLineBoundary = prevRead === 1 && prev[0] === 0x0a;
+      }
+      if (beginsAtLineBoundary) return slice;
+      const nl = slice.indexOf(0x0a);
+      if (nl < 0) return Buffer.alloc(0);
+      return slice.subarray(nl + 1);
     } finally {
       await fh.close();
     }
@@ -296,11 +338,21 @@ async function readFileTailOrEmpty(filePath: string, maxBytes: number): Promise<
 }
 
 async function atomicWriteFile(destPath: string, data: Buffer): Promise<void> {
-  const tmpPath = `${destPath}.tmp`;
-  await fs.promises.writeFile(tmpPath, data);
+  const tmpPath = joinUnderRoot(path.dirname(destPath), `.mesh-sb-${randomUUID()}.tmp`);
+  const fh = await fs.promises.open(tmpPath, 'wx', 0o600);
   try {
-    if (process.platform === 'win32' && fs.existsSync(destPath)) {
-      await fs.promises.rm(destPath, { force: true });
+    try {
+      await fh.writeFile(data);
+    } finally {
+      await fh.close();
+    }
+    try {
+      await fs.promises.chmod(tmpPath, 0o600);
+    } catch (e: unknown) {
+      console.debug(
+        '[main/support-bundle] chmod temp (non-fatal on Windows):',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
     }
     await fs.promises.rename(tmpPath, destPath);
   } catch (err) {
@@ -327,9 +379,9 @@ export function isSupportBundleMode(value: unknown): value is SupportBundleMode 
   return value === 'github' || value === 'developer';
 }
 
-function assertGitHubSupportBundleAllowlist(zip: JSZip): void {
-  for (const [name, entry] of Object.entries(zip.files)) {
-    if (!entry.dir && !GITHUB_SUPPORT_BUNDLE_ALLOWLIST.has(name)) {
+function assertGitHubSupportBundleAllowlist(entryNames: readonly string[]): void {
+  for (const name of entryNames) {
+    if (!GITHUB_SUPPORT_BUNDLE_ALLOWLIST.has(name)) {
       throw new Error(`GitHub support bundle contains non-public entry: ${name}`);
     }
   }
@@ -344,37 +396,55 @@ export async function buildSupportBundleZip(
   validateDebugSnapshotJson(debugSnapshotJson);
   await flushLogBeforeQuit();
 
-  const zip = new JSZip();
-  zip.file('debug-snapshot.json', redactMeshcoreCliSecretsInJsonText(debugSnapshotJson));
+  const entries: Record<string, Uint8Array> = {};
+  const addEntry = (name: string, data: string | Uint8Array): void => {
+    entries[name] = typeof data === 'string' ? strToU8(data) : data;
+  };
+  // Re-compact after redaction so pretty-printed snapshots from older clients stay small.
+  const redactedSnapshot = redactMeshcoreCliSecretsInJsonText(debugSnapshotJson);
+  let snapshotForZip = redactedSnapshot;
+  try {
+    snapshotForZip = JSON.stringify(JSON.parse(redactedSnapshot) as unknown);
+  } catch (e: unknown) {
+    console.debug(
+      '[main/support-bundle] snapshot recompact skipped:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+  }
+  addEntry('debug-snapshot.json', snapshotForZip);
 
   const logPath = getLogPath();
   const logDir = path.dirname(logPath);
-  const currentLog = redactMeshcoreCliSecretsInLog(await readFileOrEmpty(logPath));
-  zip.file('mesh-client.log', currentLog);
+  const currentLog = redactMeshcoreCliSecretsInLog(
+    await readFileTailOrEmpty(logPath, MAX_SUPPORT_BUNDLE_LOG_BYTES),
+  );
+  addEntry('mesh-client.log', currentLog);
 
   const backupPath = path.join(logDir, LOG_BACKUP_FILENAME);
   let backupLog: Buffer = Buffer.alloc(0);
   if (fs.existsSync(backupPath)) {
     backupLog = redactMeshcoreCliSecretsInLog(
-      await readFileTailOrEmpty(backupPath, MAX_SUPPORT_BUNDLE_LOG_BACKUP_BYTES),
+      await readFileTailOrEmpty(backupPath, MAX_SUPPORT_BUNDLE_LOG_BYTES),
     );
-    zip.file(LOG_BACKUP_FILENAME, backupLog);
+    addEntry(LOG_BACKUP_FILENAME, backupLog);
   }
 
-  zip.file('manifest.json', JSON.stringify(buildManifest(mode), null, 2));
-  zip.file('README.txt', buildReadme(mode));
+  const logTailDebugInfoLines =
+    countDebugInfoLogLines(currentLog) + countDebugInfoLogLines(backupLog);
+  addEntry('manifest.json', JSON.stringify(buildManifest(mode, logTailDebugInfoLines)));
+  addEntry('README.txt', buildReadme(mode));
 
   if (mode === 'developer') {
     const mecpLogPath = path.join(logDir, 'mecp-received.log');
-    const mecpLog = await readFileOrEmpty(mecpLogPath);
+    const mecpLog = await readFileTailOrEmpty(mecpLogPath, MAX_SUPPORT_BUNDLE_LOG_BYTES);
     if (mecpLog.length > 0) {
-      zip.file('mecp-received.log', mecpLog);
+      addEntry('mecp-received.log', mecpLog);
     }
     const mecpBackupPath = path.join(logDir, 'mecp-received.log.1');
     if (fs.existsSync(mecpBackupPath)) {
-      zip.file(
+      addEntry(
         'mecp-received.log.1',
-        await readFileTailOrEmpty(mecpBackupPath, MAX_SUPPORT_BUNDLE_LOG_BACKUP_BYTES),
+        await readFileTailOrEmpty(mecpBackupPath, MAX_SUPPORT_BUNDLE_LOG_BYTES),
       );
     }
 
@@ -384,18 +454,18 @@ export async function buildSupportBundleZip(
     const tempDbPath = path.join(tempDbDir, 'mesh-client.db');
     try {
       exportDatabase(tempDbPath);
-      zip.file('mesh-client.db', await fs.promises.readFile(tempDbPath));
+      addEntry('mesh-client.db', await fs.promises.readFile(tempDbPath));
     } finally {
       await fs.promises.rm(tempDbDir, { recursive: true, force: true });
     }
 
     const reticulumArtifacts = readReticulumDeveloperArtifacts();
     if (reticulumArtifacts.config) {
-      zip.file('reticulum/config', reticulumArtifacts.config);
+      addEntry('reticulum/config', reticulumArtifacts.config);
     }
     // Always include stack state so a missing PN preferred/config is unambiguous
     // (present-but-placeholder vs silently omitted, as in the w0rmt dump).
-    zip.file(
+    addEntry(
       'reticulum/mesh_client_stack.json',
       reticulumArtifacts.stackJson ??
         Buffer.from(
@@ -410,7 +480,7 @@ export async function buildSupportBundleZip(
     // Always include the cascade/outbound slice, even when empty, with a header note so
     // the absence of PN deposit lines is explicit rather than a missing file.
     const lxmfSlice = extractLxmfOutboundLogSlice(backupLog, currentLog);
-    zip.file(
+    addEntry(
       'reticulum/lxmf-outbound.log',
       lxmfSlice.length > 0
         ? lxmfSlice
@@ -420,9 +490,9 @@ export async function buildSupportBundleZip(
           ),
     );
   } else {
-    assertGitHubSupportBundleAllowlist(zip);
+    assertGitHubSupportBundleAllowlist(Object.keys(entries));
   }
 
-  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buf = await zipEntriesToBuffer(entries, 6);
   await atomicWriteFile(destZipPath, buf);
 }

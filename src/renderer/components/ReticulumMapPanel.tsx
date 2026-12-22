@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import L from 'leaflet';
 import { ExternalLink, Globe, MapPin, RefreshCw } from 'lucide-react-motion';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Marker, Popup, useMap } from 'react-leaflet';
 
@@ -78,16 +78,23 @@ function buildMarkerIcon(color: string): L.DivIcon {
 
 export interface ReticulumMapPanelProps {
   stackConfigured: boolean;
+  isActive?: boolean;
   onPeerClick?: (peerHash: string) => void;
   onOpenRmapSettings?: () => void;
   onOpenAppGpsSettings?: () => void;
+  /** Pop-out control rendered beside the docs link. */
+  windowActions?: React.ReactNode;
 }
 
-export default function ReticulumMapPanel({
+const EMPTY_PEERS_MAP: ReturnType<typeof useReticulumPeerStore.getState>['peers'] = new Map();
+
+function ReticulumMapPanel({
   stackConfigured,
+  isActive = true,
   onPeerClick,
   onOpenRmapSettings,
   onOpenAppGpsSettings,
+  windowActions,
 }: ReticulumMapPanelProps) {
   const { t } = useTranslation();
   const { addToast } = useToast();
@@ -107,7 +114,7 @@ export default function ReticulumMapPanel({
   const setLoading = useReticulumDiscoveryMapStore((s) => s.setLoading);
   const clearDiscovered = useReticulumDiscoveryMapStore((s) => s.clear);
 
-  const peers = useReticulumPeerStore((s) => s.peers);
+  const peers = useReticulumPeerStore((s) => (isActive ? s.peers : EMPTY_PEERS_MAP));
   const [filter, setFilter] = useState<RmapInterfaceFilter>('all');
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [flyTarget, setFlyTarget] = useState<MapFlyTarget | null>(null);
@@ -144,13 +151,14 @@ export default function ReticulumMapPanel({
   }, []);
 
   const refresh = useCallback(async () => {
+    const generation = ++refreshGenerationRef.current;
+    setRefreshError(null);
     if (!stackConfigured) {
+      setLoading(false);
       clearDiscovered();
       return;
     }
-    const generation = ++refreshGenerationRef.current;
     setLoading(true);
-    setRefreshError(null);
     try {
       const running = await isReticulumSidecarRunning();
       if (generation !== refreshGenerationRef.current) return;
@@ -173,12 +181,16 @@ export default function ReticulumMapPanel({
   }, [clearDiscovered, setDiscovered, setLoading, stackConfigured]);
 
   useEffect(() => {
+    if (!isActive) return;
     void refresh();
-    const id = window.setInterval(() => void refresh(), REFRESH_MS);
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refresh();
+    }, REFRESH_MS);
     return () => {
       window.clearInterval(id);
     };
-  }, [refresh]);
+  }, [isActive, refresh]);
 
   const layout = useMemo(
     () => joinRmapDiscoveryWithPeers(discovered, [...peers.values()]),
@@ -300,6 +312,7 @@ export default function ReticulumMapPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <DocsSiteLink href={MAPS_DOCS_URL} />
+          {windowActions}
           <a
             href={RMAP_GLOBAL_MAP_URL}
             target="_blank"
@@ -375,8 +388,10 @@ export default function ReticulumMapPanel({
           initialZoom={initialViewport.zoom}
           defaultCenter={DEFAULT_CENTER}
           defaultZoom={DEFAULT_ZOOM}
+          protocol="reticulum"
           fit={{ mode: 'bounds', points: fitPoints, shouldFitOnMount }}
           hasAnyPositions={hasMapPositions}
+          hasRestoredViewport={savedViewport != null}
           onLocateMe={locateMe}
           controlsBefore={
             <div className={MAP_CHIP_CLASS}>
@@ -405,8 +420,8 @@ export default function ReticulumMapPanel({
           beforeTiles={<MapFlyToController target={flyTarget} />}
           overlay={
             emptyReason ? (
-              <div className="bg-ink-950/40 pointer-events-none absolute inset-0 z-[500] flex items-center justify-center p-6">
-                <div className="border-ink-700 bg-ink-900/90 pointer-events-auto max-w-md rounded-lg border border-dashed p-6 text-center">
+              <div className="bg-ink-950/40 pointer-events-none absolute inset-0 z-[1005] flex items-end justify-center px-4 pt-28 pb-6 sm:items-center sm:p-6">
+                <div className="border-ink-700 bg-ink-900/95 pointer-events-auto max-w-md rounded-lg border border-dashed p-5 text-center sm:p-6">
                   <MapPin className="text-muted mx-auto h-8 w-8" aria-hidden />
                   <p className="text-ink-300 mt-2 text-sm">
                     {t(`reticulumMap.empty.${emptyReason}`)}
@@ -414,23 +429,28 @@ export default function ReticulumMapPanel({
                   {emptyReason === 'noDiscoveries' ? (
                     <p className="text-muted mt-2 text-xs">{t('reticulumMap.empty.hint')}</p>
                   ) : null}
-                  {emptyReason === 'stackOff' && onOpenRmapSettings ? (
-                    <button
-                      type="button"
-                      className="mt-3 text-xs text-cyan-400 underline"
-                      onClick={onOpenRmapSettings}
-                    >
-                      {t('reticulumMap.openPublishSettings')}
-                    </button>
-                  ) : null}
-                  {!selfCoords && onOpenAppGpsSettings ? (
-                    <button
-                      type="button"
-                      className="mt-3 text-xs text-cyan-400 underline"
-                      onClick={onOpenAppGpsSettings}
-                    >
-                      {t('reticulumRmapDiscovery.openAppGps')}
-                    </button>
+                  {(emptyReason === 'stackOff' && onOpenRmapSettings) ||
+                  (!selfCoords && onOpenAppGpsSettings) ? (
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
+                      {emptyReason === 'stackOff' && onOpenRmapSettings ? (
+                        <button
+                          type="button"
+                          className="text-xs text-cyan-400 underline"
+                          onClick={onOpenRmapSettings}
+                        >
+                          {t('reticulumMap.openPublishSettings')}
+                        </button>
+                      ) : null}
+                      {!selfCoords && onOpenAppGpsSettings ? (
+                        <button
+                          type="button"
+                          className="text-xs text-cyan-400 underline"
+                          onClick={onOpenAppGpsSettings}
+                        >
+                          {t('reticulumRmapDiscovery.openAppGps')}
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
               </div>
@@ -606,3 +626,5 @@ export default function ReticulumMapPanel({
     </div>
   );
 }
+
+export default memo(ReticulumMapPanel);

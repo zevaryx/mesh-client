@@ -8,6 +8,7 @@ import {
   MESHCORE_ROOM_MESSAGE_CHANNEL,
 } from '../shared/meshcoreContactHwLabels';
 import { MESHCORE_DM_MESSAGE_CHANNEL } from '../shared/meshcoreMessageChannel';
+import { OFFLINE_MESHCORE_IDENTITY_ID } from '../shared/offlineProtocolIdentityIds';
 import { joinUnderRoot } from '../shared/pathUnderRoot';
 import {
   clearMeshcoreRoomsOn,
@@ -16,6 +17,7 @@ import {
   deleteMeshcoreContactsNeverAdvertisedOn,
   deleteMeshcoreMessagesForRoomServerIds,
   deleteOrphanMeshcoreRoomMessagesOn,
+  deleteUnresolvedMeshcoreRoomMessageOn,
   pruneMeshcoreContactsByCountOn,
 } from './database';
 import { NodeSqliteDB } from './db-compat';
@@ -41,12 +43,12 @@ describe('meshcore room message cascade SQL', () => {
     runSchemaUpgrade(db);
 
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(0x1001, ROOM_PUBKEY, MESHCORE_CONTACT_TYPE_ROOM, 1_700_000_000);
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(0x2002, OTHER_PUBKEY, 1, 1_700_000_000);
 
     const insertMsg = db.prepareOnce(
@@ -81,10 +83,150 @@ describe('meshcore room message cascade SQL', () => {
     ).toBe(0);
 
     db.prepareOnce('DELETE FROM meshcore_contacts WHERE node_id = 0x1001').run();
-    expect(deleteOrphanMeshcoreRoomMessagesOn(db)).toBe(1);
+    expect(deleteOrphanMeshcoreRoomMessagesOn(db, OFFLINE_MESHCORE_IDENTITY_ID)).toBe(1);
     expect(
       (db.prepareOnce('SELECT COUNT(*) as c FROM meshcore_messages').get() as { c: number }).c,
     ).toBe(1);
+
+    db.close();
+  });
+
+  it('deletes only the unresolved Unknown room copy', () => {
+    dir = mkdtempSync(joinUnderRoot(tmpdir(), 'mesh-mc-room-unknown-'));
+    const db = new NodeSqliteDB(joinUnderRoot(dir, 'test.db'));
+    db.pragma('journal_mode = WAL');
+    runSchemaUpgrade(db);
+    const insert = db.prepareOnce(
+      `INSERT INTO meshcore_messages
+        (identity_id, sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'acked', ?)`,
+    );
+    insert.run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      null,
+      'Unknown',
+      'same text',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1_700_000_500_000,
+      0x1001,
+    );
+    insert.run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      0x41,
+      'Bob',
+      'same text',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1_700_000_500_000,
+      0x1001,
+    );
+    insert.run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      null,
+      'Unknown',
+      'other',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1_700_000_500_000,
+      0x1001,
+    );
+    expect(
+      deleteUnresolvedMeshcoreRoomMessageOn(db, OFFLINE_MESHCORE_IDENTITY_ID, {
+        roomServerId: 0x1001,
+        timestamp: 1_700_000_500_000,
+        payload: 'same text',
+      }).changes,
+    ).toBe(1);
+    expect(
+      db
+        .prepareOnce(
+          'SELECT sender_name, payload FROM meshcore_messages ORDER BY payload, sender_name',
+        )
+        .all(),
+    ).toEqual([
+      { sender_name: 'Unknown', payload: 'other' },
+      { sender_name: 'Bob', payload: 'same text' },
+    ]);
+    db.close();
+  });
+
+  it('a profile contact delete does not remove another profile’s orphan room posts', () => {
+    dir = mkdtempSync(joinUnderRoot(tmpdir(), 'mesh-mc-orphan-identity-'));
+    const db = new NodeSqliteDB(joinUnderRoot(dir, 'test.db'));
+    db.pragma('journal_mode = WAL');
+    runSchemaUpgrade(db);
+    const travelId = 'mp:travel:mc';
+    db.prepareOnce(
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
+    ).run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      0x1001,
+      ROOM_PUBKEY,
+      MESHCORE_CONTACT_TYPE_ROOM,
+      1_700_000_000,
+    );
+    const insertMsg = db.prepareOnce(
+      `INSERT INTO meshcore_messages (identity_id, sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'acked', ?)`,
+    );
+    insertMsg.run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      0x3003,
+      'Alice',
+      'home orphan',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1_700_000_100_000,
+      0x9999,
+    );
+    insertMsg.run(
+      travelId,
+      0x3003,
+      'Alice',
+      'travel orphan',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1_700_000_200_000,
+      0x9999,
+    );
+
+    expect(deleteMeshcoreContactOn(db, OFFLINE_MESHCORE_IDENTITY_ID, 0x1001).changes).toBe(1);
+    const remaining = db
+      .prepareOnce('SELECT identity_id, payload FROM meshcore_messages ORDER BY id')
+      .all() as { identity_id: string; payload: string }[];
+    expect(remaining).toEqual([{ identity_id: travelId, payload: 'travel orphan' }]);
+
+    db.close();
+  });
+
+  it('never-advertised prune does not delete another profile’s orphan room posts', () => {
+    dir = mkdtempSync(joinUnderRoot(tmpdir(), 'mesh-mc-prune-identity-'));
+    const db = new NodeSqliteDB(joinUnderRoot(dir, 'test.db'));
+    db.pragma('journal_mode = WAL');
+    runSchemaUpgrade(db);
+    const travelId = 'mp:travel:mc';
+    db.prepareOnce(
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES (?, ?, ?, 1, NULL, 0, 0)`,
+    ).run(OFFLINE_MESHCORE_IDENTITY_ID, 0x2002, OTHER_PUBKEY);
+    const insertMsg = db.prepareOnce(
+      `INSERT INTO meshcore_messages (identity_id, sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'acked', ?)`,
+    );
+    insertMsg.run(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+      1,
+      'Alice',
+      'home orphan',
+      MESHCORE_ROOM_MESSAGE_CHANNEL,
+      1,
+      0x9999,
+    );
+    insertMsg.run(travelId, 1, 'Alice', 'travel orphan', MESHCORE_ROOM_MESSAGE_CHANNEL, 2, 0x9999);
+
+    expect(deleteMeshcoreContactsNeverAdvertisedOn(db)).toBe(1);
+    expect(
+      (db.prepareOnce('SELECT payload FROM meshcore_messages').all() as { payload: string }[]).map(
+        (row) => row.payload,
+      ),
+    ).toEqual(['travel orphan']);
 
     db.close();
   });
@@ -96,15 +238,15 @@ describe('meshcore room message cascade SQL', () => {
     runSchemaUpgrade(db);
 
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(0x1001, ROOM_PUBKEY, MESHCORE_CONTACT_TYPE_ROOM, 1_700_000_000);
     db.prepareOnce(
       `INSERT INTO meshcore_messages (sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id)
        VALUES (?, ?, ?, ?, ?, 'acked', ?)`,
     ).run(0x3003, 'Alice', 'hi room', MESHCORE_ROOM_MESSAGE_CHANNEL, 1_700_000_100_000, 0x1001);
 
-    expect(deleteMeshcoreContactOn(db, 0x1001).changes).toBe(1);
+    expect(deleteMeshcoreContactOn(db, 'offline-meshcore', 0x1001).changes).toBe(1);
     expect(
       (db.prepareOnce('SELECT COUNT(*) as c FROM meshcore_contacts').get() as { c: number }).c,
     ).toBe(0);
@@ -139,7 +281,7 @@ describe('meshcore room message cascade SQL', () => {
        VALUES (?, ?, ?, ?, ?, 'acked', ?)`,
     ).run(0x4004, 'Alice', 'room c', MESHCORE_ROOM_MESSAGE_CHANNEL, 1_700_000_200_000, 0x3003);
 
-    expect(clearMeshcoreRoomsOn(db).changes).toBe(2);
+    expect(clearMeshcoreRoomsOn(db, 'offline-meshcore').changes).toBe(2);
     expect(
       (db.prepareOnce('SELECT COUNT(*) as c FROM meshcore_contacts').get() as { c: number }).c,
     ).toBe(2);
@@ -159,12 +301,12 @@ describe('meshcore room message cascade SQL', () => {
     const CHAT_PEER = 0x2002;
     const SELF = 0x3003;
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(ROOM, ROOM_PUBKEY, MESHCORE_CONTACT_TYPE_ROOM, 1_700_000_000);
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(CHAT_PEER, OTHER_PUBKEY, 1, 1_700_000_000);
     const insertMessage = db.prepareOnce(
       `INSERT INTO meshcore_messages (sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id, to_node)
@@ -189,7 +331,7 @@ describe('meshcore room message cascade SQL', () => {
       SELF,
     );
 
-    expect(clearMeshcoreRoomsOn(db).changes).toBe(1);
+    expect(clearMeshcoreRoomsOn(db, 'offline-meshcore').changes).toBe(1);
     expect(
       (
         db
@@ -216,15 +358,15 @@ describe('meshcore room message cascade SQL', () => {
     const CHAT_PEER = 0x2002;
     const SELF = 0x3003;
     db.prepareOnce(
-      `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-       VALUES (?, ?, ?, ?, 0, 0)`,
+      `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
     ).run(CHAT_PEER, OTHER_PUBKEY, 1, 1_700_000_000);
     db.prepareOnce(
       `INSERT INTO meshcore_messages (sender_id, sender_name, payload, channel_idx, timestamp, status, room_server_id, to_node)
        VALUES (?, ?, ?, ?, ?, 'acked', ?, ?)`,
     ).run(CHAT_PEER, 'Bob', 'hello', MESHCORE_DM_MESSAGE_CHANNEL, 1_700_000_200_000, null, SELF);
 
-    expect(deleteMeshcoreContactOn(db, CHAT_PEER).changes).toBe(1);
+    expect(deleteMeshcoreContactOn(db, 'offline-meshcore', CHAT_PEER).changes).toBe(1);
     expect(
       (db.prepareOnce('SELECT COUNT(*) as c FROM meshcore_messages').get() as { c: number }).c,
     ).toBe(1);
@@ -253,8 +395,8 @@ describe('meshcore room message cascade SQL', () => {
       db.pragma('journal_mode = WAL');
       runSchemaUpgrade(db);
       const insertContact = db.prepareOnce(
-        `INSERT INTO meshcore_contacts (node_id, public_key, contact_type, last_advert, favorited, on_radio)
-         VALUES (?, ?, ?, ?, 0, 0)`,
+        `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+       VALUES ('offline-meshcore', ?, ?, ?, ?, 0, 0)`,
       );
       insertContact.run(ROOM_WITH_POSTS, ROOM_PUBKEY, MESHCORE_CONTACT_TYPE_ROOM, lastAdvert);
       insertContact.run(
@@ -368,6 +510,42 @@ describe('meshcore room message cascade SQL', () => {
       expect(contactIds(db)).toEqual(KEPT);
       expect(roomPostCount(db)).toBe(1);
       expect(dmShapedRowCount(db)).toBe(3);
+      db.close();
+    });
+
+    it('count cap prune does not delete another identity when one identity overflows', () => {
+      const db = openDb('mesh-mc-prune-cap-iso-', sixtyDaysAgo);
+      const homeId = 'offline-meshcore';
+      const travelId = 'mp:chicago:mc';
+      // Flood travel identity with deletable contacts past the Home identity's count.
+      const insertTravel = db.prepareOnce(
+        `INSERT INTO meshcore_contacts (identity_id, node_id, public_key, contact_type, last_advert, favorited, on_radio)
+         VALUES (?, ?, ?, 1, ?, 0, 0)`,
+      );
+      for (let i = 0; i < 20; i++) {
+        const hexByte = (i % 256).toString(16).padStart(2, '0');
+        insertTravel.run(travelId, 0x9000 + i, hexByte.repeat(32), sixtyDaysAgo);
+      }
+      const homeBefore = (
+        db
+          .prepareOnce('SELECT COUNT(*) as c FROM meshcore_contacts WHERE identity_id = ?')
+          .get(homeId) as { c: number }
+      ).c;
+      expect(pruneMeshcoreContactsByCountOn(db, homeBefore)).toBeGreaterThan(0);
+      expect(
+        (
+          db
+            .prepareOnce('SELECT COUNT(*) as c FROM meshcore_contacts WHERE identity_id = ?')
+            .get(homeId) as { c: number }
+        ).c,
+      ).toBe(homeBefore);
+      expect(
+        (
+          db
+            .prepareOnce('SELECT COUNT(*) as c FROM meshcore_contacts WHERE identity_id = ?')
+            .get(travelId) as { c: number }
+        ).c,
+      ).toBe(homeBefore);
       db.close();
     });
   });

@@ -22,7 +22,7 @@ import {
   type WebBridgePickFilesRequest,
 } from '../../shared/webBridgeProtocol';
 
-type Listener = (event: unknown, ...args: unknown[]) => void;
+export type Listener = (event: unknown, ...args: unknown[]) => void;
 
 export interface HeadlessFileTransferDeps {
   on: (channel: string, listener: Listener) => unknown;

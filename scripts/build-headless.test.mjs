@@ -38,8 +38,7 @@ describe('build-headless', () => {
   });
 
   it('keeps the server bundle self-contained', () => {
-    // Only dbus-next's optional X11 session-bus lookup (BlueZ uses the system bus).
-    expect(HEADLESS_SERVER_EXTERNALS).toEqual(['x11']);
+    expect(HEADLESS_SERVER_EXTERNALS).toEqual([]);
     expect(HEADLESS_FORBIDDEN_PACKAGES).toEqual(['electron', 'electron-updater']);
   });
 

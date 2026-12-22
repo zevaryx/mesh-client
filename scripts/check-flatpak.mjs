@@ -2,7 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import yaml from 'js-yaml';
+import * as yaml from 'js-yaml';
 import { offlinePnpmEnvContractViolations } from './flatpakOfflinePnpmEnv.mjs';
 import {
   flatpakWorkflowGeneratorInstallViolations,
@@ -15,6 +15,7 @@ import {
   FLATPAK_BUILDER_IMAGE,
 } from './flatpak-builder-provenance.mjs';
 import { metainfoVersionMismatchMessage } from './metainfoRelease.mjs';
+import { readElectronVersionFromProject } from './sync-flatpak-electron.mjs';
 import { FLATPAK_BUILD_INFO_EXPORT_SNIPPET } from './write-flatpak-ci-build-info.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -133,6 +134,8 @@ function checkManifestAppId() {
 }
 
 function electronVersionFromPackage(pkg) {
+  const locked = readElectronVersionFromProject(PKG);
+  if (locked) return locked;
   if (!pkg) return null;
   const spec = pkg.devDependencies?.electron ?? pkg.dependencies?.electron;
   if (typeof spec !== 'string') return null;
@@ -370,8 +373,22 @@ function checkWrapperLaunchPaths() {
     return violations;
   }
 
-  const sh = fs.readFileSync(WRAPPER, 'utf8');
-  const rel = path.relative(ROOT, WRAPPER);
+  return wrapperLaunchContractViolations(
+    fs.readFileSync(WRAPPER, 'utf8'),
+    path.relative(ROOT, WRAPPER),
+  );
+}
+
+/**
+ * Launch-path contract for `flatpak/mesh-client-wrapper.sh`. Exported so a test can mutate
+ * the real script and prove each rule fails.
+ *
+ * @param {string} sh
+ * @param {string} rel
+ * @returns {{ file: string, message: string }[]}
+ */
+export function wrapperLaunchContractViolations(sh, rel) {
+  const violations = [];
 
   if (!sh.includes(EXPECTED_MAIN)) {
     violations.push({
@@ -420,6 +437,49 @@ function checkWrapperLaunchPaths() {
       file: rel,
       message:
         'wrapper must detect Chromium "No usable sandbox!" fatal and retry with --no-sandbox on hardened hosts',
+    });
+  }
+
+  // Root-run containers (CI's flatpak-builder image, homelab hosts): Chromium cannot create
+  // a sandbox there. Do not silently drop it — the renderer fetches peer-controlled content
+  // (Nomad media) and the outer Flatpak sandbox still grants home/device/network/BlueZ.
+  if (!/(?:^|\n)\s*if \[ "\$\(id -u\)" = "0" \]/.test(sh)) {
+    violations.push({
+      file: rel,
+      message:
+        'wrapper must detect a root launch (id -u = 0) and refuse it instead of running unsandboxed',
+    });
+  }
+
+  if (/electron_args="\$\{electron_args\} --no-sandbox"/.test(sh)) {
+    violations.push({
+      file: rel,
+      message:
+        'wrapper must not auto-add --no-sandbox to electron_args; a root launch must opt in via MESH_CLIENT_NO_SANDBOX=1',
+    });
+  }
+
+  if (!/MESH_CLIENT_NO_SANDBOX/.test(sh)) {
+    violations.push({
+      file: rel,
+      message: 'wrapper must keep the explicit MESH_CLIENT_NO_SANDBOX=1 escape hatch',
+    });
+  }
+
+  if (/grep\s+-[A-Za-z]*[^\n]*Running as root without --no-sandbox/.test(sh)) {
+    violations.push({
+      file: rel,
+      message:
+        'wrapper must not auto-retry a root launch with --no-sandbox; require the explicit opt-in',
+    });
+  }
+
+  // POSIX sh: `$?` after `fi` is always 0, so the failure code must be captured in the
+  // else branch or the wrapper reports success after a crash.
+  if (!/else\s*\n\s*retry_code=\$\?/.test(sh)) {
+    violations.push({
+      file: rel,
+      message: 'wrapper must capture the first-attempt exit code inside the else branch',
     });
   }
 
@@ -642,14 +702,204 @@ export function flatpakStepRunCopiesImageRuntimes(run) {
  * @param {string} fileLabel
  * @returns {{ file: string, message: string }[]}
  */
-export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
+/**
+ * Per-step facts for the Flatpak test-build workflow contract.
+ *
+ * @param {unknown} step
+ * @returns {{
+ *   buildInfoWriter: boolean,
+ *   runtimeWritableCopy: boolean,
+ *   dispatchRename: boolean,
+ *   archNamedBundle: boolean,
+ *   deferredUpload: boolean,
+ *   directFlatpakUpload: boolean,
+ * }}
+ */
+/** @param {unknown} step @param {string} run */
+function flatpakStepDispatchRename(step, run) {
+  return (
+    /(?:^|\n)\s*node\s+scripts\/rename-test-build-artifacts\.mjs\b/.test(run) &&
+    /(?:^|\s)--flatpak\b/.test(run) &&
+    typeof step.if === 'string' &&
+    step.if.includes('workflow_dispatch')
+  );
+}
+
+/** @param {unknown} step @param {string} run */
+function flatpakStepArchNamedBundle(step, run) {
+  return (
+    typeof step.name === 'string' &&
+    step.name.includes('Name Flatpak bundle for direct download') &&
+    run.includes('FLATPAK_ARCH')
+  );
+}
+
+/** @param {unknown} step @param {Record<string, unknown> | null} withBlock */
+function flatpakStepDefersUpload(step, withBlock) {
+  return (
+    typeof step.uses === 'string' &&
+    step.uses.includes('flatpak-builder') &&
+    withBlock !== null &&
+    (withBlock['upload-artifact'] === false || withBlock['upload-artifact'] === 'false')
+  );
+}
+
+/** @param {unknown} step @param {Record<string, unknown> | null} withBlock */
+function flatpakStepIsDirectUpload(step, withBlock) {
+  return (
+    typeof step.uses === 'string' &&
+    step.uses.includes('upload-artifact@') &&
+    withBlock !== null &&
+    (withBlock.archive === false || withBlock.archive === 'false') &&
+    typeof withBlock.path === 'string' &&
+    withBlock.path.includes('flatpak_bundle.outputs.bundle')
+  );
+}
+
+/**
+ * Per-step facts for the Flatpak test-build workflow contract.
+ *
+ * @param {unknown} step
+ * @returns {{
+ *   buildInfoWriter: boolean,
+ *   runtimeWritableCopy: boolean,
+ *   dispatchRename: boolean,
+ *   archNamedBundle: boolean,
+ *   deferredUpload: boolean,
+ *   directFlatpakUpload: boolean,
+ * }}
+ */
+function flatpakTestBuildStepFacts(step) {
+  if (!step || typeof step !== 'object' || Array.isArray(step)) {
+    return {
+      buildInfoWriter: false,
+      runtimeWritableCopy: false,
+      dispatchRename: false,
+      archNamedBundle: false,
+      deferredUpload: false,
+      directFlatpakUpload: false,
+    };
+  }
+  const run = typeof step.run === 'string' ? step.run : '';
+  const withBlock =
+    step.with && typeof step.with === 'object' && !Array.isArray(step.with) ? step.with : null;
+  return {
+    buildInfoWriter: /(?:^|\n)\s*node\s+scripts\/write-flatpak-ci-build-info\.mjs\b/.test(run),
+    // Overlayfs EXDEV: require an executable (non-comment) cp -a of the image runtimes.
+    runtimeWritableCopy: flatpakStepRunCopiesImageRuntimes(run),
+    dispatchRename: flatpakStepDispatchRename(step, run),
+    archNamedBundle: flatpakStepArchNamedBundle(step, run),
+    deferredUpload: flatpakStepDefersUpload(step, withBlock),
+    directFlatpakUpload: flatpakStepIsDirectUpload(step, withBlock),
+  };
+}
+
+/**
+ * @param {unknown[]} steps
+ * @returns {{
+ *   sawBuildInfoWriter: boolean,
+ *   sawRuntimeWritableCopy: boolean,
+ *   sawDeferredUpload: boolean,
+ *   sawDispatchRename: boolean,
+ *   sawArchNamedBundle: boolean,
+ *   sawDirectFlatpakUpload: boolean,
+ *   builderStepIndex: number,
+ *   runtimeCopyStepIndex: number,
+ * }}
+ */
+function collectFlatpakTestBuildFacts(steps) {
+  const facts = {
+    sawBuildInfoWriter: false,
+    sawRuntimeWritableCopy: false,
+    sawDeferredUpload: false,
+    sawDispatchRename: false,
+    sawArchNamedBundle: false,
+    sawDirectFlatpakUpload: false,
+    builderStepIndex: -1,
+    runtimeCopyStepIndex: -1,
+  };
+  for (let i = 0; i < steps.length; i += 1) {
+    const stepFacts = flatpakTestBuildStepFacts(steps[i]);
+    facts.sawBuildInfoWriter ||= stepFacts.buildInfoWriter;
+    facts.sawDispatchRename ||= stepFacts.dispatchRename;
+    facts.sawArchNamedBundle ||= stepFacts.archNamedBundle;
+    facts.sawDirectFlatpakUpload ||= stepFacts.directFlatpakUpload;
+    if (stepFacts.runtimeWritableCopy) {
+      facts.sawRuntimeWritableCopy = true;
+      if (facts.runtimeCopyStepIndex === -1) facts.runtimeCopyStepIndex = i;
+    }
+    if (stepFacts.deferredUpload) {
+      facts.sawDeferredUpload = true;
+      facts.builderStepIndex = i;
+    }
+  }
+  return facts;
+}
+
+/** @param {ReturnType<typeof collectFlatpakTestBuildFacts>} facts */
+function flatpakTestBuildViolations(facts, fileLabel) {
   const violations = [];
+  if (!facts.sawBuildInfoWriter) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must write flatpak/ci-build-info.json via write-flatpak-ci-build-info.mjs',
+    });
+  }
+  if (!facts.sawRuntimeWritableCopy) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder (overlayfs EXDEV / Invalid cross-device link)',
+    });
+  } else if (
+    facts.builderStepIndex !== -1 &&
+    (facts.runtimeCopyStepIndex === -1 || facts.runtimeCopyStepIndex > facts.builderStepIndex)
+  ) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder',
+    });
+  }
+  if (!facts.sawDeferredUpload) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak-builder must set upload-artifact: false so smoke/rename can run before a single upload',
+    });
+  }
+  if (!facts.sawDispatchRename) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must rename dispatch bundles with rename-test-build-artifacts.mjs --flatpak gated on workflow_dispatch',
+    });
+  }
+  if (!facts.sawArchNamedBundle) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must arch-suffix the bundle basename before archive:false upload (unique per matrix arch)',
+    });
+  }
+  if (!facts.sawDirectFlatpakUpload) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak.yaml must upload the named bundle with upload-artifact archive: false for direct UI download',
+    });
+  }
+  return violations;
+}
+
+export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
-    violations.push({ file: fileLabel, message: 'flatpak.yaml must parse to a mapping' });
-    return violations;
+    return [{ file: fileLabel, message: 'flatpak.yaml must parse to a mapping' }];
   }
 
   const runName = typeof doc['run-name'] === 'string' ? doc['run-name'] : '';
+  const violations = [];
   if (!runName.includes('Build Flatpak (no release)')) {
     violations.push({
       file: fileLabel,
@@ -674,122 +924,114 @@ export function flatpakWorkflowTestBuildContractViolations(doc, fileLabel) {
     return violations;
   }
 
-  let sawBuildInfoWriter = false;
-  let sawRuntimeWritableCopy = false;
-  let sawDeferredUpload = false;
-  let sawDispatchRename = false;
-  let sawArchNamedBundle = false;
-  let sawDirectFlatpakUpload = false;
-  let builderStepIndex = -1;
-  let runtimeCopyStepIndex = -1;
+  const facts = collectFlatpakTestBuildFacts(steps);
+  return [...violations, ...flatpakTestBuildViolations(facts, fileLabel)];
+}
 
-  for (let i = 0; i < steps.length; i += 1) {
-    const step = steps[i];
-    if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
-    const run = typeof step.run === 'string' ? step.run : '';
-    if (/(?:^|\n)\s*node\s+scripts\/write-flatpak-ci-build-info\.mjs\b/.test(run)) {
-      sawBuildInfoWriter = true;
-    }
-    // Overlayfs EXDEV: require an executable (non-comment) cp -a of the image runtimes.
-    if (flatpakStepRunCopiesImageRuntimes(run)) {
-      sawRuntimeWritableCopy = true;
-      if (runtimeCopyStepIndex === -1) runtimeCopyStepIndex = i;
-    }
-    if (
-      /(?:^|\n)\s*node\s+scripts\/rename-test-build-artifacts\.mjs\b/.test(run) &&
-      /(?:^|\s)--flatpak\b/.test(run) &&
-      typeof step.if === 'string' &&
-      step.if.includes('workflow_dispatch')
-    ) {
-      sawDispatchRename = true;
-    }
-    if (
-      typeof step.name === 'string' &&
-      step.name.includes('Name Flatpak bundle for direct download') &&
-      run.includes('FLATPAK_ARCH')
-    ) {
-      sawArchNamedBundle = true;
-    }
-    const withBlock =
-      step.with && typeof step.with === 'object' && !Array.isArray(step.with) ? step.with : null;
-    if (
-      typeof step.uses === 'string' &&
-      step.uses.includes('flatpak-builder') &&
-      withBlock &&
-      (withBlock['upload-artifact'] === false || withBlock['upload-artifact'] === 'false')
-    ) {
-      sawDeferredUpload = true;
-      builderStepIndex = i;
-    }
-    if (
-      typeof step.uses === 'string' &&
-      step.uses.includes('upload-artifact@') &&
-      withBlock &&
-      (withBlock.archive === false || withBlock.archive === 'false') &&
-      typeof withBlock.path === 'string' &&
-      withBlock.path.includes('flatpak_bundle.outputs.bundle')
-    ) {
-      sawDirectFlatpakUpload = true;
-    }
+/**
+ * The in-sandbox launch smoke must fail closed on a crash, keep its pass/fail rule in one
+ * unit-tested place, and opt in explicitly to the root-container launch. An inline rule
+ * previously fell through to `exit 0` for any exit code other than 1-with-tiny-output,
+ * which recorded an Electron "Running as root without --no-sandbox" fatal (exit 133,
+ * SIGTRAP) as a pass for weeks.
+ *
+ * @param {unknown} doc
+ * @param {string} fileLabel
+ * @returns {{ file: string, message: string }[]}
+ */
+export function flatpakWorkflowSmokeContractViolations(doc, fileLabel) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return [{ file: fileLabel, message: 'flatpak.yaml must parse to a mapping' }];
+  }
+  const jobs = doc.jobs;
+  if (!jobs || typeof jobs !== 'object' || Array.isArray(jobs)) {
+    return [{ file: fileLabel, message: 'flatpak.yaml must define jobs' }];
+  }
+  const flatpakJob = jobs.flatpak;
+  const steps =
+    flatpakJob && typeof flatpakJob === 'object' && Array.isArray(flatpakJob.steps)
+      ? flatpakJob.steps
+      : [];
+  const smokeStep = steps.find(
+    (step) =>
+      step &&
+      typeof step === 'object' &&
+      !Array.isArray(step) &&
+      step.name === 'Smoke test Flatpak install',
+  );
+  if (!smokeStep) {
+    return [
+      { file: fileLabel, message: 'flatpak job must define a "Smoke test Flatpak install" step' },
+    ];
   }
 
-  if (!sawBuildInfoWriter) {
+  const run = stripRunCommentLines(typeof smokeStep.run === 'string' ? smokeStep.run : '');
+  const violations = [];
+  if (!/node\s+scripts\/flatpak-smoke-verdict\.mjs/.test(run)) {
     violations.push({
       file: fileLabel,
       message:
-        'flatpak.yaml must write flatpak/ci-build-info.json via write-flatpak-ci-build-info.mjs',
+        'Flatpak smoke must delegate its pass/fail rule to scripts/flatpak-smoke-verdict.mjs (unit-tested) instead of inline greps',
     });
   }
-  if (!sawRuntimeWritableCopy) {
+  if (!/--exit-code\b/.test(run)) {
     violations.push({
       file: fileLabel,
-      message:
-        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder (overlayfs EXDEV / Invalid cross-device link)',
-    });
-  } else if (
-    builderStepIndex !== -1 &&
-    (runtimeCopyStepIndex === -1 || runtimeCopyStepIndex > builderStepIndex)
-  ) {
-    violations.push({
-      file: fileLabel,
-      message:
-        'flatpak.yaml must copy image Flatpak runtimes into a writable layer before flatpak-builder',
+      message: 'Flatpak smoke must pass the captured exit code via --exit-code',
     });
   }
-  if (!sawDeferredUpload) {
+  if (!/\bcode=\$\?/.test(run)) {
     violations.push({
       file: fileLabel,
-      message:
-        'flatpak-builder must set upload-artifact: false so smoke/rename can run before a single upload',
+      message: 'Flatpak smoke must capture the timeout exit code before deciding',
     });
   }
-  if (!sawDispatchRename) {
+  if (/-lt\s+200/.test(run)) {
     violations.push({
       file: fileLabel,
       message:
-        'flatpak.yaml must rename dispatch bundles with rename-test-build-artifacts.mjs --flatpak gated on workflow_dispatch',
+        'Flatpak smoke must not size-sniff output (-lt 200); exit code plus output verdict decides',
     });
   }
-  if (!sawArchNamedBundle) {
+  if (/(?:^|\n)\s*exit\s+0\b/.test(run)) {
     violations.push({
       file: fileLabel,
       message:
-        'flatpak.yaml must arch-suffix the bundle basename before archive:false upload (unique per matrix arch)',
+        'Flatpak smoke must not exit 0 inline; every early exit must fail closed through the verdict module',
     });
   }
-  if (!sawDirectFlatpakUpload) {
+  // The builder container is uid 0. Root launches are refused by the wrapper (no silent
+  // sandbox drop), so this smoke is the one explicit opt-in — and it must stay explicit.
+  if (!/--env=MESH_CLIENT_NO_SANDBOX=1/.test(run)) {
     violations.push({
       file: fileLabel,
       message:
-        'flatpak.yaml must upload the named bundle with upload-artifact archive: false for direct UI download',
+        'Flatpak smoke must launch with --env=MESH_CLIENT_NO_SANDBOX=1 (explicit root-container opt-in)',
     });
   }
   return violations;
 }
 
 /**
+ * Drop shell comment-only lines from a workflow `run:` block before evidence matching.
+ * YAML block scalars preserve `# ...` lines, so a commented-out command must not satisfy
+ * a contract gate (review finding on the Flatpak sidecar smoke).
+ * @param {string} run
+ * @returns {string}
+ */
+export function stripRunCommentLines(run) {
+  return run
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+/**
  * Flatpak MeshCore BLE / Reticulum require an executable sidecar (#1044).
  * Raw GitHub artifact uploads strip +x — workflow must tar-wrap and smoke with test -x.
+ * The payload binary is linked against the Flatpak runtime glibc (26.08 = 2.44), so the
+ * job must zigbuild to the shared 2.35 floor and assert it (docs/ci-cd.md#linux-sidecar-glibc).
+ * A `test -x` alone cannot catch a dynamic-linker abort; the sandbox smoke must execute it.
  *
  * @param {unknown} doc
  * @param {string} fileLabel
@@ -818,11 +1060,27 @@ export function flatpakWorkflowSidecarExecutableContractViolations(doc, fileLabe
     const steps = Array.isArray(sidecarJob.steps) ? sidecarJob.steps : [];
     let sawTarCreate = false;
     let sawTarUpload = false;
+    let sawZigbuild = false;
+    let sawZigTarget = false;
+    let sawGlibcFloorAssert = false;
     for (const step of steps) {
       if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
-      const run = typeof step.run === 'string' ? step.run : '';
+      const run = stripRunCommentLines(typeof step.run === 'string' ? step.run : '');
       if (/tar\s+-cf\b/.test(run) && /mesh-client-reticulum/.test(run)) {
         sawTarCreate = true;
+      }
+      if (/cargo\s+zigbuild\b/.test(run) && /mesh-client-reticulum/.test(run)) {
+        sawZigbuild = true;
+      }
+      if (/--zig-target\b/.test(run)) {
+        sawZigTarget = true;
+      }
+      if (
+        /check-reticulum-sidecar-glibc\.mjs/.test(run) &&
+        /mesh-client-reticulum/.test(run) &&
+        !/--zig-target\b/.test(run)
+      ) {
+        sawGlibcFloorAssert = true;
       }
       const withBlock =
         step.with && typeof step.with === 'object' && !Array.isArray(step.with) ? step.with : null;
@@ -850,6 +1108,20 @@ export function flatpakWorkflowSidecarExecutableContractViolations(doc, fileLabe
         message: 'reticulum-sidecar job must upload a .tar artifact (not the raw binary)',
       });
     }
+    if (!sawZigbuild || !sawZigTarget) {
+      violations.push({
+        file: fileLabel,
+        message:
+          'reticulum-sidecar job must build with cargo zigbuild and resolve the target via --zig-target (glibc 2.35 floor; see docs/ci-cd.md#linux-sidecar-glibc)',
+      });
+    }
+    if (!sawGlibcFloorAssert) {
+      violations.push({
+        file: fileLabel,
+        message:
+          'reticulum-sidecar job must assert the staged ELF glibc floor with scripts/check-reticulum-sidecar-glibc.mjs',
+      });
+    }
   }
 
   const flatpakJob = jobs.flatpak;
@@ -860,9 +1132,10 @@ export function flatpakWorkflowSidecarExecutableContractViolations(doc, fileLabe
   const steps = Array.isArray(flatpakJob.steps) ? flatpakJob.steps : [];
   let sawTarExtract = false;
   let sawSmokeExecutable = false;
+  let sawSmokeRun = false;
   for (const step of steps) {
     if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
-    const run = typeof step.run === 'string' ? step.run : '';
+    const run = stripRunCommentLines(typeof step.run === 'string' ? step.run : '');
     if (/tar\s+-xf\b/.test(run) && /mesh-client-reticulum/.test(run)) {
       sawTarExtract = true;
     }
@@ -872,6 +1145,13 @@ export function flatpakWorkflowSidecarExecutableContractViolations(doc, fileLabe
       )
     ) {
       sawSmokeExecutable = true;
+    }
+    if (
+      /\/app\/lib\/mesh-client\/resources\/reticulum-sidecar\/mesh-client-reticulum\s+--help\b/.test(
+        run,
+      )
+    ) {
+      sawSmokeRun = true;
     }
   }
   if (!sawTarExtract) {
@@ -885,6 +1165,13 @@ export function flatpakWorkflowSidecarExecutableContractViolations(doc, fileLabe
       file: fileLabel,
       message:
         'flatpak smoke must test -x the bundled sidecar (not merely test -f) under /app/lib/mesh-client/resources/reticulum-sidecar/',
+    });
+  }
+  if (!sawSmokeRun) {
+    violations.push({
+      file: fileLabel,
+      message:
+        'flatpak smoke must execute the bundled sidecar (--help) inside the sandbox so dynamic-linker/glibc failures fail the build',
     });
   }
   return violations;
@@ -1152,6 +1439,7 @@ function checkFlatpakWorkflowTestBuildContracts() {
   }
   return [
     ...flatpakWorkflowTestBuildContractViolations(doc, rel),
+    ...flatpakWorkflowSmokeContractViolations(doc, rel),
     ...flatpakWorkflowSidecarExecutableContractViolations(doc, rel),
     ...flatpakWorkflowBuilderProvenanceViolations(doc, rel),
   ];

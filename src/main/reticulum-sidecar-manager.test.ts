@@ -75,6 +75,10 @@ import {
   RETICULUM_WS_MAX_MESSAGE_BYTES,
 } from '../shared/reticulumProxyLimits';
 import {
+  isReticulumStartAbortError,
+  reticulumStartAbortReason,
+} from '../shared/reticulumStartAbort';
+import {
   preferSidecarExitErrorOverFetch,
   ReticulumSidecarManager,
   sidecarChildEnv,
@@ -92,6 +96,8 @@ function mockSidecarProc(pid = 4242): EventEmitter & {
   pid: number;
   kill: ReturnType<typeof vi.fn>;
   stdin: EventEmitter & { end: ReturnType<typeof vi.fn> };
+  stdout: EventEmitter;
+  stderr: EventEmitter;
 } {
   const proc = new EventEmitter() as EventEmitter & {
     pid: number;
@@ -420,6 +426,39 @@ describe('ReticulumSidecarManager', () => {
       expect(warnSpy).not.toHaveBeenCalledWith('mcL0280 [ReticulumSidecar]', reconnect);
       expect(debugSpy).toHaveBeenCalledWith('[ReticulumSidecar]', rst);
       expect(manager.getStatus().interfaceIssueAlert?.tcpResetByPeer).toEqual(['RMAP World']);
+    } finally {
+      await manager.stop();
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+      existsSpy.mockRestore();
+      mkdirSpy.mockRestore();
+    }
+  });
+
+  it('rate-limits repeated TCP connect failures on stderr', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+    const proc = mockSidecarProc();
+    proc.kill.mockImplementation(() => {
+      proc.emit('exit', 0, null);
+    });
+    spawnMock.mockReturnValue(proc);
+
+    const manager = new ReticulumSidecarManager();
+    try {
+      await manager.start();
+      const stderr = (proc as unknown as { stderr: EventEmitter }).stderr;
+      const failed =
+        'WARN rns_interface::tcp: TCP connect failed name=RMAP World error=Connection refused (os error 61)';
+      for (let i = 0; i < 3; i += 1) stderr.emit('data', Buffer.from(`${failed}\n`));
+
+      const failedWarns = warnSpy.mock.calls.filter(([, msg]) =>
+        String(msg).includes('TCP connect failed'),
+      );
+      expect(failedWarns).toEqual([['mcL0280 [ReticulumSidecar]', failed]]);
+      expect(debugSpy).toHaveBeenCalledWith('[ReticulumSidecar]', failed);
     } finally {
       await manager.stop();
       warnSpy.mockRestore();
@@ -952,6 +991,35 @@ describe('ReticulumSidecarManager', () => {
     mkdirSpy.mockRestore();
   });
 
+  it('rejects start promptly with the spawn OS error when the child emits error', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const proc = mockSidecarProc();
+    spawnMock.mockReturnValue(proc);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })),
+    );
+
+    const manager = new ReticulumSidecarManager();
+    const startPromise = manager.start();
+    await vi.waitFor(() => {
+      expect(spawnMock).toHaveBeenCalled();
+    });
+    const startedAt = Date.now();
+    proc.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+
+    await expect(startPromise).rejects.toThrow(/spawn error: spawn EACCES/);
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(manager.getStatus().lastError).toMatch(/spawn error: spawn EACCES/);
+    await manager.stop();
+
+    warnSpy.mockRestore();
+    existsSpy.mockRestore();
+    mkdirSpy.mockRestore();
+  });
+
   it('includes an unterminated stderr line in the exit diagnostic after drain', async () => {
     const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
     const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
@@ -1031,6 +1099,9 @@ describe('ReticulumSidecarManager', () => {
     expect(preferSidecarExitErrorOverFetch('exit 1: boom', new TypeError('fetch failed'))).toBe(
       'exit 1: boom',
     );
+    expect(
+      preferSidecarExitErrorOverFetch('spawn error: EACCES', new TypeError('fetch failed')),
+    ).toBe('spawn error: EACCES');
     expect(
       preferSidecarExitErrorOverFetch(
         undefined,
@@ -1232,7 +1303,7 @@ describe('ReticulumSidecarManager', () => {
       const statuses = vi.fn();
       manager.on('status', statuses);
       const start = manager.start();
-      const outcome = expect(start).rejects.toThrow('aborted');
+      const outcome = expect(start).rejects.toThrow(/START_ABORTED|aborted/i);
       await vi.waitFor(() => {
         expect(startCalls()).toHaveLength(1);
       });
@@ -1374,6 +1445,95 @@ describe('ReticulumSidecarManager', () => {
     mkdirSpy.mockRestore();
   });
 
+  it('tags a quit that aborts an in-flight health poll as a quit abort', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const proc = mockSidecarProc();
+    spawnMock.mockReturnValue(proc);
+    // Health endpoint never answers, so the start is still polling when quit arrives.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })),
+    );
+
+    const manager = new ReticulumSidecarManager();
+    const startP = manager.start();
+    await vi.waitFor(() => {
+      expect(spawnMock).toHaveBeenCalled();
+    });
+
+    const stopT0 = Date.now();
+    await manager.stop({ forQuit: true });
+
+    const err = await startP.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(isReticulumStartAbortError(err)).toBe(true);
+    if (isReticulumStartAbortError(err)) {
+      expect(reticulumStartAbortReason(err)).toBe('quit');
+    }
+    // The dead-child branch ends the poll on exit finalization, not the health deadline.
+    expect(Date.now() - stopT0).toBeLessThan(2_000);
+    expect(warnSpy.mock.calls.filter(([label]) => label === 'mcL0281 [ReticulumSidecar]')).toEqual(
+      [],
+    );
+
+    warnSpy.mockRestore();
+    existsSpy.mockRestore();
+    mkdirSpy.mockRestore();
+  });
+
+  it('tags a quit that aborts the pending live-stack fetch as a quit abort', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const proc = mockSidecarProc();
+    spawnMock.mockReturnValue(proc);
+    let sawStackStart = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: unknown, init?: { signal?: AbortSignal }) => {
+        const href = String(url);
+        if (href.endsWith('/api/v1/status')) {
+          return Promise.resolve(
+            Response.json({ status: 'ok', rns_ready: true, lxmf_ready: true }),
+          );
+        }
+        if (href.endsWith('/api/v1/stack/start')) {
+          sawStackStart = true;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            });
+          });
+        }
+        return Promise.resolve(Response.json({ ok: true }));
+      }),
+    );
+
+    const manager = new ReticulumSidecarManager();
+    await manager.start();
+    const promote = manager.start({ reuseIfRunning: true });
+    await vi.waitFor(() => {
+      expect(sawStackStart).toBe(true);
+    });
+
+    await manager.stop({ forQuit: true });
+
+    const err = await promote.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(isReticulumStartAbortError(err)).toBe(true);
+    if (isReticulumStartAbortError(err)) {
+      expect(reticulumStartAbortReason(err)).toBe('quit');
+    }
+
+    existsSpy.mockRestore();
+    mkdirSpy.mockRestore();
+  });
+
   it('does not auto-respawn the sidecar after process exit or stop', () => {
     // User Stop / crash must not schedule start() — renderer owns intentional restart.
     const exitHandler = /proc\.on\('exit', \(code, signal\) => \{[\s\S]*?\n {4}\}\);/.exec(
@@ -1438,6 +1598,94 @@ describe('ReticulumSidecarManager', () => {
     expect(killOrder).toBeDefined();
     expect(prepareOrder).toBeLessThan(killOrder);
 
+    existsSpy.mockRestore();
+    mkdirSpy.mockRestore();
+  });
+
+  it.each([{ forQuit: false }, { forQuit: true }])(
+    'treats the requested SIGTERM exit as expected (forQuit=%s)',
+    async ({ forQuit }) => {
+      const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+      const proc = mockSidecarProc();
+      spawnMock.mockReturnValue(proc);
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            status: 'ok',
+            version: '0.1.0',
+            rns_ready: false,
+            lxmf_ready: false,
+          }),
+        text: () => Promise.resolve('{"ok":true}'),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const manager = new ReticulumSidecarManager();
+      await manager.start();
+      // Unrelated delivery noise from earlier must not be attached to the stop exit.
+      proc.stderr.emit(
+        'data',
+        Buffer.from('INFO lxmf-outbound: LXMF outbound delivery failed dest=abc\n'),
+      );
+      warnSpy.mockClear();
+
+      await manager.stop({ forQuit });
+
+      const exitWarnings = warnSpy.mock.calls.filter(
+        ([label]) => label === 'mcL0281 [ReticulumSidecar]',
+      );
+      expect(exitWarnings).toEqual([]);
+      expect(manager.getStatus().lastError).toBeUndefined();
+      expect(debugSpy).toHaveBeenCalledWith(
+        '[ReticulumSidecar] exited code=0 signal=SIGTERM (stop requested)',
+      );
+
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+      existsSpy.mockRestore();
+      mkdirSpy.mockRestore();
+    },
+  );
+
+  it('still reports a spontaneous SIGTERM as a crash with the output tail', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const proc = mockSidecarProc();
+    spawnMock.mockReturnValue(proc);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            status: 'ok',
+            version: '0.1.0',
+            rns_ready: false,
+            lxmf_ready: false,
+          }),
+        text: () => Promise.resolve('{"ok":true}'),
+      }),
+    );
+
+    const manager = new ReticulumSidecarManager();
+    await manager.start();
+    proc.stderr.emit('data', Buffer.from('WARN link closed\n'));
+    warnSpy.mockClear();
+
+    emitProcExit(proc, null, 'SIGTERM');
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      'mcL0281 [ReticulumSidecar]',
+      expect.stringMatching(/exited code=null signal=SIGTERM.*WARN link closed/),
+    );
+    expect(manager.getStatus().lastError).toMatch(/signal SIGTERM/);
+
+    warnSpy.mockRestore();
     existsSpy.mockRestore();
     mkdirSpy.mockRestore();
   });
@@ -1653,4 +1901,150 @@ describe('ReticulumSidecarManager', () => {
       mkdirSpy.mockRestore();
     },
   );
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'fences delayed exit/close/stdio from replaced child on %s',
+    async () => {
+      const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+      const watchdogStopSpies: ReturnType<typeof vi.fn>[] = [];
+      const watchdogSpy = vi
+        .spyOn(sidecarWatchdog, 'startSidecarWatchdog')
+        .mockImplementation(() => {
+          const stopSpy = vi.fn();
+          watchdogStopSpies.push(stopSpy);
+          return stopSpy;
+        });
+
+      const procA = mockSidecarProc(1001);
+      // Child A ignores SIGTERM and delays exit/close until AFTER Child B starts (SIGKILL path).
+      procA.kill.mockImplementation(() => true);
+      const procB = mockSidecarProc(2002);
+      spawnMock.mockReturnValueOnce(procA).mockReturnValueOnce(procB);
+
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            status: 'ok',
+            version: '0.1.0',
+            rns_ready: false,
+            lxmf_ready: false,
+          }),
+        text: () => Promise.resolve('{"ok":true}'),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      vi.useFakeTimers();
+      try {
+        const manager = new ReticulumSidecarManager();
+        await manager.start();
+        expect(manager.getStatus()).toMatchObject({ running: true, pid: 1001 });
+
+        const stopA = manager.stop();
+        // Advance past STOP_GRACE_MS so forceKill resolves stopA before procA emits exit/close.
+        await vi.advanceTimersByTimeAsync(10_000);
+        await stopA;
+
+        await manager.start();
+        expect(manager.getStatus()).toMatchObject({ running: true, pid: 2002 });
+        const tokenB = manager.getAuthTokenForLocalProxy();
+        const wsB = mockWsInstances[mockWsInstances.length - 1];
+        const watchdogStopB = watchdogStopSpies[watchdogStopSpies.length - 1];
+
+        // Delayed Child A stderr/exit/close arrive after Child B is running.
+        procA.stderr.emit('data', Buffer.from('ERROR delayed line from child A\n'));
+        emitProcExit(procA, 137, 'SIGKILL');
+
+        expect(manager.getStatus()).toMatchObject({ running: true, pid: 2002 });
+        expect(manager.getAuthTokenForLocalProxy()).toBe(tokenB);
+        expect(wsB?.close).not.toHaveBeenCalled();
+        expect(watchdogStopB).not.toHaveBeenCalled();
+
+        await manager.stop();
+      } finally {
+        vi.useRealTimers();
+        watchdogSpy.mockRestore();
+        existsSpy.mockRestore();
+        mkdirSpy.mockRestore();
+      }
+    },
+  );
+
+  it('watchdog restartFn does not resurrect sidecar when stop({ forQuit: true }) arrives mid-stop', async () => {
+    const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    let capturedWatchdog!: sidecarWatchdog.SidecarWatchdogOptions;
+    const watchdogSpy = vi
+      .spyOn(sidecarWatchdog, 'startSidecarWatchdog')
+      .mockImplementation((opts) => {
+        capturedWatchdog = opts;
+        return () => {};
+      });
+
+    const procA = mockSidecarProc(3003);
+    procA.kill.mockImplementation(() => {
+      procA.emit('exit', 0, null);
+      return true;
+    });
+    spawnMock.mockReturnValue(procA);
+
+    let releasePrepareStop!: () => void;
+    let prepareStarted!: () => void;
+    const prepareReached = new Promise<void>((resolve) => {
+      prepareStarted = resolve;
+    });
+    const fetchMock = vi
+      .fn()
+      .mockImplementation((url: unknown, init?: { signal?: AbortSignal }) => {
+        if (typeof url === 'string' && url.includes('/api/v1/stack/prepare-stop')) {
+          prepareStarted();
+          return new Promise((resolve, reject) => {
+            releasePrepareStop = () => {
+              resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+            };
+            init?.signal?.addEventListener('abort', () => {
+              reject(new Error('aborted'));
+            });
+          });
+        }
+        if (typeof url === 'string' && url.includes('/api/v1/stack/flush-state')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              status: 'ok',
+              version: '0.1.0',
+              rns_ready: false,
+              lxmf_ready: false,
+            }),
+          text: () => Promise.resolve('{"ok":true}'),
+        });
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const manager = new ReticulumSidecarManager();
+      await manager.start();
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+
+      const restarting = capturedWatchdog.restartFn();
+      await prepareReached;
+
+      // App quit arrives while watchdog's stop() is in flight.
+      const quitting = manager.stop({ forQuit: true });
+      releasePrepareStop?.();
+      await Promise.all([restarting, quitting]);
+
+      // Watchdog must not spawn a new sidecar after forQuit stop.
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(manager.getStatus().running).toBe(false);
+    } finally {
+      watchdogSpy.mockRestore();
+      existsSpy.mockRestore();
+      mkdirSpy.mockRestore();
+    }
+  });
 });

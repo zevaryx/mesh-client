@@ -20,15 +20,26 @@ import {
   parseMeshcomGrcListenList,
 } from '../lib/meshcom/meshcomGrcGroups';
 import { addMeshcomGrcLocalChannel } from '../lib/meshcom/meshcomGrcLocalChannels';
+import { setMeshcomListenGroupIds } from '../lib/meshcom/meshcomListenGroups';
 import {
   classifyMeshcomFirmware,
   isMeshcomRmOnlyCommandLine,
 } from '../lib/meshcom/meshcomRmFirmware';
 import { parseStoredJson } from '../lib/parseStoredJson';
+import { listInAppSerialHolders, peekLastSerialClaimPort } from '../lib/serialPortClaim';
+import type { Translate } from '../lib/translateTypes';
+import type { MeshProtocol } from '../lib/types';
 import { ConfirmModal } from './ConfirmModal';
 import MeshComGrcEditor from './MeshComGrcEditor';
 import { SettingsCollapsible } from './ui/SettingsSection';
 import { Switch } from './ui/Switch';
+
+function meshcomSerialHoldProtocolsLabel(holders: readonly MeshProtocol[], t: Translate): string {
+  return holders
+    .map((p) => t(`connectionPanel.bleOwner.${p}`))
+    .filter((name) => typeof name === 'string' && name.length > 0)
+    .join(', ');
+}
 
 interface ConsoleEntry {
   id: number;
@@ -63,9 +74,9 @@ export default function MeshComDeviceCommandsSection({
   /** Local edits only; device snapshot fills gaps via {@link argValueOf}. */
   const [argById, setArgById] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [consoleInput, setConsoleInput] = useState('');
   const [consoleLog, setConsoleLog] = useState<ConsoleEntry[]>([]);
-  const [consoleBusy, setConsoleBusy] = useState(false);
   const [pending, setPending] = useState<{ command: string; label: string } | null>(null);
   const consoleIdRef = useRef(0);
 
@@ -128,6 +139,7 @@ export default function MeshComDeviceCommandsSection({
 
   const sendNow = useCallback(
     async (command: string): Promise<boolean> => {
+      if (busyRef.current) return false;
       const line = normalizeMeshcomCommandInput(command);
       if (!line) return false;
       const blocked = rmStockBlockMessage(line);
@@ -136,6 +148,7 @@ export default function MeshComDeviceCommandsSection({
         onToast?.(blocked, 'error');
         return false;
       }
+      busyRef.current = true;
       setBusy(true);
       try {
         const result = await commands.run(line);
@@ -149,6 +162,7 @@ export default function MeshComDeviceCommandsSection({
         onToast?.(t('meshcomDeviceCommands.sendFailedToast'), 'error');
         return false;
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     },
@@ -162,6 +176,9 @@ export default function MeshComDeviceCommandsSection({
       const ok = await sendNow(line);
       if (!ok) return false;
       setArgById((prev) => ({ ...prev, setgrc: arg }));
+      // Same publish as App handleMeshcomBookGrc — avoid ExtUDP/KISS chat gating
+      // dropping newly booked groups before settings snapshot refresh.
+      setMeshcomListenGroupIds(ids);
       void commands.refreshSettings();
       return true;
     },
@@ -191,6 +208,7 @@ export default function MeshComDeviceCommandsSection({
 
   const runDescriptor = useCallback(
     async (descriptor: MeshcomCommandDescriptor) => {
+      if (busyRef.current) return;
       try {
         const line = normalizeMeshcomCommandInput(
           buildMeshcomCommandLine(descriptor, argValueOf(descriptor.id)),
@@ -202,12 +220,14 @@ export default function MeshComDeviceCommandsSection({
           onToast?.(blocked, 'error');
           return;
         }
+        busyRef.current = true;
         setBusy(true);
         try {
           const result = await commands.run(line);
           pushConsole('sent', redactMeshcomCommandForLog(result.command));
           onToast?.(t('meshcomDeviceCommands.sent'), 'success');
         } finally {
+          busyRef.current = false;
           setBusy(false);
         }
       } catch (e) {
@@ -215,7 +235,6 @@ export default function MeshComDeviceCommandsSection({
         console.warn('mcL0443 [MeshComDeviceCommands] descriptor send failed ' + msg);
         pushConsole('error', msg);
         onToast?.(t('meshcomDeviceCommands.sendFailedToast'), 'error');
-        setBusy(false);
       }
     },
     [argValueOf, commands, onToast, pushConsole, rmStockBlockMessage, t],
@@ -229,6 +248,7 @@ export default function MeshComDeviceCommandsSection({
   }, [pending, sendNow]);
 
   const runConsole = useCallback(async () => {
+    if (busyRef.current) return;
     const line = normalizeMeshcomCommandInput(consoleInput);
     if (!line) return;
     const blocked = rmStockBlockMessage(line);
@@ -237,7 +257,8 @@ export default function MeshComDeviceCommandsSection({
       onToast?.(blocked, 'error');
       return;
     }
-    setConsoleBusy(true);
+    busyRef.current = true;
+    setBusy(true);
     try {
       const result = await commands.run(line);
       pushConsole('sent', redactMeshcomCommandForLog(result.command));
@@ -247,7 +268,8 @@ export default function MeshComDeviceCommandsSection({
       console.warn('mcL0444 [MeshComDeviceCommands] console send failed ' + msg);
       pushConsole('error', msg);
     } finally {
-      setConsoleBusy(false);
+      busyRef.current = false;
+      setBusy(false);
     }
   }, [commands, consoleInput, onToast, pushConsole, rmStockBlockMessage]);
 
@@ -342,7 +364,7 @@ export default function MeshComDeviceCommandsSection({
                   onClick={() => {
                     const line = `${cmd.token} ${choice}`;
                     if (cmd.danger) {
-                      requestSend(line, true, line);
+                      requestSend(line, true, redactMeshcomCommandForLog(line));
                     } else {
                       void sendNow(line);
                     }
@@ -392,7 +414,7 @@ export default function MeshComDeviceCommandsSection({
                 if (cmd.danger) {
                   try {
                     const line = buildMeshcomCommandLine(cmd, argValue);
-                    requestSend(line, true, line);
+                    requestSend(line, true, redactMeshcomCommandForLog(line));
                   } catch (e) {
                     console.warn(
                       'mcL0445 [MeshComDeviceCommands] build/send failed ' + errLikeToLogString(e),
@@ -413,11 +435,46 @@ export default function MeshComDeviceCommandsSection({
     );
   };
 
+  // Snapshot at render — holders change when other protocols connect/disconnect serial.
+  const serialHoldLabel = !commands.available
+    ? meshcomSerialHoldProtocolsLabel(
+        listInAppSerialHolders('meshcom', peekLastSerialClaimPort('meshcom')),
+        t,
+      )
+    : '';
+
   return (
     <>
       <p className="text-muted text-sm">{t('meshcomDeviceCommands.description')}</p>
       {!commands.available ? (
-        <p className="text-sm text-orange-300/90">{t('meshcomDeviceCommands.requiresSerialBle')}</p>
+        <div className="space-y-1">
+          <p className="text-sm text-orange-300/90">
+            {t('meshcomDeviceCommands.requiresSerialBle')}
+          </p>
+          {serialHoldLabel ? (
+            <p className="text-sm text-orange-300/90">
+              {t('meshcomDeviceCommands.serialHeldByOtherProtocol', {
+                protocols: serialHoldLabel,
+              })}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {commands.available && !commands.settings ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-muted text-sm">{t('meshcomDeviceCommands.settingsNotLoaded')}</p>
+          <button
+            type="button"
+            disabled={disabled || busy}
+            aria-label={t('meshcomDeviceCommands.refreshSettings')}
+            onClick={() => {
+              void commands.refreshSettings();
+            }}
+            className="border-ink-600 text-ink-200 hover:bg-ink-800 rounded-control border px-2 py-1 text-xs disabled:opacity-50"
+          >
+            {t('meshcomDeviceCommands.refreshSettings')}
+          </button>
+        </div>
       ) : null}
 
       <SettingsCollapsible
@@ -666,7 +723,7 @@ export default function MeshComDeviceCommandsSection({
               aria-label={t('meshcomDeviceCommands.consoleInput')}
               placeholder={t('meshcomDeviceCommands.consolePlaceholder')}
               value={consoleInput}
-              disabled={!linkOk || consoleBusy}
+              disabled={!linkOk || busy}
               onChange={(e) => {
                 setConsoleInput(e.target.value);
               }}
@@ -674,7 +731,7 @@ export default function MeshComDeviceCommandsSection({
             />
             <button
               type="submit"
-              disabled={!linkOk || consoleBusy || consoleInput.trim() === ''}
+              disabled={!linkOk || busy || consoleInput.trim() === ''}
               className="bg-brand-green text-app-bg rounded-lg px-4 py-1.5 text-sm font-medium disabled:opacity-50"
             >
               {t('meshcomDeviceCommands.consoleSend')}

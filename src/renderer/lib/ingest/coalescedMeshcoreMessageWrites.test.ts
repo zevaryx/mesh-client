@@ -1,0 +1,260 @@
+/** @vitest-environment jsdom */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { MAX_SUPPRESSED_MESHCORE_WRITE_KEYS } from '@/renderer/lib/sessionMemoryCaps';
+
+import {
+  enqueueMeshcoreMessageWrite,
+  flushMeshcoreMessageWrites,
+  MESHCORE_MESSAGE_WRITE_COALESCE_MS,
+  resetCoalescedMeshcoreMessageWritesForTests,
+  retractMeshcoreMessageWrite,
+  suppressedMeshcoreWriteKeyCountForTests,
+} from './coalescedMeshcoreMessageWrites';
+
+describe('coalescedMeshcoreMessageWrites', () => {
+  const saveMeshcoreMessage = vi.fn().mockResolvedValue(undefined);
+  const saveMeshcoreMessages = vi.fn().mockResolvedValue({ changes: 0 });
+  const saveMeshcoreMessagesSync = vi.fn().mockReturnValue({ ok: true, changes: 0 });
+  const deleteUnresolvedMeshcoreRoomMessage = vi.fn().mockResolvedValue({ changes: 0 });
+
+  beforeEach(() => {
+    vi.stubEnv('VITEST', '');
+    vi.useFakeTimers();
+    resetCoalescedMeshcoreMessageWritesForTests();
+    saveMeshcoreMessage.mockClear();
+    saveMeshcoreMessages.mockClear();
+    saveMeshcoreMessagesSync.mockClear();
+    window.electronAPI = {
+      db: {
+        saveMeshcoreMessage,
+        saveMeshcoreMessages,
+        saveMeshcoreMessagesSync,
+        deleteUnresolvedMeshcoreRoomMessage,
+      },
+    } as unknown as typeof window.electronAPI;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    resetCoalescedMeshcoreMessageWritesForTests();
+  });
+
+  it('batches multiple enqueues into one saveMeshcoreMessages call', async () => {
+    enqueueMeshcoreMessageWrite({
+      payload: 'a',
+      timestamp: 1,
+      identity_id: 'id',
+    });
+    enqueueMeshcoreMessageWrite({
+      payload: 'b',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    expect(saveMeshcoreMessages).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    const arg = saveMeshcoreMessages.mock.calls[0][0] as { payload?: string }[];
+    expect(arg.map((r) => r.payload)).toEqual(['a', 'b']);
+  });
+
+  it('preserves enqueue order across coalesce windows', async () => {
+    enqueueMeshcoreMessageWrite({
+      payload: 'first',
+      timestamp: 1,
+      identity_id: 'id',
+    });
+    vi.advanceTimersByTime(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+    await flushMeshcoreMessageWrites();
+
+    enqueueMeshcoreMessageWrite({
+      payload: 'second',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    vi.advanceTimersByTime(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+    await flushMeshcoreMessageWrites();
+
+    const batches = vi
+      .mocked(window.electronAPI.db.saveMeshcoreMessages)
+      .mock.calls.map((c) => c[0].map((r) => r.payload));
+    expect(batches).toEqual([['first'], ['second']]);
+  });
+
+  it('falls back to per-row saves when the batch IPC rejects', async () => {
+    saveMeshcoreMessages.mockRejectedValueOnce(new Error('bad row'));
+    enqueueMeshcoreMessageWrite({
+      payload: 'a',
+      timestamp: 1,
+      identity_id: 'id',
+    });
+    enqueueMeshcoreMessageWrite({
+      payload: 'b',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    await vi.advanceTimersByTimeAsync(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+    await flushMeshcoreMessageWrites();
+
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    expect(saveMeshcoreMessage).toHaveBeenCalledTimes(2);
+    expect(saveMeshcoreMessage.mock.calls.map((c) => c[0].payload)).toEqual(['a', 'b']);
+  });
+
+  it('awaits an in-flight flush before draining rows enqueued during it', async () => {
+    let releaseBatch: (() => void) | undefined;
+    saveMeshcoreMessages.mockImplementationOnce(
+      () =>
+        new Promise<{ changes: number }>((resolve) => {
+          releaseBatch = () => {
+            resolve({ changes: 1 });
+          };
+        }),
+    );
+    enqueueMeshcoreMessageWrite({
+      payload: 'in-flight',
+      timestamp: 1,
+      identity_id: 'id',
+    });
+    const first = flushMeshcoreMessageWrites();
+    enqueueMeshcoreMessageWrite({
+      payload: 'after-start',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    const second = flushMeshcoreMessageWrites();
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    releaseBatch?.();
+    await first;
+    await second;
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(2);
+    expect(
+      saveMeshcoreMessages.mock.calls.map((c) =>
+        (c[0] as { payload?: string }[]).map((r) => r.payload),
+      ),
+    ).toEqual([['in-flight'], ['after-start']]);
+  });
+
+  it('drains pending rows via sync IPC on pagehide', () => {
+    enqueueMeshcoreMessageWrite({
+      payload: 'a',
+      timestamp: 1,
+      identity_id: 'id',
+    });
+    enqueueMeshcoreMessageWrite({
+      payload: 'b',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(saveMeshcoreMessagesSync).toHaveBeenCalledTimes(1);
+    expect(
+      (saveMeshcoreMessagesSync.mock.calls[0][0] as { payload?: string }[]).map((r) => r.payload),
+    ).toEqual(['a', 'b']);
+    expect(saveMeshcoreMessages).not.toHaveBeenCalled();
+  });
+
+  it('keeps pending rows when sync IPC returns ok: false, and acks changes 0', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    saveMeshcoreMessagesSync.mockReturnValueOnce({ ok: false, changes: 0 });
+    enqueueMeshcoreMessageWrite({ payload: 'a', timestamp: 1, identity_id: 'id' });
+    enqueueMeshcoreMessageWrite({ payload: 'b', timestamp: 2, identity_id: 'id' });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(saveMeshcoreMessagesSync).toHaveBeenCalledTimes(1);
+    saveMeshcoreMessagesSync.mockReturnValue({ ok: true, changes: 0 });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(saveMeshcoreMessagesSync).toHaveBeenCalledTimes(2);
+    expect(
+      (saveMeshcoreMessagesSync.mock.calls[1]?.[0] as { payload?: string }[]).map((r) => r.payload),
+    ).toEqual(['a', 'b']);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(saveMeshcoreMessagesSync).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+
+  it('drops a pending row so a later flush cannot restore it', async () => {
+    const unknown = {
+      payload: 'same text',
+      timestamp: 1_700_000_500_000,
+      identity_id: 'id',
+      room_server_id: 7,
+      sender_name: 'Unknown',
+    };
+    enqueueMeshcoreMessageWrite(unknown);
+    enqueueMeshcoreMessageWrite({
+      payload: 'other',
+      timestamp: 2,
+      identity_id: 'id',
+    });
+    await retractMeshcoreMessageWrite(unknown);
+    await vi.advanceTimersByTimeAsync(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    expect(
+      (saveMeshcoreMessages.mock.calls[0][0] as { payload?: string }[]).map((row) => row.payload),
+    ).toEqual(['other']);
+    expect(deleteUnresolvedMeshcoreRoomMessage).toHaveBeenCalledWith('id', {
+      roomServerId: 7,
+      timestamp: 1_700_000_500_000,
+      payload: 'same text',
+    });
+  });
+
+  it('bounds remembered retracted keys and lets the oldest row save again', async () => {
+    const first = {
+      payload: 'p0',
+      timestamp: 0,
+      identity_id: 'id',
+      room_server_id: 7,
+      sender_name: 'Unknown',
+    };
+    for (let i = 0; i <= MAX_SUPPRESSED_MESHCORE_WRITE_KEYS; i += 1) {
+      await retractMeshcoreMessageWrite({
+        ...first,
+        payload: `p${i}`,
+        timestamp: i,
+      });
+    }
+    expect(suppressedMeshcoreWriteKeyCountForTests()).toBe(MAX_SUPPRESSED_MESHCORE_WRITE_KEYS);
+
+    enqueueMeshcoreMessageWrite(first);
+    await vi.advanceTimersByTimeAsync(MESHCORE_MESSAGE_WRITE_COALESCE_MS);
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    expect(
+      (saveMeshcoreMessages.mock.calls[0][0] as { payload?: string }[]).map((row) => row.payload),
+    ).toEqual(['p0']);
+  });
+
+  it('deletes an in-flight row after that write settles', async () => {
+    let release: (() => void) | undefined;
+    saveMeshcoreMessages.mockImplementationOnce(
+      () =>
+        new Promise<{ changes: number }>((resolve) => {
+          release = () => {
+            resolve({ changes: 1 });
+          };
+        }),
+    );
+    const unknown = {
+      payload: 'same text',
+      timestamp: 1_700_000_500_000,
+      identity_id: 'id',
+      room_server_id: 7,
+      sender_name: 'Unknown',
+    };
+    enqueueMeshcoreMessageWrite(unknown);
+    const flushing = flushMeshcoreMessageWrites();
+    const retracting = retractMeshcoreMessageWrite(unknown);
+    expect(saveMeshcoreMessages).toHaveBeenCalledTimes(1);
+    release?.();
+    await flushing;
+    await retracting;
+    expect(deleteUnresolvedMeshcoreRoomMessage).toHaveBeenCalledWith('id', {
+      roomServerId: 7,
+      timestamp: 1_700_000_500_000,
+      payload: 'same text',
+    });
+  });
+});

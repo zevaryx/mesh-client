@@ -23,17 +23,51 @@ export {
 /** Bounded wait for a COI analysis-worker reply before rejecting the pending request. */
 export const ANALYSIS_WORKER_REQUEST_TIMEOUT_MS = 60 * MS_PER_SECOND;
 
+/** Longer toast lifetime when an actionable Reticulum propagation setup button is attached. */
+export const RETICULUM_NO_PROPAGATION_TOAST_DURATION_MS = 8 * MS_PER_SECOND;
+
 /**
  * Debounce before auto-reading MeshCore `owner.info` when the node detail modal opens,
  * so clicking through the contact list does not burst RF CLI traffic.
  */
 export const MESHCORE_OWNER_INFO_FETCH_DEBOUNCE_MS = 800;
 
+/**
+ * Wait after USB serial open before the first `--info` (ESP32 often reboots once when
+ * CP210x asserts DTR on open; console is silent until boot finishes).
+ */
+export const MESHCOM_SERIAL_POST_OPEN_SETTLE_MS = 2500;
+
 /** Collect Serial `--info` console lines after MeshCom connect before parsing settings. */
 export const MESHCOM_SERIAL_INFO_COLLECT_MS = 2500;
 
+/**
+ * Total wall budget for serial/NET Console `--info` polls after settle (WiFi bringup can
+ * keep the console busy past a single 2.5s collect — match BLE CONFFIN wait).
+ */
+export const MESHCOM_SERIAL_INFO_BUDGET_MS = 15 * MS_PER_SECOND;
+
 /** Collect Serial `--wx` weather lines (and BLE TYP W settle) for Telemetry. */
 export const MESHCOM_SERIAL_WX_COLLECT_MS = 1500;
+
+/**
+ * Bound for one MeshCom console command write (`--info`, `--wx`, or `--mheard`).
+ * `connection.write` is not instantaneous; a write slower than this is link death.
+ */
+export const MESHCOM_SERIAL_COMMAND_WRITE_MS = MS_PER_SECOND;
+
+/**
+ * Post-wake serial delivery probe budget for MeshCom.
+ * Exact sum of the serial refresh path: USB settle, every `--info` collect that fits in
+ * {@link MESHCOM_SERIAL_INFO_BUDGET_MS} (each with one command write), then `--wx` and
+ * `--mheard` (each a write plus {@link MESHCOM_SERIAL_WX_COLLECT_MS}).
+ * A shorter budget marks a healthy slow board as link death while refresh is still running.
+ */
+export const MESHCOM_SERIAL_POST_WAKE_PROBE_TIMEOUT_MS =
+  MESHCOM_SERIAL_POST_OPEN_SETTLE_MS +
+  Math.floor(MESHCOM_SERIAL_INFO_BUDGET_MS / MESHCOM_SERIAL_INFO_COLLECT_MS) *
+    (MESHCOM_SERIAL_INFO_COLLECT_MS + MESHCOM_SERIAL_COMMAND_WRITE_MS) +
+  2 * (MESHCOM_SERIAL_WX_COLLECT_MS + MESHCOM_SERIAL_COMMAND_WRITE_MS);
 
 /**
  * Wait for BLE companion `CONFFIN` (or fall back to `--info`) after MeshCom connect.
@@ -287,6 +321,31 @@ export const MESHCORE_ROOM_SYNC_TICK_MS = 60_000;
 export const MESHCORE_STATS_POLL_MS = 30_000;
 
 /**
+ * Bound on one companion stats RPC (core / radio / packets). meshcore.js `getStats` waits for a
+ * Stats frame with no deadline, so a radio that stopped answering would hang the poll forever.
+ * Well under {@link MESHCORE_STATS_POLL_MS} so the next tick finds the poll released.
+ */
+export const MESHCORE_STATS_RPC_TIMEOUT_MS = 10 * MS_PER_SECOND;
+
+/**
+ * Configure/handshake stall: no inbound bytes for this long while `initConn` runs means the
+ * link wedged (the clock restarts on every frame, so a long contacts dump keeps it alive).
+ */
+export const MESHCORE_CONFIGURE_STALL_MS = 60 * MS_PER_SECOND;
+
+/** How often the configure stall watchdog and the idle-link probe sample driver activity. */
+export const MESHCORE_LINK_WATCHDOG_CHECK_MS = 10 * MS_PER_SECOND;
+
+/**
+ * Configured BLE/TCP link silent this long (no inbound bytes) triggers one `getSelfInfo` probe.
+ * Well above {@link MESHCORE_STATS_POLL_MS}: a healthy link answers stats polls and never idles.
+ */
+export const MESHCORE_IDLE_LINK_PROBE_AFTER_MS = 2 * MS_PER_MINUTE;
+
+/** Deadline for the idle-link `getSelfInfo` probe before the link is declared dead. */
+export const MESHCORE_IDLE_LINK_PROBE_TIMEOUT_MS = 8 * MS_PER_SECOND;
+
+/**
  * Remote Status refresh for MeshCore noise-floor trend while a node detail panel is open
  * and visible (not a global always-on poll).
  */
@@ -346,6 +405,12 @@ export const MESHCORE_ROOM_SYNC_MIN_INTERVAL_MINUTES = 60;
 
 /** Max wait for scheduler background route resolve (contacts only, no trace). */
 export const MESHCORE_ROOM_SYNC_ROUTE_RESOLVE_FAST_MS = 15_000;
+
+/**
+ * After RF connects and becomes operational, wait this long for device GPS (advert / LPP)
+ * before showing the "Set your location" strip while trust is not `trusted`.
+ */
+export const LOCATION_PROMPT_DEVICE_GRACE_MS = 30 * MS_PER_SECOND;
 
 /**
  * Optional post-connect companion self telemetry (4-byte CMD_SEND_TELEMETRY_REQ).
@@ -531,3 +596,9 @@ export const TAK_CONTACT_LOCAL_PRUNE_MS = 30 * MS_PER_SECOND;
  * Covers tab switch + destination composer mount; stale applies must not fire later.
  */
 export const ROOM_MACRO_TEXT_APPLY_TTL_MS = 30 * MS_PER_SECOND;
+
+/** Poll cadence for MQTT session publish counters on the Connection panel. */
+export const MQTT_LINK_STATS_POLL_MS = 5 * MS_PER_SECOND;
+
+/** Connected this long with zero inbound publishes → show the "no messages yet" hint. */
+export const MQTT_LINK_STATS_ADVISORY_MS = 2 * MS_PER_MINUTE;

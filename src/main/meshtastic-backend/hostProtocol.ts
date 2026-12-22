@@ -106,7 +106,7 @@ export function dispatchMeshtasticBackendEvent(
     else deps.onCaughtUp(event.count);
   } catch (err) {
     console.warn(
-      'mcL1544 [meshtastic-backend] host %s failed',
+      'mcL9037 [meshtastic-backend] host %s failed',
       event.t,
       sanitizeLogMessage(errorMessageText(err)),
     );

@@ -78,7 +78,7 @@ afterEach(async () => {
   await fs.rm(fixture.directory, { recursive: true, force: true });
 });
 describe('AI IPC lifecycle and opt-in', () => {
-  it('counts a multi-pass job once without rate-limiting its child map steps', async () => {
+  it('charges the summarize limiter for every multi-pass child map step', async () => {
     settings.set('aiEnabled', '1');
     settings.set(
       'aiProviderConfig',
@@ -91,7 +91,7 @@ describe('AI IPC lifecycle and opt-in', () => {
     );
     const verify = vi.spyOn(AiModelPackManager.prototype, 'verify').mockResolvedValue(true);
     try {
-      for (let index = 0; index < 181; index++) {
+      for (let index = 0; index < 120; index++) {
         expect(
           await handler('ai:summarize')(
             {},
@@ -99,22 +99,31 @@ describe('AI IPC lifecycle and opt-in', () => {
           ),
         ).toMatchObject({ ok: true });
       }
-      for (let index = 0; index < 119; index++)
-        expect(
-          await handler('ai:summarize')(
-            {},
-            { ...request, requestId: `new-${index}`, jobId: `new-job-${index}`, mode: 'map' },
-          ),
-        ).toMatchObject({ ok: true });
       await expect(
         handler('ai:summarize')(
           {},
-          { ...request, requestId: 'too-many', jobId: 'too-many', mode: 'map' },
+          { ...request, requestId: 'too-many-same-job', jobId: 'one-job', mode: 'map' },
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/rate limit exceeded/);
+      await expect(
+        handler('ai:summarize')(
+          {},
+          { ...request, requestId: 'too-many-new-job', jobId: 'new-job', mode: 'map' },
+        ),
+      ).rejects.toThrow(/rate limit exceeded/);
     } finally {
       verify.mockRestore();
     }
+  });
+  it('charges the summarize limiter before rejecting malformed payloads', async () => {
+    for (let index = 0; index < 120; index++) {
+      await expect(handler('ai:summarize')({}, { requestId: `bad-${index}` })).rejects.toThrow(
+        'Invalid AI summary request',
+      );
+    }
+    await expect(handler('ai:summarize')({}, { requestId: 'too-many-bad' })).rejects.toThrow(
+      /rate limit exceeded/,
+    );
   });
   it.each(['linux', 'darwin', 'win32'])('keeps disabled operations inert on %s', async () => {
     expect(await handler('ai:getStatus')({})).toMatchObject({ enabled: false, engine: null });
@@ -459,6 +468,86 @@ describe('AI IPC lifecycle and opt-in', () => {
     } finally {
       remove.mockRestore();
       list.mockRestore();
+    }
+  });
+
+  it.each(['linux', 'darwin', 'win32'])(
+    'rejects traversal ids in ai:removeLocalModel and keeps disabled removal inert on %s',
+    async () => {
+      const sentinel = path.join(fixture.directory, 'sentinel.db');
+      await fs.writeFile(sentinel, 'keep');
+      await fs.mkdir(path.join(fixture.directory, 'ai-models', 'llama3.2-1b-instruct-q4'), {
+        recursive: true,
+      });
+      // Disabled AI still rejects invalid ids and does not touch disk for valid ids.
+      for (const badId of ['.', '..', '...', '.hidden', 'a..b', 'model.']) {
+        await expect(handler('ai:removeLocalModel')({}, badId)).rejects.toThrow('Invalid AI model');
+      }
+      expect(await handler('ai:removeLocalModel')({}, 'llama3.2-1b-instruct-q4')).toEqual([]);
+      expect(await fs.readdir(path.join(fixture.directory, 'ai-models'))).toEqual([
+        'llama3.2-1b-instruct-q4',
+      ]);
+      // Even when enabled, traversal ids are rejected and userData stays intact.
+      settings.set('aiEnabled', '1');
+      for (const badId of ['.', '..', '...', '.hidden', 'a..b']) {
+        await expect(handler('ai:removeLocalModel')({}, badId)).rejects.toThrow('Invalid AI model');
+      }
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('keep');
+    },
+  );
+
+  it('releases the active summary slot when prompt preparation throws', async () => {
+    settings.set('aiEnabled', '1');
+    settings.set(
+      'aiProviderConfig',
+      JSON.stringify({
+        engine: 'bundled',
+        model: '',
+        baseUrl: '',
+        localModelId: 'llama3.2-3b-instruct-q4',
+      }),
+    );
+    const verify = vi.spyOn(AiModelPackManager.prototype, 'verify').mockResolvedValue(true);
+    const promptLoader = await import('../ai/loadFollowUpPrompt');
+    const prepareSpy = vi
+      .spyOn(promptLoader, 'loadSummarizePromptPrepare')
+      .mockRejectedValueOnce(new Error('prompt boom'));
+    try {
+      await expect(
+        handler('ai:summarize')({}, { ...request, requestId: 'throw-1' }),
+      ).rejects.toThrow('prompt boom');
+      const next = await handler('ai:summarize')({}, { ...request, requestId: 'recover-2' });
+      expect(next).toMatchObject({ ok: true });
+    } finally {
+      prepareSpy.mockRestore();
+      verify.mockRestore();
+    }
+  });
+
+  it('sanitizes ensureMlxHelper rejection details in console.warn', async () => {
+    const manifest = await import('../ai/local/modelManifest');
+    const appleSilicon = vi.spyOn(manifest, 'isAppleSiliconMac').mockReturnValue(true);
+    const host = vi.spyOn(mlxHelperInstall, 'isMlxHelperInstallComplete').mockReturnValue(false);
+    const ensureSpy = vi
+      .spyOn(ensureMlxHelperModule, 'ensureMlxHelper')
+      .mockRejectedValueOnce(new Error('bad\r\nFAKE LINE'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await handler('ai:setEnabled')({}, true);
+      await vi.waitFor(() => {
+        expect(warn).toHaveBeenCalledWith(
+          'mcL0154 [ai] ensureMlxHelper on enable failed',
+          expect.any(String),
+        );
+      });
+      const loggedArg = String(warn.mock.calls[0]?.[1] ?? '');
+      expect(loggedArg).not.toMatch(/[\r\n]/);
+      expect(loggedArg).toContain('bad');
+    } finally {
+      warn.mockRestore();
+      ensureSpy.mockRestore();
+      host.mockRestore();
+      appleSilicon.mockRestore();
     }
   });
 

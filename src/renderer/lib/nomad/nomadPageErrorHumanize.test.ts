@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import type { Translate as NomadPageErrorTranslateFn } from '../translateTypes';
 import {
   humanizeNomadPageError,
   isRetryableNomadPageError,
@@ -8,7 +9,7 @@ import {
 } from './nomadPageErrorHumanize';
 
 describe('nomadPageErrorHumanize', () => {
-  const t = (key: string) => `t:${key}`;
+  const t = ((key: string) => `t:${key}`) as unknown as NomadPageErrorTranslateFn;
 
   it('maps known codes to i18n keys', () => {
     expect(nomadPageErrorI18nKey('path_timeout')).toBe('nomadNetwork.errors.pathTimeout');
@@ -35,6 +36,19 @@ describe('nomadPageErrorHumanize', () => {
       'nomadNetwork.serving.invalidContentSource',
     );
     expect(nomadPageErrorI18nKey('content_source_not_from_picker')).toBe(
+      'nomadNetwork.serving.contentSourceNotFromPicker',
+    );
+    for (const code of [
+      'capability_path_invalid',
+      'capability_path_changed',
+      'capability_path_symlink_denied',
+      'capability_path_missing',
+      'capability_path_type_mismatch',
+      'picker_capability_required',
+    ]) {
+      expect(nomadPageErrorI18nKey(code)).toBe('nomadNetwork.serving.contentSourceFailed');
+    }
+    expect(nomadPageErrorI18nKey('picker_capability_denied')).toBe(
       'nomadNetwork.serving.contentSourceNotFromPicker',
     );
   });
@@ -117,8 +131,10 @@ describe('nomadPageErrorHumanize', () => {
         triedInterfaces: ['Ratspeak', 'RNS_Transport_US-East'],
       }),
     ).toBe('nomadNetwork.errors.linkTimeoutRoutesTried');
-    const tOpts = (key: string, options?: Record<string, unknown>) =>
-      options ? `t:${key}:${JSON.stringify(options)}` : `t:${key}`;
+    const tOpts = ((key: string, options?: Record<string, unknown>) =>
+      options
+        ? `t:${key}:${JSON.stringify(options)}`
+        : `t:${key}`) as unknown as NomadPageErrorTranslateFn;
     expect(
       humanizeNomadPageError('link_timeout', tOpts, {
         triedInterfaces: ['Ratspeak', 'RNS_Transport_US-East'],

@@ -1,4 +1,28 @@
 {
+  "language": "en",
+  "language_name": "English",
+  "language_name_en": "English",
+  "language_name_latin": "English",
+  "flag_emoji": "🇬🇧",
+  "text_direction": "ltr",
+  "severities": {
+    "0": {
+      "local": "MAYDAY",
+      "label": "MAYDAY / Life-threatening"
+    },
+    "1": {
+      "local": "URGENT",
+      "label": "URGENT / Time-critical"
+    },
+    "2": {
+      "local": "SAFETY",
+      "label": "SAFETY / Important"
+    },
+    "3": {
+      "local": "ROUTINE",
+      "label": "ROUTINE / Normal"
+    }
+  },
   "categories": {
     "M": {
       "name": "Medical",
@@ -66,6 +90,10 @@
     "M14": "Persons located alive",
     "M15": "Area searched, no victims found",
     "M16": "Medical supply drop needed",
+    "M17": "Heat stroke",
+    "M18": "Stroke",
+    "M19": "Head trauma",
+    "M20": "Medical evacuation needed",
     "T01": "Road blocked",
     "T02": "Bridge out",
     "T03": "Building collapsed",
@@ -83,18 +111,24 @@
     "T15": "Chemical spill / HAZMAT",
     "T16": "Vehicle accident",
     "T17": "Vehicle fire",
+    "T18": "Railroad track damage / derailment",
+    "T19": "Dam damaged / collapsed",
+    "T20": "Power line / tower down",
     "W01": "Storm approaching",
     "W02": "Visibility zero",
     "W03": "Extreme cold",
     "W04": "Extreme heat",
     "W05": "Air quality danger",
     "W06": "Tsunami / tidal surge warning",
+    "W07": "Tornado",
+    "W08": "Tropical cyclone / hurricane",
     "S01": "Need water",
     "S02": "Need food",
     "S03": "Need medication",
     "S04": "Need battery / power",
     "S05": "Need fuel",
     "S06": "Need tools / equipment",
+    "S07": "Need shelter / space for [N]pax",
     "P01": "Stranded / stuck",
     "P02": "Evacuating toward",
     "P03": "Sheltering in place",
@@ -121,6 +155,7 @@
     "D02": "This is a test",
     "D03": "End of drill",
     "D04": "Ignore previous — sent in error",
+    "D05": "End of test",
     "L01": "Beer / drinks",
     "L02": "Coffee",
     "L03": "Food ready",
@@ -159,5 +194,9 @@
     "B01": "Automated distress beacon active — sender may be unresponsive",
     "B02": "Beacon acknowledged — reduce transmission rate",
     "B03": "Cancel beacon — I am OK"
-  }
+  },
+  "ui": {
+    "unknown_code": "Unknown code"
+  },
+  "deprecations": {}
 }

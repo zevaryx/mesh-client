@@ -17,7 +17,7 @@ import { savedLocationDisplayName, SavedLocationForm } from './SetLocationCard';
 import { buttonClassName, IconButton } from './ui/Button';
 import { INPUT_BOX_SM_CLASS } from './ui/formClasses';
 
-interface SavedLocationsSectionProps {
+export interface SavedLocationsSectionProps {
   /** Re-resolve our position in the active runtime after the active location changes. */
   onLocationChanged?: () => void;
 }
@@ -79,6 +79,21 @@ export default function SavedLocationsSection({ onLocationChanged }: SavedLocati
                     className="accent-brand-green"
                   />
                   {t('locationPrompt.fixedBadge')}
+                </label>
+                <label className="text-ink-300 text-label flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={location.preferOverDevice === true}
+                    onChange={(e) => {
+                      updateSavedLocation(location.id, { preferOverDevice: e.target.checked });
+                      if (isActive) onLocationChanged?.();
+                    }}
+                    aria-label={t('locationPrompt.togglePreferOverRadioAria', {
+                      name: displayName,
+                    })}
+                    className="accent-brand-green"
+                  />
+                  {t('locationPrompt.preferOverRadioBadge')}
                 </label>
                 {isActive ? (
                   <span className="text-bright-green text-label font-medium">

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -37,8 +37,8 @@ describe('NodeSqliteDB.backup (export snapshot pattern)', () => {
     expect(existsSync(destPath)).toBe(true);
     const verify = new NodeSqliteDB(destPath, { readonly: true });
     try {
-      const row = verify.prepare('SELECT x FROM t LIMIT 1').get() as { x: number };
-      expect(row.x).toBe(42);
+      const row = verify.prepare('SELECT x FROM t LIMIT 1').get<{ x: number }>();
+      expect(row?.x).toBe(42);
     } finally {
       verify.close();
     }
@@ -73,10 +73,91 @@ describe('NodeSqliteDB.backup (export snapshot pattern)', () => {
 
     const verify = new NodeSqliteDB(destPath, { readonly: true });
     try {
-      const rows = verify.prepare('SELECT COUNT(*) as c FROM t').get() as { c: number };
-      expect(rows.c).toBe(1);
+      const rows = verify.prepare('SELECT COUNT(*) as c FROM t').get<{ c: number }>();
+      expect(rows?.c).toBe(1);
     } finally {
       verify.close();
+    }
+  });
+
+  it('preserves an existing backup file when VACUUM INTO fails and writes 0o600 on POSIX (MAIN-14)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'mesh-db-compat-atomic-'));
+    const dbPath = join(dir, 'live.db');
+    const destPath = join(dir, 'export.db');
+    writeFileSync(destPath, 'existing-good-backup', 'utf8');
+
+    const live = new NodeSqliteDB(dbPath);
+    try {
+      live.execScript('CREATE TABLE t (x INTEGER NOT NULL);');
+      live.prepare('INSERT INTO t (x) VALUES (?)').run(7);
+      live.execScript('BEGIN');
+      expect(() => {
+        live.backup(destPath);
+      }).toThrow(/cannot VACUUM from within a transaction/i);
+      // Existing backup must NOT have been deleted before VACUUM INTO failed.
+      expect(existsSync(destPath)).toBe(true);
+      expect(readFileSync(destPath, 'utf8')).toBe('existing-good-backup');
+      live.execScript('ROLLBACK');
+
+      // Successful backup replaces existing file atomically with mode 0o600 on POSIX.
+      live.backup(destPath);
+      if (process.platform !== 'win32') {
+        expect(statSync(destPath).mode & 0o777).toBe(0o600);
+      }
+      const verify = new NodeSqliteDB(destPath, { readonly: true });
+      try {
+        expect(verify.prepare('SELECT x FROM t').get()).toEqual({ x: 7 });
+      } finally {
+        verify.close();
+      }
+    } finally {
+      live.close();
+    }
+  });
+
+  it('returns typed rows from generic get/all and keeps the untyped unknown path', () => {
+    dir = mkdtempSync(join(tmpdir(), 'mesh-db-compat-generic-'));
+    const db = new NodeSqliteDB(join(dir, 'rows.db'));
+    try {
+      db.execScript('CREATE TABLE t (id INTEGER NOT NULL, name TEXT NOT NULL);');
+      db.prepare('INSERT INTO t (id, name) VALUES (?, ?)').run(1, 'alpha');
+
+      const typed = db
+        .prepare('SELECT id, name FROM t WHERE id = ?')
+        .get<{ id: number; name: string }>(1);
+      expect(typed).toEqual({ id: 1, name: 'alpha' });
+      expect(db.prepare('SELECT id FROM t WHERE id = ?').get<{ id: number }>(99)).toBeUndefined();
+
+      const typedRows = db
+        .prepare('SELECT id, name FROM t ORDER BY id')
+        .all<{ id: number; name: string }>();
+      expect(typedRows).toEqual([{ id: 1, name: 'alpha' }]);
+
+      const untyped = db.prepare('SELECT id, name FROM t WHERE id = ?').get(1);
+      expect(untyped).toEqual({ id: 1, name: 'alpha' });
+      const untypedRows = db.prepare('SELECT id FROM t').all();
+      expect(untypedRows).toEqual([{ id: 1 }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports long destination filenames via short private staging directory without leaking temp dirs', () => {
+    dir = mkdtempSync(join(tmpdir(), 'mesh-db-compat-long-'));
+    const dbPath = join(dir, 'live.db');
+    const longDestPath = join(dir, `${'a'.repeat(220)}.db`);
+
+    const live = new NodeSqliteDB(dbPath);
+    try {
+      live.execScript('CREATE TABLE t (x INTEGER NOT NULL);');
+      live.prepare('INSERT INTO t (x) VALUES (?)').run(123);
+      live.backup(longDestPath);
+      expect(existsSync(longDestPath)).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(statSync(longDestPath).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      live.close();
     }
   });
 });

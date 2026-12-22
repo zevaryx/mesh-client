@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ReticulumContact } from '@/shared/reticulum-types';
 
@@ -120,6 +120,32 @@ describe('mergeReticulumPeerRouteFields', () => {
     expect(merged.interface).toBe('ttyUSB0');
     expect(merged.via_hash).toBe('b9bd85e63543d48087c2cf60e02502d0');
   });
+
+  it('keeps the newer last_seen when an older route or probe patch arrives', () => {
+    const base = { destination_hash: hash, last_seen: 1_700_000_500 };
+    expect(
+      mergeReticulumPeerRouteFields(base, {
+        destination_hash: hash,
+        last_seen: 1_700_000_000,
+      }).last_seen,
+    ).toBe(1_700_000_500);
+    expect(
+      mergeReticulumPeerRouteFields(base, {
+        destination_hash: hash,
+        last_seen: 1_700_000_000_000,
+      }).last_seen,
+    ).toBe(1_700_000_500);
+  });
+
+  it('adopts a newer last_seen from the patch', () => {
+    const base = { destination_hash: hash, last_seen: 1_700_000_000 };
+    expect(
+      mergeReticulumPeerRouteFields(base, {
+        destination_hash: hash,
+        last_seen: 1_700_000_500,
+      }).last_seen,
+    ).toBe(1_700_000_500);
+  });
 });
 
 describe('capReticulumPeerMaps', () => {
@@ -147,6 +173,73 @@ describe('capReticulumPeerMaps', () => {
     expect(cappedPeers.has('orphan')).toBe(true);
     expect(cappedHistory.has('hist-only')).toBe(true);
     expect(cappedPeers.has('hist-only')).toBe(true);
+  });
+
+  it('caps History to the newest rows while keeping the touched hash', () => {
+    const history = new Map<string, ReticulumContact>();
+    for (let i = 1; i <= 6; i += 1) {
+      const hash = i.toString(16).padStart(32, '0');
+      history.set(hash, { destination_hash: hash, last_heard: i * 100 });
+    }
+    const touched = '0'.repeat(31) + '9';
+    history.set(touched, { destination_hash: touched, last_heard: 1 });
+    const result = capReticulumPeerMaps(new Map(), new Map(), history, 3, [touched]);
+    expect(result.history.size).toBe(3);
+    expect(result.history.has(touched)).toBe(true);
+    expect(result.history.has('00000000000000000000000000000006')).toBe(true);
+    expect(result.history.has('00000000000000000000000000000005')).toBe(true);
+    expect(result.history.has('00000000000000000000000000000001')).toBe(false);
+    expect(result.peers.size).toBe(3);
+  });
+});
+
+describe('reticulum destination cap on direct mutations', () => {
+  beforeEach(() => {
+    localStorage.setItem(
+      'mesh-client:appSettings',
+      JSON.stringify({ reticulumDestinationCapEnabled: true, reticulumDestinationCapCount: 2 }),
+    );
+    resetReticulumPeerPatchBufferForTests();
+    useReticulumPeerStore.setState({
+      peers: new Map(),
+      contacts: new Map(),
+      history: new Map(),
+      dismissedContactHashes: new Set(),
+      peerAppearanceByHash: new Map(),
+      lastRefreshAt: null,
+      peersRevision: 0,
+    });
+  });
+
+  afterEach(() => {
+    localStorage.removeItem('mesh-client:appSettings');
+    resetReticulumPeerPatchBufferForTests();
+    useReticulumPeerStore.getState().clearPeers();
+  });
+
+  it('caps history/peers when LXMF history stamps arrive from many senders', () => {
+    const store = useReticulumPeerStore.getState();
+    for (let i = 1; i <= 5; i += 1) {
+      const hash = i.toString(16).padStart(32, '0');
+      store.stampHistoryPeer(hash, { last_heard: i * 10 });
+    }
+    const state = useReticulumPeerStore.getState();
+    expect(state.history.size).toBe(2);
+    expect(state.peers.size).toBe(2);
+    expect(state.history.has('00000000000000000000000000000005')).toBe(true);
+    expect(state.history.has('00000000000000000000000000000001')).toBe(false);
+  });
+
+  it('caps peer inserts from path probes', () => {
+    const store = useReticulumPeerStore.getState();
+    for (let i = 1; i <= 5; i += 1) {
+      const hash = i.toString(16).padStart(32, '0');
+      store.updatePeer(hash, { hops: i });
+    }
+    const state = useReticulumPeerStore.getState();
+    expect(state.peers.size).toBe(2);
+    expect(state.peers.has('00000000000000000000000000000005')).toBe(true);
+    expect(state.peers.has('00000000000000000000000000000001')).toBe(false);
   });
 });
 
@@ -408,6 +501,18 @@ describe('mergeReticulumPeerMaps', () => {
     expect(history.get(hash)?.display_name).toBe('Real Alias');
     expect(peers.get(hash)?.display_name).toBe('Real Alias');
   });
+
+  it('keeps a newer prior last_seen when a refresh reports an older one', () => {
+    const hash = 'ab'.repeat(16);
+    const { peers } = mergeReticulumPeerMaps(
+      [{ destination_hash: hash, display_name: 'Peer', last_seen: 1_700_000_000 }],
+      [],
+      [],
+      new Set(),
+      new Map([[hash, { destination_hash: hash, last_seen: 1_700_000_500 }]]),
+    );
+    expect(peers.get(hash)?.last_seen).toBe(1_700_000_500);
+  });
 });
 
 describe('reticulumPeerStore', () => {
@@ -589,6 +694,167 @@ describe('reticulumPeerStore', () => {
     );
     expect(contacts.has(hash)).toBe(false);
     expect(history.get(hash)?.last_heard).toBe(50);
+  });
+
+  it('setCustomDisplayName rolls back and rejects when the DB write fails', async () => {
+    const hash = 'ad'.repeat(16);
+    const upsert = vi.fn().mockRejectedValue(new Error('db down'));
+    vi.stubGlobal('window', {
+      electronAPI: {
+        db: { upsertReticulumDestination: upsert },
+      },
+    });
+    useReticulumPeerStore.setState({
+      peers: new Map([
+        [
+          hash,
+          {
+            destination_hash: hash,
+            display_name: 'Wire Name',
+            custom_display_name: 'Old Name',
+            favorited: true,
+          },
+        ],
+      ]),
+      contacts: new Map(),
+      history: new Map(),
+      dismissedContactHashes: new Set(),
+    });
+
+    await expect(
+      useReticulumPeerStore.getState().setCustomDisplayName(hash, 'New Name'),
+    ).rejects.toThrow('db down');
+
+    const peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.custom_display_name).toBe('Old Name');
+    expect(upsert).toHaveBeenCalledWith({
+      destination_hash: hash,
+      display_name: 'New Name',
+      favorited: true,
+      last_heard: undefined,
+    });
+  });
+
+  it('removeContact restores contact and dismissal state when the DB write fails', async () => {
+    const hash = 'ae'.repeat(16);
+    const upsert = vi.fn().mockRejectedValue(new Error('db down'));
+    vi.stubGlobal('window', {
+      electronAPI: {
+        db: { upsertReticulumDestination: upsert },
+      },
+    });
+    localStorage.removeItem('mesh-client:reticulumDismissedContacts');
+    const contact: ReticulumContact = {
+      destination_hash: hash,
+      last_heard: 50,
+      display_name: 'Saved',
+      is_contact: true,
+    };
+    useReticulumPeerStore.setState({
+      contacts: new Map([[hash, contact]]),
+      history: new Map([[hash, { destination_hash: hash, last_heard: 50 }]]),
+      dismissedContactHashes: new Set(),
+    });
+
+    await expect(useReticulumPeerStore.getState().removeContact(hash)).rejects.toThrow('db down');
+
+    const state = useReticulumPeerStore.getState();
+    expect(state.contacts.get(hash)).toEqual(contact);
+    expect(state.dismissedContactHashes.has(hash)).toBe(false);
+    expect(state.history.get(hash)?.last_heard).toBe(50);
+  });
+
+  it('saveContact restores a dismissed contact and promotes it immediately', async () => {
+    const hash = 'ab'.repeat(16);
+    const upsert = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('window', {
+      electronAPI: {
+        db: { upsertReticulumDestination: upsert },
+      },
+    });
+    useReticulumPeerStore.setState({
+      peers: new Map([[hash, { destination_hash: hash, display_name: 'Runr', favorited: true }]]),
+      contacts: new Map(),
+      history: new Map(),
+      dismissedContactHashes: new Set([hash]),
+    });
+
+    await useReticulumPeerStore.getState().saveContact(hash, { display_name: 'Runr' });
+
+    expect(useReticulumPeerStore.getState().isContact(hash)).toBe(true);
+    expect(useReticulumPeerStore.getState().dismissedContactHashes.has(hash)).toBe(false);
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        destination_hash: hash,
+        display_name: 'Runr',
+        is_contact: true,
+        favorited: true,
+      }),
+    );
+  });
+
+  it('saveContact rolls back an optimistic contact when the DB write fails', async () => {
+    const hash = 'cd'.repeat(16);
+    const upsert = vi.fn().mockRejectedValue(new Error('db down'));
+    vi.stubGlobal('window', {
+      electronAPI: {
+        db: { upsertReticulumDestination: upsert },
+      },
+    });
+    useReticulumPeerStore.setState({
+      peers: new Map(),
+      contacts: new Map(),
+      history: new Map(),
+      dismissedContactHashes: new Set([hash]),
+    });
+
+    await expect(useReticulumPeerStore.getState().saveContact(hash)).rejects.toThrow('db down');
+
+    expect(useReticulumPeerStore.getState().isContact(hash)).toBe(false);
+    expect(useReticulumPeerStore.getState().dismissedContactHashes.has(hash)).toBe(true);
+    // The optimistic peer row must not survive a failed write either.
+    expect(useReticulumPeerStore.getState().getPeer(hash)).toBeUndefined();
+  });
+
+  it('saveContact failure restores prior peer history fields and keeps concurrent patches', async () => {
+    const hash = 'ef'.repeat(16);
+    const upsert = vi.fn().mockImplementation(() => {
+      // Simulate a rename / route patch landing while the contact write is pending.
+      useReticulumPeerStore
+        .getState()
+        .updatePeer(hash, { custom_display_name: 'Renamed', hops: 5, interface: 'Moved' });
+      throw new Error('db down');
+    });
+    vi.stubGlobal('window', {
+      electronAPI: {
+        db: { upsertReticulumDestination: upsert },
+      },
+    });
+    const priorContact: ReticulumContact = {
+      destination_hash: hash,
+      display_name: 'Runr',
+      last_heard: 50,
+      is_contact: true,
+      hops: 2,
+    };
+    useReticulumPeerStore.setState({
+      peers: new Map([[hash, priorContact]]),
+      contacts: new Map([[hash, priorContact]]),
+      history: new Map(),
+      dismissedContactHashes: new Set(),
+    });
+
+    await expect(useReticulumPeerStore.getState().saveContact(hash)).rejects.toThrow('db down');
+
+    const peer = useReticulumPeerStore.getState().getPeer(hash) as ReticulumContact | undefined;
+    expect(peer?.last_heard).toBe(50);
+    expect(peer?.is_contact).toBe(true);
+    // The pending route patch wins without inheriting stale hashes.
+    expect(peer?.hops).toBe(5);
+    expect(peer?.interface).toBe('Moved');
+    expect(peer?.path_hash).toBeUndefined();
+    // A rename made while the save was pending is not rolled back.
+    expect(peer?.custom_display_name).toBe('Renamed');
   });
 
   it('stampHistoryPeer updates history and reticulumHashForNodeId finds history-only peers', () => {
@@ -1225,6 +1491,84 @@ describe('reticulumPeerStore', () => {
     expect(peer?.last_seen).toEqual(expect.any(Number));
   });
 
+  it('normalizes timestamp units before capping the peer table', () => {
+    const nowSec = 1_700_000_000;
+    const peers = new Map([
+      ['recent', { destination_hash: 'recent', last_seen: nowSec }],
+      // Older than `recent`, but in milliseconds: must not win the cap.
+      ['old-ms', { destination_hash: 'old-ms', last_seen: (nowSec - 1_000) * 1_000 }],
+      ['older', { destination_hash: 'older', last_seen: nowSec - 2_000 }],
+    ]);
+    const { peers: capped } = capReticulumPeerMaps(peers, new Map(), new Map(), 1);
+    expect([...capped.keys()]).toEqual(['recent']);
+  });
+
+  it('preserves a stored announce emission time when a refresh omits last_seen', () => {
+    const prior = new Map([
+      [
+        'aabbccddeeff00112233445566778899',
+        {
+          destination_hash: 'aabbccddeeff00112233445566778899',
+          last_seen: 1_700_000_123,
+          interface: 'old',
+        },
+      ],
+    ]);
+    const merged = mergeReticulumPeerMaps(
+      [
+        {
+          destination_hash: 'AaBbCcDdEeFf00112233445566778899',
+          interface: 'new',
+        },
+      ],
+      [],
+      [],
+      new Set(),
+      prior,
+    );
+    const peer = merged.peers.get('aabbccddeeff00112233445566778899');
+    expect(peer?.last_seen).toBe(1_700_000_123);
+    expect(peer?.interface).toBe('new');
+  });
+
+  it('keeps a newer announce emission time after an older probe', async () => {
+    const { applyReticulumPeerActivePathSlot } = await import('./reticulumPeerStore');
+    const hash = 'ccddeeff00112233445566778899aabb';
+    applyReticulumPeerActivePathSlot(hash, {
+      ok: true,
+      paths: [
+        {
+          active: true,
+          hops: 2,
+          via_hash: 'aabbccddeeff00112233445566778899',
+          interface: 'tcp',
+          interface_id: 1,
+          medium: 'network',
+          timestamp: 1_700_000_000,
+          expires: 1_700_010_000,
+          expired: false,
+        },
+      ],
+    });
+    applyReticulumAnnounceReceivedOptimistic({
+      destination_hash: hash,
+      emitted: 1_700_000_500,
+    });
+    applyReticulumPeerPatchesNow([]);
+    expect(useReticulumPeerStore.getState().peers.get(hash)?.last_seen).toBe(1_700_000_500);
+  });
+
+  it('applyReticulumAnnounceReceivedOptimistic uses the announced emission time', () => {
+    applyReticulumAnnounceReceivedOptimistic({
+      destination_hash: 'A1B2C3D4E5F60718293A4B5C6D7E8F90',
+      emitted: 1_700_000_123,
+    });
+    applyReticulumPeerPatchesNow([]);
+    const peer = useReticulumPeerStore.getState().peers.get('a1b2c3d4e5f60718293a4b5c6d7e8f90');
+    // Cached path-response announces must not look freshly heard.
+    expect(peer?.last_seen).toBe(1_700_000_123);
+  });
+
   it('applyReticulumAnnounceReceivedOptimistic accepts nameless announces', () => {
     applyReticulumAnnounceReceivedOptimistic({
       destination_hash: '11223344556677889900aabbccddeeff',
@@ -1435,5 +1779,331 @@ describe('reticulumSelfIdentityToNodeRecord', () => {
     const record = reticulumSelfIdentityToNodeRecord('f8b4e04e1234567890abcdef', null);
     expect(record.longName).toBe('f8b4e04e1234');
     expect(record.shortName).toBe('f8b4');
+  });
+});
+
+describe('clearPeers and incremental patch preservation (RET-25 & RET-26)', () => {
+  beforeEach(() => {
+    resetReticulumPeerPatchBufferForTests();
+    resetReticulumPeerRefreshSingleFlightForTests();
+    useReticulumPeerStore.getState().clearPeers();
+  });
+
+  it('clearPeers resets snapshot fingerprint so identical reconnect snapshot repopulates, and cancels pending patch timer', async () => {
+    vi.useFakeTimers();
+    const hash = 'ab'.repeat(16);
+    vi.stubGlobal('window', {
+      electronAPI: {
+        reticulum: {
+          proxyGet: vi.fn((path: string) => {
+            if (path === '/api/v1/contacts') return Promise.resolve({ contacts: [] });
+            if (path === '/api/v1/peers' || path.startsWith('/api/v1/peers?')) {
+              return Promise.resolve({
+                peers: [{ destination_hash: hash, display_name: 'Alice', hops: 2, last_seen: 100 }],
+              });
+            }
+            if (path === '/api/v1/nomadnetwork/nodes') return Promise.resolve({ nodes: [] });
+            return Promise.resolve({});
+          }),
+        },
+        db: {
+          getReticulumDestinations: vi.fn().mockResolvedValue([]),
+        },
+      },
+    });
+
+    try {
+      await refreshReticulumPeersFromSidecar({ forceRefresh: true });
+      expect(useReticulumPeerStore.getState().peers.get(hash)?.display_name).toBe('Alice');
+
+      // Buffer a pending incremental patch right before disconnect clears peers.
+      applyReticulumAnnounceReceivedOptimistic({
+        destination_hash: 'cd'.repeat(16),
+        display_name: 'Pending',
+        hops: 1,
+      });
+      useReticulumPeerStore.getState().clearPeers();
+      expect(useReticulumPeerStore.getState().peers.size).toBe(0);
+
+      // Pending patch timer must have been cancelled so disconnected store stays empty.
+      vi.advanceTimersByTime(100);
+      expect(useReticulumPeerStore.getState().peers.size).toBe(0);
+
+      // Soft reconnect refresh with the exact same snapshot must repopulate (fingerprint was reset).
+      await refreshReticulumPeersFromSidecar({ forceRefresh: false });
+      expect(useReticulumPeerStore.getState().peers.get(hash)?.display_name).toBe('Alice');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('incremental peers_updated and nameless announce patches preserve known display_name and route fields', () => {
+    const hash = '12'.repeat(16);
+    const via = '34'.repeat(16);
+    useReticulumPeerStore.getState().replacePeers([
+      {
+        destination_hash: hash,
+        display_name: 'Alice',
+        hops: 2,
+        interface: 'RNode',
+        via_hash: via,
+        path_hash: via,
+        last_seen: 100,
+      },
+    ]);
+
+    // Hash-only added patch carries null display_name/hops/interface/via_hash/path_hash.
+    applyReticulumPeersUpdatedPatches({ added: [hash] });
+    applyReticulumPeerPatchesNow([]);
+    let peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.display_name).toBe('Alice');
+    expect(peer?.hops).toBe(2);
+    expect(peer?.interface).toBe('RNode');
+    expect(peer?.via_hash).toBe(via);
+    expect(peer?.path_hash).toBe(via);
+
+    // Same-interface probe patch updates hops without wiping display_name/via_hash/path_hash.
+    applyReticulumPeersUpdatedPatches({
+      hash,
+      hops: 1,
+      interface: 'RNode',
+      last_seen: 200,
+    });
+    applyReticulumPeerPatchesNow([]);
+    peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.display_name).toBe('Alice');
+    expect(peer?.hops).toBe(1);
+    expect(peer?.interface).toBe('RNode');
+    expect(peer?.via_hash).toBe(via);
+    expect(peer?.path_hash).toBe(via);
+
+    // Nameless announce.received must not wipe display_name or existing route fields.
+    applyReticulumAnnounceReceivedOptimistic({
+      destination_hash: hash,
+      last_seen: 300,
+    });
+    applyReticulumPeerPatchesNow([]);
+    peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.display_name).toBe('Alice');
+    expect(peer?.hops).toBe(1);
+    expect(peer?.interface).toBe('RNode');
+    expect(peer?.via_hash).toBe(via);
+    expect(peer?.path_hash).toBe(via);
+  });
+
+  it('preserves route clearing across ordered buffered interface transitions without resurrecting stale via_hash', () => {
+    const hash = '56'.repeat(16);
+    const viaX = '78'.repeat(16);
+    const viaY = '9a'.repeat(16);
+    useReticulumPeerStore.getState().replacePeers([
+      {
+        destination_hash: hash,
+        display_name: 'RoutePeer',
+        hops: 2,
+        interface: 'IfaceA',
+        via_hash: viaX,
+        path_hash: viaX,
+        last_seen: 100,
+      },
+    ]);
+
+    // Buffer IfaceB/viaY followed by IfaceA/null in the same flush batch:
+    // applying in order must leave via_hash/path_hash cleared (not resurrect viaX).
+    applyReticulumPeersUpdatedPatches({
+      patches: [
+        {
+          destination_hash: hash,
+          hops: 3,
+          interface: 'IfaceB',
+          via_hash: viaY,
+          path_hash: viaY,
+          last_seen: 110,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: 'IfaceA',
+          via_hash: null,
+          path_hash: null,
+          last_seen: 120,
+        },
+      ],
+    });
+    applyReticulumPeerPatchesNow([]);
+
+    const peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.interface).toBe('IfaceA');
+    expect(peer?.hops).toBe(1);
+    expect(peer?.via_hash).toBeNull();
+    expect(peer?.path_hash).toBeNull();
+  });
+
+  it('preserves route clearing even when per-hash pending queue compacts past its cap', () => {
+    const hash = 'cd'.repeat(16);
+    const viaP = '12'.repeat(16);
+    const viaR = '34'.repeat(16);
+    useReticulumPeerStore.getState().replacePeers([
+      {
+        destination_hash: hash,
+        hops: 2,
+        interface: 'IfaceA',
+        via_hash: viaP,
+        path_hash: viaP,
+        last_seen: 100,
+      },
+    ]);
+
+    // Queue 9 alternating interface patches (> MAX_PENDING_PEER_PATCHES_PER_HASH = 8) so compaction
+    // folds the first two entries (IfaceB/viaR -> IfaceA/null) before flushing against stored IfaceA/viaP.
+    applyReticulumPeersUpdatedPatches({
+      patches: [
+        {
+          destination_hash: hash,
+          hops: 3,
+          interface: 'IfaceB',
+          via_hash: viaR,
+          path_hash: viaR,
+          last_seen: 110,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: 'IfaceA',
+          via_hash: null,
+          path_hash: null,
+          last_seen: 120,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: null,
+          via_hash: null,
+          path_hash: null,
+          last_seen: 121,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: 'IfaceA',
+          via_hash: null,
+          path_hash: null,
+          last_seen: 122,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: null,
+          via_hash: null,
+          path_hash: null,
+          last_seen: 123,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: 'IfaceA',
+          via_hash: null,
+          path_hash: null,
+          last_seen: 124,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: null,
+          via_hash: null,
+          path_hash: null,
+          last_seen: 125,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: 'IfaceA',
+          via_hash: null,
+          path_hash: null,
+          last_seen: 126,
+        },
+        {
+          destination_hash: hash,
+          hops: 1,
+          interface: null,
+          via_hash: null,
+          path_hash: null,
+          last_seen: 127,
+        },
+      ],
+    });
+    applyReticulumPeerPatchesNow([]);
+
+    const peer = useReticulumPeerStore.getState().peers.get(hash);
+    expect(peer?.interface).toBe('IfaceA');
+    expect(peer?.via_hash).toBeNull();
+    expect(peer?.path_hash).toBeNull();
+
+    // Hash-only patches without an interface transition must still preserve a stored route.
+    useReticulumPeerStore.getState().replacePeers([
+      {
+        destination_hash: hash,
+        hops: 2,
+        interface: 'IfaceA',
+        via_hash: viaP,
+        path_hash: viaP,
+        last_seen: 200,
+      },
+    ]);
+    applyReticulumPeersUpdatedPatches({
+      patches: Array.from({ length: 10 }, (_, idx) => ({
+        destination_hash: hash,
+        hops: 2,
+        interface: null,
+        via_hash: null,
+        path_hash: null,
+        last_seen: 201 + idx,
+      })),
+    });
+    applyReticulumPeerPatchesNow([]);
+    const untouched = useReticulumPeerStore.getState().peers.get(hash);
+    expect(untouched?.interface).toBe('IfaceA');
+    expect(untouched?.via_hash).toBe(viaP);
+    expect(untouched?.path_hash).toBe(viaP);
+  });
+
+  it('clearPeers invalidates an in-flight soft refresh so stale snapshot cannot repopulate the cleared store', async () => {
+    const hash = 'bc'.repeat(16);
+    let resolveDb!: (rows: unknown[]) => void;
+    vi.stubGlobal('window', {
+      electronAPI: {
+        reticulum: {
+          proxyGet: vi.fn((path: string) => {
+            if (path === '/api/v1/contacts') return Promise.resolve({ contacts: [] });
+            if (path.startsWith('/api/v1/peers')) {
+              return Promise.resolve({
+                peers: [{ destination_hash: hash, display_name: 'StalePeer', hops: 1 }],
+              });
+            }
+            return Promise.resolve({ nodes: [] });
+          }),
+        },
+        db: {
+          getReticulumDestinations: vi.fn(
+            () =>
+              new Promise<unknown[]>((resolve) => {
+                resolveDb = resolve;
+              }),
+          ),
+        },
+      },
+    });
+    try {
+      const refreshPromise = refreshReticulumPeersFromSidecar({ forceRefresh: false });
+      await Promise.resolve();
+      // Disconnect calls clearPeers while refresh is still awaiting DB.
+      useReticulumPeerStore.getState().clearPeers();
+      resolveDb([]);
+      await refreshPromise;
+
+      expect(useReticulumPeerStore.getState().peers.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

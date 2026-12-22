@@ -72,19 +72,20 @@ jobs:
       - name: Format check
         run: pnpm run format:check
 
+      - name: ast-grep structural rules
+        run: pnpm run ast:scan
+
+      - name: ast-grep rule tests
+        run: pnpm run ast:test
+
       - name: Markdown lint
         run: pnpm run lint:md
 
       - name: Audit Open Source Licenses
         run: pnpm run check:licenses
 
-      - name: Install actionlint
-        run: pnpm run setup:actionlint
-
       - name: Actionlint
-        run: |
-          export PATH="${GITHUB_WORKSPACE}/.githooks/bin:${PATH}"
-          actionlint
+        run: pnpm exec github-actionlint
 
       - name: pnpm audit (high+)
         run: pnpm audit --audit-level=high
@@ -113,7 +114,8 @@ jobs:
       - uses: ./.github/actions/setup-node-pnpm
       # Same flags as `pnpm run lint --concurrency 2 --config eslint.ci.config.mjs`
       # (scripts/release.sh), applied to this shard's files. Worker count stays bounded
-      # because each type-aware worker loads TypeScript programs.
+      # because each type-aware worker loads TypeScript programs. The shard runner
+      # raises the Node heap so those workers do not hit the default ceiling.
       - name: Lint shard
         run: node scripts/ci-eslint-shard.mjs
         env:

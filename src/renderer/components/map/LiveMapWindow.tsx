@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Pin } from 'lucide-react-motion';
+import { Pin } from 'lucide-react-motion';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -15,6 +15,7 @@ import LiveTrafficPanel from './LiveTrafficPanel';
 const PROTOCOL_NAMES: Record<LiveMapProtocol, string> = {
   meshtastic: 'Meshtastic',
   meshcore: 'MeshCore',
+  meshcom: 'MeshCom',
 };
 
 /** Live traffic for one protocol in its own window; packets arrive from the main window. */
@@ -87,11 +88,6 @@ export function LiveMapWindow() {
       console.warn('mcL0658 [live-map] keep on top failed', cause);
     });
   }, [api, alwaysOnTop]);
-  const returnToMainWindow = useCallback(() => {
-    api.dock().catch((cause: unknown) => {
-      console.warn('mcL0659 [live-map] return to main window failed', cause);
-    });
-  }, [api]);
 
   if (init === null) {
     return (
@@ -110,28 +106,21 @@ export function LiveMapWindow() {
         ourPosition={data.ourPosition}
         meshcorePackets={data.meshcorePackets}
         meshtasticPackets={data.meshtasticPackets}
+        meshcomPackets={data.meshcomPackets}
         pubKeyByNodeId={data.pubKeyByNodeId}
         onNodeClick={selectNode}
         initialView={init.view}
         navView={navView}
         onViewChange={reportView}
         windowActions={
-          <>
-            <IconButton
-              size="sm"
-              aria-label={t('liveTraffic.window.keepOnTop')}
-              aria-pressed={alwaysOnTop}
-              active={alwaysOnTop ? 'brand' : false}
-              onClick={toggleAlwaysOnTop}
-              icon={<Pin aria-hidden className="h-3.5 w-3.5" />}
-            />
-            <IconButton
-              size="sm"
-              aria-label={t('liveTraffic.window.return')}
-              onClick={returnToMainWindow}
-              icon={<ArrowDownToLine aria-hidden className="h-3.5 w-3.5" />}
-            />
-          </>
+          <IconButton
+            size="sm"
+            aria-label={t('liveTraffic.window.keepOnTop')}
+            aria-pressed={alwaysOnTop}
+            active={alwaysOnTop ? 'brand' : false}
+            onClick={toggleAlwaysOnTop}
+            icon={<Pin aria-hidden className="h-3.5 w-3.5" />}
+          />
         }
       />
     </main>

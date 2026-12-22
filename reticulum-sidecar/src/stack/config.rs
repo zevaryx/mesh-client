@@ -238,8 +238,9 @@ pub struct StackSettings {
     #[serde(default)]
     pub autoconnect_unverified_implementations: bool,
     /// Stamp destination announces and path requests (`[stamps]` + InitOptions).
-    /// Off by default (RNS 1.6.0 / Ratspeak 1.1.0).
-    #[serde(default)]
+    /// On by default to match Reticulum 1.6.1+; 1.6.2 transport nodes filter
+    /// unstamped announces (`Transport.STAMPS_ENFORCED`).
+    #[serde(default = "default_enable_stamping")]
     pub enable_stamping: bool,
     /// Drop announces/path/link requests that fail stamp cost checks.
     /// Off by default until RNS 1.6.2 phased enforcement.
@@ -248,9 +249,18 @@ pub struct StackSettings {
     /// Discover largest usable Link MTU on fast paths (default on in rsReticulum 1.5).
     #[serde(default = "default_link_mtu_discovery")]
     pub link_mtu_discovery: bool,
+    /// Duplicate-packet hashlist cap (`Transport.py` `hashlist_maxsize`).
+    /// rsReticulum has no config key, so the sidecar applies it through
+    /// `InitOptions` at stack start. 0 keeps the upstream default (1,000,000).
+    #[serde(default)]
+    pub hashlist_maxsize: u32,
 }
 
 fn default_slow_rf_announce_filter() -> bool {
+    true
+}
+
+fn default_enable_stamping() -> bool {
     true
 }
 
@@ -272,15 +282,25 @@ impl Default for StackSettings {
             // Non-standard policy must default on even for struct-literal users.
             slow_rf_announce_filter: true,
             autoconnect_unverified_implementations: false,
-            enable_stamping: false,
+            enable_stamping: true,
             enforce_stamps: false,
             link_mtu_discovery: true,
+            hashlist_maxsize: 0,
         }
     }
 }
 
 fn default_required_discovery_value() -> f64 {
     16.0
+}
+
+/// Duplicate-packet hashlist cap bounds. 0 keeps the upstream default
+/// (`rns_transport::constants::HASHLIST_MAXSIZE`, 1,000,000).
+fn clamp_hashlist_maxsize(value: u32) -> u32 {
+    if value == 0 {
+        return 0;
+    }
+    value.clamp(1_000, 50_000_000)
 }
 
 /// Match RNS: positive finite values are clamped to 0..=100; non-finite / non-positive
@@ -309,6 +329,7 @@ pub struct StackSettingsPatch {
     pub enable_stamping: Option<bool>,
     pub enforce_stamps: Option<bool>,
     pub link_mtu_discovery: Option<bool>,
+    pub hashlist_maxsize: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +429,9 @@ pub fn apply_stack_settings_patch(
     if let Some(v) = patch.link_mtu_discovery {
         settings.link_mtu_discovery = v;
     }
+    if let Some(v) = patch.hashlist_maxsize {
+        settings.hashlist_maxsize = clamp_hashlist_maxsize(v);
+    }
     settings.required_discovery_value =
         normalize_required_discovery_value(settings.required_discovery_value);
     // Only rewrite stamp_destinations/stamp_prs when the UI explicitly toggled
@@ -468,6 +492,17 @@ fn set_stack_settings_ex(
         "link_mtu_discovery",
         &bool_to_ini(settings.link_mtu_discovery),
     );
+    if settings.hashlist_maxsize == 0 {
+        if parsed.reticulum.values.contains_key("hashlist_maxsize") {
+            parsed.reticulum.values.remove("hashlist_maxsize");
+            parsed.reticulum.order.retain(|k| k != "hashlist_maxsize");
+        }
+    } else {
+        parsed.reticulum.set(
+            "hashlist_maxsize",
+            &clamp_hashlist_maxsize(settings.hashlist_maxsize).to_string(),
+        );
+    }
     if sync_stamp_emit {
         // One UI toggle → both emit flags (Ratspeak / RNS stamp_destinations + stamp_prs).
         parsed
@@ -482,6 +517,10 @@ fn set_stack_settings_ex(
             .stamps
             .set("enforce_stamps", &bool_to_ini(settings.enforce_stamps));
     }
+    // Reticulum 1.6.2 stamps link requests even when a destination announces no
+    // link cost (`Transport.ALWAYS_STAMP_LRS`), and 1.6.2 peers enforce link
+    // stamps. Writing the key keeps rsReticulum's 1.6.1 default in sync.
+    parsed.stamps.set("always_stamp_lrs", &bool_to_ini(true));
     // Prefer the Python/manual key; drop the legacy alias so one source of truth remains.
     if parsed
         .reticulum
@@ -528,6 +567,7 @@ fn set_stack_settings_ex(
         validate_ini_scalar("network_identity", network_identity)?;
         parsed.reticulum.set("network_identity", network_identity);
     }
+    reconcile_static_transport_identity(&mut parsed);
     write_config(config_dir, &serialize_config(&parsed))
 }
 
@@ -559,6 +599,8 @@ pub fn import_config(
         }
     };
 
+    let mut merged = merged;
+    reconcile_static_transport_identity(&mut merged);
     write_config(config_dir, &serialize_config(&merged))?;
     // Normalize TCP enable keys after import (third-party INI often uses `enabled`).
     let _ = repair_tcp_blocks_in_config(config_dir);
@@ -586,6 +628,159 @@ fn merge_configs(existing: &mut ParsedConfig, incoming: &ParsedConfig) {
             existing.interfaces.push(iface.clone());
         }
     }
+}
+
+/// Reticulum 1.6.2 requires an explicit `static_transport_identity` before a
+/// non-transport instance may publish discoverable interfaces; it no longer
+/// turns the flag on for you. Add the key whenever a discoverable interface is
+/// configured with transport off. Never clear it: a stored transport identity
+/// is harmless and may be wanted later.
+fn reconcile_static_transport_identity(parsed: &mut ParsedConfig) {
+    let transport_off = !parsed
+        .reticulum
+        .get_bool("enable_transport")
+        .unwrap_or(false);
+    let any_discoverable = parsed
+        .interfaces
+        .iter()
+        .any(|block| block.get_bool("discoverable") == Some(true));
+    if transport_off && any_discoverable {
+        parsed
+            .reticulum
+            .set("static_transport_identity", &bool_to_ini(true));
+    }
+}
+
+/// Startup repair: persist `static_transport_identity = Yes` for configs that
+/// have discoverable interfaces and transport off. Returns true when the file
+/// changed.
+///
+/// Uses a surgical text edit instead of `serialize_config`: the parser unquotes
+/// values (`trim_matches('"')`), so a parse/serialize round-trip would rewrite a
+/// quoted passphrase such as `passphrase = "a#b"` as `passphrase = a#b`, which
+/// the next read truncates at `#`.
+pub fn repair_static_transport_identity_in_config(config_dir: &Path) -> Result<bool, String> {
+    let content = read_config(config_dir)?;
+    let parsed = parse_config(&content)?;
+    let transport_off = !parsed
+        .reticulum
+        .get_bool("enable_transport")
+        .unwrap_or(false);
+    let any_discoverable = parsed
+        .interfaces
+        .iter()
+        .any(|block| block.get_bool("discoverable") == Some(true));
+    if !(transport_off && any_discoverable)
+        || parsed.reticulum.get_bool("static_transport_identity") == Some(true)
+    {
+        return Ok(false);
+    }
+    let updated = set_top_level_ini_key(&content, "reticulum", "static_transport_identity", "Yes");
+    write_config(config_dir, &updated)?;
+    Ok(true)
+}
+
+/// Startup repair: persist `[stamps] enforce_stamps = No` when the key is
+/// absent. rsReticulum 1.6.1 defaults enforcement on (RNS 1.6.2), and a missing
+/// key would otherwise hide older unstamped peers, including RRC hubs and
+/// clients. An explicit Yes or No is left unchanged.
+pub fn repair_enforce_stamps_default_in_config(config_dir: &Path) -> Result<bool, String> {
+    let content = read_config(config_dir)?;
+    let parsed = parse_config(&content)?;
+    if parsed.stamps.get_bool("enforce_stamps").is_some() {
+        return Ok(false);
+    }
+    let updated = set_top_level_ini_key(&content, "stamps", "enforce_stamps", "No");
+    write_config(config_dir, &updated)?;
+    Ok(true)
+}
+
+/// Startup repair: persist `[stamps] always_stamp_lrs = Yes` for new and
+/// existing configs. The runtime default is off, but Reticulum 1.6.2 stamps
+/// every link request and enforcing peers reject unstamped ones, so waiting for
+/// a settings save would leave fresh installs unable to link to them.
+pub fn repair_always_stamp_lrs_in_config(config_dir: &Path) -> Result<bool, String> {
+    let content = read_config(config_dir)?;
+    let parsed = parse_config(&content)?;
+    if parsed.stamps.get_bool("always_stamp_lrs") == Some(true) {
+        return Ok(false);
+    }
+    let updated = set_top_level_ini_key(&content, "stamps", "always_stamp_lrs", "Yes");
+    write_config(config_dir, &updated)?;
+    Ok(true)
+}
+
+/// Set one key in a top-level INI section without re-serializing the file.
+///
+/// Replaces the last effective `key = ...` assignment in place (the parser's
+/// last-value-wins rule across repeated sections), inserts after the last
+/// matching section header when absent, or appends the section. Comparisons are
+/// case-sensitive like `parse_config` / `IniBlock::get`, so an unknown
+/// `[STAMPS]` section is left untouched. Every other byte (comments, quoting,
+/// ordering, CRLF endings and unknown sections) is preserved.
+fn set_top_level_ini_key(content: &str, section: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
+    let mut in_section = false;
+    let mut last_section_header: Option<usize> = None;
+    let mut target_line: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = strip_comment(line).trim();
+        let open = trimmed.chars().take_while(|&c| c == '[').count();
+        if open > 0 && trimmed.ends_with(']') {
+            let name = trimmed[open..trimmed.len() - 1].trim();
+            // Only single-bracket headers are top-level; `[[interface]]` ends it.
+            in_section = open == 1 && name == section;
+            if in_section {
+                last_section_header = Some(idx);
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        if trimmed[..eq].trim() == key {
+            target_line = Some(idx);
+        }
+    }
+
+    if let Some(idx) = target_line {
+        let indent: String = lines[idx]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let eol = if lines[idx].ends_with("\r\n") {
+            "\r\n"
+        } else if lines[idx].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        lines[idx] = format!("{indent}{key} = {value}{eol}");
+        return lines.concat();
+    }
+
+    let Some(start) = last_section_header else {
+        let mut out = content.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let _ = write!(out, "[{section}]\n{key} = {value}\n");
+        return out;
+    };
+
+    if !lines[start].ends_with('\n') {
+        lines[start].push('\n');
+    }
+    let eol = if lines[start].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    lines.insert(start + 1, format!("{key} = {value}{eol}"));
+    lines.concat()
 }
 
 fn collect_unsupported_warnings(parsed: &ParsedConfig) -> Vec<String> {
@@ -651,17 +846,20 @@ fn stack_settings_from_parsed(parsed: &ParsedConfig) -> StackSettings {
             .reticulum
             .get_bool("autoconnect_unverified_implementations")
             .unwrap_or(false),
-        enable_stamping: parsed
-            .stamps
-            .get_bool("stamp_destinations")
-            .unwrap_or(false)
-            || parsed.stamps.get_bool("stamp_prs").unwrap_or(false),
+        enable_stamping: parsed.stamps.get_bool("stamp_destinations").unwrap_or(true)
+            || parsed.stamps.get_bool("stamp_prs").unwrap_or(true),
         enforce_stamps: parsed.stamps.get_bool("enforce_stamps").unwrap_or(false),
         // Absent key = discovery on (rsReticulum 1.5 default).
         link_mtu_discovery: parsed
             .reticulum
             .get_bool("link_mtu_discovery")
             .unwrap_or(true),
+        hashlist_maxsize: parsed
+            .reticulum
+            .get("hashlist_maxsize")
+            .and_then(|v| v.parse().ok())
+            .map(clamp_hashlist_maxsize)
+            .unwrap_or(0),
     }
 }
 
@@ -1494,6 +1692,7 @@ pub fn add_interface_to_config(
         row.id = format!("{}-{}", row.id, &id[..4]);
     }
     parsed.interfaces.push(interface_row_to_block(&row));
+    reconcile_static_transport_identity(&mut parsed);
     write_config(config_dir, &serialize_config(&parsed))?;
     Ok(row)
 }
@@ -1619,6 +1818,7 @@ pub fn update_interface_in_config(
     validate_catalog_fields(&row)?;
 
     parsed.interfaces[idx] = interface_row_to_block(&row);
+    reconcile_static_transport_identity(&mut parsed);
     write_config(config_dir, &serialize_config(&parsed))?;
     Ok(row)
 }
@@ -2336,10 +2536,11 @@ mod tests {
 
     /// Unique temp config dir seeded with an empty `[interfaces]` section.
     fn test_config_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-client-reticulum-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("mesh-client-reticulum-{label}-"))
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -2570,7 +2771,11 @@ future_key = future_value
 
     #[test]
     fn write_config_rejects_invalid_content() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let err = write_config(&dir, "not valid ini [[[").unwrap_err();
         assert!(!err.is_empty(), "{err:?}");
@@ -2592,7 +2797,11 @@ future_key = future_value
 
     #[test]
     fn import_merge_adds_interface() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, SAMPLE).unwrap();
 
@@ -2628,7 +2837,11 @@ target_port = 5000
 
     #[test]
     fn ensure_share_instance_defaults_writes_missing_keys() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -2652,7 +2865,11 @@ loglevel = 4
 
     #[test]
     fn ensure_share_instance_defaults_preserves_explicit_values() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -2678,7 +2895,11 @@ loglevel = 4
 
     #[test]
     fn ensure_decommissioned_hubs_disabled_turns_off_amsterdam() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -2746,7 +2967,11 @@ loglevel = 4
 
     #[test]
     fn repair_rnode_preset_writes_missing_radio_fields() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let content = r#"
 [reticulum]
@@ -2777,7 +3002,11 @@ preset = rnode_us915
 
     #[test]
     fn repair_rnode_adds_txpower_when_only_frequency_present() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let content = r#"
 [reticulum]
@@ -2807,7 +3036,11 @@ codingrate = 5
 
     #[test]
     fn update_interface_applies_preset_defaults() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let content = r#"
 [reticulum]
@@ -2843,7 +3076,11 @@ port = ble://a399d3be-fa79-45ab-a394-7d9299682617
 
     #[test]
     fn apply_preset_repair_overwrites_deviating_rnode_frequency() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let content = r#"
 [reticulum]
@@ -2875,7 +3112,11 @@ codingrate = 5
 
     #[test]
     fn update_interface_keeps_custom_frequency_when_preset_unchanged() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         let content = r#"
 [reticulum]
@@ -2914,7 +3155,11 @@ txpower = 17
 
     #[test]
     fn add_interface_respects_enabled_false() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -2950,10 +3195,11 @@ loglevel = 4
 
     #[test]
     fn add_i2p_interface_accepts_official_testnet_b32_peer() {
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-client-reticulum-i2p-add-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh-client-reticulum-i2p-add-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3230,6 +3476,7 @@ loglevel = 4
                 extra_config: {
                     let mut m = std::collections::HashMap::new();
                     m.insert("listen_on".into(), "0.0.0.0".into());
+                    m.insert("client_limit".into(), "250".into());
                     m
                 },
                 ..Default::default()
@@ -3254,6 +3501,7 @@ loglevel = 4
         let content = read_config(&dir).unwrap();
         assert!(content.contains("type = BackboneInterface"), "{content}");
         assert!(content.contains("listen_on = 0.0.0.0"), "{content}");
+        assert!(content.contains("client_limit = 250"), "{content}");
         assert!(content.contains("port = 4242"), "{content}");
         assert!(content.contains("mode = gateway"), "{content}");
         assert!(
@@ -3444,7 +3692,11 @@ longitude = 2.3522
 
     #[test]
     fn update_interface_preserves_discovery_when_patch_enabled_only() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3482,7 +3734,11 @@ longitude = -105.0
 
     #[test]
     fn update_interface_preserves_unknown_extra_config_keys() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3567,7 +3823,11 @@ passphrase = radio-secret
         assert_eq!(rnode.network_name.as_deref(), Some("lora_private"));
         assert_eq!(rnode.passphrase.as_deref(), Some("radio-secret"));
 
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, content).unwrap();
 
@@ -3608,7 +3868,11 @@ passphrase = radio-secret
 
     #[test]
     fn add_interface_writes_ifac_and_extra_config() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3656,7 +3920,11 @@ loglevel = 4
 
     #[test]
     fn extra_config_rejects_newline_injection_on_update() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3759,7 +4027,11 @@ target_port = 4242
 
     #[test]
     fn ensure_announce_interval_sec_default_writes_when_missing() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3778,7 +4050,11 @@ share_instance = Yes
 
     #[test]
     fn ensure_announce_interval_sec_default_skips_explicit_zero() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3797,7 +4073,11 @@ announce_interval_sec = 0
 
     #[test]
     fn ensure_discover_interfaces_enabled_sets_yes_when_missing() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -3845,6 +4125,7 @@ loglevel = 4
                 enable_stamping: true,
                 enforce_stamps: false,
                 link_mtu_discovery: true,
+                hashlist_maxsize: 250_000,
             },
         )
         .unwrap();
@@ -3868,13 +4149,19 @@ loglevel = 4
         assert!(content.contains("[stamps]"), "{content}");
         assert!(content.contains("stamp_destinations = Yes"), "{content}");
         assert!(content.contains("stamp_prs = Yes"), "{content}");
+        assert!(content.contains("always_stamp_lrs = Yes"), "{content}");
         assert!(content.contains("link_mtu_discovery = Yes"), "{content}");
+        assert!(content.contains("hashlist_maxsize = 250000"), "{content}");
         let loaded = get_stack_settings(&dir).unwrap();
         assert_eq!(loaded.autoconnect_discovered_interfaces, 2);
-        assert_eq!(loaded.required_discovery_value, 18.0);
+        assert_eq!(
+            loaded.required_discovery_value.to_bits(),
+            18.0_f64.to_bits()
+        );
         assert!(loaded.enable_stamping);
         assert!(!loaded.enforce_stamps);
         assert!(loaded.link_mtu_discovery);
+        assert_eq!(loaded.hashlist_maxsize, 250_000);
         assert_eq!(
             loaded.interface_discovery_sources,
             "521c87a83afb8f29e4455e77930b973b"
@@ -3913,7 +4200,10 @@ loglevel = 4
         assert!(updated.share_instance);
         assert_eq!(updated.announce_interval_sec, 600);
         assert_eq!(updated.autoconnect_discovered_interfaces, 3);
-        assert_eq!(updated.required_discovery_value, 18.0);
+        assert_eq!(
+            updated.required_discovery_value.to_bits(),
+            18.0_f64.to_bits()
+        );
         assert_eq!(
             updated.interface_discovery_sources,
             "521c87a83afb8f29e4455e77930b973b"
@@ -3922,8 +4212,8 @@ loglevel = 4
         assert_eq!(updated.loglevel, 4);
         // Absent slow_rf_announce_filter key defaults on.
         assert!(updated.slow_rf_announce_filter);
-        // Absent stamps / MTU keys use RNS 1.6.0 defaults.
-        assert!(!updated.enable_stamping);
+        // Absent stamp keys default on (Reticulum 1.6.1+ emission); enforcement stays off.
+        assert!(updated.enable_stamping);
         assert!(!updated.enforce_stamps);
         assert!(updated.link_mtu_discovery);
         let _ = fs::remove_dir_all(&dir);
@@ -4050,8 +4340,8 @@ loglevel = 4
         );
         let loaded = get_stack_settings(&dir).unwrap();
         assert_eq!(
-            loaded.required_discovery_value,
-            default_required_discovery_value()
+            loaded.required_discovery_value.to_bits(),
+            default_required_discovery_value().to_bits()
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4079,8 +4369,8 @@ loglevel = 4
         )
         .unwrap();
         assert_eq!(
-            updated.required_discovery_value,
-            default_required_discovery_value()
+            updated.required_discovery_value.to_bits(),
+            default_required_discovery_value().to_bits()
         );
         let content = read_config(&dir).unwrap();
         assert!(
@@ -4098,7 +4388,10 @@ loglevel = 4
             },
         )
         .unwrap();
-        assert_eq!(positive.required_discovery_value, 18.5);
+        assert_eq!(
+            positive.required_discovery_value.to_bits(),
+            18.5_f64.to_bits()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4206,7 +4499,11 @@ mode = boundary
 
     #[test]
     fn update_tcp_preserves_mode_when_patch_omits_it() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4244,7 +4541,11 @@ mode = boundary
 
     #[test]
     fn add_tcp_defaults_to_boundary_mode() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, SAMPLE).unwrap();
 
@@ -4268,7 +4569,11 @@ mode = boundary
 
     #[test]
     fn add_rnode_defaults_to_access_point_mode() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, SAMPLE).unwrap();
 
@@ -4294,7 +4599,11 @@ mode = boundary
 
     #[test]
     fn update_rejects_invalid_mode() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, SAMPLE).unwrap();
         let err = update_interface_in_config(
@@ -4327,7 +4636,11 @@ mode = gw
 
     #[test]
     fn update_empty_mode_clears_mode() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4365,7 +4678,11 @@ mode = boundary
 
     #[test]
     fn add_tcp_explicit_mode_overrides_default() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(&dir, SAMPLE).unwrap();
 
@@ -4390,7 +4707,11 @@ mode = boundary
 
     #[test]
     fn unrecognized_ini_mode_preserved_on_rename() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4427,7 +4748,11 @@ mode = Boundry
     }
 
     fn fresh_config_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4617,7 +4942,11 @@ flow_control = Yes
 
     #[test]
     fn repair_flow_control_enables_missing_rf_key() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4639,7 +4968,11 @@ port = /dev/ttyUSB0
 
     #[test]
     fn repair_flow_control_preserves_explicit_no() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -4660,7 +4993,11 @@ flow_control = No
 
     #[test]
     fn repair_flow_control_ignores_non_rf_blocks() {
-        let dir = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{}", Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg-")
+            .tempdir()
+            .expect("temp dir")
+            .keep();
         fs::create_dir_all(&dir).unwrap();
         write_config(
             &dir,
@@ -5072,6 +5409,217 @@ longitude = -105.0
         assert!(repair_ignore_config_warnings_in_config(&dir).unwrap());
         let disk = read_config(&dir).unwrap();
         assert!(disk.contains("ignore_config_warnings = Yes"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_static_transport_identity_adds_key_for_discoverable_without_transport() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+[interfaces]
+[[LoRa]]
+type = RNodeInterface
+enabled = Yes
+port = /dev/ttyUSB0
+discoverable = Yes
+latitude = 40.0
+longitude = -105.0
+"#,
+        )
+        .unwrap();
+        assert!(repair_static_transport_identity_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("static_transport_identity = Yes"), "{disk}");
+        assert!(!repair_static_transport_identity_in_config(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_repairs_preserve_quoted_scalar_values() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+# operator note: keep quotes on the passphrase
+[interfaces]
+[[LoRa]]
+type = RNodeInterface
+enabled = Yes
+port = /dev/ttyUSB0
+discoverable = Yes
+latitude = 40.0
+longitude = -105.0
+passphrase = "a#b"
+"#,
+        )
+        .unwrap();
+        assert!(repair_static_transport_identity_in_config(&dir).unwrap());
+        assert!(repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("static_transport_identity = Yes"), "{disk}");
+        assert!(disk.contains("always_stamp_lrs = Yes"), "{disk}");
+        assert!(disk.contains("passphrase = \"a#b\""), "{disk}");
+        assert!(
+            disk.contains("# operator note: keep quotes on the passphrase"),
+            "{disk}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_enforce_stamps_writes_no_when_absent_and_keeps_explicit_yes() {
+        let dir = fresh_config_dir();
+        assert!(repair_enforce_stamps_default_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("enforce_stamps = No"), "{disk}");
+        assert!(!repair_enforce_stamps_default_in_config(&dir).unwrap());
+
+        write_config(
+            &dir,
+            r#"[stamps]
+enforce_stamps = Yes
+"#,
+        )
+        .unwrap();
+        assert!(!repair_enforce_stamps_default_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("enforce_stamps = Yes"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_always_stamp_lrs_appends_section_when_missing() {
+        let dir = fresh_config_dir();
+        assert!(repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("[stamps]"), "{disk}");
+        assert!(disk.contains("always_stamp_lrs = Yes"), "{disk}");
+        assert!(!repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_always_stamp_lrs_preserves_existing_stamp_keys() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[stamps]
+stamp_destinations = Yes
+destination_cost = 23.5
+"#,
+        )
+        .unwrap();
+        assert!(repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(disk.contains("always_stamp_lrs = Yes"), "{disk}");
+        assert!(disk.contains("stamp_destinations = Yes"), "{disk}");
+        assert!(disk.contains("destination_cost = 23.5"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_always_stamp_lrs_matches_parser_case_rules() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[STAMPS]
+always_stamp_lrs = No
+[stamps]
+stamp_destinations = Yes
+"#,
+        )
+        .unwrap();
+        assert!(repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        // Unknown uppercase section is left byte-for-byte; the parser reads only
+        // the lowercase section, so the repair writes there.
+        assert!(disk.contains("[STAMPS]\nalways_stamp_lrs = No"), "{disk}");
+        let lowercase = disk
+            .split("[stamps]")
+            .nth(1)
+            .expect("lowercase stamps section");
+        assert!(lowercase.contains("always_stamp_lrs = Yes"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_always_stamp_lrs_updates_last_effective_assignment() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[stamps]
+always_stamp_lrs = Yes
+always_stamp_lrs = No
+[stamps]
+always_stamp_lrs = No
+"#,
+        )
+        .unwrap();
+        assert!(repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        let assignments: Vec<&str> = disk
+            .lines()
+            .filter(|line| line.trim_start().starts_with("always_stamp_lrs"))
+            .collect();
+        assert_eq!(assignments.len(), 3, "{disk}");
+        assert_eq!(
+            assignments.last(),
+            Some(&"always_stamp_lrs = Yes"),
+            "{disk}"
+        );
+        assert!(!repair_always_stamp_lrs_in_config(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_static_transport_identity_skips_transport_enabled() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = Yes
+[interfaces]
+[[LoRa]]
+type = RNodeInterface
+enabled = Yes
+port = /dev/ttyUSB0
+discoverable = Yes
+latitude = 40.0
+longitude = -105.0
+"#,
+        )
+        .unwrap();
+        assert!(!repair_static_transport_identity_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(!disk.contains("static_transport_identity"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_static_transport_identity_skips_without_discoverable() {
+        let dir = fresh_config_dir();
+        write_config(
+            &dir,
+            r#"[reticulum]
+enable_transport = No
+[interfaces]
+[[LoRa]]
+type = RNodeInterface
+enabled = Yes
+port = /dev/ttyUSB0
+discoverable = No
+latitude = 40.0
+longitude = -105.0
+"#,
+        )
+        .unwrap();
+        assert!(!repair_static_transport_identity_in_config(&dir).unwrap());
+        let disk = read_config(&dir).unwrap();
+        assert!(!disk.contains("static_transport_identity"), "{disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 

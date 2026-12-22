@@ -1,0 +1,10 @@
+/*
+ * Web UI additions to upstream's mobile/src/mobileShell.css (see webMobile.ts).
+ *
+ * iOS browsers draw the keyboard over the page instead of resizing it, so the shell ends where the
+ * keyboard starts and the composer stays visible. The inset is 0 where the browser resizes the page
+ * (Chrome, Firefox) and whenever the keyboard is closed.
+ */
+html[data-mesh-mobile='web'][data-mobile-keyboard='open'] [data-app-shell] {
+  height: calc(100dvh - var(--mobile-keyboard-inset, 0px));
+}

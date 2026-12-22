@@ -30,20 +30,23 @@ Everything runs in the renderer over Web Serial. There is no main-process or IPC
 
 `DEVICE_FLASH_BOARDS` is the whole supported set (fail closed):
 
-| Id                         | Family     | Notes                                                      |
-| -------------------------- | ---------- | ---------------------------------------------------------- |
-| `meshtastic:heltec-v3`     | `esp32s3`  | `meshtasticHwModel` 43, slug `heltec-v3`, 8 MiB flash      |
-| `meshtastic:heltec-v4`     | `esp32s3`  | hw 110 OLED; slug `heltec-v4`, 16 MiB (ambiguous w/ TFT)   |
-| `meshtastic:heltec-v4-tft` | `esp32s3`  | hw 110 TFT; slug `heltec-v4-tft`, 16 MiB                   |
-| `meshtastic:tbeam`         | `esp32`    | `meshtasticHwModel` 4, slug `tbeam`, 4 MiB flash           |
-| `meshtastic:rak4631`       | `nrf52840` | `meshtasticHwModel` 9, slug `rak4631`                      |
-| `meshcore:heltec-v3`       | `esp32s3`  | prefix `heltec_v3`, model key `heltecv3`, 8 MiB            |
-| `meshcore:heltec-v4`       | `esp32s3`  | prefix `heltec_v4`, keys `heltecv4`/`heltecv4oled`, 16 MiB |
-| `meshcore:rak4631`         | `nrf52840` | prefix `rak_4631`, model key `rak4631`                     |
+| Id                                | Family     | Notes                                                                                                                                                              |
+| --------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `meshtastic:heltec-v3`            | `esp32s3`  | `meshtasticHwModel` 43, slug `heltec-v3`, 8 MiB flash                                                                                                              |
+| `meshtastic:heltec-v4`            | `esp32s3`  | hw 110 OLED; slug `heltec-v4`, 16 MiB (ambiguous w/ TFT)                                                                                                           |
+| `meshtastic:heltec-v4-tft`        | `esp32s3`  | hw 110 TFT; slug `heltec-v4-tft`, 16 MiB                                                                                                                           |
+| `meshtastic:tbeam`                | `esp32`    | `meshtasticHwModel` 4, slug `tbeam`, 4 MiB flash                                                                                                                   |
+| `meshtastic:rak4631`              | `nrf52840` | `meshtasticHwModel` 9, slug `rak4631`                                                                                                                              |
+| `meshcore:heltec-v3`              | `esp32s3`  | prefix `heltec_v3`, model key `heltecv3`, 8 MiB                                                                                                                    |
+| `meshcore:heltec-v4`              | `esp32s3`  | prefix `heltec_v4`, keys `heltecv4`/`heltecv4oled`, 16 MiB                                                                                                         |
+| `meshcore:rak4631`                | `nrf52840` | prefix `rak_4631`, model key `rak4631`                                                                                                                             |
+| `meshcore:heltec-meshpocket-v2`   | `nrf52840` | prefix `heltec_meshpocket_v2`, model key `heltecmeshpocketv2`; DFU `.zip`                                                                                          |
+| `meshcore:heltec-rc52`            | `nrf52840` | prefix `heltec_rc52`, model key `heltecrc52`; a `without_display` zip is refused only when this display row is selected                                            |
+| `meshcore:heltec-rc52-no-display` | `nrf52840` | prefix `heltec_rc52_without_display`, model key `heltecrc52`; same reported name as the display row, so detection stays ambiguous until the user picks the variant |
 
 Add a board only after its factory image layout, chip id, and bootloader entry are verified. Ids are `<protocol>:<slug>` and unique across protocols.
 
-**Not listed yet (need verified flash layouts before adding):** Meshtastic ThinkNode M4/M8/M9, Makerfabs Nomad Terminal, RAK WisMesh Dongle; MeshCore ThinkNode M4/M8, Muzi Base, Waveshare ESP32-S3 LR1121. Use the upstream web flasher for those until they are added here.
+**Not listed yet (need verified flash layouts before adding):** Meshtastic ThinkNode M4/M8/M9, Makerfabs Nomad Terminal, RAK WisMesh Dongle; MeshCore ThinkNode M4/M8, Muzi Base, Waveshare ESP32-S3 LR1121. The Waveshare ESP32-C3 Zero is in the 1.19.0 release notes but **not** in that tag's board assets, so it stays unlisted until a release actually ships it. Use the upstream web flasher for those until they are added here.
 
 ## Contracts and invariants
 
@@ -77,7 +80,7 @@ Add a board only after its factory image layout, chip id, and bootloader entry a
 - **Image rules (`deviceFirmwareImage.ts`).**
   - Meshtastic ESP32: `firmware-<slug>-<version>.factory.bin`. Meshtastic nRF52: `firmware-<slug>-<version>.zip`, with an optional `-ota` suffix.
   - MeshCore: `<prefix>_companion_radio_…`, `-merged.bin` for ESP32 and `.zip` for nRF52. Non-companion MeshCore assets are refused (`IMAGE_NOT_COMPANION`).
-  - Zips are read with zip.js (`readZipEntries`). Entry CRC-32 verification is **not** enabled in the reader; integrity beyond filename/header checks relies on optional expected SHA-256 and, for nRF52 DFU packages, the init-packet CRC16 check against the application bytes. An archive that has more than one match is `IMAGE_AMBIGUOUS`.
+  - Zips are read with fflate (`readZipEntries`, sync API: entries are listed up front and inflated lazily in `read()`). Entry CRC-32 verification is **not** performed by the reader; integrity beyond filename/header checks relies on optional expected SHA-256 and, for nRF52 DFU packages, the init-packet CRC16 check against the application bytes. An archive that has more than one match is `IMAGE_AMBIGUOUS`.
   - ESP32: the extended image header must start with the ESP magic (`0xE9`) and carry the board's `chip_id` (`ESP_IMAGE_CHIP_ID`: `esp32` 0x0000, `esp32s3` 0x0009), the image must not exceed `flashBytes`, and it must reach `MIN_ESP32_FULL_IMAGE_BYTES` (0x20000). Classic ESP32 images carry the bootloader at 0x1000, S3 at 0x0. Full images are written at address 0.
   - nRF52: legacy serial-DFU package, application-only manifest, safe entry names (no absolute path or `..`), no duplicate entries, and the init packet's CRC16 must equal the firmware CRC16 (`nrf52DfuCrc16`).
   - `fileSha256` and `payloadSha256` are both computed. An optional expected digest must be a 64-character hex string and is compared with the file hash (`CHECKSUM_INVALID`, `CHECKSUM_MISMATCH`).

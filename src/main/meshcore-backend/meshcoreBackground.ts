@@ -344,7 +344,7 @@ export class MeshcoreBackground {
         link.write(meshcoreCommandFrame(payload));
       } catch (err) {
         console.warn(
-          'mcL1541 [meshcore-backend] write failed:',
+          'mcL9034 [meshcore-backend] write failed:',
           sanitizeLogMessage(errorMessageText(err)),
         );
         this.finishPending(null);
@@ -465,7 +465,7 @@ export class MeshcoreBackground {
       return this.deps.persist(meshcoreIncomingRow(msg, this.myNodeId, localOrder));
     } catch (err) {
       console.warn(
-        'mcL1542 [meshcore-backend] storing a message failed:',
+        'mcL9035 [meshcore-backend] storing a message failed:',
         sanitizeLogMessage(errorMessageText(err)),
       );
       return false;

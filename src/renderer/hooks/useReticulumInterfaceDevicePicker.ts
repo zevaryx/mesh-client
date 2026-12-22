@@ -8,7 +8,7 @@ import {
 import { normalizeReticulumPickerScanError } from '@/renderer/lib/reticulum/reticulumPickerScanError';
 import {
   fetchReticulumInterfaces,
-  fetchReticulumSerialPorts,
+  fetchReticulumSerialPortOptions,
   invalidateReticulumInterfacesCache,
 } from '@/renderer/lib/reticulum/reticulumSidecarReads';
 
@@ -26,7 +26,7 @@ export interface ReticulumDevicePickerSelection {
   deviceName?: string;
 }
 
-export interface ReticulumDevicePickerRequest {
+interface ReticulumDevicePickerRequest {
   mode: ReticulumDevicePickerMode;
   sidecarReady: boolean;
   onSelect: (selection: ReticulumDevicePickerSelection) => void;
@@ -99,8 +99,8 @@ export function useReticulumInterfaceDevicePicker() {
   }, []);
 
   const refreshSerial = useCallback(async () => {
-    const ports = await fetchReticulumSerialPorts();
-    setSerialPorts(ports.map((path) => ({ path })));
+    const ports = await fetchReticulumSerialPortOptions();
+    setSerialPorts(ports.map(({ path, label }) => ({ path, label })));
   }, []);
 
   const runBleScan = useCallback(async (pickerMode: ReticulumDevicePickerMode) => {

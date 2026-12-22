@@ -1,6 +1,6 @@
 import type { Types } from '@meshtastic/core';
 
-import type { GattBleSessionId } from './types';
+import type { GattBleSessionId } from '@/shared/electron-api.types';
 
 /**
  * Sidecar GATT Transport for Meshtastic MeshDevice.
@@ -69,7 +69,10 @@ export class TransportSidecarGatt implements Types.Transport {
   }
 
   async disconnect(): Promise<void> {
-    await window.electronAPI.disconnectGatt(this.sessionId);
-    this.retireInbound();
+    try {
+      await window.electronAPI.disconnectGatt(this.sessionId);
+    } finally {
+      this.retireInbound();
+    }
   }
 }

@@ -28,9 +28,11 @@ export interface TeamRosterIpcDeps {
   getDatabase: () => NodeSqliteDB;
 }
 
+const LINKS_PROTOCOL_CHECK = "protocol IN ('meshtastic','meshcore','reticulum','meshcom')";
+
 const LINKS_CREATE_SQL = `CREATE TABLE IF NOT EXISTS team_member_links (
       unit_id INTEGER NOT NULL REFERENCES team_members(unit_id) ON DELETE CASCADE,
-      protocol TEXT NOT NULL CHECK (protocol IN ('meshtastic','meshcore','reticulum')),
+      protocol TEXT NOT NULL CHECK (${LINKS_PROTOCOL_CHECK}),
       durable_key TEXT NOT NULL,
       node_id INTEGER,
       long_name TEXT,
@@ -42,7 +44,7 @@ const LINKS_CREATE_SQL = `CREATE TABLE IF NOT EXISTS team_member_links (
 
 /** Add member on_roster column when upgrading older DBs. */
 function migrateOnRosterColumn(db: NodeSqliteDB): void {
-  const cols = db.prepare('PRAGMA table_info(team_members)').all() as { name: string }[];
+  const cols = db.prepare('PRAGMA table_info(team_members)').all<{ name: string }>();
   if (cols.some((c) => c.name === 'on_roster')) return;
   db.execScript(
     'ALTER TABLE team_members ADD COLUMN on_roster INTEGER NOT NULL DEFAULT 0 CHECK (on_roster IN (0, 1))',
@@ -52,7 +54,7 @@ function migrateOnRosterColumn(db: NodeSqliteDB): void {
 /** Decorative accent was unused outside tiny swatches — drop the column. */
 /** Drop unused decorative color column from team_members. */
 function migrateDropColorColumn(db: NodeSqliteDB): void {
-  const cols = db.prepare('PRAGMA table_info(team_members)').all() as { name: string }[];
+  const cols = db.prepare('PRAGMA table_info(team_members)').all<{ name: string }>();
   if (!cols.some((c) => c.name === 'color')) return;
   db.execScript('ALTER TABLE team_members DROP COLUMN color');
 }
@@ -61,13 +63,14 @@ function migrateDropColorColumn(db: NodeSqliteDB): void {
 function migrateTeamMemberLinksPk(db: NodeSqliteDB): void {
   const row = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_member_links'`)
-    .get() as { sql: string } | undefined;
+    .get<{ sql: string }>();
   if (!row?.sql) return;
   if (row.sql.includes('PRIMARY KEY (unit_id, protocol, durable_key)')) return;
 
-  const hasLinkRoster = (
-    db.prepare('PRAGMA table_info(team_member_links)').all() as { name: string }[]
-  ).some((c) => c.name === 'on_roster');
+  const hasLinkRoster = db
+    .prepare('PRAGMA table_info(team_member_links)')
+    .all<{ name: string }>()
+    .some((c) => c.name === 'on_roster');
 
   const onRosterSelect = hasLinkRoster ? 'l.on_roster' : 'COALESCE(m.on_roster, 0)';
   const fromClause = hasLinkRoster
@@ -79,7 +82,7 @@ function migrateTeamMemberLinksPk(db: NodeSqliteDB): void {
       DROP TABLE IF EXISTS team_member_links_new;
       CREATE TABLE team_member_links_new (
         unit_id INTEGER NOT NULL REFERENCES team_members(unit_id) ON DELETE CASCADE,
-        protocol TEXT NOT NULL CHECK (protocol IN ('meshtastic','meshcore','reticulum')),
+        protocol TEXT NOT NULL CHECK (${LINKS_PROTOCOL_CHECK}),
         durable_key TEXT NOT NULL,
         node_id INTEGER,
         long_name TEXT,
@@ -99,12 +102,44 @@ function migrateTeamMemberLinksPk(db: NodeSqliteDB): void {
   })();
 }
 
+/** Allow MeshCom links on DBs created before meshcom was in the protocol CHECK. */
+function migrateTeamMemberLinksMeshcomProtocol(db: NodeSqliteDB): void {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_member_links'`)
+    .get<{ sql: string }>();
+  if (!row?.sql) return;
+  if (row.sql.includes("'meshcom'")) return;
+
+  db.transaction(() => {
+    db.execScript(`
+      DROP TABLE IF EXISTS team_member_links_new;
+      CREATE TABLE team_member_links_new (
+        unit_id INTEGER NOT NULL REFERENCES team_members(unit_id) ON DELETE CASCADE,
+        protocol TEXT NOT NULL CHECK (${LINKS_PROTOCOL_CHECK}),
+        durable_key TEXT NOT NULL,
+        node_id INTEGER,
+        long_name TEXT,
+        identity_id TEXT,
+        on_roster INTEGER NOT NULL DEFAULT 0 CHECK (on_roster IN (0, 1)),
+        PRIMARY KEY (unit_id, protocol, durable_key),
+        UNIQUE (protocol, durable_key)
+      );
+      INSERT INTO team_member_links_new
+        (unit_id, protocol, durable_key, node_id, long_name, identity_id, on_roster)
+        SELECT unit_id, protocol, durable_key, node_id, long_name, identity_id, on_roster
+        FROM team_member_links;
+      DROP TABLE team_member_links;
+      ALTER TABLE team_member_links_new RENAME TO team_member_links;
+    `);
+  })();
+}
+
 /**
  * Per-device roster selection. Backfill: members already on the roster get every
  * existing link marked on_roster so prior whole-card behavior is preserved.
  */
 function migrateLinkOnRosterColumn(db: NodeSqliteDB): void {
-  const cols = db.prepare('PRAGMA table_info(team_member_links)').all() as { name: string }[];
+  const cols = db.prepare('PRAGMA table_info(team_member_links)').all<{ name: string }>();
   if (cols.some((c) => c.name === 'on_roster')) return;
   db.execScript(
     'ALTER TABLE team_member_links ADD COLUMN on_roster INTEGER NOT NULL DEFAULT 0 CHECK (on_roster IN (0, 1))',
@@ -135,6 +170,7 @@ export function ensureTeamRosterTables(db: NodeSqliteDB): void {
   migrateDropColorColumn(db);
   migrateTeamMemberLinksPk(db);
   migrateLinkOnRosterColumn(db);
+  migrateTeamMemberLinksMeshcomProtocol(db);
 }
 
 interface MemberDbRow {
@@ -220,7 +256,7 @@ function memberFromDb(row: MemberDbRow, links: TeamMemberLink[]): TeamMember {
 function syncMemberOnRosterFromLinks(db: NodeSqliteDB, unitId: number, now = Date.now()): void {
   const any = db
     .prepare('SELECT 1 AS ok FROM team_member_links WHERE unit_id = ? AND on_roster = 1 LIMIT 1')
-    .get(unitId) as { ok: number } | undefined;
+    .get<{ ok: number }>(unitId);
   db.prepareOnce('UPDATE team_members SET on_roster = ?, updated_at = ? WHERE unit_id = ?').run(
     any ? 1 : 0,
     now,
@@ -240,7 +276,7 @@ function listLinksForUnits(db: NodeSqliteDB, unitIds: number[]): Map<number, Tea
        FROM team_member_links WHERE unit_id IN (${placeholders})
        ORDER BY protocol ASC, durable_key ASC`,
     )
-    .all(...unitIds) as LinkDbRow[];
+    .all<LinkDbRow>(...unitIds);
   for (const row of rows) {
     const link = linkFromDb(row);
     if (!link) continue;
@@ -257,7 +293,7 @@ function listMembers(db: NodeSqliteDB): TeamMember[] {
       `SELECT unit_id, callsign, role, is_self, on_roster, created_at, updated_at
        FROM team_members ORDER BY unit_id ASC`,
     )
-    .all() as MemberDbRow[];
+    .all<MemberDbRow>();
   const linksByUnit = listLinksForUnits(
     db,
     rows.map((r) => r.unit_id),
@@ -272,7 +308,7 @@ function readMember(db: NodeSqliteDB, unitId: number): TeamMember | null {
       `SELECT unit_id, callsign, role, is_self, on_roster, created_at, updated_at
        FROM team_members WHERE unit_id = ?`,
     )
-    .get(unitId) as MemberDbRow | undefined;
+    .get<MemberDbRow>(unitId);
   if (!row) return null;
   const links = listLinksForUnits(db, [unitId]).get(unitId) ?? [];
   return memberFromDb(row, links);
@@ -281,9 +317,10 @@ function readMember(db: NodeSqliteDB, unitId: number): TeamMember | null {
 /** Allocate the next free Unit ID in the valid range. */
 function allocateUnitId(db: NodeSqliteDB): number {
   const used = new Set(
-    (db.prepare('SELECT unit_id FROM team_members').all() as { unit_id: number }[]).map(
-      (r) => r.unit_id,
-    ),
+    db
+      .prepare('SELECT unit_id FROM team_members')
+      .all<{ unit_id: number }>()
+      .map((r) => r.unit_id),
   );
   for (let id = TEAM_UNIT_ID_MIN; id <= TEAM_UNIT_ID_MAX; id++) {
     if (!used.has(id)) return id;
@@ -303,7 +340,7 @@ function upsertMember(db: NodeSqliteDB, input: TeamMemberInput): TeamMember {
     .prepare(
       'SELECT unit_id, callsign, role, is_self, on_roster, created_at, updated_at FROM team_members WHERE unit_id = ?',
     )
-    .get(unitId) as MemberDbRow | undefined;
+    .get<MemberDbRow>(unitId);
 
   const isSelf = input.isSelf === true;
   const now = Date.now();

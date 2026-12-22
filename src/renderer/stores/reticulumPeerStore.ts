@@ -20,7 +20,13 @@ import {
   noteReticulumProxyErrorIfRateLimited,
   reticulumProxyRateLimitBackoffRemainingMs,
 } from '@/renderer/lib/reticulum/reticulumProxyRateLimitBackoff';
-import { MAX_MESH_ENTITY_CAP } from '@/renderer/lib/sessionMemoryCaps';
+import {
+  MAX_MESH_ENTITY_CAP,
+  NODE_STORE_TRIM_SLACK,
+  setWithMaxSize,
+  trimMapToMaxSize,
+  trimMapToMaxSizeKeeping,
+} from '@/renderer/lib/sessionMemoryCaps';
 import { useNodeStore } from '@/renderer/stores/nodeStore';
 import {
   hasReticulumHistory,
@@ -43,7 +49,7 @@ import type { NodeRecord } from './nodeStore';
 /** Batch window for optimistic announce / peers_updated patches. */
 export const RETICULUM_PEER_PATCH_FLUSH_MS = 50;
 
-interface ReticulumDestinationDbRow {
+export interface ReticulumDestinationDbRow {
   destination_hash: string;
   display_name?: string | null;
   last_heard?: number | null;
@@ -62,7 +68,7 @@ export interface ReticulumPeerAppearance {
   icon_color?: string | null;
 }
 
-interface ReticulumPeerStoreState {
+export interface ReticulumPeerStoreState {
   peers: Map<string, ReticulumPeer>;
   /** Explicit saved contacts (Contacts tab). */
   contacts: Map<string, ReticulumContact>;
@@ -83,6 +89,14 @@ interface ReticulumPeerStoreState {
   updatePeer: (hash: string, partial: Partial<ReticulumPeer>) => void;
   toggleFavorite: (hash: string, favorited: boolean) => Promise<void>;
   setCustomDisplayName: (hash: string, name: string | null) => Promise<void>;
+  /**
+   * Save as contact: clears a prior Remove dismissal, writes SQLite, and inserts the
+   * contact optimistically so the modal/Contacts tab flip before the next refresh.
+   */
+  saveContact: (
+    hash: string,
+    patch?: { display_name?: string | null; last_heard?: number },
+  ) => Promise<void>;
   removeContact: (hash: string) => Promise<void>;
   /** Danger Zone: wipe sidecar + SQLite saved contacts; keeps History last_heard. */
   clearAllContacts: () => Promise<{ clearedSidecar: number; clearedDb: number }>;
@@ -96,8 +110,18 @@ interface ReticulumPeerStoreState {
 }
 
 function readReticulumDestinationCap(): number {
-  const raw =
-    parseStoredJson<Record<string, unknown>>(getAppSettingsRaw(), 'reticulum peer cap') ?? {};
+  let raw: Record<string, unknown> = {};
+  try {
+    if (typeof localStorage !== 'undefined') {
+      raw =
+        parseStoredJson<Record<string, unknown>>(getAppSettingsRaw(), 'reticulum peer cap') ?? {};
+    }
+  } catch (e: unknown) {
+    console.debug(
+      '[renderer/stores/reticulumPeerStore] destination cap settings fallback ' +
+        errLikeToLogString(e),
+    );
+  }
   const s = { ...DEFAULT_APP_SETTINGS_SHARED, ...raw };
   if (!s.reticulumDestinationCapEnabled) {
     return MAX_MESH_ENTITY_CAP;
@@ -143,7 +167,7 @@ export function mergeReticulumPeerRouteFields<T extends ReticulumPeer>(
     live.interface != null && base.interface != null && live.interface !== base.interface;
   const path_hash = routeMoved ? (live.path_hash ?? null) : (live.path_hash ?? base.path_hash);
   const via_hash = routeMoved ? (live.via_hash ?? null) : (live.via_hash ?? base.via_hash);
-  const last_seen = live.last_seen ?? base.last_seen;
+  const last_seen = newestPeerLastSeen(live.last_seen, base.last_seen);
   const path_hops = live.path_hops ?? base.path_hops;
   if (
     hops === base.hops &&
@@ -324,6 +348,7 @@ export function mergeReticulumPeerMaps(
   contacts: ReticulumContact[],
   dbRows: ReticulumDestinationDbRow[],
   dismissedContactHashes: ReadonlySet<string> = new Set(),
+  priorPeers: ReadonlyMap<string, ReticulumPeer> = new Map(),
 ): {
   peers: Map<string, ReticulumPeer>;
   contacts: Map<string, ReticulumContact>;
@@ -337,7 +362,13 @@ export function mergeReticulumPeerMaps(
   const peerMap = new Map<string, ReticulumPeer>();
   for (const peer of peers) {
     const hash = normalizeHash(peer.destination_hash);
-    peerMap.set(hash, overlayDbMeta({ ...peer, destination_hash: hash }, dbByHash));
+    const mergedPeer: ReticulumPeer = { ...peer, destination_hash: hash };
+    // A forced refresh from /peers may omit last_seen or report an older route timestamp.
+    // Keep the newer announce emission time learned optimistically.
+    const priorSeen = priorPeers.get(hash)?.last_seen;
+    const lastSeen = newestPeerLastSeen(mergedPeer.last_seen, priorSeen);
+    if (lastSeen != null) mergedPeer.last_seen = lastSeen;
+    peerMap.set(hash, overlayDbMeta(mergedPeer, dbByHash));
   }
 
   const contactMap = new Map<string, ReticulumContact>();
@@ -371,6 +402,7 @@ export function mergeReticulumPeerMaps(
 
   for (const [hash, row] of dbByHash) {
     if (!peerMap.has(hash)) {
+      const priorSeen = priorPeers.get(hash)?.last_seen;
       peerMap.set(hash, {
         destination_hash: hash,
         display_name: row.display_name ?? null,
@@ -378,6 +410,7 @@ export function mergeReticulumPeerMaps(
         interface: null,
         favorited: Boolean(row.favorited),
         custom_display_name: row.display_name?.trim() ? row.display_name : undefined,
+        ...(priorSeen != null ? { last_seen: priorSeen } : {}),
       });
     }
 
@@ -404,34 +437,86 @@ export function mergeReticulumPeerMaps(
   return { peers: peerMap, contacts: contactMap, history: historyMap };
 }
 
-/** Keep newest peers by last_seen when the path table exceeds the product cap. */
+/** Normalize peer/probe timestamps to Unix seconds (wire and probe paths emit seconds). */
+function peerTimestampSeconds(value: number | null | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  // Tolerate accidental millisecond timestamps from older in-memory rows.
+  return value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+}
+
+/** Newest valid timestamp wins so an older route/probe patch cannot roll last_seen back. */
+function newestPeerLastSeen(
+  first: number | null | undefined,
+  second: number | null | undefined,
+): number | null | undefined {
+  const firstSec = peerTimestampSeconds(first);
+  const secondSec = peerTimestampSeconds(second);
+  if (firstSec === 0 && secondSec === 0) {
+    return first === undefined && second === undefined ? undefined : null;
+  }
+  if (firstSec >= secondSec && firstSec > 0) return first ?? null;
+  return second ?? null;
+}
+
+function capContactMapToNewest(
+  map: Map<string, ReticulumContact>,
+  max: number,
+  keepHashes: ReadonlySet<string>,
+): Map<string, ReticulumContact> {
+  if (map.size <= max) return map;
+  const sorted = [...map.entries()].sort(([aHash, a], [bHash, b]) => {
+    const aKept = keepHashes.has(aHash) ? 1 : 0;
+    const bKept = keepHashes.has(bHash) ? 1 : 0;
+    if (aKept !== bKept) return bKept - aKept;
+    const aSeen = peerTimestampSeconds(a.last_heard ?? a.last_seen);
+    const bSeen = peerTimestampSeconds(b.last_heard ?? b.last_seen);
+    return bSeen - aSeen;
+  });
+  return new Map(sorted.slice(0, max));
+}
+
+/** Keep newest peers/history by last seen/heard when the product destination cap is exceeded. */
 export function capReticulumPeerMaps(
   peers: Map<string, ReticulumPeer>,
   contacts: Map<string, ReticulumContact>,
   history: Map<string, ReticulumContact> = new Map<string, ReticulumContact>(),
   max: number = MAX_MESH_ENTITY_CAP,
+  keepHashes: Iterable<string> = [],
 ): {
   peers: Map<string, ReticulumPeer>;
   contacts: Map<string, ReticulumContact>;
   history: Map<string, ReticulumContact>;
 } {
-  if (peers.size <= max) {
+  const keep = new Set(keepHashes);
+  const cappedHistory = capContactMapToNewest(history, max, keep);
+  let cappedPeers = peers;
+  if (peers.size > max) {
+    const sorted = [...peers.entries()].sort(([aHash, a], [bHash, b]) => {
+      const aKept = keep.has(aHash) ? 1 : 0;
+      const bKept = keep.has(bHash) ? 1 : 0;
+      if (aKept !== bKept) return bKept - aKept;
+      const aSeen = peerTimestampSeconds(
+        a.last_seen ?? (hasReticulumHistory(a) ? a.last_heard : null),
+      );
+      const bSeen = peerTimestampSeconds(
+        b.last_seen ?? (hasReticulumHistory(b) ? b.last_heard : null),
+      );
+      return bSeen - aSeen;
+    });
+    cappedPeers = new Map(sorted.slice(0, max));
+  }
+  if (cappedPeers === peers && cappedHistory === history) {
     return { peers, contacts, history };
   }
-  const sorted = [...peers.entries()].sort(([, a], [, b]) => {
-    const aSeen = a.last_seen ?? (hasReticulumHistory(a) ? a.last_heard : 0) ?? 0;
-    const bSeen = b.last_seen ?? (hasReticulumHistory(b) ? b.last_heard : 0) ?? 0;
-    return bSeen - aSeen;
-  });
-  const cappedPeers = new Map(sorted.slice(0, max));
-  // History/Contacts are independent of path-table cap — keep them (and ensure peer stubs).
+  // Contacts are user-saved and survive path-table eviction; capped history rows get peer stubs.
+  const withStubs = new Map(cappedPeers);
   for (const [hash, contact] of contacts) {
-    if (!cappedPeers.has(hash)) cappedPeers.set(hash, contact);
+    if (!withStubs.has(hash)) withStubs.set(hash, contact);
   }
-  for (const [hash, row] of history) {
-    if (!cappedPeers.has(hash)) cappedPeers.set(hash, row);
+  for (const [hash, row] of cappedHistory) {
+    if (!withStubs.has(hash)) withStubs.set(hash, row);
   }
-  return { peers: cappedPeers, contacts, history };
+  return { peers: withStubs, contacts, history: cappedHistory };
 }
 
 export function reticulumContactToMeshNode(contact: ReticulumContact): MeshNode {
@@ -511,6 +596,43 @@ export function reticulumSelfIdentityToNodeRecord(
   };
 }
 
+const MAX_PENDING_PEER_PATCHES_PER_HASH = 8;
+
+interface QueuedPeerPatch {
+  patch: ReticulumPeer;
+  /** True when compaction folded an interface transition so null path/via must clear stored route. */
+  forceRouteClear?: boolean;
+}
+
+let pendingPeerPatches = new Map<string, QueuedPeerPatch[]>();
+let peerPatchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let lastFullSnapshotFingerprint: string | null = null;
+/** Incremented on `clearPeers()` so an in-flight refresh cannot repopulate a cleared store. */
+let peerStoreGeneration = 0;
+
+function mergeIncrementalPeerPatch(
+  existing: ReticulumPeer | undefined,
+  patch: ReticulumPeer,
+  hash: string,
+): ReticulumPeer {
+  if (!existing) {
+    return { ...patch, destination_hash: hash };
+  }
+  const routeMerged = mergeReticulumPeerRouteFields(existing, patch);
+  const publicKey = patch.public_key ?? existing.public_key;
+  return {
+    ...existing,
+    ...routeMerged,
+    destination_hash: hash,
+    display_name: patch.display_name ?? existing.display_name ?? null,
+    ...(publicKey ? { public_key: publicKey } : {}),
+    ...(patch.favorited != null ? { favorited: patch.favorited } : {}),
+    ...(patch.custom_display_name !== undefined
+      ? { custom_display_name: patch.custom_display_name }
+      : {}),
+  };
+}
+
 export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) => ({
   peers: new Map(),
   contacts: new Map(),
@@ -528,7 +650,19 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
         const existing = next.get(hash);
         next.set(hash, { ...existing, ...peer, destination_hash: hash });
       }
-      return { peers: next, lastRefreshAt: Date.now(), peersRevision: s.peersRevision + 1 };
+      const capped = capReticulumPeerMaps(
+        next,
+        s.contacts,
+        s.history,
+        readReticulumDestinationCap(),
+      );
+      return {
+        peers: capped.peers,
+        contacts: capped.contacts,
+        history: capped.history,
+        lastRefreshAt: Date.now(),
+        peersRevision: s.peersRevision + 1,
+      };
     });
   },
 
@@ -541,9 +675,16 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
         contactMap.set(hash, { ...contact, destination_hash: hash, is_contact: true });
         peerMap.set(hash, { ...peerMap.get(hash), ...contact, destination_hash: hash });
       }
+      const capped = capReticulumPeerMaps(
+        peerMap,
+        contactMap,
+        s.history,
+        readReticulumDestinationCap(),
+      );
       return {
-        contacts: contactMap,
-        peers: peerMap,
+        contacts: capped.contacts,
+        peers: capped.peers,
+        history: capped.history,
         lastRefreshAt: Date.now(),
         peersRevision: s.peersRevision + 1,
       };
@@ -597,10 +738,13 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
       if (saved) {
         contacts.set(key, { ...saved, ...row, is_contact: true });
       }
+      const capped = capReticulumPeerMaps(peers, contacts, history, readReticulumDestinationCap(), [
+        key,
+      ]);
       return {
-        history,
-        peers,
-        contacts,
+        history: capped.history,
+        peers: capped.peers,
+        contacts: capped.contacts,
         peersRevision: s.peersRevision + 1,
       };
     });
@@ -625,7 +769,15 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
       if (hist) {
         history.set(key, { ...hist, ...partial, destination_hash: key });
       }
-      return { peers, contacts, history, peersRevision: s.peersRevision + 1 };
+      const capped = capReticulumPeerMaps(peers, contacts, history, readReticulumDestinationCap(), [
+        key,
+      ]);
+      return {
+        peers: capped.peers,
+        contacts: capped.contacts,
+        history: capped.history,
+        peersRevision: s.peersRevision + 1,
+      };
     });
   },
 
@@ -654,6 +806,8 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
   setCustomDisplayName: async (hash, name) => {
     const key = normalizeHash(hash);
     const trimmed = name?.trim() || null;
+    const seed = get().peers.get(key) ?? get().contacts.get(key) ?? get().history.get(key);
+    const previousCustomDisplayName = seed?.custom_display_name;
     get().updatePeer(key, { custom_display_name: trimmed });
     const peer = get().peers.get(key);
     try {
@@ -664,12 +818,107 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
         last_heard: hasReticulumHistory(peer) ? peer.last_heard : undefined,
       });
     } catch (e) {
+      get().updatePeer(key, { custom_display_name: previousCustomDisplayName });
       console.warn('mcL1446 [reticulumPeerStore] setCustomDisplayName ' + errLikeToLogString(e));
+      throw e;
+    }
+  },
+
+  saveContact: async (hash, patch) => {
+    const key = normalizeHash(hash);
+    if (!key) throw new Error('invalid reticulum destination hash');
+    const wasDismissed = get().dismissedContactHashes.has(key);
+    const priorContact = get().contacts.get(key);
+    const priorPeer = get().peers.get(key);
+    const peer = get().getPeer(key);
+    const label = patch?.display_name ?? peer?.custom_display_name ?? peer?.display_name ?? null;
+    const lastHeard = Math.max(
+      Math.floor(patch?.last_heard ?? Date.now() / 1000),
+      priorContact?.last_heard ?? 0,
+    );
+    // A manual save must override a prior Remove (the dismissal set otherwise filters the
+    // contact out of every future refresh, which looks like "Save as contact did nothing").
+    get().restoreDismissedContact(key);
+    set((s) => {
+      const contacts = new Map(s.contacts);
+      const peers = new Map(s.peers);
+      const existing = contacts.get(key);
+      const contact: ReticulumContact = {
+        ...existing,
+        destination_hash: key,
+        display_name: label ?? existing?.display_name ?? null,
+        custom_display_name: existing?.custom_display_name ?? peer?.custom_display_name,
+        last_heard: lastHeard,
+        is_contact: true,
+        hops: peer?.hops ?? existing?.hops ?? null,
+        interface: peer?.interface ?? existing?.interface ?? null,
+        favorited: peer?.favorited ?? existing?.favorited ?? false,
+      };
+      contacts.set(key, contact);
+      peers.set(key, { ...peers.get(key), ...contact, destination_hash: key });
+      return { contacts, peers, peersRevision: s.peersRevision + 1 };
+    });
+    try {
+      await window.electronAPI.db.upsertReticulumDestination({
+        destination_hash: key,
+        ...(label ? { display_name: label } : {}),
+        last_heard: lastHeard,
+        is_contact: true,
+        // Preserve an existing star; only send it when the peer store knows the value.
+        ...(peer?.favorited !== undefined ? { favorited: peer.favorited } : {}),
+      });
+    } catch (e) {
+      set((s) => {
+        const contacts = new Map(s.contacts);
+        if (priorContact) {
+          const currentContact = contacts.get(key);
+          const currentCustomName = currentContact?.custom_display_name;
+          contacts.set(key, {
+            ...priorContact,
+            // Keep a rename that landed while the contact write was pending.
+            custom_display_name:
+              currentContact && currentCustomName !== priorContact.custom_display_name
+                ? currentCustomName
+                : priorContact.custom_display_name,
+          });
+        } else {
+          contacts.delete(key);
+        }
+        const peers = new Map(s.peers);
+        if (priorPeer) {
+          const current = peers.get(key);
+          const merged = mergeReticulumPeerRouteFields(priorPeer, current);
+          const currentCustomName = current?.custom_display_name;
+          peers.set(key, {
+            ...merged,
+            // Keep a rename that landed while the contact write was pending.
+            custom_display_name:
+              current && currentCustomName !== priorPeer.custom_display_name
+                ? currentCustomName
+                : priorPeer.custom_display_name,
+            favorited: current?.favorited ?? priorPeer.favorited,
+          });
+        } else {
+          // The peer row existed only because of the optimistic insert.
+          peers.delete(key);
+        }
+        return { contacts, peers, peersRevision: s.peersRevision + 1 };
+      });
+      if (wasDismissed) {
+        const dismissed = new Set(get().dismissedContactHashes);
+        dismissed.add(key);
+        persistDismissedContactHashes(dismissed);
+        set({ dismissedContactHashes: dismissed });
+      }
+      console.warn('mcL1561 [reticulumPeerStore] saveContact ' + errLikeToLogString(e));
+      throw e;
     }
   },
 
   removeContact: async (hash) => {
     const key = normalizeHash(hash);
+    const wasDismissed = get().dismissedContactHashes.has(key);
+    const priorContact = get().contacts.get(key);
     const dismissed = new Set(get().dismissedContactHashes);
     dismissed.add(key);
     persistDismissedContactHashes(dismissed);
@@ -685,7 +934,18 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
         is_contact: false,
       });
     } catch (e) {
+      const restoredDismissed = new Set(get().dismissedContactHashes);
+      if (wasDismissed) restoredDismissed.add(key);
+      else restoredDismissed.delete(key);
+      persistDismissedContactHashes(restoredDismissed);
+      set((s) => {
+        const contacts = new Map(s.contacts);
+        if (priorContact) contacts.set(key, priorContact);
+        else contacts.delete(key);
+        return { contacts, dismissedContactHashes: restoredDismissed };
+      });
       console.warn('mcL1447 [reticulumPeerStore] removeContact db ' + errLikeToLogString(e));
+      throw e;
     }
   },
 
@@ -784,7 +1044,9 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
     try {
       const rows =
         (await window.electronAPI.db.getReticulumDestinations()) as ReticulumDestinationDbRow[];
-      set({ peerAppearanceByHash: appearancesFromDbRows(rows) });
+      set({
+        peerAppearanceByHash: trimMapToMaxSize(appearancesFromDbRows(rows), MAX_MESH_ENTITY_CAP),
+      });
     } catch (e) {
       console.warn('mcL1452 [reticulumPeerStore] hydratePeerAppearances ' + errLikeToLogString(e));
     }
@@ -795,7 +1057,9 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
     set((s) => {
       const next = new Map(s.peerAppearanceByHash);
       next.set(key, { ...next.get(key), ...appearance });
-      return { peerAppearanceByHash: next };
+      return {
+        peerAppearanceByHash: trimMapToMaxSizeKeeping(next, MAX_MESH_ENTITY_CAP, [key]),
+      };
     });
   },
 
@@ -813,6 +1077,13 @@ export const useReticulumPeerStore = create<ReticulumPeerStoreState>((set, get) 
   isContact: (hash) => get().contacts.has(normalizeHash(hash)),
 
   clearPeers: () => {
+    pendingPeerPatches = new Map();
+    if (peerPatchFlushTimer != null) {
+      clearTimeout(peerPatchFlushTimer);
+      peerPatchFlushTimer = null;
+    }
+    lastFullSnapshotFingerprint = null;
+    peerStoreGeneration += 1;
     set({
       peers: new Map(),
       contacts: new Map(),
@@ -863,10 +1134,6 @@ export function applyReticulumPeerActivePathSlot(
   return true;
 }
 
-let pendingPeerPatches = new Map<string, ReticulumPeer>();
-let peerPatchFlushTimer: ReturnType<typeof setTimeout> | null = null;
-let lastFullSnapshotFingerprint: string | null = null;
-
 /** Test helper — flush/reset announce patch buffer. */
 export function resetReticulumPeerPatchBufferForTests(): void {
   pendingPeerPatches = new Map();
@@ -875,6 +1142,45 @@ export function resetReticulumPeerPatchBufferForTests(): void {
     peerPatchFlushTimer = null;
   }
   lastFullSnapshotFingerprint = null;
+  peerStoreGeneration += 1;
+}
+
+function compactQueuedPeerPatches(
+  first: QueuedPeerPatch,
+  second: QueuedPeerPatch,
+  hash: string,
+): QueuedPeerPatch {
+  const routeMoved =
+    first.patch.interface != null &&
+    second.patch.interface != null &&
+    first.patch.interface !== second.patch.interface;
+  const merged = mergeIncrementalPeerPatch(first.patch, second.patch, hash);
+  const forceRouteClear =
+    first.forceRouteClear === true || second.forceRouteClear === true || routeMoved;
+  return forceRouteClear ? { patch: merged, forceRouteClear: true } : { patch: merged };
+}
+
+function enqueuePendingPeerPatches(peers: readonly ReticulumPeer[]): void {
+  for (const peer of peers) {
+    const hash = normalizeHash(peer.destination_hash);
+    if (!hash) continue;
+    const queue = pendingPeerPatches.get(hash);
+    if (queue && queue.length > 0) {
+      const last = queue[queue.length - 1];
+      if (last.patch.interface === peer.interface) {
+        queue[queue.length - 1] = compactQueuedPeerPatches(last, { patch: peer }, hash);
+      } else {
+        queue.push({ patch: peer });
+        if (queue.length > MAX_PENDING_PEER_PATCHES_PER_HASH) {
+          // Fold the oldest two entries while preserving explicit route-clear semantics.
+          queue.splice(0, 2, compactQueuedPeerPatches(queue[0], queue[1], hash));
+        }
+      }
+      setWithMaxSize(pendingPeerPatches, hash, queue, MAX_MESH_ENTITY_CAP);
+    } else {
+      setWithMaxSize(pendingPeerPatches, hash, [{ patch: peer }], MAX_MESH_ENTITY_CAP);
+    }
+  }
 }
 
 function flushPendingPeerPatches(): void {
@@ -887,25 +1193,34 @@ function flushPendingPeerPatches(): void {
     const next = new Map(s.peers);
     const contacts = new Map(s.contacts);
     const history = new Map(s.history);
-    for (const [hash, peer] of batch) {
-      const existing = next.get(hash);
-      const merged = { ...existing, ...peer, destination_hash: hash };
-      next.set(hash, merged);
+    for (const [hash, entries] of batch) {
+      let current = next.get(hash);
+      for (const entry of entries) {
+        const base =
+          entry.forceRouteClear && current
+            ? { ...current, path_hash: null, via_hash: null }
+            : current;
+        current = mergeIncrementalPeerPatch(base, entry.patch, hash);
+      }
+      if (!current) continue;
+      next.set(hash, current);
       const contact = contacts.get(hash);
       if (contact) {
-        contacts.set(hash, mergeReticulumPeerRouteFields(contact, merged));
+        contacts.set(hash, mergeReticulumPeerRouteFields(contact, current));
       }
       const hist = history.get(hash);
       if (hist) {
-        history.set(hash, mergeReticulumPeerRouteFields(hist, merged));
+        history.set(hash, mergeReticulumPeerRouteFields(hist, current));
       }
     }
     const capped =
-      next.size > max ? capReticulumPeerMaps(next, contacts, history, max).peers : next;
+      next.size > max + NODE_STORE_TRIM_SLACK || history.size > max
+        ? capReticulumPeerMaps(next, contacts, history, max)
+        : { peers: next, contacts, history };
     return {
-      peers: capped,
-      contacts,
-      history,
+      peers: capped.peers,
+      contacts: capped.contacts,
+      history: capped.history,
       lastRefreshAt: Date.now(),
       peersRevision: s.peersRevision + 1,
     };
@@ -914,23 +1229,13 @@ function flushPendingPeerPatches(): void {
 
 /** Buffer a peer upsert; flushes every {@link RETICULUM_PEER_PATCH_FLUSH_MS}. */
 export function bufferReticulumPeerPatches(peers: ReticulumPeer[]): void {
-  for (const peer of peers) {
-    const hash = normalizeHash(peer.destination_hash);
-    if (!hash) continue;
-    const prior = pendingPeerPatches.get(hash);
-    pendingPeerPatches.set(hash, { ...prior, ...peer, destination_hash: hash });
-  }
+  enqueuePendingPeerPatches(peers);
   peerPatchFlushTimer ??= setTimeout(flushPendingPeerPatches, RETICULUM_PEER_PATCH_FLUSH_MS);
 }
 
 /** Immediately apply patches (tests / rare paths). */
 export function applyReticulumPeerPatchesNow(peers: ReticulumPeer[]): void {
-  for (const peer of peers) {
-    const hash = normalizeHash(peer.destination_hash);
-    if (!hash) continue;
-    const prior = pendingPeerPatches.get(hash);
-    pendingPeerPatches.set(hash, { ...prior, ...peer, destination_hash: hash });
-  }
+  enqueuePendingPeerPatches(peers);
   if (peerPatchFlushTimer != null) {
     clearTimeout(peerPatchFlushTimer);
     peerPatchFlushTimer = null;
@@ -938,31 +1243,42 @@ export function applyReticulumPeerPatchesNow(peers: ReticulumPeer[]): void {
   flushPendingPeerPatches();
 }
 
+function wireString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function wireFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function normalizeWirePublicKey(value: unknown): string | null {
+  const raw = (wireString(value) ?? '').trim();
+  return raw && /^[0-9a-fA-F]{128}$/.test(raw) ? raw.toLowerCase() : null;
+}
+
 function peerFromWirePatch(row: unknown): ReticulumPeer | null {
   if (!row || typeof row !== 'object') return null;
   const p = row as Record<string, unknown>;
-  const rawHash = typeof p.destination_hash === 'string' ? p.destination_hash : null;
+  const rawHash = wireString(p.destination_hash);
   if (!rawHash) return null;
   const hash = normalizeHash(rawHash);
   if (!hash) return null;
-  const displayNameRaw = typeof p.display_name === 'string' ? p.display_name.trim() : '';
+  const displayNameRaw = (wireString(p.display_name) ?? '').trim();
   const display_name = displayNameRaw
     ? (sanitizeReticulumDisplayName(displayNameRaw) ?? null)
     : null;
-  const hops = typeof p.hops === 'number' && Number.isFinite(p.hops) ? Math.trunc(p.hops) : null;
-  const last_seen =
-    typeof p.last_seen === 'number' && Number.isFinite(p.last_seen) ? p.last_seen : Date.now();
-  const publicKeyRaw = typeof p.public_key === 'string' ? p.public_key.trim() : '';
-  const public_key =
-    publicKeyRaw && /^[0-9a-fA-F]{128}$/.test(publicKeyRaw) ? publicKeyRaw.toLowerCase() : null;
+  const hopsRaw = wireFiniteNumber(p.hops);
+  const hops = hopsRaw == null ? null : Math.trunc(hopsRaw);
+  const last_seen = wireFiniteNumber(p.last_seen) ?? Date.now();
+  const public_key = normalizeWirePublicKey(p.public_key);
   return {
     destination_hash: hash,
     display_name,
     hops,
     last_seen,
-    interface: typeof p.interface === 'string' ? p.interface : null,
-    path_hash: typeof p.path_hash === 'string' ? p.path_hash : null,
-    via_hash: typeof p.via_hash === 'string' ? p.via_hash : null,
+    interface: wireString(p.interface),
+    path_hash: wireString(p.path_hash),
+    via_hash: wireString(p.via_hash),
     ...(public_key ? { public_key } : {}),
   };
 }
@@ -1073,16 +1389,24 @@ export function applyReticulumAnnounceReceivedOptimistic(payload: unknown): void
   if (!payload || typeof payload !== 'object') return;
   const p = payload as Record<string, unknown>;
   const rows: unknown[] = Array.isArray(p.announces) ? p.announces : [p];
-  const now = Date.now();
+  const nowSec = Math.floor(Date.now() / 1000);
   const peers: ReticulumPeer[] = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
+    const wire = row as Record<string, unknown>;
+    // Prefer the announcer's emission time (seconds) over receipt time so a
+    // cached announce in a path response does not look freshly heard.
+    const emitted =
+      typeof wire.emitted === 'number' && Number.isFinite(wire.emitted) && wire.emitted > 0
+        ? Math.floor(wire.emitted)
+        : null;
+    const lastSeen =
+      typeof wire.last_seen === 'number' && Number.isFinite(wire.last_seen)
+        ? wire.last_seen
+        : nowSec;
     const peer = peerFromWirePatch({
-      ...(row as Record<string, unknown>),
-      last_seen:
-        typeof (row as { last_seen?: unknown }).last_seen === 'number'
-          ? (row as { last_seen: number }).last_seen
-          : now,
+      ...wire,
+      last_seen: emitted ?? lastSeen,
     });
     if (!peer) continue;
     peers.push(peer);
@@ -1152,6 +1476,7 @@ export interface RefreshReticulumPeersOptions {
 async function refreshReticulumPeersFromSidecarOnce(
   opts: RefreshReticulumPeersOptions = {},
 ): Promise<ReticulumContact[]> {
+  const startGeneration = peerStoreGeneration;
   const peersPath = opts.forceRefresh ? '/api/v1/peers?refresh=1' : '/api/v1/peers';
   const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const [contactsBody, peersBody, dbRows, nomadBody] = await Promise.all([
@@ -1171,8 +1496,8 @@ async function refreshReticulumPeersFromSidecarOnce(
         }>),
   ]);
 
-  // A newer request arrived while we were fetching — skip applying this stale snapshot.
-  if (peerRefreshPendingRerun) {
+  // A newer request arrived or peers were cleared while we were fetching — skip applying this stale snapshot.
+  if (peerRefreshPendingRerun || peerStoreGeneration !== startGeneration) {
     return [...useReticulumPeerStore.getState().contacts.values()];
   }
 
@@ -1226,7 +1551,13 @@ async function refreshReticulumPeersFromSidecarOnce(
   });
 
   const dismissed = useReticulumPeerStore.getState().dismissedContactHashes;
-  const merged = mergeReticulumPeerMaps(wirePeers, wireContacts, dbRows ?? [], dismissed);
+  const merged = mergeReticulumPeerMaps(
+    wirePeers,
+    wireContacts,
+    dbRows ?? [],
+    dismissed,
+    useReticulumPeerStore.getState().peers,
+  );
   const cap = readReticulumDestinationCap();
   const { peers, contacts, history } = capReticulumPeerMaps(
     merged.peers,
@@ -1234,9 +1565,12 @@ async function refreshReticulumPeersFromSidecarOnce(
     merged.history,
     cap,
   );
-  const peerAppearanceByHash = mergePeerAppearancesFromDb(
-    appearancesFromDbRows(dbRows ?? []),
-    useReticulumPeerStore.getState().peerAppearanceByHash,
+  const peerAppearanceByHash = trimMapToMaxSize(
+    mergePeerAppearancesFromDb(
+      appearancesFromDbRows(dbRows ?? []),
+      useReticulumPeerStore.getState().peerAppearanceByHash,
+    ),
+    MAX_MESH_ENTITY_CAP,
   );
 
   const fingerprint = fingerprintPeerSnapshot([...peers.values()], contacts.size, history.values());
@@ -1248,6 +1582,9 @@ async function refreshReticulumPeersFromSidecarOnce(
       );
     }
     return [...contacts.values()];
+  }
+  if (peerStoreGeneration !== startGeneration) {
+    return [...useReticulumPeerStore.getState().contacts.values()];
   }
   lastFullSnapshotFingerprint = fingerprint;
 

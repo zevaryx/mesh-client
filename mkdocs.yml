@@ -105,6 +105,8 @@ nav:
   - Features: features.md
   - Release notes:
       - Catch up (unreleased): release-notes/ai-catch-up.md
+  - API reference:
+      - Local HTTP API: development/local-api.md
   - User Guide:
       - Chat and messaging: chat.md
       - Catch up (AI summaries): ai-catch-up.md
@@ -118,6 +120,8 @@ nav:
       - Live Traffic Map: live-traffic-map.md
       - Reticulum Setup Guide: reticulum-setup-guide.md
       - Reticulum: reticulum.md
+      - Git over Reticulum — Repositories: rngit-repositories.md
+      - Git over Reticulum — Hosting: rngit-hosting.md
       - EMCOMM (MECP & Incident Command): emcomm.md
       - Key Backup & Crypto: key-backup-and-crypto.md
       - Database Encryption Decision: database-encryption-decision.md
@@ -132,6 +136,7 @@ nav:
       - MeshCom Troubleshooting: troubleshooting-meshcom.md
       - Diagnostics: diagnostics.md
       - Log Analysis: log-analysis.md
+      - Log message codes: log-message-codes.md
       - Community: https://coloradomesh.org/
   - Engineering:
       - Development Guide: development-environment.md
@@ -161,16 +166,20 @@ nav:
           - Scheduled Broadcasts: development/scheduled-broadcasts.md
           - Contact Cards / Team Roster: development/team-roster.md
           - AI summaries: development/ai-summarization.md
-          - Mobile UI prototype (draft): development/mobile-prototype.md
           - Connection panel: development/connection-panel.md
           - Meshtastic: development/meshtastic.md
           - Firmware flash: development/firmware-flash.md
+          - Update manifests and updater: development/updater.md
           - MQTT: development/mqtt.md
           - MeshCore Repeaters: development/meshcore-repeaters.md
           - MeshCore Rooms: development/meshcore-rooms.md
           - MeshCore companion CLI: development/meshcore-companion-cli.md
           - MeshCom: development/meshcom.md
+          - Hobbyist gaps pack: development/hobbyist-gaps.md
+          - Site / coverage planner: development/site-planner.md
+          - Wardrive sessions: development/wardrive.md
           - Adding a MeshProtocol: development/adding-a-protocol.md
+          - Review loop and local gates: development/review-loop.md
           - EMCOMM: development/emcomm.md
           - MECP: development/mecp.md
           - TAK gateway: development/tak.md

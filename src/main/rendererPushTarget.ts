@@ -6,8 +6,10 @@
  * this instead of `BrowserWindow` run unchanged in both hosts.
  */
 export interface RendererPushTarget {
+  isDestroyed?: () => boolean;
   webContents: {
     send: (channel: string, ...args: unknown[]) => void;
+    isDestroyed?: () => boolean;
   };
 }
 

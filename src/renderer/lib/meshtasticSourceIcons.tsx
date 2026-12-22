@@ -1,7 +1,7 @@
-import type { TFunction } from 'i18next';
 import { Globe, Wifi } from 'lucide-react-motion';
 
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
+import type { Translate } from '@/renderer/lib/translateTypes';
 
 import type { MeshNode } from './types';
 
@@ -48,7 +48,7 @@ export function resolveMeshtasticPathBadge({
 
 /** Hybrid-path tooltip / aria strings for NodeListPanel (requires caller `t`). */
 export function meshtasticHybridPathLabels(
-  t: TFunction,
+  t: Translate,
   isSelfHybrid: boolean,
 ): { title: string; ariaLabel: string } {
   if (isSelfHybrid) {
@@ -76,7 +76,7 @@ export function MeshtasticRfPathIcon({ className }: { className?: string }) {
 }
 
 /** Sky (not purple) so the globe does not read as stale in the node list legend. */
-export const MESHTASTIC_MQTT_PATH_ICON_CLASS = 'h-3 w-3 text-sky-400';
+const MESHTASTIC_MQTT_PATH_ICON_CLASS = 'h-3 w-3 text-sky-400';
 
 export function MeshtasticMqttPathIcon({ className }: { className?: string }) {
   const trigger = useIconTrigger();

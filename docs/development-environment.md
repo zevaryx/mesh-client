@@ -9,7 +9,7 @@ These requirements apply to all platforms.
 ### 1) Required software
 
 - Git
-- Node.js **22.15.0+** and pnpm **12+** (`package.json` `engines`; the repo pins **`packageManager`** to a specific pnpm release — use [Corepack](https://nodejs.org/api/corepack.html) when available, or `npm install -g corepack@latest` / `npm install -g pnpm@<pin>` on Node 25+ where Corepack is not bundled). `pnpm install` fails on engine mismatch. After pulling a pnpm major bump, `preinstall` and `pnpm run dev` print an upgrade banner with the exact install command if your local pnpm is too old or the wrong major.
+- Node.js **22.19.0+** and pnpm **12+** (`package.json` `engines`; the repo pins **`packageManager`** to a specific pnpm release — use [Corepack](https://nodejs.org/api/corepack.html) when available, or `npm install -g corepack@latest` / `npm install -g pnpm@<pin>` on Node 25+ where Corepack is not bundled). `pnpm install` fails on engine mismatch. After pulling a pnpm major bump, `preinstall` and `pnpm run dev` print an upgrade banner with the exact install command if your local pnpm is too old or the wrong major.
 - [CI](https://github.com/Colorado-Mesh/mesh-client/blob/main/.github/workflows/ci.yaml) uses Node 22
 - Python **3.x** + `pip` (needed for MkDocs documentation build and yamllint; docs/yamllint installs use `--only-binary` with hash-locked requirements)
 
@@ -26,7 +26,7 @@ pnpm --version
 Use this short recipe on a fresh clone (agents: same order):
 
 1. `node scripts/check-environment.mjs` (works before pnpm is installed).
-2. After Node/pnpm exist, prefer `pnpm run setup:dev` — installs Semgrep, yamllint, native build deps, and actionlint; ensures Rust/`cargo` + clippy; sets `git config core.hooksPath .githooks`; re-runs `check:environment`; then smokes with `pnpm run typecheck` when `node_modules` exists. Or follow printed `→` hints / individual `setup:*` scripts.
+2. After Node/pnpm exist, prefer `pnpm run setup:dev` — installs Semgrep, yamllint, and native build deps; ensures Rust/`cargo` + clippy; downloads the offline translation packs for `i18n:auto-translate` (soft step; offline setup still passes); sets `git config core.hooksPath .githooks`; re-runs `check:environment`; then smokes with `pnpm run typecheck` when `node_modules` exists. `actionlint` comes from the `github-actionlint` devDependency installed by `pnpm install`. Or follow printed `→` hints / individual `setup:*` scripts.
 3. `pnpm install` (or `pnpm install --frozen-lockfile` on a clean clone).
 4. `pnpm run setup:dev` again (or at least `pnpm run check:environment`) — must exit 0.
 5. Optional UI smoke: `pnpm run dev`.
@@ -48,9 +48,17 @@ pnpm run dev
 
 **Required** checks (must pass): Git, Node.js, pnpm, `node_modules`, platform-native build tools (Xcode CLT on macOS, `g++`/`make` on Linux, MSVC `cl` on Windows), **Semgrep**, **yamllint**, **Rust/`cargo`**, and **cargo clippy**. Semgrep App login / `SEMGREP_APP_TOKEN` are **not** required (registry network access is needed for the public rule packs).
 
-**Optional** checks (warnings only): Python/pip, `cargo llvm-cov`, actionlint, a Docker-compatible container engine (Podman preferred), act, Playwright, and Linux `dialout` group membership. For local CI you can use **container mode** (`pnpm run act:ci` — act + Podman/Docker) or **host mode** (`pnpm run act:ci:native` — no container engine). Fix optional items when you need docs builds, workflow linting, local CI parity, sidecar coverage reports, or USB serial on Linux.
+**Optional** checks (warnings only): Python/pip, `cargo llvm-cov`, actionlint (provided by `pnpm install` via `github-actionlint`), a Docker-compatible container engine (Podman preferred), act, Playwright, Linux `dialout` group membership, and code-intel CLIs (`ast-grep` / `codegraph` via `pnpm exec`, optional Graphify, local `.codegraph/` older-engine hint). For local CI you can use **container mode** (`pnpm run act:ci` — act + Podman/Docker) or **host mode** (`pnpm run act:ci:native` — no container engine). Fix optional items when you need docs builds, workflow linting, local CI parity, sidecar coverage reports, USB serial on Linux, or graph/AST tooling.
 
-Use the printed `→` hints and `setup:*` scripts (`setup:dev`, `setup:semgrep`, `setup:yamllint`, `setup:build-deps`, `setup:actionlint`, `setup:dialout`) to fix failures. See [Helper scripts (auto-install where possible)](#8-helper-scripts-auto-install-where-possible) below.
+Use the printed `→` hints and `setup:*` scripts (`setup:dev`, `setup:semgrep`, `setup:yamllint`, `setup:build-deps`, `setup:dialout`) to fix failures. See [Helper scripts (auto-install where possible)](#8-helper-scripts-auto-install-where-possible) below.
+
+#### Code intelligence (optional)
+
+Lockfile-pinned project CLIs arrive with `pnpm install` (`@ast-grep/cli`, `@colbymchenry/codegraph`). Prefer `pnpm exec ast-grep` / `pnpm exec codegraph` (and `pnpm ast:*` / `pnpm graph:*`) over Homebrew globals so versions match the repo. If tools are missing after a pull → run `pnpm install` first.
+
+- **ast-grep:** rules in [`rules/`](../rules/), tests in [`rule-tests/`](../rule-tests/), config [`sgconfig.yml`](../sgconfig.yml). Edit loop: change YAML → `pnpm ast:test` → `pnpm ast:scan`. LSP: `pnpm ast:lsp` (VS Code `astGrep.serverPath` points at `./node_modules/.bin/ast-grep`).
+- **codegraph:** one-time local index with `pnpm graph:index` (creates `.codegraph/`, gitignored). After pulls, sync explicitly with `pnpm graph:sync` (no post-merge/post-checkout hooks — those would execute worktree scripts on untrusted checkouts). Full rebuild only when the CLI warns about an older engine (`pnpm graph:index`).
+- **graphify:** optional and **manual** (`uv tool install "graphifyy[mcp]"`). `prepare` only warns if missing — it never network-installs PyPI packages (CI/release runners must not pull unconstrained Graphify during `pnpm install`). Build with `pnpm graphify:build` (`graphify extract . --code-only`) → `graphify-out/graph.json` (gitignored). **Never** run `graphify install --platform …` for any AI/IDE — policy stays in [AGENTS.md](../AGENTS.md).
 
 ### MkDocs (documentation) tooling
 
@@ -121,7 +129,7 @@ If you use Homebrew only, `pnpm run update` will try `brew upgrade rust` when ru
 
 Linux and Windows: use rustup; on Windows you may also need [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the C++ workload (same as native Node modules).
 
-[`reticulum-sidecar/rust-toolchain.toml`](../reticulum-sidecar/rust-toolchain.toml) pins **`stable`** and installs `clippy`, `rustfmt`, and `llvm-tools-preview` on the first `cargo` command run inside `reticulum-sidecar/` (rustup auto-install). When `cargo` is on your `PATH` **and** sidecar-related paths are staged, pre-commit runs `pnpm run check:reticulum-sidecar` (full-feature fmt + Clippy + test with `rns-stack,rns-ble,rns-rnode-tcp` — no coverage).
+[`reticulum-sidecar/rust-toolchain.toml`](../reticulum-sidecar/rust-toolchain.toml) pins **`stable`** and installs `clippy`, `rustfmt`, and `llvm-tools-preview` on the first `cargo` command run inside `reticulum-sidecar/` (rustup auto-install). When `cargo` is on your `PATH` **and** sidecar-related paths are staged, pre-commit runs `pnpm run check:reticulum-sidecar` (full-feature fmt + Clippy + test with `rns-stack,rns-ble,rns-rnode-tcp` — no coverage). Because `linux_pairing.rs` only compiles on Linux, non-Linux hosts also run `pnpm run check:linux-pairing-rust` when that module or `reticulum-sidecar/Cargo.toml` changes; install the target once with `rustup target add x86_64-unknown-linux-gnu` (the check skips with a hint when it is missing).
 
 #### Build the sidecar
 
@@ -156,8 +164,9 @@ In Electron dev: select **RN** (Reticulum, yellow) at the top of the rail → **
 
 `pnpm run update` updates Node dependencies and:
 
-1. Syncs Flatpak vendored Electron archives to match `package.json` (`scripts/sync-flatpak-electron.mjs`)
-2. When `cargo` is available: runs `rustup update` (or `brew upgrade rust` if you use Homebrew rust without rustup) and rebuilds the sidecar with `cargo build` in `reticulum-sidecar/`
+1. Pins the latest stable pnpm release in `package.json#packageManager` with `corepack use pnpm@latest` before the dependency bump (the npm `latest` dist-tag, so a prerelease on a `next-*` tag is not selected; skipped with a warning when Corepack is not installed; commit the new pin alongside the lockfile)
+2. Syncs Flatpak vendored Electron archives to match `package.json` (`scripts/sync-flatpak-electron.mjs`)
+3. When `cargo` is available: runs `rustup update` (or `brew upgrade rust` if you use Homebrew rust without rustup) and rebuilds the sidecar with `cargo build` in `reticulum-sidecar/`
 
 **Scope:** `pnpm update` / `pnpm-lock.yaml` changes are **repo-local** (commit the lockfile on your branch). The sidecar rebuild writes only to gitignored `reticulum-sidecar/target/`. **Rust toolchain updates are not repo-scoped** — `rustup update` refreshes the toolchain in your user profile (`~/.rustup`, `~/.cargo/bin`), shared by any Rust project on the machine. The committed [`rust-toolchain.toml`](../reticulum-sidecar/rust-toolchain.toml) selects `stable` and required components for this crate; rustup applies it when you build or lint inside `reticulum-sidecar/`.
 
@@ -245,8 +254,8 @@ pnpm run docs:serve
 
 Both `clean:build` and `clean:build:full` (cross-platform; see [`scripts/clean-build.mjs`](../scripts/clean-build.mjs)) print the full list of what will be removed and always confirm with a `Proceed? [y/N]` prompt before deleting anything (default **N**; pass `-y`/`--yes` to skip, in which case the plan is still printed). They never run when stdin is not a TTY and `-y` is absent, so they cannot hang in CI.
 
-- **`clean:build` (shallow)** — removes build dists, test output, and caches (`dist`, `dist-electron`, `release`, `coverage`, `.vitest-reports`, `test-results`, `playwright-report`, `.eslintcache`). It **keeps `node_modules/` and the Reticulum sidecar**, so `pnpm run dev` / `pnpm start` and the sidecar keep working. Use it to force fresh rebuilds, clear stale or corrupt intermediate output, or free modest disk without re-installing.
-- **`clean:build:full`** — removes everything above **plus** `node_modules`, `reticulum-sidecar/target/`, and the bundled sidecar binary (`resources/reticulum-sidecar/`), then runs `pnpm install` and `pnpm run reticulum:sidecar:build` so the environment is left in a working state. Use it to fix a corrupt/drifted `node_modules`, clear stale Rust incremental state after toolchain or overlay-patch changes, or reclaim up to ~20G+ of disk while restoring a known-good environment. The reinstall is skipped if nothing in tier 2 was actually present.
+- **`clean:build` (shallow)** — removes build dists, test output, and caches (`dist`, `dist-electron`, `release`, `coverage`, `.vitest-reports`, `test-results`, `playwright-report`, `.eslintcache`, `.cache/translation-runtime`). It **keeps `node_modules/` and the Reticulum sidecar**, so `pnpm run dev` / `pnpm start` and the sidecar keep working. Use it to force fresh rebuilds, clear stale or corrupt intermediate output, or free modest disk without re-installing.
+- **`clean:build:full`** — removes everything above **plus** `node_modules`, `reticulum-sidecar/target/`, and the bundled sidecar binary (`resources/reticulum-sidecar/`), and the downloaded translation packs (`.cache/translation-packs`, ~400 MB), then runs `pnpm install`, `pnpm run setup:translation-packs` (only if the packs existed; a failure there only warns), and `pnpm run reticulum:sidecar:build` so the environment is left in a working state. Use it to fix a corrupt/drifted `node_modules`, clear stale Rust incremental state after toolchain or overlay-patch changes, or reclaim up to ~20G+ of disk while restoring a known-good environment. The reinstall is skipped if nothing in tier 2 was actually present.
 
 `clean:build` and `clean:build:full` are the cross-platform equivalents of `make clean`/deep clean; the repo's older Unix-only `clean` (`clean` above) remains for its narrower, `rm -rf`-style behaviour.
 
@@ -310,10 +319,10 @@ sudo dnf install flatpak flatpak-builder elfutils
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-flatpak install --user -y flathub org.freedesktop.Platform//24.08
-flatpak install --user -y flathub org.freedesktop.Sdk//24.08
-flatpak install --user -y flathub org.freedesktop.Sdk.Extension.node22//24.08
-flatpak install --user -y flathub org.electronjs.Electron2.BaseApp//24.08
+flatpak install --user -y flathub org.freedesktop.Platform//26.08
+flatpak install --user -y flathub org.freedesktop.Sdk//26.08
+flatpak install --user -y flathub org.freedesktop.Sdk.Extension.node22//26.08
+flatpak install --user -y flathub org.electronjs.Electron2.BaseApp//26.08
 ```
 
 **3. Generate offline pnpm sources** (re-run whenever `pnpm-lock.yaml` changes)
@@ -446,41 +455,45 @@ flatpak run --command=flatpak-builder-lint org.freedesktop.Sdk \
 
 | Script                    | Description                                                                                         |
 | ------------------------- | --------------------------------------------------------------------------------------------------- |
-| `typecheck`               | TypeScript check: renderer + main process                                                           |
+| `typecheck`               | TypeScript check: renderer + main + e2e in parallel (`scripts/run-typecheck.mjs`)                   |
 | `typecheck:strict-shared` | Strict TypeScript (`noUncheckedIndexedAccess` + `exactOptionalPropertyTypes`) for `src/shared`      |
 | `check:pr`                | Comprehensive local gate: lint + typecheck + strict-shared + full `test:run` (+ path-aware sidecar) |
 
 #### Quality checks
 
-| Script                                | Description                                                                                                                           |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `check:audit-ignores`                 | Warn when an ignored audit GHSA has a patch (needs network)                                                                           |
-| `check:codeql-extensions`             | Verify CodeQL extension allowlist for custom queries                                                                                  |
-| `check:console-log`                   | Fail on bare `console.log` in production paths                                                                                        |
-| `check:log-ids`                       | Require unique registered `mcL####` on production `console.warn`/`error`                                                              |
-| `check:db-migrations`                 | Verify SQLite migrations are valid                                                                                                    |
-| `check:electron-security`             | Verify Electron security settings (CSP, sandbox, etc.)                                                                                |
-| `check:environment`                   | Verify local dev prerequisites (run after clone)                                                                                      |
-| `check:flatpak`                       | Lint Flatpak manifest and wrapper scripts                                                                                             |
-| `check:flatpak-offline-pnpm`          | PR/release offline Flatpak pnpm store vN + lockfile coverage                                                                          |
-| `check:i18n`                          | Verify English keys, unused keys, and locale quality rules                                                                            |
-| `check:i18n:branch`                   | Run i18n quality checks on keys new/changed vs `HEAD` only                                                                            |
-| `check:insecure-temp-files`           | Predictable `os.tmpdir()` writes (CodeQL `js/insecure-temporary-file`)                                                                |
-| `check:ipc-contract`                  | Verify IPC channel contracts between main/preload/renderer                                                                            |
-| `check:licenses`                      | Allowlist dependency licenses (`pnpm licenses list` + SPDX policy)                                                                    |
-| `check:log-injection`                 | Unsanitized error args in `console.*` under recursive `src/main/**` (includes debug)                                                  |
-| `check:log-panel-filter`              | Verify log panel filter wiring                                                                                                        |
-| `check:log-service-sinks`             | Verify log service sink configuration                                                                                                 |
-| `check:main-bundle`                   | Production main `index.js` size budget (same suite as `bundle-size.yaml`)                                                             |
-| `check:pinned-majors`                 | Warn when a pinned override is behind a newer npm major (needs network)                                                               |
-| `check:protocol-string-gates`         | Enforce protocol capability gates over string compares                                                                                |
-| `check:reticulum-decommissioned-hubs` | Keep TS/Rust decommissioned hub lists aligned                                                                                         |
-| `check:reticulum-interface-modes`     | Keep TS/Rust Reticulum interface-mode catalogs aligned                                                                                |
-| `check:reticulum-sidecar`             | Full-feature `cargo fmt` + Clippy + test (skips when `cargo` missing)                                                                 |
-| `check:semgrep`                       | Semgrep `p/typescript` `p/javascript` `p/nodejs` `p/security-audit` + `.semgrep.yml` (local pre-commit / release; not GitHub Actions) |
-| `check:silent-catches`                | Detect empty or unlogged catch blocks                                                                                                 |
-| `check:url-hostname-sanitization`     | Verify URL hostname sanitization helpers                                                                                              |
-| `check:xss-patterns`                  | Detect risky DOM/HTML sink patterns                                                                                                   |
+| Script                                | Description                                                                                                                            |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `check:actions`                       | Lint `.github/workflows` with the `github-actionlint` devDependency                                                                    |
+| `check:audit-ignores`                 | Warn when an ignored audit GHSA has a patch (needs network)                                                                            |
+| `check:codeql-extensions`             | Verify CodeQL extension pack layout and stat/access→read TOCTOU (`js/file-system-race`)                                                |
+| `check:console-log`                   | Fail on bare `console.log` in production paths                                                                                         |
+| `check:log-ids`                       | Require unique registered `mcL####` on production `console.warn`/`error`                                                               |
+| `check:db-migrations`                 | Verify SQLite migrations are valid                                                                                                     |
+| `check:electron-security`             | Verify Electron security settings (CSP, sandbox, etc.)                                                                                 |
+| `check:environment`                   | Verify local dev prerequisites (run after clone)                                                                                       |
+| `check:fallow`                        | Changed-file dead-code / complexity / duplication audit (`fallow audit --type-aware`)                                                  |
+| `check:flatpak`                       | Lint Flatpak manifest and wrapper scripts                                                                                              |
+| `check:flatpak-offline-pnpm`          | PR/release offline Flatpak pnpm store vN + lockfile coverage                                                                           |
+| `check:i18n`                          | Verify English keys, unused keys, and locale quality rules                                                                             |
+| `check:i18n:branch`                   | Run i18n quality checks on keys new/changed vs `HEAD` only                                                                             |
+| `check:insecure-temp-files`           | Predictable `os.tmpdir()` writes (CodeQL `js/insecure-temporary-file`)                                                                 |
+| `check:ipc-contract`                  | Verify IPC channel contracts between main/preload/renderer                                                                             |
+| `check:licenses`                      | Allowlist dependency licenses (`pnpm licenses list` + SPDX policy)                                                                     |
+| `check:log-injection`                 | Unsanitized error args in `console.*` under recursive `src/main/**` (includes debug)                                                   |
+| `check:log-panel-filter`              | Verify log panel filter wiring                                                                                                         |
+| `check:log-service-sinks`             | Verify log service sink configuration                                                                                                  |
+| `check:main-bundle`                   | Production main `index.js` size budget (same suite as `bundle-size.yaml`)                                                              |
+| `check:oxlint`                        | Fast ESLint-compatible lint pass (`correctness` + `suspicious` + `perf` errors)                                                        |
+| `check:pinned-majors`                 | Warn when a pinned override is behind a newer npm major (needs network)                                                                |
+| `check:translation-upstream`          | Report pinned Bergamot models/engine behind Mozilla Remote Settings (read-only; `-- --emit-manifest` prints candidates; needs network) |
+| `check:protocol-string-gates`         | Enforce protocol capability gates over string compares                                                                                 |
+| `check:reticulum-decommissioned-hubs` | Keep TS/Rust decommissioned hub lists aligned                                                                                          |
+| `check:reticulum-interface-modes`     | Keep TS/Rust Reticulum interface-mode catalogs aligned                                                                                 |
+| `check:reticulum-sidecar`             | Full-feature `cargo fmt` + Clippy + test (skips when `cargo` missing)                                                                  |
+| `check:semgrep`                       | Semgrep `p/typescript` `p/javascript` `p/nodejs` `p/security-audit` + `.semgrep.yml` (local pre-commit / release; not GitHub Actions)  |
+| `check:silent-catches`                | Detect empty or unlogged catch blocks                                                                                                  |
+| `check:url-hostname-sanitization`     | Verify URL hostname sanitization helpers                                                                                               |
+| `check:xss-patterns`                  | Detect risky DOM/HTML sink patterns                                                                                                    |
 
 #### Documentation
 
@@ -511,46 +524,64 @@ flatpak run --command=flatpak-builder-lint org.freedesktop.Sdk \
 
 #### Setup / helpers
 
-| Script                          | Description                                                                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `clean`                         | Remove `dist-electron`, `dist`, and `node_modules`                                                                              |
-| `clean:build`                   | Remove build dists, test output, and caches (keeps `node_modules` + sidecar); prompts `[y/N]` (default N)                       |
-| `clean:build:full`              | Also remove `node_modules` + Reticulum sidecar build output, then reinstall deps + rebuild sidecar; prompts `[y/N]` (default N) |
-| `dedupe:dist`                   | Retrying dist dedupe (`scripts/dedupe-dist.mjs`; `@jsr/_tmp_*` races)                                                           |
-| `i18n:auto-translate`           | Machine-translate missing locale keys (MyMemory default)                                                                        |
-| `i18n:prune-unused`             | Remove orphaned translation keys from locale files                                                                              |
-| `rebuild`                       | Rebuild native Node modules for Electron                                                                                        |
-| `release`                       | Maintainer release script (`scripts/release.sh`)                                                                                |
-| `reticulum:sidecar:build`       | Build debug `mesh-client-reticulum` (requires `cargo`)                                                                          |
-| `reticulum:sidecar:clippy`      | Clippy stub build (`-D warnings`)                                                                                               |
-| `reticulum:sidecar:clippy:full` | Clippy with `rns-stack,rns-ble,rns-rnode-tcp`                                                                                   |
-| `reticulum:sidecar:coverage`    | Optional HTML coverage via `cargo llvm-cov` (no CI threshold)                                                                   |
-| `reticulum:sidecar:dev`         | Run sidecar standalone on `127.0.0.1:19437`                                                                                     |
-| `reticulum:sidecar:fmt`         | `cargo fmt` in `reticulum-sidecar/`                                                                                             |
-| `reticulum:sidecar:fmt:check`   | `cargo fmt --check`                                                                                                             |
-| `reticulum:sidecar:test`        | Full-feature `cargo test` (clones the `.rsstack/` workspace if needed)                                                          |
-| `setup:actionlint`              | Install actionlint for GitHub workflow linting                                                                                  |
-| `setup:build-deps`              | Install native build dependencies                                                                                               |
-| `setup:dev`                     | First-run: required tools + hooksPath + `check:environment` + typecheck smoke                                                   |
-| `setup:dialout`                 | Add user to dialout group for serial port access (Linux)                                                                        |
-| `setup:semgrep`                 | Install Semgrep (App login not required)                                                                                        |
-| `setup:yamllint`                | Install yamllint (brew/apt/hash-locked pip)                                                                                     |
-| `update`                        | Update pnpm deps, Rust toolchain (rustup), rebuild sidecar                                                                      |
+| Script                          | Description                                                                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `clean`                         | Remove `dist-electron`, `dist`, and `node_modules`                                                                                |
+| `clean:build`                   | Remove build dists, test output, and caches (keeps `node_modules` + sidecar); prompts `[y/N]` (default N)                         |
+| `clean:build:full`              | Also remove `node_modules` + Reticulum sidecar build output, then reinstall deps + rebuild sidecar; prompts `[y/N]` (default N)   |
+| `dedupe:dist`                   | Retrying dist dedupe (`scripts/dedupe-dist.mjs`; `@jsr/_tmp_*` races)                                                             |
+| `i18n:auto-translate`           | Machine-translate missing locale keys offline (Mozilla Bergamot; needs `setup:translation-packs`)                                 |
+| `i18n:prune-unused`             | Remove orphaned translation keys from locale files                                                                                |
+| `rebuild`                       | Rebuild native Node modules for Electron                                                                                          |
+| `release`                       | Maintainer release script (`scripts/release.sh`)                                                                                  |
+| `reticulum:sidecar:build`       | Build debug `mesh-client-reticulum` (requires `cargo`)                                                                            |
+| `reticulum:sidecar:clippy`      | Clippy stub build (`-D warnings`)                                                                                                 |
+| `reticulum:sidecar:clippy:full` | Clippy with `rns-stack,rns-ble,rns-rnode-tcp`                                                                                     |
+| `reticulum:sidecar:coverage`    | Optional HTML coverage via `cargo llvm-cov` (no CI threshold)                                                                     |
+| `reticulum:sidecar:dev`         | Run sidecar standalone on `127.0.0.1:19437`                                                                                       |
+| `reticulum:sidecar:fmt`         | `cargo fmt` in `reticulum-sidecar/`                                                                                               |
+| `reticulum:sidecar:fmt:check`   | `cargo fmt --check`                                                                                                               |
+| `reticulum:sidecar:test`        | Full-feature `cargo test` (clones the `.rsstack/` workspace if needed)                                                            |
+| `setup:build-deps`              | Install native build dependencies                                                                                                 |
+| `setup:dev`                     | First-run: required tools + hooksPath + `check:environment` + typecheck smoke                                                     |
+| `setup:translation-packs`       | Download + verify the Bergamot engine and 15 `en→X` packs into `.cache/translation-packs` (~400 MB; `--check`, `--locales de,fr`) |
+| `setup:dialout`                 | Add user to dialout group for serial port access (Linux)                                                                          |
+| `setup:semgrep`                 | Install Semgrep (App login not required)                                                                                          |
+| `setup:yamllint`                | Install yamllint (brew/apt/hash-locked pip)                                                                                       |
+| `update`                        | Update pnpm deps, Rust toolchain (rustup), rebuild sidecar                                                                        |
 
 #### Lifecycle (automatic)
 
-| Script        | Description                                                           |
-| ------------- | --------------------------------------------------------------------- |
-| `preinstall`  | Require pnpm 12+ (`check-package-manager.mjs`) then `only-allow pnpm` |
-| `postinstall` | Rebuild native Node modules for Electron + apply pnpm patches         |
-| `prepare`     | Enable git hooks (`core.hooksPath = .githooks`)                       |
-| `predist`     | Run `dedupe:dist` before `dist` packaging                             |
+| Script        | Description                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------------------- |
+| `preinstall`  | Require pnpm 12+ and reject non-pnpm install user agents (`check-package-manager.mjs`)              |
+| `postinstall` | Rebuild native Node modules for Electron + apply pnpm patches                                       |
+| `prepare`     | Soft `scripts/setup-dev-tools.mjs`: hooksPath in Node; optional Bash warn helper (no PyPI installs) |
+| `predist`     | Run `dedupe:dist` before `dist` packaging                                                           |
 
-`postinstall` runs `scripts/rebuild-native.mjs` for Electron native addons and applies `patchedDependencies` from `pnpm-workspace.yaml` (Meshtastic JSR transports, MeshCore, `readable-stream`, `usb`, etc.). When bumping patched packages, update hashes under `patches/` and keep `WATCH_ENTRIES` in `scripts/update.sh` in sync — see [AGENTS.md](../AGENTS.md#6-commands--ci-checks).
+`postinstall` runs `scripts/rebuild-native.mjs` for Electron native addons and applies `patchedDependencies` from `pnpm-workspace.yaml` (Meshtastic JSR transports, MeshCore, `readable-stream`, `usb`, etc.). When bumping patched packages, update hashes under `patches/` and keep `WATCH_ENTRIES` in `scripts/update.sh` in sync — see [Update upstream watches](#update-upstream-watches) and [AGENTS.md §6](../AGENTS.md#6-commands--ci-checks).
 
-`pnpm run update` also runs `check_pinned_majors` (`scripts/check-pinned-majors.mjs`), which warns when an `overrides` pin in `pnpm-workspace.yaml` has fallen behind a newer npm major — a stale `undici: ^7.29.0` floor once withheld an upstream main-process crash fix. Caps that are correct because the consuming package forbids the newer major (or because the pin is a platform target, e.g. `electron`) are recorded with a reason in `PINNED_MAJOR_EXCEPTIONS`; add an entry there instead of silencing the warning. The check needs network access, so it is warn-only and is not part of pre-commit or `check:pr`.
+`pnpm run update` also runs `check_pinned_majors` (`scripts/check-pinned-majors.mjs`), which enforces the dependency policy: **every package runs the latest published major, the latest minor inside it, and the latest patch inside that.** It fails (exit 10) when an un-scoped `overrides` entry in `pnpm-workspace.yaml` caps a package below its latest major, or when a direct dependency range in `package.json` excludes it. A stale `undici: ^7.29.0` floor once withheld an upstream main-process crash fix, which is why this is now a policy check instead of a warning.
 
-It then runs `check_audit_ignores` (`scripts/check-audit-ignores.mjs`, also `pnpm run check:audit-ignores`), which looks up each advisory in `pnpm-workspace.yaml` → `auditConfig.ignoreGhsas` on the GitHub advisory API and warns once a patched release exists (or the advisory is withdrawn), so the exception can be backed out. Every ignore must carry an inline comment saying why it is unreachable. Like the pinned-majors check it is network-dependent and warn-only; set `GITHUB_TOKEN` / `GH_TOKEN` to avoid the unauthenticated rate limit.
+`pnpm run update` also runs `check_translation_upstream` (`scripts/check-translation-upstream.mjs --fail-on-drift`), which compares the pinned Bergamot engine and model packs in `src/main/translation/translationManifest.ts` with the newest **stable** record set in Mozilla Remote Settings (`translations-models-v2`, `translations-wasm-v2`; pre-release versions are ignored). Drift counts as an upstream watch warning: refresh the pins in the same change (`pnpm run check:translation-upstream -- --emit-manifest` prints candidate entries; it never edits files), then run `pnpm run setup:translation-packs` to download and sha256-verify them. It is network-dependent and never fails offline.
+
+#### Update upstream watches
+
+Hard rules for agents (process every warning in the same PR; prefer latest resolvable versions): [AGENTS.md §6 — Update script sync](../AGENTS.md#update-script-sync). Detail below.
+
+After `pnpm run update`, **always process every upstream watch warning in the same change/PR** — do not skip or defer Ratspeak / MECP / MeshCom / new-org-repo warnings. Re-vendor or bump `reviewed-ref` / `RATSPEAK_KNOWN_ORG_REPOS` until a clean re-run of the watch checks is quiet (or document a genuine intent conflict for the user).
+
+When adding or removing packages from `patchedDependencies` in `pnpm-workspace.yaml`, keep `WATCH_ENTRIES` in `scripts/update.sh` in sync so the script warns on version changes to every patched dependency. When adding or removing Ratspeak overlays under `reticulum-sidecar/patches/`, keep `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` (`check_ratspeak_patches`) in sync — `pnpm run update` queries upstream PRs (rsReticulum / rsLXMF) and warns when a local overlay can be removed. Open upstream feature work (e.g. [rsReticulum#26](https://github.com/ratspeak/rsReticulum/pull/26) ReplyFile, [rsLXMF#7](https://github.com/ratspeak/rsLXMF/pull/7) multi-file attachments) is carried as overlays on floated `origin/main` — never as committed SHA pins.
+
+It also runs `check_ratspeak_upstream` (watched **published** releases for rsLXST / lrgp-rs / Ratspeak vs `reviewed-ref` pins, plus new `ratspeak` org repos) — keep `RATSPEAK_RELEASE_WATCH_ENTRIES` / `RATSPEAK_KNOWN_ORG_REPOS` in sync when adopting libs. LXMFace is not a published-release watch: its baseline is a vendored-file commit (`file:js/lxmface.js@<sha>`) compared with the latest GitHub commit that touched that file. Vendored **MECP** protocol packs ([mecp-org/MECP](https://github.com/mecp-org/MECP)) and reference engine ([mecp-org/mecp-app](https://github.com/mecp-org/mecp-app)) are watched the same way via `MECP_UPSTREAM_WATCH_ENTRIES` / `check_mecp_upstream` (`file:engine/src@<sha>`, `file:languages@<sha>`, and `file:freetext@<sha>` vs `src/renderer/lib/mecp/`). Open MECP language-pack PRs carried locally ahead of the pin are tracked in `MECP_PR_WATCH_ENTRIES` / `check_mecp_prs` (warn on merge to re-vendor and bump the languages SHA). **MeshCom** has no npm SDK — `pnpm run update` tracks [icssw-org/MeshCom-Firmware](https://github.com/icssw-org/MeshCom-Firmware) published releases via `MESHCOM_UPSTREAM_WATCH_ENTRIES` / `check_meshcom_upstream` (bump `reviewed-ref` after reviewing EXTUDP/BLE/serial wire + `meshcomCountryProfiles.ts`).
+
+**rngit-rs** (Git over Reticulum client + hosting embedded in the sidecar) is tracked in `RNGIT_UPSTREAM_WATCH_ENTRIES` / `check_rngit_upstream` by **latest published GitHub Release** (baseline `v0.5.0`). On a newer release, bump the rngit tag/version in `reticulum-sidecar/Cargo.toml`, verify its `Cargo.toml` rsReticulum rev resolves to `RS_RETICULUM_PIN`, review the protocol/Cargo diff, run sidecar full-feature clippy/tests, update docs/credits/licenses, then bump the reviewed-ref. A failed release lookup warns rather than silently treating the baseline as current.
+
+`scripts/clone-ratspeak-stack.sh` floats **rsReticulum** / **rsLXMF** / **rsNomad** / **rsLXST** / **lrgp-rs** to `origin/main` (override with `RS_RETICULUM_REF` / `RS_LXMF_REF` / `RS_NOMAD_REF` / `RS_LXST_REF` / `RS_LRGP_REF` for bisect only); overlays must apply or the clone fails. The repo-root **`flake.nix`** (Nix build for NixOS / Linux / Apple-silicon macOS) reads the same `reticulum-sidecar/ratspeak-stack-pins.env` and `scripts/lib/ratspeak-overlay-apply-list.sh`, so pin bumps and new overlays need no flake edit. Its nixpkgs `electron_N` / `pnpm_N` / `nodejs_N` attributes must match the `package.json` majors (`devDependencies.electron`, `packageManager`, `engines.node`); `scripts/flake-stack-pins.test.mjs` enforces this and is path-gated in `scripts/precommit-tests.mjs`. Ratspeak release watch uses stub-kind `games-parity` to nudge Games tab review when a published release is newer than the pin (`docs/reticulum-games-parity.md`). Peer default avatars use vendored **LXMFace** (`src/renderer/lib/reticulum/lxmface.ts`). `pnpm run update` also runs `rustup update` (or Homebrew `rust` on macOS without rustup) and `cargo build` in `reticulum-sidecar/` when `cargo` is on `PATH` (full-feature build includes `nomad-core` / rsNomad).
+
+Version floors for known-vulnerable releases must be **scoped** (`name@<known-vulnerable: ^patched`); a scoped floor never caps the package, so it is reported as a floor and never blocks the newer major. The only accepted reasons to stay behind are recorded in `BLOCKED_UPSTREAM_MAJORS` with the blocking consumer (a dependency-chain issue, e.g. `typescript` while `typescript-eslint` peers `<6.1.0`) or an unfixed security problem; a stale entry (the block is gone, or a newer major appeared past the recorded `latest`) fails the check so it cannot rot. The check needs network access, so it is called from `pnpm run update` rather than pre-commit/`check:pr`.
+
+It then runs `check_audit_ignores` (`scripts/check-audit-ignores.mjs`, also `pnpm run check:audit-ignores`), which looks up each advisory in `pnpm-workspace.yaml` → `audit.ignore` on the GitHub advisory API and warns once a patched release exists (or the advisory is withdrawn), so the exception can be backed out. Every ignore must carry an inline comment saying why it is unreachable. Like the pinned-majors check it is network-dependent and warn-only; set `GITHUB_TOKEN` / `GH_TOKEN` to avoid the unauthenticated rate limit.
 
 ### Dependabot dependency updates
 
@@ -582,14 +613,15 @@ Installed via `pnpm install` (from `package.json`):
 - `vitest`, `@vitest/coverage-v8`, and renderer/main test dependencies
 - `@playwright/test` (Electron E2E; browser downloads skipped via `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` in `.npmrc`)
 - `eslint`, `typescript`, `typescript-eslint`
+- `github-actionlint` (workflow linting; `pnpm exec github-actionlint`)
+- `oxlint`, `fallow`, `fallow-type-aware` (fast lint / type-aware changed-file audit gates in pre-commit)
 - `prettier`, `prettier-plugin-sh`, `prettier-plugin-tailwindcss`
 - `markdownlint-cli2`, `vitest-axe`
 
 Not installed by pnpm (install separately when needed):
 
-- `actionlint` (recommended for workflow linting; run `pnpm run setup:actionlint` or `pnpm run setup:dev`)
 - `yamllint` (**required** for `check:environment` and pre-commit YAML lint; `pnpm run setup:yamllint` or brew/apt/pip)
-- **Semgrep** (**required locally** for `check:environment` and always-on pre-commit `check:semgrep`; not run in GitHub Actions). Run `git config core.hooksPath .githooks` and `pnpm run setup:semgrep` (pin in `scripts/requirements-semgrep.txt`; brew/pipx/pip). App login is **not** required. Config is tracked at [`.semgrep.yml`](../.semgrep.yml). Findings may be false positives — research before dismissing; if wrong for this repo, update `.semgrep.yml` or add a narrow `nosemgrep` with a reason (see `scripts/check-semgrep.mjs`). Semgrep and ESLint are separate: after Semgrep-driven edits, lint the touched files — `nosemgrep` does not replace `eslint-disable` (see AGENTS.md **Semgrep × ESLint**).
+- **Semgrep** (**required locally** for `check:environment` and pre-commit `check:semgrep` whenever JS/TS is staged; not run in GitHub Actions). Run `git config core.hooksPath .githooks` and `pnpm run setup:semgrep` (pin in `scripts/requirements-semgrep.txt`; brew/pipx/pip). App login is **not** required. Config is tracked at [`.semgrep.yml`](../.semgrep.yml). Findings may be false positives — research before dismissing; if wrong for this repo, update `.semgrep.yml` or add a narrow `nosemgrep` with a reason (see `scripts/check-semgrep.mjs`). Semgrep and ESLint are separate: after Semgrep-driven edits, lint the touched files — `nosemgrep` does not replace `eslint-disable` (see AGENTS.md **Semgrep × ESLint**).
 - **Rust / `cargo` + clippy** (**required** for `check:environment`; prefer [rustup](https://rustup.rs/); `pnpm run setup:dev` prints a non-interactive rustup recipe and can `rustup component add clippy`). Needed for the Reticulum sidecar — see [Reticulum sidecar](#reticulum-sidecar-optional). `rust-toolchain.toml` installs clippy/rustfmt/llvm-tools-preview on first build in `reticulum-sidecar/`. Optional: `cargo install cargo-llvm-cov` for `pnpm run reticulum:sidecar:coverage`.
 - Podman or Docker (Docker-compatible engine) and `act` (optional for container CI — `act:*`; host CI uses `act:*:native` without a container engine)
 - Python 3 + `venv` + MkDocs Python deps (for docs checks/builds)
@@ -606,7 +638,7 @@ Not installed by pnpm (install separately when needed):
 
 Worker counts are derived in [`vitest.harness.mts`](../vitest.harness.mts) via `computeVitestMaxWorkers(cpuCount, ratio)`: jsdom workers use `RENDERER_UI_CPU_RATIO` because they are memory-heavy; node workers use `NODE_WORKER_CPU_RATIO`. Both pools floor at `MIN_VITEST_WORKERS` (currently 2) and cap effective CPU count at `MAX_VITEST_CPU_COUNT` (32). When tuning worker allocation, change those constants in the harness (not this doc). Shared Vite dependency inline lists (`VITEST_CORE_DEPS`, `VITEST_SERVER_INLINE_DEPS`) also live there — add new deps to the harness when tests need them inlined.
 
-By default all three Vitest projects run in **parallel** (`groupOrder: 0`). On memory-constrained hosts, set `VITEST_SEQUENTIAL_PROJECTS=1` to run `renderer-ui` first, then `renderer-logic` + `main` together (legacy behavior).
+By default all three Vitest projects run in **parallel** (`groupOrder: 0`), which forces every project to the jsdom worker count (Vitest requires equal `maxWorkers` inside one `groupOrder`). On memory-constrained hosts, set `VITEST_SEQUENTIAL_PROJECTS=1` to run `renderer-ui` first, then `renderer-logic` + `main` together at the higher node ratio. Pre-commit `vitest related` passes an explicit `--maxWorkers` from the node ratio when the selected projects exclude `renderer-ui`.
 
 Pull-request CI selects merge-base-related tests across these project jobs. Merge-queue, `main`, manual, and unsafe-to-scope changes run all three with coverage and merge blob reports via `pnpm run test:coverage:merge` (see [`.github/workflows/tests.yaml`](../.github/workflows/tests.yaml)).
 
@@ -678,7 +710,7 @@ Output goes to the `release/` directory.
 
 **macOS (`dist:mac`)** runs `electron-builder --mac --x64 --arm64 --publish never` (Intel + Apple Silicon DMG/ZIP pairs), then **`node scripts/verify-mac-packaging.mjs`**. Verify stages **`00-READ-ME-BEFORE-EXTRACTING-macOS-ZIP.txt`** for GitHub Releases, asserts both arch `.dmg` + `.zip` artifacts, deep-validates every archive (symlink-preserving ZIP extract via `ditto -xk`, DMG mount including **IMPORTANT-Read-Me.txt**), launcher/framework sizes, Squirrel/Mantle/ReactiveObjC framework symlinks, and bundled Reticulum sidecar — same checks CI `packaging-smoke` uses on downloaded artifacts. **Developer ID–signed** builds also run `codesign --verify --deep --strict` and `xcrun stapler validate` on the finished `.app`, plus `codesign --verify --strict` on the bundled Reticulum sidecar; unsigned or ad-hoc (non–Developer ID) local builds skip that gate and are still expected to pass verify. Building both arches is slower than a single-arch pack.
 
-**Optional macOS signing (release parity):** export the same env vars CI uses before `pnpm run dist:mac`. `dist:mac:publish` requires them and also requires `RELEASE_ID` plus `GH_TOKEN` for an existing draft release; it builds with publishing disabled, verifies every artifact in required Developer ID mode, and only then uploads through the controlled release uploader.
+**Optional macOS signing (release parity):** export the same env vars CI uses before `pnpm run dist:mac`. `dist:mac:publish` requires them and also requires `RELEASE_ID` plus `GH_TOKEN` for an existing draft release; it builds with publishing disabled, verifies every artifact in required Developer ID mode, and only then uploads through the controlled release uploader. `dist:linux:publish` follows the same pattern: it requires `RELEASE_ID` plus `GH_TOKEN`, builds with `--publish never`, verifies the Linux packages, writes an exact manifest of the verified artifacts, and uploads only those files through `ci-upload-release-assets.mjs`. `dist:win:publish` likewise requires `RELEASE_ID` plus `GH_TOKEN`, builds with `--publish never`, normalizes and verifies the Windows packages (including matching Setup `.blockmap` renames), writes an exact manifest of the verified installers, their blockmaps, and `latest.yml`, restores `node_modules`, then requires the draft release tag to match `v<package.json version>` (`--verify-package-tag`), uploads only that manifest through `ci-upload-release-assets.mjs`, and re-reads the draft to verify every uploaded asset is present. Because GitHub asset replacement is not transactional, if any upload or verification fails, do not publish the draft until its complete asset set is re-verified (or re-run against the same draft).
 
 ```bash
 export CSC_LINK='…' # base64 .p12 Developer ID Application cert
@@ -719,7 +751,9 @@ This generates `dist-electron/main/meta.json`. Upload this file to [esbuild's on
 
 ### 6) Git hooks and pre-commit behavior
 
-After `pnpm install`, repo hooks are enabled via `core.hooksPath` (see the `prepare` script in `package.json`). The pre-commit hook runs on every commit. Typical commits run **staged-related Vitest only** (`pnpm run test:staged` → `vitest related` on staged source/test files, optionally narrowed to matching Vitest projects). Unstaged WIP is ignored. Full typecheck still runs every commit; ESLint runs on staged JS/TS with `--cache` (CI still runs full-tree lint). Path-gated `typecheck:strict-shared` runs when `src/shared/` (or `tsconfig.strict.json`) is staged. Several expensive `check:*` steps and `pnpm audit` / full-feature sidecar builds are **path-gated**.
+After `pnpm install`, repo hooks are enabled via `core.hooksPath` **when** the soft `prepare` entrypoint ([`scripts/setup-dev-tools.mjs`](../scripts/setup-dev-tools.mjs)) can set it. That script always exits 0: it configures hooks in Node, then optionally runs [`scripts/setup-dev-tools.sh`](../scripts/setup-dev-tools.sh) for Graphify/codegraph warn-only checks when Bash is available (warns and skips the helper if Bash is missing). It never network-installs PyPI packages and never runs a full reindex. If hooks setup fails or there is no `.git` directory, prepare prints a warning — use the manual fallback `git config core.hooksPath .githooks`. The pre-commit hook runs on every commit. Typical commits run **staged-related Vitest only** (`pnpm run test:staged` → `vitest related` on staged source/test files, optionally narrowed to matching Vitest projects). Unstaged WIP is ignored. Full typecheck still runs every commit; ESLint runs on staged JS/TS with `--cache` (CI still runs full-tree lint), oxlint runs on staged JS/TS using `.oxlintrc.json`, and `fallow audit --type-aware --staged` checks the change for introduced dead code/complexity/debt. Path-gated `typecheck:strict-shared` runs when `src/shared/` (or `tsconfig.strict.json`) is staged. Several expensive `check:*` steps and `pnpm audit` / full-feature sidecar builds are **path-gated**.
+
+**CodeGraph sync after pull:** When a local `.codegraph/` index exists, run `pnpm graph:sync` yourself after pull/merge/branch switches. There are no post-merge/post-checkout auto hooks (those would execute worktree content when checking out untrusted branches). If the CLI warns the index engine is older than the package, run `pnpm graph:index` when convenient.
 
 ESLint: production `src/**` enforces `no-unsafe-*`; test files keep those off. `no-unnecessary-condition` is enforced for `src/shared/**` and `src/renderer/lib/**` only.
 
@@ -732,16 +766,47 @@ Hook order (authoritative source: [`.githooks/pre-commit`](../.githooks/pre-comm
 3. markdownlint-cli2 on staged `.md` files only (not full `pnpm run lint:md` unless you run it manually)
 4. When `package.json` or `pnpm-lock.yaml` is staged: `pnpm dedupe`, re-stage `pnpm-lock.yaml`, then re-stage the originally staged paths
 5. When `src/renderer/locales/en/translation.json` is staged: `pnpm run i18n:auto-translate` (incremental vs `HEAD` English, not `--all`) and re-stage `src/renderer/locales/` — see [Internationalization](#9-internationalization-i18n)
-6. ESLint on **staged** JS/TS with `--cache` (skip when none staged)
-7. `pnpm run typecheck` (full tree); path-gated `typecheck:strict-shared` when `src/shared/` or `tsconfig.strict.json` staged
-8. Always-on: `check:electron-security`, `check:log-injection`, `check:log-service-sinks`, `check:codeql-extensions`, `check:insecure-temp-files`, `check:console-log`, `check:silent-catches`, `check:log-ids`, `check:semgrep` (`p/typescript`, `p/javascript`, `p/nodejs`, `p/security-audit`, `.semgrep.yml`; findings may be wrong — research before dismissing, then update `.semgrep.yml` / narrow `nosemgrep` if truly incorrect), `check:url-hostname-sanitization`, `check:xss-patterns`, `check:protocol-string-gates`, `check:log-panel-filter`, `check:licenses`; `check:i18n` when English locale staged else `check:i18n:branch`
-9. Path-gated: `check:flatpak`, `check:db-migrations`, `check:main-bundle` (when `src/main/` or esbuild main-build scripts staged), `check:ipc-contract`, `check:reticulum-interface-modes`, `check:reticulum-decommissioned-hubs`, `check:reticulum-sidecar` (when `cargo` on `PATH` and sidecar paths staged)
-10. `pnpm audit --audit-level=high` only when dependency manifests staged; `actionlint` when `.github/workflows/*` staged; `yamllint` when any `*.yaml` / `*.yml` staged
-11. `pnpm run test:staged` (`scripts/precommit-tests.mjs`: staged-only `vitest related`; full suite when vitest config/setup mocks or dependency manifests change; skip when no source/test staged)
+6. ESLint on **staged** JS/TS in one process with `--cache --concurrency 2` and an 8 GB heap (skip when none staged); **oxlint** on staged JS/TS in one process (`correctness` + `suspicious` + `perf` as errors via `.oxlintrc.json`; skip when none staged)
+7. `pnpm run typecheck` (full tree: renderer + main + e2e `tsc --noEmit` **in parallel** via `scripts/run-typecheck.mjs`; each project owns a distinct `.cache/*.tsbuildinfo`); path-gated `typecheck:strict-shared` when `src/shared/` or `tsconfig.strict.json` staged
+8. Always-on independent scanners via `scripts/run-precommit-checks.mjs` (bounded parallel wave after typecheck, not overlapped with ESLint/fallow): `check:electron-security`, `check:log-injection`, `check:log-service-sinks`, `check:codeql-extensions`, `check:insecure-temp-files`, `check:console-log`, `check:silent-catches`, `check:log-ids`, `check:url-hostname-sanitization`, `check:xss-patterns`, `check:protocol-string-gates`, `check:log-panel-filter`, `check:licenses`. Manifest-only commits skip the wave but still run `check:licenses`.
+9. Path-gated: `check:flatpak`, `check:db-migrations`, `check:main-bundle` (when `src/main/` or esbuild main-build scripts staged), `check:ipc-contract`, `check:reticulum-interface-modes`, `check:reticulum-decommissioned-hubs`, `check:reticulum-sidecar` (when `cargo` on `PATH` and sidecar paths staged), `check:linux-pairing-rust` (cross-target type-check when `linux_pairing.rs` or `reticulum-sidecar/Cargo.toml` staged)
+10. Local-only Semgrep (one pass over the full staged JS/TS list; two internal rule packs stay in `check-semgrep.mjs`): `check:semgrep-rules` + `check:semgrep` when JS/TS or Semgrep rule inputs are staged; then `ast-grep scan`; path-gated `check:connection-parity`; `check:i18n` when English locale staged else `check:i18n:branch`; `fallow audit --type-aware --staged`
+11. `pnpm audit --audit-level=high` only when dependency manifests staged; `pnpm exec github-actionlint` when `.github/workflows/*` staged; `yamllint` when any `*.yaml` / `*.yml` staged
+12. `pnpm run test:staged` (`scripts/precommit-tests.mjs`: staged-only `vitest related`, plus source-reading contract tests that name a staged file by relative path; full suite when vitest config/setup mocks or dependency manifests change; skip when no source/test staged; node-only related runs pass a higher `--maxWorkers`)
 
-**Release / protected CI full suite:** `pnpm run release` (`scripts/release.sh`), merge-queue `merge_group`, `main` push, and manual [`tests.yaml`](../.github/workflows/tests.yaml) runs always execute full Vitest. Pull requests use merge-base-related tests unless a safe fallback requires the full suite. Release also runs the ungated `check:*` set and requires actionlint + yamllint. Use `pnpm run check:pr` for the comprehensive Vitest/lint/typecheck surface locally before a PR.
+#### Pre-push (branch gate) and why it repeats some checks
 
-Install hook dependencies via [Helper scripts](#8-helper-scripts-auto-install-where-possible) (`setup:actionlint`, yamllint via pip/brew/apt).
+`.githooks/pre-push` runs `pnpm run check:changed` (`scripts/prepush-check.mjs`) over the union of
+`origin/main…HEAD`, staged, and unstaged paths: Prettier `--check`, ESLint with the **CI shard/config**
+(`scripts/ci-eslint-shard.mjs`), **oxlint** on changed JS/TS (mirrors pre-commit), full `typecheck`, and
+`vitest related` for the whole branch diff. Local typecheck uses `incremental` + `.cache/*.tsbuildinfo`
+(gitignored) for faster repeats; prefer `pnpm run check:oxlint` before full `lint` when iterating.
+
+It deliberately repeats work pre-commit already did, because the two gates answer different questions:
+
+- **Scope:** pre-commit only sees the files in _that_ commit. Cross-commit interactions (a later commit
+  touching a shared module whose consumers' tests were not staged) are only visible branch-wide.
+- **Invocation:** pre-push runs the same ESLint shard arguments as CI, so a staged-file local invocation
+  cannot hide a config/ignore-driven CI failure.
+- **Bypassed state:** `--no-verify`, GUI clients, agent VMs with a non-repo `core.hooksPath`, and commits
+  pulled or merged into the branch never ran _your_ pre-commit. Pre-push is the last local gate.
+- **Cost:** a red PR costs a full CI round-trip; the branch check is the cheap version of that signal.
+
+**Tree-hash cache.** The first successful branch check writes `<git-dir>/prepush-check-cache.json`, keyed by
+HEAD, the merge-base, the tracked diff vs `HEAD` (staged + unstaged), and untracked file hashes. Pushing the
+exact same tree again (push retry, second remote, no-op amend/rebase) skips instantly. Set
+`PREPUSH_CHECK_NO_CACHE=1` or delete the cache file to force a rerun. The cache lives inside the git dir —
+never tracked, per worktree — and is only written after a passing run.
+
+Emergency bypass (temporary only):
+
+```bash
+git push --no-verify
+```
+
+**Release / protected CI full suite:** `pnpm run release` (`scripts/release.sh`), merge-queue `merge_group`, `main` push, and manual [`tests.yaml`](../.github/workflows/tests.yaml) runs always execute full Vitest. Pull requests use merge-base-related tests unless a safe fallback requires the full suite. Release also runs the ungated `check:*` set and requires actionlint (from `pnpm install`) + yamllint. Use `pnpm run check:pr` for the comprehensive Vitest/lint/typecheck surface locally before a PR.
+
+Install hook dependencies via [Helper scripts](#8-helper-scripts-auto-install-where-possible) (yamllint via pip/brew/apt; actionlint comes with `pnpm install`).
 
 Emergency bypass (temporary only):
 
@@ -781,20 +846,20 @@ On macOS, podman exposes a Docker-compatible socket at `/var/run/docker.sock`; p
 
 macOS and Windows **installer** builds still require native `pnpm run dist:mac` / `pnpm run dist:win`. See [ci-cd.md](ci-cd.md#running-ci-locally-with-act).
 
-- **actionlint**: required for local pre-commit if workflow files are touched.
+- **actionlint**: required for local pre-commit if workflow files are touched; provided by the `github-actionlint` devDependency (`pnpm exec github-actionlint`).
 
 ### 8) Helper scripts (auto-install where possible)
 
 These scripts try to install required and optional tooling automatically. If they fail (for example, missing `sudo`/admin rights), follow the manual steps in this doc instead.
 
 0. Preferred one-shot after Node/pnpm exist (and again after `pnpm install`):
-   - `pnpm run setup:dev` — build-deps, Semgrep, yamllint, Rust/clippy hints, actionlint, `core.hooksPath=.githooks`, then `check:environment` + typecheck smoke
+   - `pnpm run setup:dev` — build-deps, Semgrep, yamllint, Rust/clippy hints, `core.hooksPath=.githooks`, then `check:environment` + typecheck smoke
 1. Verify your environment only:
    - `node scripts/check-environment.mjs` (before `pnpm install`)
    - `pnpm run check:environment` (after `pnpm install`)
-2. Install `actionlint` (used by the git pre-commit hook when workflows are staged):
-   - `pnpm run setup:actionlint`
-   - This installs into `.githooks/bin` so the hook can find it.
+2. `actionlint` (used by the git pre-commit hook when workflows are staged):
+   - Comes with `pnpm install` via the `github-actionlint` devDependency; run `pnpm exec github-actionlint`.
+   - No separate install script or `.githooks/bin` entry is needed.
 3. Install `yamllint` (**required** by `check:environment` and the git pre-commit hook):
    - `pnpm run setup:yamllint`
    - Or: `brew install yamllint` / `sudo apt install yamllint` / hash-locked `pip install --user --require-hashes --only-binary=:all: -r scripts/requirements-yamllint.txt`
@@ -825,7 +890,7 @@ The app uses `i18next` for localization. English is the source of truth.
   4. Run `pnpm run check:i18n` to verify all keys are valid and accounted for.
 - **Removing strings**: delete the English key, then run `pnpm run i18n:prune-unused -- --write` (or remove manually from every locale).
 
-Auto-translation uses MyMemory by default. Incremental translations (new keys only) run automatically during the git pre-commit hook. Use `pnpm run i18n:auto-translate --all` to force a full re-scan of all missing keys. Use `pnpm run check:i18n:branch` before large doc-only PRs to lint keys changed vs `HEAD` without the full unused-key pass.
+Auto-translation runs offline on Mozilla's Bergamot engine (packs from `pnpm run setup:translation-packs`, run by `setup:dev`). Incremental translations (new keys only) run automatically during the git pre-commit hook. Use `pnpm run i18n:auto-translate --all` to force a full re-scan of all missing keys. Use `pnpm run check:i18n:branch` before large doc-only PRs to lint keys changed vs `HEAD` without the full unused-key pass.
 
 ### 10) Optional editor/tooling
 
@@ -835,7 +900,7 @@ Auto-translation uses MyMemory by default. Incremental translations (new keys on
 
 ## macOS
 
-Electron **44** (this repo’s runtime) requires **macOS 13 Ventura** or later for both `pnpm run dev` and packaged builds. Monterey hosts are unsupported.
+Electron **45** (this repo’s runtime) requires **macOS 13 Ventura** or later for both `pnpm run dev` and packaged builds. Monterey hosts are unsupported.
 
 ### Install prerequisites
 
@@ -843,7 +908,7 @@ Electron **44** (this repo’s runtime) requires **macOS 13 Ventura** or later f
    ```bash
    xcode-select --install
    ```
-2. Install Node 22 (22.15.0+ recommended via nvm) and npm:
+2. Install Node 22 (22.19.0+ required via nvm) and npm:
 
    ```bash
    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.0/install.sh -o install_nvm.sh
@@ -933,7 +998,7 @@ See [Build troubleshooting](#windows-could-not-find-any-visual-studio-installati
 
 ### Install prerequisites
 
-Install Node 22 (22.15.0+ recommended), `make`, and C++ build tools (`g++`/`gcc-c++`) with native build dependencies.
+Install Node 22 (22.19.0+ required), `make`, and C++ build tools (`g++`/`gcc-c++`) with native build dependencies.
 
 NixOS: use `nix develop` instead of the package lists below; see [Nix (NixOS and macOS)](#nix-nixos-and-macos).
 
@@ -986,7 +1051,7 @@ LoRa BLE uses the reticulum-sidecar **btleplug** GATT stack on Linux (same as ma
 
 - Requires a working BlueZ stack (`systemctl status bluetooth`, `rfkill list`)
 - Flatpak builds need Bluetooth allowed (`--allow=bluetooth` + `--system-talk-name=org.bluez`)
-- In-app PIN pairing (Meshtastic / MeshCore) uses BlueZ D-Bus from Electron main (`src/main/linux-bluez/`), not `bluetoothctl`
+- In-app PIN pairing (Meshtastic / MeshCore) runs in the reticulum-sidecar over BlueZ D-Bus (`bluer`, `reticulum-sidecar/src/gatt/linux_pairing.rs`) via `gatt:pair-state` / `gatt:pair` / `gatt:unpair`, not `bluetoothctl`. Building the sidecar with `gatt-ble` on Linux needs `libdbus-1-dev` and `pkg-config`
 - ATT MTU / write sizing follows sidecar negotiation via `bleAttWriteLimit.ts` (spec min 23)
 
 Pairing failures and BlueZ steps: [BLE known issues](troubleshooting.md#ble-known-issues).
@@ -1143,3 +1208,7 @@ The app uses npm package overrides to force `follow-redirects` and `cacheable-re
 ```bash
 pnpm run trace-deprecation
 ```
+
+### Rust and structural lint gates
+
+`reticulum-sidecar` enables Clippy `all` and `pedantic` warnings and fails on warnings under both default and full `rns-stack,rns-ble,rns-rnode-tcp` feature sets (`check:reticulum-sidecar` locally and the sidecar workflow in CI). Semgrep scans first-party Rust local-only with the Rust security pack alongside the JS/TS packs. ast-grep includes Rust language globs and Rust structural rules/tests, which run in CI via `ast:scan` and `ast:test`. Source collections exclude `.rsstack` and `reticulum-sidecar/target`.

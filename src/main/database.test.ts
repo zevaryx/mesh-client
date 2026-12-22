@@ -4,6 +4,7 @@ import { join } from 'path';
 import { describe, expect, it } from 'vitest';
 
 import { escapeSqlLikePattern } from '../shared/sqlLikeEscape';
+import { readMainIpcSource } from './mainIpcSourceTestHelpers';
 
 /**
  * Tests for deleteNodesWithoutLongname.
@@ -18,6 +19,7 @@ import { escapeSqlLikePattern } from '../shared/sqlLikeEscape';
  *     confirm the pattern matches what emptyNode() generates.
  */
 
+const INDEX_SOURCE = await readMainIpcSource();
 const DB_SOURCE = readFileSync(join(__dirname, 'database.ts'), 'utf-8');
 const NODE_UPSERT_SOURCE = readFileSync(join(__dirname, 'nodeUpsert.ts'), 'utf-8');
 const SCHEMA_SYNC_SOURCE = readFileSync(join(__dirname, 'db-schema-sync.ts'), 'utf-8');
@@ -150,7 +152,7 @@ describe('placeholder name format', () => {
 describe('meshcore_messages dedup index and fresh DB version', () => {
   it('canonical DDL defines idx_mc_msg_dedup including payload and recipient', () => {
     expect(SCHEMA_SYNC_SOURCE).toMatch(
-      /CREATE UNIQUE INDEX IF NOT EXISTS idx_mc_msg_dedup\s+ON meshcore_messages\(sender_id, timestamp, channel_idx, payload, COALESCE\(to_node, -1\)\)/s,
+      /CREATE UNIQUE INDEX IF NOT EXISTS idx_mc_msg_dedup\s+ON meshcore_messages\(\$\{MC_DEDUP_IDENTITY_KEY\}, sender_id, timestamp, channel_idx, payload, COALESCE\(to_node, -1\)\)/s,
     );
   });
 
@@ -161,12 +163,13 @@ describe('meshcore_messages dedup index and fresh DB version', () => {
   it('fresh DB init stamps user_version = CURRENT_SCHEMA_VERSION then runs runSchemaUpgrade', () => {
     expect(DB_SOURCE).toMatch(/CURRENT_SCHEMA_VERSION/);
     expect(DB_SOURCE).toMatch(
-      /if \(cur === 0\) \{[\s\S]*?createBaseTables\(\)[\s\S]*?pragma\(`user_version = \$\{CURRENT_SCHEMA_VERSION\}`\)[\s\S]*?\}\s*runSchemaUpgrade\(db!\)/,
+      /if \(cur === 0\) \{[\s\S]*?createBaseTablesOn\(active\)[\s\S]*?pragma\(`user_version = \$\{CURRENT_SCHEMA_VERSION\}`\)[\s\S]*?\}\s*runSchemaUpgrade\(active\)/,
     );
   });
 
   it('confirms irreversible schema upgrade before runSchemaUpgrade when behind', () => {
     expect(DB_SOURCE).toContain('confirmDatabaseSchemaUpgrade');
+    expect(DB_SOURCE).toContain('DatabaseSchemaTooNewError');
     expect(DB_SOURCE).toContain('DatabaseSchemaUpgradeDeclinedError');
     expect(DB_SOURCE).toMatch(
       /userVersion > 0 && userVersion < CURRENT_SCHEMA_VERSION[\s\S]*?confirmDatabaseSchemaUpgrade/,
@@ -176,7 +179,7 @@ describe('meshcore_messages dedup index and fresh DB version', () => {
     );
     // Confirm before writable setup so decline leaves journal_mode untouched.
     const confirmIdx = DB_SOURCE.indexOf('confirmDatabaseSchemaUpgrade(userVersion');
-    const walIdx = DB_SOURCE.indexOf("db.pragma('journal_mode = WAL')");
+    const walIdx = DB_SOURCE.indexOf("candidate.pragma('journal_mode = WAL')");
     const chmodIdx = DB_SOURCE.indexOf('fs.chmodSync(dbPath');
     expect(confirmIdx).toBeGreaterThan(-1);
     expect(walIdx).toBeGreaterThan(confirmIdx);
@@ -283,7 +286,7 @@ describe('saveMeshcoreContact UPSERT COALESCE preservation', () => {
 
   it('uses COALESCE for adv_name to preserve existing values', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /adv_name = COALESCE\(NULLIF\(excluded\.adv_name, ''\), meshcore_contacts\.adv_name\)/,
+      /ELSE COALESCE\(NULLIF\(excluded\.adv_name, ''\), meshcore_contacts\.adv_name\)/,
     );
   });
 
@@ -295,7 +298,7 @@ describe('saveMeshcoreContact UPSERT COALESCE preservation', () => {
 
   it('only moves last_advert forward', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /excluded\.last_advert > COALESCE\(meshcore_contacts\.last_advert, 0\) THEN excluded\.last_advert/,
+      /excluded\.last_advert > COALESCE\(meshcore_contacts\.last_advert, 0\) AND NOT \(/,
     );
   });
 
@@ -313,27 +316,41 @@ describe('saveMeshcoreContact UPSERT COALESCE preservation', () => {
 
   it('uses COALESCE for last_snr to preserve existing values', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /last_snr = COALESCE\(excluded\.last_snr, meshcore_contacts\.last_snr\)/,
+      /ELSE COALESCE\(excluded\.last_snr, meshcore_contacts\.last_snr\)/,
     );
   });
 
   it('uses COALESCE for last_rssi to preserve existing values', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /last_rssi = COALESCE\(excluded\.last_rssi, meshcore_contacts\.last_rssi\)/,
+      /ELSE COALESCE\(excluded\.last_rssi, meshcore_contacts\.last_rssi\)/,
     );
   });
 
-  it('uses excluded.on_radio directly to overwrite existing values', () => {
-    expect(DATABASE_SOURCE).toMatch(/on_radio = excluded\.on_radio/);
-  });
-
-  it('uses excluded.last_synced_from_radio directly to overwrite existing values', () => {
-    expect(DATABASE_SOURCE).toMatch(/last_synced_from_radio = excluded\.last_synced_from_radio/);
-  });
-
-  it('preserves public_key when incoming is empty or invalid', () => {
+  it('preserves on_radio when a synthetic placeholder upsert conflicts', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /public_key = CASE WHEN excluded\.public_key IS NOT NULL AND excluded\.public_key != '' AND LENGTH\(excluded\.public_key\) = 64 THEN excluded\.public_key ELSE meshcore_contacts\.public_key END/,
+      /on_radio = CASE WHEN lower\(substr\(IFNULL\(excluded\.public_key, ''\), 1, 8\)\) = '4d434854'/,
+    );
+    expect(DATABASE_SOURCE).toMatch(
+      /THEN meshcore_contacts\.on_radio ELSE COALESCE\(excluded\.on_radio, meshcore_contacts\.on_radio\) END/,
+    );
+  });
+
+  it('preserves last_synced_from_radio when a synthetic placeholder upsert conflicts', () => {
+    expect(DATABASE_SOURCE).toMatch(
+      /last_synced_from_radio = CASE WHEN lower\(substr\(IFNULL\(excluded\.public_key, ''\), 1, 8\)\) = '4d434854'/,
+    );
+    expect(DATABASE_SOURCE).toMatch(
+      /THEN meshcore_contacts\.last_synced_from_radio ELSE excluded\.last_synced_from_radio END/,
+    );
+  });
+
+  it('preserves public_key when incoming is empty, invalid, or a synthetic over a real key', () => {
+    expect(DATABASE_SOURCE).toMatch(
+      /public_key = CASE WHEN excluded\.public_key IS NOT NULL AND excluded\.public_key != '' AND LENGTH\(excluded\.public_key\) = 64/,
+    );
+    expect(DATABASE_SOURCE).toContain('4d434854');
+    expect(DATABASE_SOURCE).toMatch(
+      /THEN excluded\.public_key ELSE meshcore_contacts\.public_key END/,
     );
   });
 
@@ -346,14 +363,16 @@ describe('saveMeshcoreContact UPSERT COALESCE preservation', () => {
     );
   });
 
-  it('pruneMeshcoreContactsByCount caps DELETE limit by non-favorited deletable count', () => {
+  it('pruneMeshcoreContactsByCount keeps newest N per identity_id', () => {
     expect(DATABASE_SOURCE).toMatch(
-      /pruneMeshcoreContactsByCount[\s\S]*SELECT COUNT\(\*\) as cnt FROM meshcore_contacts WHERE \(favorited IS NULL OR favorited = 0\)/,
+      /pruneMeshcoreContactsByCountOn[\s\S]*PARTITION BY identity_id/,
     );
     expect(DATABASE_SOURCE).toMatch(
-      /pruneMeshcoreContactsByCount[\s\S]*const toDelete = Math\.min\(total - maxCount, deletable\)/,
+      /pruneMeshcoreContactsByCountOn[\s\S]*DELETE FROM meshcore_contacts WHERE identity_id = \? AND node_id = \?/,
     );
-    expect(DATABASE_SOURCE).not.toMatch(/\.run\(total - maxCount\)/);
+    expect(DATABASE_SOURCE).not.toMatch(
+      /pruneMeshcoreContactsByCountOn[\s\S]*const toDelete = Math\.min\(total - maxCount, deletable\)/,
+    );
   });
 
   it('cascades room BBS messages when MeshCore contacts are pruned', () => {
@@ -424,16 +443,6 @@ describe('escapeSqlLikePattern', () => {
  * directly in this Node test environment.
  */
 describe('app_settings table + message retention defaults (schema sync)', () => {
-  /** db:* handlers moved out of index.ts into ipc/ modules (shared with headless). */
-  const DB_IPC_HANDLERS_SOURCE = [
-    readFileSync(join(__dirname, '../main/ipc/db-meshtastic-handlers.ts'), 'utf-8'),
-    readFileSync(join(__dirname, '../main/ipc/db-meshcore-handlers.ts'), 'utf-8'),
-  ].join('\n');
-  const APP_SETTINGS_IPC_SOURCE = readFileSync(
-    join(__dirname, '../main/ipc/app-settings-handlers.ts'),
-    'utf-8',
-  );
-
   it('canonical DDL creates the app_settings KV table', () => {
     expect(SCHEMA_SYNC_SOURCE).toMatch(/CREATE TABLE IF NOT EXISTS app_settings\s*\(/);
     expect(SCHEMA_SYNC_SOURCE).toMatch(/key TEXT PRIMARY KEY/);
@@ -460,80 +469,77 @@ describe('app_settings table + message retention defaults (schema sync)', () => 
   });
 
   it('appSettings:get IPC handler reads from app_settings', () => {
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'appSettings:get'");
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(/SELECT key, value FROM app_settings/);
+    expect(INDEX_SOURCE).toContain("'appSettings:get'");
+    expect(INDEX_SOURCE).toMatch(/SELECT key, value FROM app_settings/);
   });
 
   it('appSettings:set IPC handler enforces an allow-list of retention keys', () => {
-    expect(APP_SETTINGS_IPC_SOURCE).toContain("'appSettings:set'");
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('APP_SETTINGS_ALLOWED_KEYS');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain(
-      "['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc']",
-    );
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MessageRetentionEnabled');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MessageRetentionCount');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('reduceMotion');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('use24HourTime');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_SYNC_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_LAST_POST_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('reticulumLastSelfLxmfHash');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('reticulumRmapAnnounceIntervalMin');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('reticulumRmapReachableOn');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('reticulumRmapHeightMeters');
-    expect(APP_SETTINGS_IPC_SOURCE).not.toContain('reticulumRmapNotAllowed');
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(/key not allowed/);
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(
-      /INSERT OR REPLACE INTO app_settings\(key, value\) VALUES/,
-    );
+    expect(INDEX_SOURCE).toContain("'appSettings:set'");
+    expect(INDEX_SOURCE).toContain('APP_SETTINGS_ALLOWED_KEYS');
+    expect(INDEX_SOURCE).toContain("['meshtastic', 'meshcore', 'meshcom', 'reticulum', 'rrc']");
+    expect(INDEX_SOURCE).toContain('MessageRetentionEnabled');
+    expect(INDEX_SOURCE).toContain('MessageRetentionCount');
+    expect(INDEX_SOURCE).toContain('reduceMotion');
+    expect(INDEX_SOURCE).toContain('use24HourTime');
+    expect(INDEX_SOURCE).toContain('MESHCORE_ROOM_SYNC_SETTING_PREFIX');
+    expect(INDEX_SOURCE).toContain('MESHCORE_ROOM_LAST_POST_SETTING_PREFIX');
+    expect(INDEX_SOURCE).toContain('MESHCORE_ROOM_CREDENTIAL_SETTING_PREFIX');
+    expect(INDEX_SOURCE).toContain('reticulumLastSelfLxmfHash');
+    expect(INDEX_SOURCE).toContain('reticulumRmapAnnounceIntervalMin');
+    expect(INDEX_SOURCE).toContain('reticulumRmapReachableOn');
+    expect(INDEX_SOURCE).toContain('reticulumRmapHeightMeters');
+    expect(INDEX_SOURCE).not.toContain('reticulumRmapNotAllowed');
+    expect(INDEX_SOURCE).toMatch(/key not allowed/);
+    expect(INDEX_SOURCE).toMatch(/INSERT OR REPLACE INTO app_settings\(key, value\) VALUES/);
   });
 
   it('appSettings:set allowlists RMAP prefs for SQLite persistence', () => {
     // Source-level: Electron-bound IPC cannot be exercised here; assert write path + allowlist.
-    const allowListBlock = APP_SETTINGS_IPC_SOURCE.slice(
-      APP_SETTINGS_IPC_SOURCE.indexOf('APP_SETTINGS_ALLOWED_KEYS'),
-      APP_SETTINGS_IPC_SOURCE.indexOf('APP_SETTINGS_MAX_VALUE_LENGTH'),
+    const allowListBlock = INDEX_SOURCE.slice(
+      INDEX_SOURCE.indexOf('APP_SETTINGS_ALLOWED_KEYS'),
+      INDEX_SOURCE.indexOf('APP_SETTINGS_MAX_VALUE_LENGTH'),
     );
     expect(allowListBlock).toContain("'reticulumLastSelfLxmfHash'");
     expect(allowListBlock).toContain("'reticulumRmapAnnounceIntervalMin'");
     expect(allowListBlock).toContain("'reticulumRmapReachableOn'");
     expect(allowListBlock).toContain("'reticulumRmapHeightMeters'");
     expect(allowListBlock).not.toContain("'reticulumRmapNotAllowed'");
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(
+    expect(INDEX_SOURCE).toMatch(
       /isAppSettingsKeyAllowed\(key\)[\s\S]*?throw new Error\('appSettings:set: key not allowed'\)/,
     );
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(
+    expect(INDEX_SOURCE).toMatch(
       /\.prepareOnce\('INSERT OR REPLACE INTO app_settings\(key, value\) VALUES \(\?, \?\)'\)/,
     );
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(/SELECT key, value FROM app_settings/);
+    expect(INDEX_SOURCE).toMatch(/SELECT key, value FROM app_settings/);
   });
 
   it('appSettings:set rejects oversized values to bound DB writes', () => {
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('APP_SETTINGS_MAX_VALUE_LENGTH');
-    expect(APP_SETTINGS_IPC_SOURCE).toContain('appSettingsMaxValueLengthForKey');
-    expect(APP_SETTINGS_IPC_SOURCE).toMatch(/value\.length > maxValueLength/);
+    expect(INDEX_SOURCE).toContain('APP_SETTINGS_MAX_VALUE_LENGTH');
+    expect(INDEX_SOURCE).toContain('appSettingsMaxValueLengthForKey');
+    expect(INDEX_SOURCE).toMatch(/value\.length > maxValueLength/);
   });
 
-  it('db:pruneMessagesByCount keeps the newest N rows by timestamp', () => {
-    expect(DB_IPC_HANDLERS_SOURCE).toContain("'db:pruneMessagesByCount'");
-    expect(DB_IPC_HANDLERS_SOURCE).toMatch(
-      /DELETE FROM messages WHERE id NOT IN \(SELECT id FROM messages ORDER BY timestamp DESC, id DESC LIMIT \?\)/,
+  it('db:pruneMessagesByCount keeps the newest N rows per identity_id', () => {
+    expect(INDEX_SOURCE).toContain("'db:pruneMessagesByCount'");
+    expect(INDEX_SOURCE).toContain('pruneMessagesByCountOn(db, cap)');
+    expect(DB_SOURCE).toMatch(
+      /export function pruneMessagesByCountOn[\s\S]*?PARTITION BY identity_id[\s\S]*?SQL_CHAT_RECEIPT_ORDER_MS[\s\S]*?maxQueryableChatReceiptMs\(\)/,
     );
   });
 
-  it('db:pruneMeshcoreMessagesByCount keeps the newest N rows by timestamp in each pool', () => {
-    // Behavior (chat and room pools, NULL channel rows) is covered with real SQLite in
-    // meshcore-message-retention.test.ts.
-    expect(DB_IPC_HANDLERS_SOURCE).toContain("'db:pruneMeshcoreMessagesByCount'");
-    expect(DB_IPC_HANDLERS_SOURCE).toContain('pruneMeshcoreMessagesByCountOn(db, cap)');
+  it('db:pruneMeshcoreMessagesByCount keeps the newest N rows per identity_id in each pool', () => {
+    // Behavior (chat and room pools, NULL channel rows, per-identity) is covered with real
+    // SQLite in meshcore-message-retention.test.ts.
+    expect(INDEX_SOURCE).toContain("'db:pruneMeshcoreMessagesByCount'");
+    expect(INDEX_SOURCE).toContain('pruneMeshcoreMessagesByCountOn(db, cap)');
     expect(DB_SOURCE).toMatch(
-      /export function pruneMeshcoreMessagesByCountOn[\s\S]*?ORDER BY timestamp DESC, id DESC LIMIT \?/,
+      /export function pruneMeshcoreMessagesByCountOn[\s\S]*?PARTITION BY identity_id[\s\S]*?SQL_CHAT_RECEIPT_ORDER_MS[\s\S]*?maxQueryableChatReceiptMs\(\)/,
     );
   });
 
   it('prune handlers reject obviously invalid maxCount inputs', () => {
     // Both prune handlers should refuse counts under the safety floor (100).
-    const matches = DB_IPC_HANDLERS_SOURCE.match(/maxCount < 100 \|\| !isFinite\(maxCount\)/g);
+    const matches = INDEX_SOURCE.match(/maxCount < 100 \|\| !isFinite\(maxCount\)/g);
     expect(matches).not.toBeNull();
     expect(matches!.length).toBeGreaterThanOrEqual(2);
   });
@@ -547,10 +553,32 @@ describe('meshcore_path_history bounded reads', () => {
     expect(DB_SOURCE).toContain('MESHCORE_PATH_HISTORY_PER_NODE_ROW_LIMIT');
   });
 
-  it('getAllMeshcorePathHistory uses ORDER BY node_id, updated_at DESC with a LIMIT placeholder', () => {
+  it('getAllMeshcorePathHistory reads newest rows by updated_at then id', () => {
     expect(DB_SOURCE).toMatch(
-      /export function getAllMeshcorePathHistory[\s\S]*?ORDER BY node_id, updated_at DESC LIMIT \?/,
+      /export function readAllMeshcorePathHistory[\s\S]*?ORDER BY updated_at DESC, id DESC LIMIT \?/,
+    );
+    expect(DB_SOURCE).toMatch(
+      /export function getAllMeshcorePathHistory[\s\S]*?readAllMeshcorePathHistory\(getDatabase\(\)\)/,
     );
     expect(DB_SOURCE).toContain('MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT');
+  });
+
+  it('upsertMeshcorePathHistory prunes per-node eagerly and global lazily past a margin', () => {
+    const upsert =
+      /export function upsertMeshcorePathHistory[\s\S]*?(?=export function recordMeshcorePathOutcome)/.exec(
+        DB_SOURCE,
+      );
+    expect(upsert).not.toBeNull();
+    const body = upsert![0];
+    expect(body).toMatch(
+      /DELETE FROM meshcore_path_history[\s\S]*?WHERE node_id = \?[\s\S]*?ORDER BY updated_at DESC, id DESC[\s\S]*?LIMIT \?/,
+    );
+    expect(body).toContain('MESHCORE_PATH_HISTORY_PER_NODE_ROW_LIMIT');
+    expect(body).toContain('SELECT COUNT(*) AS c FROM meshcore_path_history');
+    expect(body).toContain('MESHCORE_PATH_HISTORY_GLOBAL_PRUNE_MARGIN');
+    expect(body).toMatch(
+      /DELETE FROM meshcore_path_history[\s\S]*?ORDER BY updated_at DESC, id DESC[\s\S]*?LIMIT \?[\s\S]*?MESHCORE_PATH_HISTORY_GLOBAL_ROW_LIMIT/,
+    );
+    expect(DB_SOURCE).toContain('export const MESHCORE_PATH_HISTORY_GLOBAL_PRUNE_MARGIN');
   });
 });

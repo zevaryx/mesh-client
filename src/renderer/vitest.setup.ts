@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 // emoji-picker-element (ChatPanel) opens IndexedDB; jsdom has none.
 import 'fake-indexeddb/auto';
 import 'vitest-axe/extend-expect';
@@ -14,6 +14,25 @@ import en from './locales/en/translation.json';
 import { createElectronAPIMock, resetElectronAPIOutboxMock } from './vitest.electronApiMock';
 
 expect.extend(matchers);
+
+// jsdom 31 implements matchMedia and uses a 1024px window, so the conversation
+// side-overlay query matches and members/details open as a closed sheet. Older
+// jsdom had no matchMedia, and useMediaQuery treated that as docked (false).
+const CONVERSATION_LAYOUT_MEDIA_QUERIES = new Set(['(max-width: 767px)', '(max-width: 1279px)']);
+if (typeof window.matchMedia === 'function') {
+  const nativeMatchMedia = window.matchMedia.bind(window);
+  window.matchMedia = (query: string): MediaQueryList => {
+    if (!CONVERSATION_LAYOUT_MEDIA_QUERIES.has(query)) return nativeMatchMedia(query);
+    return {
+      media: query,
+      matches: false,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    } as unknown as MediaQueryList;
+  };
+}
 
 // jsdom omits structuredClone; fake-indexeddb requires it (Node engines provide it).
 if (typeof globalThis.structuredClone === 'function') {

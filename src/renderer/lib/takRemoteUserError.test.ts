@@ -52,7 +52,7 @@ describe('matchTakRemoteUserError', () => {
   });
 
   it('falls back to the wire text when the key is missing', () => {
-    expect(localizeTakRemoteUserError('Server unreachable', (key) => key)).toBe(
+    expect(localizeTakRemoteUserError('Server unreachable', (key: string) => key)).toBe(
       'Server unreachable',
     );
   });

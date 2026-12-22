@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { ConfirmModal } from '@/renderer/components/ConfirmModal';
 import { useToast } from '@/renderer/components/Toast';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
+import { getIdentityIdForProtocolClear } from '@/renderer/lib/identityByProtocol';
 import {
   applyLxmaContactImport,
   applyLxmContactImport,
@@ -14,6 +15,8 @@ import { offerMeshcoreChannelQr } from '@/renderer/lib/qrChannelHandoff';
 import { handleReticulumQrIngest } from '@/renderer/lib/reticulum/handleReticulumQrIngest';
 import { showReticulumQrIngestToast } from '@/renderer/lib/reticulum/showReticulumQrIngestToast';
 import { classifyMeshClientDeepLink } from '@/shared/meshClientDeepLink';
+
+import { asAppTranslationKey } from '../lib/i18nKeys';
 
 type PendingImport =
   | { kind: 'lxmContact'; destinationHash: string; name: string | null }
@@ -131,7 +134,7 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
           addToast(t('qrIngest.contactImported'), 'success');
           setPending(null);
         } else {
-          addToast(t(result.errorKey), 'error');
+          addToast(t(asAppTranslationKey(result.errorKey)), 'error');
         }
         return;
       }
@@ -144,7 +147,7 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
           addToast(t('qrIngest.contactImported'), 'success');
           setPending(null);
         } else {
-          addToast(t(result.errorKey), 'error');
+          addToast(t(asAppTranslationKey(result.errorKey)), 'error');
         }
         return;
       }
@@ -153,6 +156,7 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
           saveContact: async ({ nodeId, publicKeyHex, name, contactType }) => {
             try {
               await window.electronAPI.db.saveMeshcoreContact({
+                identity_id: getIdentityIdForProtocolClear('meshcore'),
                 node_id: nodeId,
                 public_key: publicKeyHex,
                 adv_name: name,
@@ -178,7 +182,7 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
           addToast(t('qrIngest.meshcoreContactImported'), 'success');
           setPending(null);
         } else {
-          addToast(t(result.errorKey), 'error');
+          addToast(t(asAppTranslationKey(result.errorKey)), 'error');
         }
         return;
       }
@@ -196,7 +200,7 @@ export function MeshClientDeepLinkHost(): ReactElement | null {
         } else {
           const variant =
             result.errorKey === 'qrIngest.meshcoreChannelAlreadyPending' ? 'info' : 'error';
-          addToast(t(result.errorKey), variant);
+          addToast(t(asAppTranslationKey(result.errorKey)), variant);
         }
       }
     } finally {

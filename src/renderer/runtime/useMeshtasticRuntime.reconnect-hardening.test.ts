@@ -341,12 +341,15 @@ describe('useMeshtasticRuntime reconnect hardening (regression)', () => {
     );
   });
 
-  it('attemptReconnect clears stuck reconnecting UI when delay aborts', () => {
-    expect(ATTEMPT_RUNNER).toMatch(
-      /delayResult === 'aborted'[\s\S]*?!deps\.isReconnecting\.get\(\)[\s\S]*?setDisconnectedUi/,
+  it('attemptReconnect exits cleanly on delay abort without clobbering active connect or clean disconnect UI', () => {
+    const abortedBlock = ATTEMPT_RUNNER.slice(
+      ATTEMPT_RUNNER.indexOf("if (delayResult === 'aborted'"),
+      ATTEMPT_RUNNER.indexOf("if (delayResult === 'suspended'"),
     );
+    expect(abortedBlock).toContain('flushDeferredOrEnd');
+    expect(abortedBlock).not.toContain('setDisconnectedUi');
     const reconnectBody = extractUseCallbackBody(SOURCE, 'attemptReconnect');
-    expect(reconnectBody).toMatch(/status: 'disconnected'[\s\S]*?connectionLoss: true/);
+    expect(reconnectBody).toMatch(/s\.status === 'reconnecting'[\s\S]*?status: 'disconnected'/);
   });
 
   it('attemptReconnect delay abort flushes deferred restart', () => {
@@ -496,6 +499,26 @@ describe('useMeshtasticRuntime reconnect hardening (regression)', () => {
     );
   });
 
+  it('commits identity-bound MQTT onNodeUpdate as one record without a deferred snapshot queue', () => {
+    const start = SOURCE.indexOf('window.electronAPI.mqtt.onNodeUpdate(');
+    expect(start).toBeGreaterThan(-1);
+    const body = SOURCE.slice(start, SOURCE.indexOf('window.electronAPI.mqtt.onMessage(', start));
+    expect(body).toContain('getIdentityNode(mqttIdentityId, nodeUpdate.node_id)');
+    // Behavior (pending RF snapshot cannot revert the commit) is covered in coalescedNodeWrites.test.ts.
+    expect(body).toContain('commitNodeRecordNow(mqttIdentityId, meshNodeToNodeRecord(node))');
+    // A queued full-record snapshot can clobber later RF fields or resurrect deleted nodes.
+    expect(body).not.toContain('enqueueNodeWrite(');
+  });
+
+  it('discards queued node writes before deleting the row in deleteNode', () => {
+    // Behavior (queued and drained snapshots cannot recreate the node) is covered in
+    // coalescedNodeWrites.test.ts; this pins the ordering in the runtime.
+    const body = extractUseCallbackBody(SOURCE, 'deleteNode');
+    const discardIdx = body.indexOf('discardNodeWrites(storeId, nodeId)');
+    expect(discardIdx).toBeGreaterThan(-1);
+    expect(discardIdx).toBeLessThan(body.indexOf('window.electronAPI.db.deleteNode(nodeId)'));
+  });
+
   it('refreshNodesFromDb guards identity and reconnect generation before applying', () => {
     const refreshBody = extractUseCallbackBody(SOURCE, 'refreshNodesFromDb');
     expect(refreshBody).toContain('storeIdAtStart');
@@ -613,27 +636,85 @@ describe('useMeshtasticRuntime Linux BLE reconnect peripheral id backfill', () =
     expect(SOURCE).toContain('lastKnownChannelsRef');
     const resolvedChannelsIdx = SOURCE.indexOf('const resolvedChannels = useMemo(');
     expect(resolvedChannelsIdx).toBeGreaterThan(-1);
-    const resolvedChannelsBody = SOURCE.slice(resolvedChannelsIdx, resolvedChannelsIdx + 400);
+    const resolvedChannelsBody = SOURCE.slice(resolvedChannelsIdx, resolvedChannelsIdx + 900);
     expect(resolvedChannelsBody).not.toContain('lastKnownChannelsRef.current =');
     expect(resolvedChannelsBody).toContain('lastKnownChannels: lastKnownChannelsRef.current');
+    expect(resolvedChannelsBody).toContain(
+      'persistedLastChannels: persistedChannelLayout?.channels',
+    );
 
     const cacheEffectIdx = SOURCE.indexOf(
-      'useEffect(() => {\n    if (meshtasticDeviceRecord?.channels.length) {\n      lastKnownChannelsRef.current = meshtasticDeviceRecord.channels;',
+      'useEffect(() => {\n    if (!meshtasticIdentityId) return;\n    if (\n      lastKnownChannelsIdentityRef.current != null &&\n      lastKnownChannelsIdentityRef.current !== meshtasticIdentityId\n    ) {\n      lastKnownChannelsRef.current = [];',
     );
     expect(cacheEffectIdx).toBeGreaterThan(resolvedChannelsIdx);
   });
 
-  it('clears the carried-forward channel list on explicit (user-initiated) disconnect only', () => {
-    // Bridging the reconnect gap is only correct while an auto-reconnect is actually
-    // in flight for the *same* device. A user-initiated disconnect (no reconnect
-    // planned) must not leave the disconnected device's channel list lingering
-    // indefinitely — cleanupSubscriptions() also runs mid-reconnect, where the flag
-    // is still false and the ref must be left alone.
+  it('keeps the carried-forward channel list across disconnect; clears on a different radio identity or profile rebind', () => {
+    // Unread channel chips must stay openable while disconnected. cleanupSubscriptions
+    // must not wipe lastKnownChannels (including on explicit disconnect), and a null
+    // identity gap keeps the cache. A different non-null identity drops the previous
+    // radio's cache so another radio cannot inherit its channels after disconnecting.
     const cleanupIdx = SOURCE.indexOf('const cleanupSubscriptions = useCallback(');
     expect(cleanupIdx).toBeGreaterThan(-1);
     const cleanupBody = SOURCE.slice(cleanupIdx, cleanupIdx + 1200);
-    expect(cleanupBody).toMatch(
-      /meshtasticExplicitDisconnectRef\.current[\s\S]*?lastKnownChannelsRef\.current = \[\]/,
+    expect(cleanupBody).not.toContain('lastKnownChannelsRef.current = []');
+
+    expect(SOURCE).toContain('lastKnownChannelsIdentityRef.current !== meshtasticIdentityId');
+    expect(SOURCE).toContain('if (!meshtasticIdentityId) return;');
+
+    const handlerIdx = SOURCE.indexOf('const onHistoryIdentity = (ev: Event) => {');
+    expect(handlerIdx).toBeGreaterThan(-1);
+    const handlerWindow = SOURCE.slice(handlerIdx, handlerIdx + 900);
+    expect(handlerWindow).toContain('lastKnownChannelsRef.current = []');
+    expect(handlerWindow).toContain("setChannels([{ index: 0, name: 'Primary' }])");
+    expect(handlerWindow).toContain('setChannelConfigs([])');
+    expect(handlerWindow).toContain('MESH_PROFILE_HISTORY_IDENTITY_EVENT');
+  });
+
+  it('persists a completed Meshtastic layout, including a real Primary-only dump', () => {
+    expect(SOURCE).toContain("saveLastChannelLayout('meshtastic'");
+    expect(SOURCE).toContain("state.status === 'configured' || state.status === 'stale'");
+    expect(SOURCE).toContain('shouldPersistMeshtasticLastChannelLayout');
+    expect(SOURCE).not.toContain(
+      "pills.length === 1 && pills[0]?.index === 0 && pills[0]?.name === 'Primary'",
+    );
+  });
+
+  it('clears MQTT-only hook channels when RF attaches, not while open is pending', () => {
+    expect(SOURCE).toContain('isMeshtasticMqttOnlyChannelDump');
+    const prepareBody = extractUseCallbackBody(SOURCE, 'prepareRfConnect');
+    expect(prepareBody).not.toContain('setChannelConfigs([])');
+    const attachBody = extractUseCallbackBody(SOURCE, 'attachRfSession');
+    expect(attachBody).toContain('setChannelConfigs([])');
+    expect(attachBody).toContain('channelConfigsRef.current = []');
+  });
+
+  it('rebuilds MQTT-only configs when RF connect fails or the link drops', () => {
+    const failureBlock = extractUseCallbackBody(SOURCE, 'handleRfConnectFailure');
+    const lostBlock = extractUseCallbackBody(SOURCE, 'handleConnectionLost');
+    expect(failureBlock).toContain('restoreMqttOnlyChannelConfigs()');
+    expect(lostBlock).toContain('restoreMqttOnlyChannelConfigs()');
+    expect(SOURCE).toContain("mqttStatusRef.current !== 'connected'");
+  });
+
+  it('includes historical own-node IDs from ownNodeNumsForPublicKey in the MQTT third-party DM filter', () => {
+    const dmFilterIdx = SOURCE.indexOf('isMeshtasticMqttThirdPartyDm(');
+    expect(dmFilterIdx).toBeGreaterThan(-1);
+    const dmFilterWindow = SOURCE.slice(Math.max(0, dmFilterIdx - 300), dmFilterIdx + 400);
+    expect(dmFilterWindow).toContain('getIdentityNode(');
+    expect(dmFilterWindow).toContain('ownNodeNumsForPublicKey(getOwnNodeHistorySnapshot()');
+  });
+
+  it('reads live deviceStore moduleConfigs for both MQTT proxy suppression and proxy bridge', () => {
+    expect(SOURCE).toContain('function readLiveMeshtasticModuleConfigs(');
+    const helperIdx = SOURCE.indexOf('function readLiveMeshtasticModuleConfigs(');
+    const helperBody = SOURCE.slice(helperIdx, helperIdx + 400);
+    expect(helperBody).toContain('useDeviceStore.getState().devices[identityId]?.moduleConfigs');
+    expect(SOURCE).toMatch(
+      /isProxyActive:\s*\(\)\s*=>\s*isMeshtasticMqttProxyActive\(\s*readLiveMeshtasticModuleConfigs\(/,
+    );
+    expect(SOURCE).toMatch(
+      /isMqttProxyActive:\s*\(\)\s*=>\s*isMeshtasticMqttProxyActive\(\s*readLiveMeshtasticModuleConfigs\(/,
     );
   });
 });

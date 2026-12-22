@@ -2,7 +2,7 @@
  * IPC channels the browser bridge answers in the page instead of on the server: they act on the
  * viewer's own browser, not on the machine running mesh-client.
  *
- * - `clipboard:writeText`: the viewer's clipboard (the server's clipboard would be wrong, and a
+ * - `clipboard:writeText`, `clipboard:readText`: the viewer's clipboard (the server's clipboard would be wrong, and a
  *   container has none).
  * - `app:focusWindow`: focus this tab (notification click).
  * - `session:clearData`: clear this browser's storage, like the desktop app clears its renderer
@@ -86,6 +86,7 @@ export function createBrowserLocalInvokes(
     'clipboard:writeText': async (text) => {
       await env.win.navigator.clipboard.writeText(typeof text === 'string' ? text : '');
     },
+    'clipboard:readText': () => env.win.navigator.clipboard.readText(),
     'app:focusWindow': () => {
       env.win.focus();
       return Promise.resolve();

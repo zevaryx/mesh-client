@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
@@ -22,6 +22,7 @@ const {
   mapContainerMock,
   markerMock,
   fetchReticulumRmapDiscoveredMock,
+  isReticulumSidecarRunningMock,
   peerStoreState,
   markerLastPropsRef,
 } = vi.hoisted(() => {
@@ -37,6 +38,7 @@ const {
       return null;
     }),
     fetchReticulumRmapDiscoveredMock: vi.fn().mockResolvedValue([]),
+    isReticulumSidecarRunningMock: vi.fn().mockResolvedValue(true),
     peerStoreState: { peers: new Map<string, unknown>() },
     markerLastPropsRef,
   };
@@ -69,7 +71,7 @@ vi.mock('react-leaflet', () => ({
 
 vi.mock('@/renderer/lib/reticulum/reticulumSidecarReads', () => ({
   fetchReticulumRmapDiscovered: fetchReticulumRmapDiscoveredMock,
-  isReticulumSidecarRunning: vi.fn().mockResolvedValue(true),
+  isReticulumSidecarRunning: isReticulumSidecarRunningMock,
 }));
 
 vi.mock('@/renderer/components/map/leafletMapControls', () => ({
@@ -113,6 +115,8 @@ describe('ReticulumMapPanel', () => {
     markerLastPropsRef.current = undefined;
     fetchReticulumRmapDiscoveredMock.mockReset();
     fetchReticulumRmapDiscoveredMock.mockResolvedValue([]);
+    isReticulumSidecarRunningMock.mockReset();
+    isReticulumSidecarRunningMock.mockResolvedValue(true);
   });
 
   it('shows empty state when stack is off', () => {
@@ -366,5 +370,71 @@ describe('ReticulumMapPanel', () => {
     hydrateAxeThemeColors(container);
     const results = await axe(container);
     expect(results).toHaveNoViolations();
+  });
+
+  it('invalidates an in-flight refresh when the stack turns off', async () => {
+    let resolveRunning: ((running: boolean) => void) | undefined;
+    isReticulumSidecarRunningMock.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        resolveRunning = resolve;
+      }),
+    );
+    fetchReticulumRmapDiscoveredMock.mockResolvedValue([
+      {
+        discovery_hash: 'abc',
+        transport_id: 'aa'.repeat(16),
+        discovery_name: 'Stale Node',
+        interface_type: 'RNodeInterface',
+        latitude: 40,
+        longitude: -105,
+        height: 0,
+        transport_enabled: true,
+        hops: 1,
+        stamp_value: 14,
+        discovered: 1,
+        last_heard: Math.floor(Date.now() / 1000),
+        heard_count: 1,
+        status: 'available',
+        has_coordinates: true,
+      },
+    ]);
+
+    const { rerender } = render(<ReticulumMapPanel stackConfigured={true} />);
+    await waitFor(() => {
+      expect(isReticulumSidecarRunningMock).toHaveBeenCalled();
+    });
+    expect(useReticulumDiscoveryMapStore.getState().loading).toBe(true);
+
+    rerender(<ReticulumMapPanel stackConfigured={false} />);
+    expect(useReticulumDiscoveryMapStore.getState().loading).toBe(false);
+    expect(useReticulumDiscoveryMapStore.getState().discovered).toEqual([]);
+
+    await act(async () => {
+      resolveRunning?.(true);
+      await Promise.resolve();
+    });
+    expect(fetchReticulumRmapDiscoveredMock).not.toHaveBeenCalled();
+    expect(useReticulumDiscoveryMapStore.getState().discovered).toEqual([]);
+  });
+
+  it('LIVE-07: wraps RMAP publish settings and App GPS settings links in a flex gap container above map controls', () => {
+    render(
+      <ReticulumMapPanel
+        stackConfigured={false}
+        onOpenRmapSettings={vi.fn()}
+        onOpenAppGpsSettings={vi.fn()}
+      />,
+    );
+    const publishBtn = screen.getByRole('button', { name: 'reticulumMap.openPublishSettings' });
+    const gpsBtn = screen.getByRole('button', { name: 'reticulumRmapDiscovery.openAppGps' });
+    expect(publishBtn.parentElement).toBe(gpsBtn.parentElement);
+    expect(publishBtn.parentElement?.className).toContain('flex');
+    expect(publishBtn.parentElement?.className).toContain('gap-x-4');
+
+    // Empty-state overlay container uses z-[1005] and narrow-viewport bottom alignment so top-right/left controls do not obscure it.
+    const overlay = publishBtn.closest('.absolute.inset-0');
+    expect(overlay?.className).toContain('z-[1005]');
+    expect(overlay?.className).toContain('items-end');
+    expect(overlay?.className).toContain('sm:items-center');
   });
 });

@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest';
 
 const TEST_DIR = import.meta.dirname ?? __dirname;
 const SOURCE = readFileSync(join(TEST_DIR, 'App.tsx'), 'utf-8');
+// Prettier reflows long JSX conditions across lines, so match on normalized whitespace.
+const COMPACT_SOURCE = SOURCE.replace(/\s+/g, ' ');
 
 describe('App ReticulumPeerDetailModal ErrorBoundary (regression)', () => {
   it('wraps ReticulumPeerDetailModal in ReticulumPeerDetailErrorBoundary with Suspense fallback', () => {
@@ -23,14 +25,16 @@ describe('App ReticulumPeerDetailModal ErrorBoundary (regression)', () => {
     // The pane stays mounted while the list selection changes; without a key a half-typed
     // rename for peer A was saved to peer B.
     expect(SOURCE).toMatch(/<ReticulumPeerDetailModal[\s\S]*?key=\{selectedPeerHash\}/);
-    expect(SOURCE).toMatch(/<NodeDetailModal[\s\S]*?key=\{selectedNode\?\.node_id \?\? 'none'\}/);
+    expect(SOURCE).toMatch(
+      /<NodeDetailModal[\s\S]*?key=\{latest_selectedNodeRef\.current\?\.node_id \?\? 'none'\}/,
+    );
   });
 
   it('mounts the peer detail only through the boundary-wrapped helper', () => {
     expect(SOURCE.match(/<ReticulumPeerDetailModal\b/g)).toHaveLength(1);
     // Pane beside the Peers list or beside the map, modal otherwise.
-    expect(SOURCE).toContain("peerDetailPaneOnList && renderPeerDetail('pane')");
-    expect(SOURCE).toContain("peerDetailPaneOnMap && renderPeerDetail('pane')");
-    expect(SOURCE).toContain("peerDetailModalOpen && renderPeerDetail('modal')");
+    expect(COMPACT_SOURCE).toContain("peerDetailPaneOnList && renderPeerDetail('pane')");
+    expect(COMPACT_SOURCE).toContain("peerDetailPaneOnMap && renderPeerDetail('pane')");
+    expect(COMPACT_SOURCE).toContain("peerDetailModalOpen && renderPeerDetail('modal')");
   });
 });

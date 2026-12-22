@@ -10,13 +10,13 @@ const hasLoraConnection = (ctx: SettingsSearchContext) =>
 const hasMqtt = (ctx: SettingsSearchContext) => ctx.capabilities.hasMqttConnectionPanel;
 const hasMeshtasticMqtt = (ctx: SettingsSearchContext) => ctx.capabilities.hasMqttHybrid;
 const hasMeshcoreMqtt = (ctx: SettingsSearchContext) =>
-  ctx.capabilities.protocol === 'meshcore' && ctx.capabilities.hasMqttConnectionPanel;
+  ctx.capabilities.hasCompanionContactManagementConfig && ctx.capabilities.hasMqttConnectionPanel;
 const hasMeshcomMqtt = (ctx: SettingsSearchContext) =>
-  ctx.capabilities.protocol === 'meshcom' && ctx.capabilities.hasMqttConnectionPanel;
+  ctx.capabilities.hasMeshcomDeviceCommands && ctx.capabilities.hasMqttConnectionPanel;
 // HTTP/TCP host fields: Meshtastic nodes on Wi-Fi vs MeshCore companion TCP.
 const hasNetworkNodeAddress = (ctx: SettingsSearchContext) => ctx.capabilities.hasWifiConfig;
 const hasCompanionTcpHost = (ctx: SettingsSearchContext) =>
-  hasLoraConnection(ctx) && !ctx.capabilities.hasWifiConfig;
+  hasLoraConnection(ctx) && ctx.capabilities.hasCompanionContactManagementConfig;
 const hasMeshcomHost = (ctx: SettingsSearchContext) =>
   hasLoraConnection(ctx) && ctx.capabilities.hasMeshcomDeviceCommands;
 
@@ -70,7 +70,26 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     slot: 'Connection',
     labelKey: 'connectionPanel.deviceAddress',
     sectionKey: RADIO,
-    keywords: ['meshcom', 'udp', 'extudp', 'kiss', 'tcp', 'host', '1799', '8001'],
+    keywords: [
+      'meshcom',
+      'udp',
+      'extudp',
+      'kiss',
+      'tcp',
+      'netconsole',
+      'host',
+      '1799',
+      '8001',
+      '2323',
+    ],
+    visible: hasMeshcomHost,
+  },
+  {
+    id: 'connection.radio.meshcomNodePassword',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.kissPassword',
+    sectionKey: RADIO,
+    keywords: ['meshcom', 'kiss', 'netconsole', 'passwd', 'hmac', 'auth', 'password'],
     visible: hasMeshcomHost,
   },
   {
@@ -80,6 +99,14 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     sectionKey: RADIO,
     keywords: ['connect radio', 'pair', 'device'],
     visible: hasLoraConnection,
+  },
+  {
+    id: 'connection.wadameshDevice',
+    slot: 'Connection',
+    labelKey: 'wadameshDevice.heading',
+    sectionKey: RADIO,
+    keywords: ['wadamesh', 'web console', 'websocket', 'bluetooth', 'companion', 'console'],
+    visible: hasCompanionTcpHost,
   },
   {
     id: 'connection.savedDevices',
@@ -128,6 +155,14 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     sectionKey: MQTT,
     keywords: ['mqtt', 'profile', 'switch'],
     visible: hasMeshtasticMqtt,
+  },
+  {
+    id: 'connection.mqtt.meshcom',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.mqttConnection',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'meshcom', 'gateway', 'broker', 'custom'],
+    visible: hasMeshcomMqtt,
   },
   {
     id: 'connection.mqtt.meshcomSwitchProfile',
@@ -210,6 +245,30 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     visible: hasMeshcoreMqtt,
   },
   {
+    id: 'connection.mqtt.meshcoreFeeds',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.meshcoreFeeds.connectionsLabel',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'feed', 'analyzer', 'packet', 'meshmapper', 'broker', 'multiple brokers'],
+    visible: hasMeshcoreMqtt,
+  },
+  {
+    id: 'connection.mqtt.meshtasticFeeds',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.mqttFeeds.title',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'liam', 'map', 'uplink', 'feed', 'broker', 'multiple brokers', 'publish'],
+    visible: hasMeshtasticMqtt,
+  },
+  {
+    id: 'connection.mqtt.meshcoreFeedName',
+    slot: 'Connection',
+    labelKey: 'connectionPanel.meshcoreFeeds.nameLabel',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'feed', 'name', 'analyzer', 'broker'],
+    visible: hasMeshcoreMqtt,
+  },
+  {
     id: 'connection.mqtt.username',
     slot: 'Connection',
     labelKey: 'connectionPanel.username',
@@ -230,7 +289,7 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     slot: 'Connection',
     labelKey: 'connectionPanel.topicPrefix',
     sectionKey: MQTT,
-    keywords: ['mqtt', 'topic', 'root', 'msh', 'iata'],
+    keywords: ['mqtt', 'topic', 'root', 'msh', 'iata', 'airport', 'area'],
     visible: hasMqtt,
   },
   {
@@ -273,14 +332,36 @@ const connectionEntries: readonly SettingSearchEntry[] = [
     keywords: ['mqtt', 'disconnect broker'],
     visible: hasMqtt,
   },
+  {
+    id: 'connection.mqtt.protocolRate',
+    slot: 'Connection',
+    labelKey: 'charts.mqttProtocolRateTitle',
+    sectionKey: MQTT,
+    keywords: ['mqtt', 'rate', 'chart', 'publish', 'rx', 'tx'],
+    visible: hasMqtt,
+  },
 ];
 
 export const connectionSurface: SettingsSearchSurface = {
   entries: connectionEntries,
-  files: [{ path: 'src/renderer/components/ConnectionPanel.tsx', sweepAllKeys: true }],
+  files: [
+    { path: 'src/renderer/components/ConnectionPanel.tsx', sweepAllKeys: true },
+    { path: 'src/renderer/components/WadameshDeviceCard.tsx', sweepAllKeys: true },
+    { path: 'src/renderer/components/MeshtasticMqttFeedsSection.tsx', sweepAllKeys: true },
+    { path: 'src/renderer/components/MqttProtocolRateSection.tsx', sweepAllKeys: true },
+  ],
   exempt: {
+    'wadameshDevice.*':
+      'WADAMESH companion-link explanation, console shortcuts, and connection feedback; terminal lives in its own indexed tab',
     'meshcom.extUdpHint': 'help text under the indexed MeshCom host field',
     'meshcom.kissTcpHint': 'help text under the indexed MeshCom host field',
+    'meshcom.kissTcpConnectedHint': 'KISS point-to-point limitation note while connected',
+    'meshcom.netConsoleHint': 'help text under the indexed MeshCom host field',
+    'connectionPanel.kissPasswordHelp': 'help text under the indexed MeshCom node password',
+    'connectionPanel.kissPasswordAria':
+      'accessible-name variant of the indexed MeshCom node password',
+    'connectionPanel.serialDeassertControlLines*':
+      'Windows-only USB serial opt-out; search context cannot gate on platform',
     'connectionPanel.*Hint': 'help text under a control; the control is indexed',
     'connectionPanel.*Placeholder': 'placeholder of an indexed field',
     'connectionPanel.*Warning': 'warning text, not a control',
@@ -301,6 +382,7 @@ export const connectionSurface: SettingsSearchSurface = {
     'connectionPanel.stayOnTab': 'connection progress note',
     'connectionPanel.devicesFound': 'device picker count',
     'connectionPanel.noSerialPorts': 'device picker empty state',
+    'connectionPanel.blePickerEmpty': 'BLE device picker empty state after a finished scan',
     'connectionPanel.bleRssiDbm': 'signal strength readout in the device picker',
     'connectionPanel.enterPin': 'BLE pairing PIN prompt shown only during pairing',
     'connectionPanel.pinPlaceholder': 'BLE pairing PIN prompt shown only during pairing',
@@ -311,8 +393,12 @@ export const connectionSurface: SettingsSearchSurface = {
     'connectionPanel.serialDevice': 'device name fallback in the indexed saved-devices list',
     'connectionPanel.wifiDevice': 'device name fallback in the indexed saved-devices list',
     'connectionPanel.savedDevices*Aria': 'accessible-name variant of a saved-devices row action',
+    'connectionPanel.savedDevicesConnected':
+      'read-only active-endpoint label on a saved-devices row while connected',
     'connectionPanel.battery': 'read-only connected-radio value',
     'connectionPanel.firmware': 'read-only connected-radio value',
+    'connectionPanel.model': 'read-only connected-radio value',
+    'connectionPanel.txQueue': 'read-only connected-radio value',
     'connectionPanel.lastData': 'read-only connected-radio value',
     'connectionPanel.myNode': 'read-only connected-radio value',
     'connectionPanel.from': 'read-only connected-MQTT value',
@@ -329,6 +415,8 @@ export const connectionSurface: SettingsSearchSurface = {
     'connectionPanel.channelPsks*':
       'help, placeholder and validation text of the indexed channel PSKs field',
     'connectionPanel.topicPrefix*': 'help and validation text of the indexed topic prefix field',
+    'connectionPanel.iataPicklist*':
+      'MeshCore Area IATA picklist chrome for the indexed topic prefix row',
     'connectionPanel.coloradoRegionGate*': 'one-time Colorado region confirmation dialog',
     'connectionPanel.broker': 'visible caption of the indexed MeshCore.CA broker group',
     'connectionPanel.region': 'visible caption of the indexed LetsMesh region group',
@@ -338,6 +426,12 @@ export const connectionSurface: SettingsSearchSurface = {
     'connectionPanel.meshcorePresetDeviation.*': 'warning when settings drift from the preset',
     'connectionPanel.meshtasticPreset.*': 'option values of the indexed Meshtastic network preset',
     'connectionPanel.meshcoreMqttIdentity.*': 'MQTT signing identity status and errors',
+    'connectionPanel.meshcoreFeeds.*':
+      'feed list status/action labels and accessible names of the indexed feed editor',
+    'connectionPanel.mqttFeeds.*':
+      'publish-only feed list status/action labels and editor fields under the indexed feeds section',
+    'connectionPanel.mqttBrokerSettings':
+      'title of the selected-broker settings editor, not a control',
     'connectionPanel.wsRequired': 'suffix note on the indexed WebSocket toggle',
     'connectionPanel.windowsMdnsNote': 'Windows note under the indexed device address',
     'mqttProfiles.noneSelected': 'option label of the indexed saved-profile select',

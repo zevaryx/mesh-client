@@ -319,7 +319,7 @@ describe('requestHeadlessTilesCookie', () => {
 
   it('posts the token as a bearer header, never in the URL', async () => {
     const fetchFn = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
-    expect(await requestHeadlessTilesCookie(fetchFn as unknown as typeof fetch, 'tok')).toBe(true);
+    expect(await requestHeadlessTilesCookie(fetchFn, 'tok')).toBe(true);
     expect(fetchFn).toHaveBeenCalledWith('/session/tiles', {
       method: 'POST',
       credentials: 'same-origin',
@@ -339,9 +339,9 @@ describe('requestHeadlessTilesCookie', () => {
   it('logs and reports refusal or network failure', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const refused = vi.fn(() => Promise.resolve(new Response(null, { status: 401 })));
-    expect(await requestHeadlessTilesCookie(refused as unknown as typeof fetch, 'x')).toBe(false);
+    expect(await requestHeadlessTilesCookie(refused, 'x')).toBe(false);
     const broken = vi.fn(() => Promise.reject(new Error('offline')));
-    expect(await requestHeadlessTilesCookie(broken as unknown as typeof fetch, 'x')).toBe(false);
+    expect(await requestHeadlessTilesCookie(broken, 'x')).toBe(false);
     expect(warn).toHaveBeenCalledTimes(2);
   });
 });

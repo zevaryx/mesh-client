@@ -13,7 +13,6 @@ blockExoticSubdeps: true
 trustPolicy: no-downgrade
 # Known false positives / older lines without trusted-publisher continuity
 trustPolicyExclude:
-  - prettier-plugin-tailwindcss@0.7.4
   - semver@5.7.2
   - semver@6.3.1
 
@@ -34,6 +33,7 @@ engineStrict: true
 pmOnFail: ignore
 
 allowBuilds:
+  '@ast-grep/cli': true
   '@meshtastic/core': true
   '@meshtastic/transport-http': true
   '@meshtastic/transport-web-serial': true
@@ -42,22 +42,25 @@ allowBuilds:
   electron-winstaller: true
   esbuild: true
   usb: true
-  # dbus-next optional native abstract-socket helper. mesh-client only supports
-  # path-based system buses (src/main/linux-bluez/systemBus.ts + tests); Flatpak
-  # and dbus-next default use unix:path=…, so usocket is not required.
-  usocket: false
 
-peerDependencyRules:
-  allowedVersions:
-    eslint: '10'
 overrides:
-  '@babel/core': ^7.29.6
+  # These three plugins still declare an eslint peer range that stops below 10
+  # (eslint-plugin-import ^…||^9, eslint-plugin-jsx-a11y ^…||^9, eslint-plugin-react ^…||^9.7),
+  # while the repo runs eslint 10. Replace only their declared peer range; this is the
+  # pnpm 12 replacement for peerDependencyRules.allowedVersions (`pnpm 13` drops it).
+  'eslint-plugin-import>eslint:peer': '10'
+  'eslint-plugin-jsx-a11y>eslint:peer': '10'
+  'eslint-plugin-react>eslint:peer': '10'
+  '@babel/core@<7.29.6': ^7.29.6
   '@electron/asar': ^4.0.1
   '@meshtastic/core': npm:@jsr/meshtastic__core@^2.6.6
-  cacheable-request: ^10.0.0
+  # cross-spawn: GHSA-ghv9-86vm-4v8m (Windows batch-file command injection). Floor >=7.1.0.
+  cross-spawn@<7.1.2: ^7.1.2
+  cacheable-request@<10.2.14: ^10.2.14
   form-data: ^4.0.6
-  # dbus-next → xml2js ^0.4.17 (GHSA-776f-qx25-q3cc / CVE-2023-0842). Floor ≥0.5.0.
-  'dbus-next>xml2js': ^0.6.2
+  # github-actionlint → adm-zip <0.6.1 (GHSA-xcpc-8h2w-3j85 / GHSA-7q85-xj36-vmfc /
+  # GHSA-rcw4-f5rp-g42v / GHSA-j5f4-cc29-5x44 / GHSA-8238-w5pm-2374). Floor ≥0.6.1.
+  'github-actionlint>adm-zip': ^0.6.1
   # Security floors (Dependabot GHSA-52cp-r559-cp3m / GHSA-395f-4hp3-45gv /
   # GHSA-w8wr-v893-vjvp / GHSA-3jxr-9vmj-r5cp / GHSA-r28c-9q8g-f849 /
   # GHSA-p2f4-r6v6-j797 / GHSA-7g7r-gx96-252g / GHSA-mh99-v99m-4gvg /
@@ -88,12 +91,6 @@ overrides:
   # ip-address: GHSA-mwp4-54f8-5fhr (mqtt → socks) plus GHSA-rxp7-6hxx-x8q5
   # (Address6 zone-id quadratic match) — floor >=10.7.4 for the transitive
   # socks consumer only; main SSRF/global checks use src/shared/ipLiteral.ts.
-  # @xmldom/xmldom: GHSA-6gmq-8vp8-gcm6 (+ GHSA-4w3w-2rp5-g8jm /
-  # GHSA-w2rr-34g9-rvrj / GHSA-93r5-fhx6-vmg9 / GHSA-8344-3jmq-59r6 /
-  # GHSA-6h8r-xr42-gp59 / GHSA-27p8-2357-5qqv / GHSA-c7q8-3ch8-vqpv) —
-  # floor >=0.8.15 (electron-builder → app-builder-lib → plist /
-  # @electron/osx-sign / @electron/universal still resolve older 0.8.x without
-  # an override).
   # js-yaml: GHSA-2883-xcg3-v3hh — floor >=4.3.2.
   # baseline-browser-mapping: GHSA-w5vr-8v7q-w6rv — floor >=2.11.0.
   # vitest / @vitest/mocker: GHSA-82fw-gwwq-j7x9 — package.json pins vitest
@@ -108,32 +105,30 @@ overrides:
   # @electron/asar / typescript-eslint still resolve 3.x–10.x without an override).
   # glob: GHSA-3g3m-2fjr-6pw4 (>=9.0.0 <=14.0.1) — scoped floor >=14.0.2 so glob@7
   # (rimraf@2 via electron-winstaller) stays on the unpatched major outside the range.
-  '@xmldom/xmldom': ^0.8.15
   app-builder-lib: ^26.18.0
   baseline-browser-mapping: ^2.11.0
   brace-expansion: ^5.0.9
   builder-util-runtime: ^9.7.0
-  electron: ^45.3.4
-  fast-uri: ^3.1.6
+  electron: ^45.5.0
+  fast-uri@<3.1.6: ^3.1.6
   'glob@>=9.0.0 <14.0.2': ^14.0.3
   ip-address: ^10.7.4
-  js-yaml: ^4.3.2
-  katex@<0.18.2: '>=0.18.2 <0.19'
-  markdown-it@<=14.1.1: '>=14.2.0 <15'
-  # markdown-it: GHSA-r7fv-28h4-cvq7 / GHSA-gfr2-rv44-r23c / GHSA-vfgh-jcmw-g37q —
-  # markdownlint-cli2@0.23.3 pins exact markdown-it 15.0.1; floor to patched 15.0.3
-  # until markdownlint-cli2@0.24.0 (pins 15.0.3) is adopted.
-  markdown-it@15: '>=15.0.3 <16'
+  js-yaml@<4.3.2: ^4.3.2
+  katex@<0.18.2: '>=0.18.2'
   minimatch: ^11.0.3
   # node-forge: GHSA-6qrw-m8cv-hcxf / GHSA-rhr8-3pm8-cq29 / GHSA-j8rw-jp99-435v et al. — floor >=1.4.3
   node-forge: ^1.4.3
+  # plist: GHSA-rwwr-mcmf-whxp (uncontrolled recursion in binary property-list parser, <5.0.1) —
+  # floor >=5.0.1. electron-builder → app-builder-lib / @electron/osx-sign / @electron/universal
+  # still declare plist 3.x; plist 5.x is ESM-only but Node >=22.19 `require(esm)` loads it from
+  # their CJS builds and the parse/build API is unchanged.
+  plist@<5.0.1: ^5.0.1
   postcss: ^8.5.25
   shell-quote: ^1.9.0
   smol-toml: ^1.9.0
-  tar: ^7.5.18
+  tar@<7.5.18: ^7.5.18
   tmp: ^0.2.6
   undici@<7.30.1: ^7.30.1
-  undici-types: ^7.30.0
   ws: ^8.21.0
 patchedDependencies:
   '@jsr/meshtastic__core@2.6.6': patches/@jsr__meshtastic__core@2.6.6.patch
@@ -141,7 +136,52 @@ patchedDependencies:
   '@liamcottle/meshcore.js@1.15.1': patches/@liamcottle__meshcore.js@1.15.1.patch
   debug@4.4.3: patches/debug@4.4.3.patch
   eslint-plugin-jsx-a11y@6.10.2: patches/eslint-plugin-jsx-a11y@6.10.2.patch
+  motion-dom@15.0.3: patches/motion-dom@15.0.3.patch
+  mqtt-packet@10.0.0: patches/mqtt-packet@10.0.0.patch
   mqtt-packet@9.0.2: patches/mqtt-packet@9.0.2.patch
   readable-stream@4.8.0: patches/readable-stream@4.8.0.patch
-auditConfig:
-  ignoreGhsas: []
+audit:
+  ignore:
+    # tar GHSA-25mm-r35j-6hgm (>=7.5.22 <8.0.0, UnpackSync sync-stream hang). Dev/build
+    # tooling only (app-builder-lib, node-gyp, github-actionlint); none uses
+    # new UnpackSync() / tar.x({sync:true}), so the affected API is unreachable here.
+    # The fix is tar 8.0.0 (API rewrite) and every consumer declares ^7.5.x, so this stays
+    # until upstream allows tar 8. Staying on 7.5.24 keeps the 7.5.23 PAX-size parser
+    # hardening; 7.5.21 is the last non-affected 7.x but predates that fix.
+    - GHSA-25mm-r35j-6hgm
+    # 2026-12 tar advisory batch (all tar 7.x, patched only in the 8.x API rewrite).
+    # Same dev/build-only chain as above: electron-builder / node-gyp / actionlint extract
+    # their own trusted archives (downloaded Electron binaries, Node headers, actionlint
+    # release). Mesh Client never extracts user- or peer-supplied tarballs, so the symlink
+    # containment, PAX-header, and zstd-magic crash paths are unreachable here.
+    - GHSA-mhqm-9wj8-w7r4
+    - GHSA-jmj2-9c5q-vw73
+    - GHSA-hqgx-p3r3-2cfg
+    - GHSA-gvrf-jx37-rjv5
+    - GHSA-6wwr-g865-f46r
+    - GHSA-4pf9-5fpx-xmr6
+    - GHSA-3wwj-8j6r-q339
+    - GHSA-98v3-7xjr-fg83
+    - GHSA-wpwg-r92p-fjjh
+    - GHSA-rgjp-p5j7-w36x
+    - GHSA-qv2w-fc3h-pm27
+    - GHSA-p96f-8xj2-g85p
+    - GHSA-mpg7-vg3p-wc3m
+    - GHSA-ffhw-4r4q-5cwv
+    - GHSA-7c32-79xj-j3jp
+    - GHSA-72fp-85cc-g945
+    # 2026-12 node-tar follow-up batch (also tar <8.0.0 only, no 7.x backport).
+    # Same dev/build-only extraction chain as the batch above; the symlink-depth
+    # and decompression-buffer paths need archives mesh-client never unpacks.
+    - GHSA-xm6h-2993-3ch9
+    - GHSA-9hmx-4f52-v64x
+    # node-tar DoS via maxDecompressionRatio bypass (unbounded memory). Same
+    # tar <8.0.0 / no 7.x backport constraint; only reaches trusted build extracts.
+    - GHSA-9239-v992-p74f
+    # node-tar async-extract symlink linkpath quadratic getDirs DoS. Same tar <8.0.0 / no 7.x
+    # backport constraint; only reaches trusted build-tooling extracts.
+    - GHSA-5qxq-cgm8-6j7r
+    - GHSA-343g-5v7x-x325
+permissions:
+  fallow:
+    skills: false

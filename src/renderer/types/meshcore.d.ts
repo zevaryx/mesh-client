@@ -33,7 +33,11 @@ declare module '@liamcottle/meshcore.js' {
   export class Constants {
     static SerialFrameTypes: { Incoming: number; Outgoing: number };
     static CommandCodes: { DeviceQuery: number };
-    static ResponseCodes: { ContactMsgRecv: number; NoMoreMessages: number };
+    static ResponseCodes: {
+      ContactMsgRecv: number;
+      NoMoreMessages: number;
+      ChannelDataRecv: number;
+    };
     static TxtTypes: { CliData: number };
     static SupportedCompanionProtocolVersion: number;
   }
@@ -49,6 +53,18 @@ declare module '@liamcottle/meshcore.js' {
     lastAdvert?: number;
     advLat?: number;
     advLon?: number;
+  }
+
+  /** Companion ChannelDataRecv push (0x1B). */
+  export interface MeshCoreChannelDataEvent {
+    snr: number;
+    reserved1?: number;
+    reserved2?: number;
+    channelIdx: number;
+    pathLen: number;
+    dataType: number;
+    dataLen: number;
+    data: Uint8Array;
   }
 
   /** MeshCore channel as returned by getChannel/getChannels. */
@@ -152,10 +168,13 @@ declare module '@liamcottle/meshcore.js' {
     }>;
     getTelemetry(pubKey: Uint8Array, extraTimeoutMillis?: number): Promise<unknown>;
     // Statistics
-    getStats(statsType: number): Promise<MeshCoreStatsResponse<Record<string, unknown>>>;
-    getStatsCore(): Promise<MeshCoreStatsResponse<MeshCoreCoreStatsData>>;
-    getStatsRadio(): Promise<MeshCoreStatsResponse<MeshCoreRadioStatsData>>;
-    getStatsPackets(): Promise<MeshCoreStatsResponse<MeshCorePacketStatsData>>;
+    getStats(
+      statsType: number,
+      timeoutMs?: number,
+    ): Promise<MeshCoreStatsResponse<Record<string, unknown>>>;
+    getStatsCore(timeoutMs?: number): Promise<MeshCoreStatsResponse<MeshCoreCoreStatsData>>;
+    getStatsRadio(timeoutMs?: number): Promise<MeshCoreStatsResponse<MeshCoreRadioStatsData>>;
+    getStatsPackets(timeoutMs?: number): Promise<MeshCoreStatsResponse<MeshCorePacketStatsData>>;
     // Neighbors
     getNeighbours(
       pubKey: Uint8Array,

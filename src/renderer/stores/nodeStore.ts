@@ -4,6 +4,7 @@ import { preferNonEmptyTrimmedString } from '@/shared/nodeNameUtils';
 
 import { readStoredStaticGps, shouldPreserveStaticGpsForSelfNode } from '../lib/gpsSource';
 import { loadPersistedMeshcoreSelfNodeId } from '../lib/meshcoreLastSelfNodeId';
+import { capAndDedupeMeshNeighbors, capNeighborInfoReporters } from '../lib/meshNeighborLimits';
 import {
   getMeshtasticConfigurePhase,
   touchMeshtasticConfigureProgress,
@@ -13,6 +14,7 @@ import {
   mergeMeshtasticLivePacketLastHeard,
   mergeMeshtasticUserPacketLastHeard,
 } from '../lib/meshtasticLastHeard';
+import { trimNodeStoreWorkingSet } from '../lib/nodeRetentionPolicy';
 import { mergeMeshcoreLastHeardFromAdvert } from '../lib/nodeStatus';
 import type {
   CliEntry,
@@ -29,8 +31,11 @@ import type {
 } from '../lib/protocols/Protocol';
 import { isPlausibleNoiseFloorDbm } from '../lib/rfNoiseFloor';
 import {
+  MAX_MESH_ENTITY_CAP,
   MAX_MESHCORE_CLI_HISTORY_ENTRIES,
   MAX_TRACE_ROUTES_PER_IDENTITY,
+  MAX_WAYPOINTS_PER_IDENTITY,
+  NODE_STORE_TRIM_SLACK,
   trimArrayTail,
 } from '../lib/sessionMemoryCaps';
 import type { IdentityId, MeshCoreLocalStats, MeshNeighbor } from '../lib/types';
@@ -198,6 +203,22 @@ function nodeIdentityPatch(
   return patch;
 }
 
+/**
+ * Live upserts only grow a bucket; trim back to the cap once it exceeds cap + slack so the sort in
+ * `trimNodeStoreWorkingSet` is amortized instead of running per packet. Only checked when the
+ * upsert introduced a new node id.
+ */
+function trimBucketIfOverCap(
+  identityId: IdentityId,
+  byId: Record<number, NodeRecord>,
+  addedNewNode: boolean,
+): Record<number, NodeRecord> {
+  if (!addedNewNode) return byId;
+  const ctx = nodeRetentionContextForIdentity(identityId);
+  if (Object.keys(byId).length <= ctx.maxNodes + NODE_STORE_TRIM_SLACK) return byId;
+  return trimNodeStoreWorkingSet(byId, ctx);
+}
+
 export function upsertNode(identityId: IdentityId, event: NodeInfoEvent): void {
   useNodeStore.setState((s) => {
     const byId = s.nodes[identityId] ?? {};
@@ -253,20 +274,21 @@ export function upsertNode(identityId: IdentityId, event: NodeInfoEvent): void {
       protocolType === 'meshcore' || protocolType === 'meshtastic' ? protocolType : undefined,
     );
 
+    const nextById = {
+      ...byId,
+      [nodeId]: mergeNode(existing, nodeId, {
+        ...identityFields,
+        macAddr,
+        isLicensed,
+        role,
+        lastHeardAt,
+        ...(publicKey ? { publicKey } : {}),
+      }),
+    };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(existing, nodeId, {
-            ...identityFields,
-            macAddr,
-            isLicensed,
-            role,
-            lastHeardAt,
-            ...(publicKey ? { publicKey } : {}),
-          }),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, existing === undefined),
       },
     };
   });
@@ -277,13 +299,11 @@ export function upsertNodeRecord(identityId: IdentityId, record: NodeRecord): vo
   useNodeStore.setState((s) => {
     const byId = s.nodes[identityId] ?? {};
     const { nodeId, ...patch } = record;
+    const nextById = { ...byId, [nodeId]: mergeNode(byId[nodeId], nodeId, patch) };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(byId[nodeId], nodeId, patch),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, byId[nodeId] === undefined),
       },
     };
   });
@@ -294,20 +314,30 @@ export function upsertNodeRecordsForIdentity(identityId: IdentityId, records: No
   if (records.length === 0) return;
   useNodeStore.setState((s) => {
     const byId = { ...s.nodes[identityId] };
+    let addedNewNode = false;
     for (const record of records) {
       const { nodeId, ...patch } = record;
+      if (byId[nodeId] === undefined) addedNewNode = true;
       byId[nodeId] = mergeNode(byId[nodeId], nodeId, patch);
     }
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: byId,
+        [identityId]: trimBucketIfOverCap(identityId, byId, addedNewNode),
       },
     };
   });
 }
 
 /** Replace the full node bucket for an identity (post-delete DB reload). Empty clears nodes only. */
+function nodeRetentionContextForIdentity(identityId: IdentityId): {
+  selfNodeId?: number | null;
+  maxNodes: number;
+} {
+  const selfNodeId = getConnection(identityId)?.myNodeNum ?? null;
+  return { selfNodeId, maxNodes: MAX_MESH_ENTITY_CAP };
+}
+
 export function replaceNodeRecordsForIdentity(identityId: IdentityId, records: NodeRecord[]): void {
   useNodeStore.setState((s) => {
     const prior = s.nodes[identityId] ?? {};
@@ -316,10 +346,11 @@ export function replaceNodeRecordsForIdentity(identityId: IdentityId, records: N
       const { nodeId, ...patch } = record;
       byId[nodeId] = mergeNode(prior[nodeId], nodeId, patch);
     }
+    const trimmed = trimNodeStoreWorkingSet(byId, nodeRetentionContextForIdentity(identityId));
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: byId,
+        [identityId]: trimmed,
       },
     };
   });
@@ -427,6 +458,7 @@ export function bumpMeshtasticNodesLastHeardAt(
   useNodeStore.setState((s) => {
     const byId = { ...s.nodes[identityId] };
     let changed = false;
+    let addedNew = false;
     for (const nodeId of nodeIds) {
       if (nodeId <= 0) continue;
       const existing = byId[nodeId];
@@ -436,11 +468,14 @@ export function bumpMeshtasticNodesLastHeardAt(
         existing?.lastHeardAt,
       );
       if (lastHeardAt == null) continue;
+      if (!existing) addedNew = true;
       byId[nodeId] = mergeNode(existing, nodeId, { lastHeardAt });
       changed = true;
     }
     if (!changed) return s;
-    return { nodes: { ...s.nodes, [identityId]: byId } };
+    return {
+      nodes: { ...s.nodes, [identityId]: trimBucketIfOverCap(identityId, byId, addedNew) },
+    };
   });
 }
 
@@ -472,20 +507,21 @@ export function updatePosition(identityId: IdentityId, event: PositionEvent): vo
       const stored = readStoredStaticGps();
       positionPatch = stored ? { latitude: stored.lat, longitude: stored.lon } : {};
     }
+    const nextById: Record<number, NodeRecord> = {
+      ...byId,
+      [nodeId]: mergeNode(existing, nodeId, {
+        ...positionPatch,
+        altitude,
+        positionTimestamp: timestamp,
+        groundSpeed,
+        groundTrack,
+        ...(lastHeardAt != null ? { lastHeardAt } : {}),
+      }),
+    };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(existing, nodeId, {
-            ...positionPatch,
-            altitude,
-            positionTimestamp: timestamp,
-            groundSpeed,
-            groundTrack,
-            ...(lastHeardAt != null ? { lastHeardAt } : {}),
-          }),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, existing === undefined),
       },
     };
   });
@@ -512,27 +548,28 @@ export function updateTelemetry(identityId: IdentityId, event: TelemetryEvent): 
     const lastHeardAt = meshtasticLastHeardPatch(identityId, timestamp, existing?.lastHeardAt);
     maybeTouchMeshtasticNodeDbConfigureProgress(identityId);
     const plausibleNoise = isPlausibleNoiseFloorDbm(noiseFloor);
+    const nextById: Record<number, NodeRecord> = {
+      ...byId,
+      [nodeId]: mergeNode(existing, nodeId, {
+        batteryLevel,
+        voltage,
+        channelUtilization,
+        airUtilTx,
+        uptimeSeconds,
+        temperature,
+        relativeHumidity,
+        barometricPressure,
+        iaq,
+        // Never write protobuf default 0 — that would wipe a prior LocalStats reading.
+        ...(plausibleNoise ? { noiseFloor, noiseFloorObservedAt: timestamp } : {}),
+        telemetryTimestamp: timestamp,
+        ...(lastHeardAt != null ? { lastHeardAt } : {}),
+      }),
+    };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(existing, nodeId, {
-            batteryLevel,
-            voltage,
-            channelUtilization,
-            airUtilTx,
-            uptimeSeconds,
-            temperature,
-            relativeHumidity,
-            barometricPressure,
-            iaq,
-            // Never write protobuf default 0 — that would wipe a prior LocalStats reading.
-            ...(plausibleNoise ? { noiseFloor, noiseFloorObservedAt: timestamp } : {}),
-            telemetryTimestamp: timestamp,
-            ...(lastHeardAt != null ? { lastHeardAt } : {}),
-          }),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, existing === undefined),
       },
     };
   });
@@ -551,24 +588,54 @@ export function addTraceRoute(identityId: IdentityId, event: TraceRouteEvent): v
 }
 
 export function upsertWaypoint(identityId: IdentityId, event: WaypointEvent): void {
-  useNodeStore.setState((s) => ({
-    waypoints: {
-      ...s.waypoints,
-      [identityId]: { ...s.waypoints[identityId], [event.id]: event },
-    },
-  }));
+  useNodeStore.setState((s) => {
+    const nextWaypoints: Record<number, WaypointEvent> = {
+      ...s.waypoints[identityId],
+      [event.id]: event,
+    };
+    const entries = Object.values(nextWaypoints);
+    let bounded = nextWaypoints;
+    if (entries.length > MAX_WAYPOINTS_PER_IDENTITY) {
+      // Keep the newest waypoints (highest expiry, then most recently updated) plus the incoming one.
+      entries.sort(
+        (a, b) => (b.expire ?? 0) - (a.expire ?? 0) || (b.timestamp ?? 0) - (a.timestamp ?? 0),
+      );
+      bounded = {};
+      let kept = 0;
+      for (const wp of entries) {
+        if (wp.id === event.id) continue;
+        if (kept >= MAX_WAYPOINTS_PER_IDENTITY - 1) break;
+        bounded[wp.id] = wp;
+        kept += 1;
+      }
+      bounded[event.id] = event;
+    }
+    return {
+      waypoints: {
+        ...s.waypoints,
+        [identityId]: bounded,
+      },
+    };
+  });
 }
 
 export function upsertNeighborInfo(identityId: IdentityId, event: NeighborInfoEvent): void {
-  useNodeStore.setState((s) => ({
-    neighborInfo: {
-      ...s.neighborInfo,
-      [identityId]: {
-        ...s.neighborInfo[identityId],
-        [event.nodeId]: event,
+  const capped: NeighborInfoEvent = {
+    ...event,
+    neighbors: capAndDedupeMeshNeighbors(event.neighbors),
+  };
+  useNodeStore.setState((s) => {
+    const nextForIdentity = {
+      ...s.neighborInfo[identityId],
+      [event.nodeId]: capped,
+    };
+    return {
+      neighborInfo: {
+        ...s.neighborInfo,
+        [identityId]: capNeighborInfoReporters(nextForIdentity),
       },
-    },
-  }));
+    };
+  });
 }
 
 export function updateMeshcoreOp(
@@ -578,13 +645,15 @@ export function updateMeshcoreOp(
 ): void {
   useNodeStore.setState((s) => {
     const byId = s.nodes[identityId] ?? {};
+    const existing = byId[nodeId];
+    const nextById: Record<number, NodeRecord> = {
+      ...byId,
+      [nodeId]: mergeNode(existing, nodeId, patch),
+    };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(byId[nodeId], nodeId, patch),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, existing === undefined),
       },
     };
   });
@@ -602,13 +671,14 @@ export function appendMeshcoreCliEntry(
       [...(existing?.meshcoreCliHistory ?? []), entry],
       MAX_MESHCORE_CLI_HISTORY_ENTRIES,
     );
+    const nextById: Record<number, NodeRecord> = {
+      ...byId,
+      [nodeId]: mergeNode(existing, nodeId, { meshcoreCliHistory: next }),
+    };
     return {
       nodes: {
         ...s.nodes,
-        [identityId]: {
-          ...byId,
-          [nodeId]: mergeNode(existing, nodeId, { meshcoreCliHistory: next }),
-        },
+        [identityId]: trimBucketIfOverCap(identityId, nextById, existing === undefined),
       },
     };
   });

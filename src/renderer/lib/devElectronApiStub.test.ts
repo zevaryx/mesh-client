@@ -1,12 +1,30 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createElectronAPIMock } from '../vitest.electronApiMock';
 import {
   createDevElectronApiStub,
   installDevElectronApiStubIfNeeded,
   isDevElectronApiStub,
 } from './devElectronApiStub';
 import { meshTilesAvailable } from './mapBasemapUtils';
+
+function expectSameApiSurface(expected: unknown, actual: unknown, path: string): void {
+  expect(actual, `${path} is missing`).toBeDefined();
+  if (typeof expected === 'function') {
+    expect(typeof actual, `${path} should be a function`).toBe('function');
+    return;
+  }
+  if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
+    expect(typeof actual === 'object' && actual !== null, `${path} should be an object`).toBe(true);
+    const actualObj = actual as Record<string, unknown>;
+    for (const [key, value] of Object.entries(expected as Record<string, unknown>)) {
+      expectSameApiSurface(value, actualObj[key], `${path}.${key}`);
+    }
+  } else {
+    expect(typeof actual, `${path} type`).toBe(typeof expected);
+  }
+}
 
 describe('devElectronApiStub', () => {
   beforeEach(() => {
@@ -38,7 +56,7 @@ describe('devElectronApiStub', () => {
 
   it('returns no-op IPC surface with expected namespaces', async () => {
     const api = createDevElectronApiStub();
-    await expect(api.db.getMessages()).resolves.toEqual([]);
+    await expect(api.db.getMessages('offline-meshtastic')).resolves.toEqual([]);
     await expect(api.db.getBlockedContacts('reticulum', 'identity')).resolves.toEqual([]);
     await expect(api.db.blockContact('reticulum', 'identity', 'hash')).resolves.toEqual({
       changes: 1,
@@ -52,6 +70,14 @@ describe('devElectronApiStub', () => {
     await expect(api.mqtt.getChannelNameToIndex()).resolves.toEqual({});
     expect(api.getPlatform()).toBe('linux');
     expect(typeof api.onGattDisconnected(() => {})).toBe('function');
+  });
+
+  it('lets browser development reach getUserMedia for camera QR scanning', async () => {
+    const api = createDevElectronApiStub();
+    await expect(api.media.ensureCameraAccess()).resolves.toEqual({
+      granted: true,
+      status: 'granted',
+    });
   });
 
   it('cancels native file-transfer pickers in browser development', async () => {
@@ -78,6 +104,22 @@ describe('devElectronApiStub', () => {
       ok: false,
       error: 'stub',
     });
+  });
+
+  it('provides no-op place lookup and boundary pack APIs in browser development', async () => {
+    const api = createDevElectronApiStub();
+    await expect(api.geo.locatePoint({ lat: 39.3, lon: -104.7 })).resolves.toBeNull();
+    await expect(api.geo.resolvePlace({ name: 'Denver', allowOnline: false })).resolves.toBeNull();
+    await expect(api.geo.boundaryPacks.list()).resolves.toEqual([]);
+    await expect(api.geo.boundaryPacks.pick()).resolves.toEqual({ ok: false, code: 'cancelled' });
+    await expect(api.geo.boundaryPacks.remove('dev')).resolves.toEqual({ ok: true });
+    await expect(
+      api.geo.boundaryPacks.import({ inspectId: 'dev', confirmed: true }),
+    ).resolves.toMatchObject({ id: 'dev-boundary-pack' });
+  });
+
+  it('implements every ElectronAPI namespace and method in the typed test mock', () => {
+    expectSameApiSurface(createElectronAPIMock(), createDevElectronApiStub(), 'electronAPI');
   });
 
   it('assigns unique outbox IDs to queued messages', async () => {

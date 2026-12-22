@@ -1,3 +1,4 @@
+import type { MeshcomMheardStation } from '../meshcom/meshcomMheard';
 import type { ProtocolCapabilities } from '../radio/BaseRadioProvider';
 import type { TransportParams } from '../types';
 
@@ -13,6 +14,11 @@ export interface TextMessageEvent {
   rxSnr?: number;
   rxRssi?: number;
   hopCount?: number;
+  /**
+   * MeshCom digipeater callsigns after the origin in a comma-separated `src` path
+   * (e.g. `IW5EIA-12` from `IK5NJM-11,IW5EIA-12`). Origin is `from` / sender name.
+   */
+  rxPathCallsigns?: string[];
   /** MeshCore on-air path hash width (1/2/3 bytes) from the packed path_length byte. */
   pathHashSizeBytes?: 1 | 2 | 3;
   tapback?: boolean;
@@ -21,6 +27,13 @@ export interface TextMessageEvent {
   txtType?: number;
   /** MeshCore room server infrastructure node id for BBS posts. */
   roomServerId?: number;
+  /**
+   * MeshCom: `'rf'` vs `'network'` (gateway). Other protocols usually leave this unset;
+   * PacketRouter fills Meshtastic/MeshCore RF/MQTT itself.
+   */
+  receivedVia?: 'rf' | 'network';
+  /** True when the Meshtastic RF packet arrived downlinked from MQTT (`MeshPacket.viaMqtt`). */
+  viaMqtt?: boolean;
 }
 
 export interface NodeInfoEvent {
@@ -55,6 +68,8 @@ export interface NodeInfoEvent {
   airUtilTx?: number;
   /** MeshCom EXTUDP / HELLO firmware string when present on-air. */
   firmwareVersion?: string;
+  /** When set, MeshCom ingest applies MHEARD topology (hops/path/neighbors). */
+  meshcomMheard?: MeshcomMheardStation;
 }
 
 /** MeshCore path-updated push (event 129). */
@@ -93,6 +108,16 @@ export interface MeshcoreRfRxEvent {
   lastSnr: number;
   lastRssi: number;
   raw: Uint8Array | null;
+}
+
+/** MeshCore companion ChannelDataRecv push (0x1B): decrypted group datagram from the radio. */
+export interface MeshcoreChannelDataEvent {
+  snr: number;
+  channelIdx: number;
+  pathLen: number;
+  dataType: number;
+  dataLen: number;
+  data: Uint8Array;
 }
 
 // --- Contact / self-info events (populated by protocol implementations) ---
@@ -315,6 +340,8 @@ export interface WaypointEvent {
   to?: number;
   channelIndex?: number;
   timestamp: number;
+  /** True when the Meshtastic RF packet arrived downlinked from MQTT (`MeshPacket.viaMqtt`). */
+  viaMqtt?: boolean;
 }
 
 export interface ChannelEvent {
@@ -403,6 +430,21 @@ export interface MeshtasticStoreForwardEvent {
   timestamp: number;
 }
 
+export interface MeshcomRxEvent {
+  ts: number;
+  snr: number | null;
+  rssi: number | null;
+  kind: 'msg' | 'pos' | 'tele' | 'ack' | 'other';
+  transport: 'extudp' | 'kiss' | 'ble' | 'serial';
+  originCallsign: string;
+  digis: string[];
+  hopsAway: number;
+  fromNodeId: number | null;
+  msgId?: number | string;
+  viaServer?: boolean;
+  raw: Uint8Array;
+}
+
 export interface MeshtasticRoutingAckEvent {
   /** Data.requestId — the outbound MeshPacket id being acknowledged. */
   requestId: number;
@@ -452,7 +494,9 @@ export type DomainEvent =
   | { type: 'meshcore_contact_deleted'; payload: MeshcoreContactDeletedEvent }
   | { type: 'meshcore_contacts_full'; payload: MeshcoreContactsFullEvent }
   | { type: 'meshcore_cli_response'; payload: MeshcoreCliResponseEvent }
-  | { type: 'meshcore_rf_rx'; payload: MeshcoreRfRxEvent };
+  | { type: 'meshcore_rf_rx'; payload: MeshcoreRfRxEvent }
+  | { type: 'meshcore_channel_data'; payload: MeshcoreChannelDataEvent }
+  | { type: 'meshcom_rx'; payload: MeshcomRxEvent };
 
 export type DomainEventType = DomainEvent['type'];
 
@@ -495,6 +539,12 @@ export interface SendMessageOptions {
   channelIndex?: number;
   emoji?: boolean;
   replyTo?: string;
+  /**
+   * MeshCore wire sender timestamp (Unix seconds). When set, the send uses this instead of the
+   * SDK's `Date.now()`, so resends keep the original packet identity and reaction hashes match
+   * the timestamp receivers store. Ignored by other protocols.
+   */
+  timestampSec?: number;
 }
 
 export interface SendPositionOptions {
@@ -587,7 +637,15 @@ export interface Protocol {
   // --- SDK bootstrap (ConnectionDriver calls these) ---
   createDevice(params: TransportParams): Promise<unknown>;
   destroyDevice(handle: unknown): Promise<void>;
-  subscribe(handle: unknown, emit: (event: DomainEvent) => void): () => void;
+  /**
+   * `onActivity` (optional) fires for every frame received from the device, including RPC replies
+   * that produce no domain event, so link watchdogs see real inbound traffic.
+   */
+  subscribe(
+    handle: unknown,
+    emit: (event: DomainEvent) => void,
+    onActivity?: () => void,
+  ): () => void;
   /**
    * Optional RPC discovery hook. Protocols that need an active call to learn
    * the device pubkey / nodeNum (MeshCore) implement this; protocols that

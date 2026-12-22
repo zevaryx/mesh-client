@@ -121,7 +121,7 @@ export function registerSerialBridgeIpcHandlers(deps: SerialBridgeDeps): SerialB
         writeToRadio: (frame) => {
           link.device.write(frame).catch((err: unknown) => {
             console.warn(
-              'mcL1525 [serial] write failed:',
+              'mcL9018 [serial] write failed:',
               sanitizeLogMessage(errorMessageText(err)),
             );
           });
@@ -200,7 +200,7 @@ export function registerSerialBridgeIpcHandlers(deps: SerialBridgeDeps): SerialB
     });
     device.onClose((reason) => {
       console.warn(
-        `mcL1526 [serial] ${sanitizeLogMessage(portId)} closed: ${sanitizeLogMessage(reason)}`,
+        `mcL9019 [serial] ${sanitizeLogMessage(portId)} closed: ${sanitizeLogMessage(reason)}`,
       );
       dropLink(link);
       for (const member of link.members.values()) {

@@ -1,7 +1,11 @@
+import { PARENT_HOVER_ATTR, ZapOff } from 'lucide-react-motion';
 import type { KeyboardEvent } from 'react';
 import { useRef, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { CONNECTION_HEADER_PULSE_RED_TEXT } from '@/renderer/lib/connectionHeaderStatus';
+import { emptyAttentionRecord } from '@/renderer/lib/deviceAttentionAck';
+import { IconWarning } from '@/renderer/lib/icons/statusIcons';
 import {
   getPendingProtocolSelection,
   subscribePendingProtocolSelection,
@@ -9,12 +13,17 @@ import {
 import { PROTOCOL_THEME, RAIL_PROTOCOL_INACTIVE_CLASS } from '@/renderer/lib/protocolTheme';
 import { type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from '@/renderer/lib/types';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { ProtocolUnreadBadge } from './ProtocolUnreadBadge';
 
 export interface ProtocolSwitcherProps {
   protocol: MeshProtocol;
   /** Per-protocol unread for inactive protocols (Reticulum includes RRC). */
   unreadByProtocol: Record<MeshProtocol, number>;
+  /** Per-protocol Connection attention (ZapOff) for inactive protocols. */
+  attentionByProtocol?: Record<MeshProtocol, boolean>;
+  /** Per-protocol firmware update available (IconWarning), including the active protocol. */
+  firmwareUpdateByProtocol?: Record<MeshProtocol, boolean>;
   onProtocolChange: (protocol: MeshProtocol) => void;
   /** Protocols to offer (App → Protocols); defaults to every registered protocol. */
   protocols?: readonly MeshProtocol[];
@@ -36,6 +45,8 @@ export interface ProtocolSwitcherProps {
 export function ProtocolSwitcher({
   protocol,
   unreadByProtocol,
+  attentionByProtocol = emptyAttentionRecord(),
+  firmwareUpdateByProtocol = emptyAttentionRecord(),
   onProtocolChange,
   protocols = REGISTERED_MESH_PROTOCOLS,
   orientation = 'vertical',
@@ -69,13 +80,19 @@ export function ProtocolSwitcher({
   const activeTheme = PROTOCOL_THEME[effectiveProtocol];
 
   return (
-    <div className="flex shrink-0 flex-col items-center gap-1.5">
+    <div
+      className={
+        vertical
+          ? 'flex shrink-0 flex-col items-center gap-1.5'
+          : 'flex w-full max-w-full shrink-0 flex-col items-center gap-1.5'
+      }
+    >
       <div
         role="radiogroup"
         aria-label={t('aria.protocolSwitcher')}
         aria-orientation={orientation}
-        className={`bg-app-bg border-ink-800 flex shrink-0 items-center gap-1 rounded-xl border p-1 ${
-          vertical ? 'flex-col' : 'flex-row'
+        className={`bg-app-bg border-ink-800 flex items-center gap-1 rounded-xl border p-1 ${
+          vertical ? 'shrink-0 flex-col' : 'max-w-full flex-wrap justify-center'
         }`}
       >
         {protocols.map((proto, index) => {
@@ -83,6 +100,24 @@ export function ProtocolSwitcher({
           const isActive = effectiveProtocol === proto;
           const unread = unreadByProtocol[proto] ?? 0;
           const showUnread = unread > 0 && !isActive;
+          const showAttention = attentionByProtocol[proto] && !isActive;
+          const showFirmware = firmwareUpdateByProtocol[proto];
+          const baseAria = showUnread
+            ? t(asAppTranslationKey(theme.ariaSwitchWithUnreadKey), { count: unread })
+            : t(asAppTranslationKey(theme.ariaSwitchKey));
+          let ariaLabel = baseAria;
+          if (showAttention) {
+            ariaLabel = t('shell.navBadgeDetail', {
+              label: ariaLabel,
+              detail: t('shell.section.deviceNeedsAttention'),
+            });
+          }
+          if (showFirmware) {
+            ariaLabel = t('shell.navBadgeDetail', {
+              label: ariaLabel,
+              detail: t('shell.section.firmwareUpdateAvailable'),
+            });
+          }
           return (
             <button
               key={proto}
@@ -93,11 +128,7 @@ export function ProtocolSwitcher({
               role="radio"
               aria-checked={isActive}
               tabIndex={isActive ? 0 : -1}
-              aria-label={
-                showUnread
-                  ? t(theme.ariaSwitchWithUnreadKey, { count: unread })
-                  : t(theme.ariaSwitchKey)
-              }
+              aria-label={ariaLabel}
               title={theme.displayName}
               onClick={() => {
                 onProtocolChange(proto);
@@ -105,11 +136,34 @@ export function ProtocolSwitcher({
               onKeyDown={(e) => {
                 handleKeyDown(e, index);
               }}
-              className={`text-body relative flex h-10 shrink-0 items-center justify-center rounded-[10px] font-medium transition-colors ${
-                vertical ? 'w-10 font-mono' : 'px-3.5'
+              className={`text-body relative flex items-center justify-center rounded-[10px] font-medium transition-colors ${
+                vertical
+                  ? 'h-10 w-10 shrink-0 font-mono'
+                  : 'min-h-9 max-w-full min-w-0 flex-initial px-2.5 py-1.5 sm:px-3.5'
               } ${isActive ? theme.railActiveClass : RAIL_PROTOCOL_INACTIVE_CLASS}`}
+              {...(showAttention || showFirmware ? { [PARENT_HOVER_ATTR]: '' } : {})}
             >
-              <span aria-hidden="true">{vertical ? theme.monogram : theme.displayName}</span>
+              <span aria-hidden="true" className={vertical ? undefined : 'truncate'}>
+                {vertical ? theme.monogram : theme.displayName}
+              </span>
+              {showAttention ? (
+                <span
+                  aria-hidden="true"
+                  data-protocol-attention=""
+                  className={`absolute -bottom-1 -left-1.5 ${CONNECTION_HEADER_PULSE_RED_TEXT}`}
+                >
+                  <ZapOff size={12} strokeWidth={2.5} />
+                </span>
+              ) : null}
+              {showFirmware ? (
+                <span
+                  aria-hidden="true"
+                  data-protocol-firmware-update=""
+                  className="absolute -top-1 -left-1.5 text-orange-500"
+                >
+                  <IconWarning className="h-3 w-3 shrink-0" />
+                </span>
+              ) : null}
               {showUnread && (
                 <ProtocolUnreadBadge
                   count={unread}

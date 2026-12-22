@@ -1,16 +1,18 @@
 /// <reference types="vite/client" />
 import './styles.css';
 
-import { lazy, Suspense } from 'react';
+import { type ComponentType, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nextProvider } from 'react-i18next';
 
 import ErrorBoundary from './components/ErrorBoundary';
 import { SecureSecretsStartup } from './components/SecureSecretsStartup';
-import { getAppSettingsRaw } from './lib/appSettingsStorage';
+import { getAppSettingsRaw, mergeAppSetting } from './lib/appSettingsStorage';
 import { installBundledEmojiData } from './lib/bundledEmojiData';
 import { convertSavedReadMarksOnce, observeSavedReadMarks } from './lib/chatPanelProtocolStorage';
 import { installDevElectronApiStubIfNeeded } from './lib/devElectronApiStub';
+import { errLikeToLogString } from './lib/errLikeToLogString';
+import { isWebHost } from './lib/hostKind';
 import { hydrateDurableRendererSettings } from './lib/hydrateDurableRendererSettings';
 import i18n from './lib/i18n';
 import { IconMotionProvider } from './lib/icons/iconMotionContext';
@@ -27,14 +29,24 @@ import {
   installRendererPreferencePersistence,
 } from './lib/rendererPreferences';
 import { installRendererUnhandledRejectionLogger } from './lib/rendererUnhandledRejection';
-import { resolveAppLocale } from './locales/languages';
+import { detectAppLocale, normalizeLocaleTag, resolveAppLocale } from './locales/languages';
+import { hydrateDisplayUnits } from './stores/displayUnitsStore';
 import { hydrateIncidentStore } from './stores/incidentStore';
 import { hydrateReticulumDismissedContacts } from './stores/reticulumPeerStore';
 import { hydrateScheduledBroadcastsStore } from './stores/scheduledBroadcastsStore';
 import { hydrateWeatherFilterPreferences } from './stores/weatherFilterStore';
 
+let appModulePromise: Promise<{ default: ComponentType }> | null = null;
+function loadAppModule(): Promise<{ default: ComponentType }> {
+  appModulePromise ??= import('./App').catch((err: unknown) => {
+    appModulePromise = null;
+    throw err;
+  });
+  return appModulePromise;
+}
+
 /** Shell-first: paint splash while App + protocol runtimes chunk loads in parallel. */
-const App = lazy(() => import('./App'));
+const App = lazy(loadAppModule);
 
 function AppBootSplash() {
   return (
@@ -62,11 +74,29 @@ async function prepareRendererStorage(): Promise<void> {
 
 async function finishRendererStorage(): Promise<void> {
   await finalizeRendererPreferences();
+  hydrateDisplayUnits();
+  // Durable localStorage keys are now populated for Zustand persist stores; overlap App chunk
+  // load/parse with locale and read-mark initialization.
+  void loadAppModule().catch(() => undefined);
   hydrateWeatherFilterPreferences();
   hydrateReticulumDismissedContacts();
-  const language = resolveAppLocale(
-    parseStoredJson<{ locale?: unknown }>(getAppSettingsRaw(), 'restored locale')?.locale,
-  );
+  const storedLocale = parseStoredJson<{ locale?: unknown }>(
+    getAppSettingsRaw(),
+    'restored locale',
+  )?.locale;
+  const normalizedStored = normalizeLocaleTag(storedLocale);
+  let language = resolveAppLocale(storedLocale);
+  if (!normalizedStored) {
+    const freshDb = await window.electronAPI.db.wasCreatedThisLaunch().catch((e: unknown) => {
+      console.warn('mcL1614 [main] wasCreatedThisLaunch failed ' + errLikeToLogString(e));
+      return false;
+    });
+    language = freshDb ? detectAppLocale() : 'en';
+    mergeAppSetting('locale', language, 'main locale bootstrap');
+    void window.electronAPI.appSettings.set('locale', language).catch((e: unknown) => {
+      console.warn('mcL1615 [main] persist locale failed ' + errLikeToLogString(e));
+    });
+  }
   if (language !== i18n.language) {
     if (await ensureLocaleLoaded(i18n, language)) {
       await i18n.changeLanguage(language);
@@ -112,6 +142,17 @@ startLongTaskProbe();
 installBundledEmojiData();
 // Before the first render, so it runs ahead of every modal's own key listener.
 installKeyboardOwnerGuard();
+// Browser tab of the headless server: upstream's mobile touch layer, for phones and tablets.
+if (isWebHost()) {
+  import('./lib/webMobile').then(
+    (m) => {
+      m.installWebMobile();
+    },
+    (e: unknown) => {
+      console.warn('mcL9054 [main] mobile web layer failed to load ' + errLikeToLogString(e));
+    },
+  );
+}
 
 void (async () => {
   await ensureLocaleLoaded(i18n, i18n.language);

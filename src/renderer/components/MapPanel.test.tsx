@@ -64,6 +64,13 @@ const mapViewportStoreState = {
   clearPendingFocus: vi.fn(() => {
     mapViewportStoreState.pendingFocus = null;
   }),
+  pendingMapMode: null as null | 'overview' | 'traffic' | 'radar',
+  requestMapMode: vi.fn((mode: 'overview' | 'traffic' | 'radar') => {
+    mapViewportStoreState.pendingMapMode = mode;
+  }),
+  clearPendingMapMode: vi.fn(() => {
+    mapViewportStoreState.pendingMapMode = null;
+  }),
 };
 type MapViewportSnapshot = typeof mapViewportStoreState;
 const mapViewportSubscribers = new Set<
@@ -74,12 +81,17 @@ vi.mock('../stores/mapViewportStore', () => ({
   useMapViewportStore: Object.assign(
     (selector: (s: unknown) => unknown) => selector(mapViewportStoreState),
     {
+      getState: () => mapViewportStoreState,
       subscribe: (listener: (next: MapViewportSnapshot, previous: MapViewportSnapshot) => void) => {
         mapViewportSubscribers.add(listener);
         return () => mapViewportSubscribers.delete(listener);
       },
     },
   ),
+}));
+
+vi.mock('./map/MeshRadarView', () => ({
+  MeshRadarView: () => <div data-testid="mesh-radar-view" />,
 }));
 
 // Leaflet doesn't work in jsdom — mock react-leaflet
@@ -159,7 +171,7 @@ describe('MapPanel accessibility', () => {
     mockMapInstance.flyTo.mockClear();
   });
 
-  it.each(['meshcore', 'meshtastic'] as const)(
+  it.each(['meshcore', 'meshtastic', 'meshcom'] as const)(
     'opens traffic mode for %s and returns to the overview',
     async (protocol) => {
       const user = userEvent.setup();
@@ -171,6 +183,7 @@ describe('MapPanel accessibility', () => {
           protocol={protocol}
           meshcorePackets={protocol === 'meshcore' ? [] : undefined}
           meshtasticPackets={protocol === 'meshtastic' ? [] : undefined}
+          meshcomPackets={protocol === 'meshcom' ? [] : undefined}
         />,
       );
       expect(screen.queryByTestId('live-traffic-panel')).toBeNull();
@@ -231,7 +244,7 @@ describe('MapPanel accessibility', () => {
     expect(screen.queryByRole('link', { name: /Open MeshCom MeshMap/i })).toBeNull();
   });
 
-  it.each(['meshcore', 'meshtastic'] as const)(
+  it.each(['meshcore', 'meshtastic', 'meshcom'] as const)(
     'restores %s traffic mode after leaving the map without keeping its map DOM alive',
     async (protocol) => {
       const user = userEvent.setup();
@@ -242,6 +255,7 @@ describe('MapPanel accessibility', () => {
         protocol,
         meshcorePackets: protocol === 'meshcore' ? [] : undefined,
         meshtasticPackets: protocol === 'meshtastic' ? [] : undefined,
+        meshcomPackets: protocol === 'meshcom' ? [] : undefined,
       };
       const view = render(<MapPanel {...props} />);
       await user.click(screen.getByRole('button', { name: 'Live traffic' }));
@@ -601,7 +615,7 @@ describe('MapPanel accessibility', () => {
       usePathHistoryStore.setState({ records: new Map([[3, [pathRecord]]]), lruOrder: [3] });
     });
 
-    expect(mapContainerMock.mock.calls.length).toBeLessThanOrEqual(initialMapContainerRenders + 1);
+    expect(mapContainerMock.mock.calls.length).toBe(initialMapContainerRenders);
   });
 
   it('routes marker click to node detail modal via onNodeClick', () => {
@@ -704,9 +718,131 @@ describe('MapPanel accessibility', () => {
   });
 });
 
+describe('MapPanel launcher map modes', () => {
+  beforeEach(() => {
+    mapViewportStoreState.pendingFocus = null;
+    mapViewportStoreState.pendingMapMode = null;
+    mapViewportStoreState.clearPendingMapMode.mockClear();
+  });
+
+  it('switches to live traffic when the launcher requests that map mode', async () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshtastic"
+        meshtasticPackets={[]}
+      />,
+    );
+    act(() => {
+      const previous = { ...mapViewportStoreState };
+      mapViewportStoreState.pendingMapMode = 'traffic';
+      for (const subscriber of mapViewportSubscribers) {
+        subscriber(mapViewportStoreState, previous);
+      }
+    });
+    expect(screen.getByRole('button', { name: 'Live traffic' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(await screen.findByTestId('live-traffic-panel')).toBeInTheDocument();
+    expect(mapViewportStoreState.clearPendingMapMode).toHaveBeenCalled();
+    expect(mapViewportStoreState.pendingMapMode).toBeNull();
+  });
+
+  it('switches to mesh radar when the launcher requests that map mode', () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshcore"
+        meshcorePackets={[]}
+        hasMeshRadar
+      />,
+    );
+    act(() => {
+      const previous = { ...mapViewportStoreState };
+      mapViewportStoreState.pendingMapMode = 'radar';
+      for (const subscriber of mapViewportSubscribers) {
+        subscriber(mapViewportStoreState, previous);
+      }
+    });
+    expect(screen.getByRole('button', { name: 'Mesh radar' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('mesh-radar-view')).toBeInTheDocument();
+    expect(mapViewportStoreState.pendingMapMode).toBeNull();
+  });
+
+  it('returns to overview when the route action requests that map mode', () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="meshtastic"
+        meshtasticPackets={[]}
+      />,
+    );
+    act(() => {
+      const previous = { ...mapViewportStoreState };
+      mapViewportStoreState.pendingMapMode = 'traffic';
+      for (const subscriber of mapViewportSubscribers) {
+        subscriber(mapViewportStoreState, previous);
+      }
+    });
+    expect(screen.getByRole('button', { name: 'Live traffic' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    act(() => {
+      const previous = { ...mapViewportStoreState };
+      mapViewportStoreState.pendingMapMode = 'overview';
+      for (const subscriber of mapViewportSubscribers) {
+        subscriber(mapViewportStoreState, previous);
+      }
+    });
+    expect(screen.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.queryByTestId('live-traffic-panel')).not.toBeInTheDocument();
+  });
+
+  it('falls back to overview when radar is requested but unavailable', () => {
+    render(
+      <MapPanel
+        nodes={new Map()}
+        myNodeNum={1}
+        locationFilter={defaultFilter}
+        protocol="reticulum"
+        meshtasticPackets={[]}
+        hasMeshRadar={false}
+      />,
+    );
+    act(() => {
+      const previous = { ...mapViewportStoreState };
+      mapViewportStoreState.pendingMapMode = 'radar';
+      for (const subscriber of mapViewportSubscribers) {
+        subscriber(mapViewportStoreState, previous);
+      }
+    });
+    expect(screen.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.queryByTestId('mesh-radar-view')).toBeNull();
+    expect(mapViewportStoreState.pendingMapMode).toBeNull();
+  });
+});
+
 describe('MapFocusController', () => {
   beforeEach(() => {
     mapViewportStoreState.pendingFocus = null;
+    mapViewportStoreState.pendingMapMode = null;
     mockMapInstance.flyTo.mockClear();
   });
 

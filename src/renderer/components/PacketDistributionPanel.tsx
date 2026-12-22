@@ -1,21 +1,28 @@
-import type { TFunction } from 'i18next';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 
+import type { Translate } from '@/renderer/lib/translateTypes';
+
+import { DIAGNOSTICS_STATS_DOCS_URL } from '../../shared/docsSite';
+import { chartTooltipStyles } from '../lib/charts';
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import type { RxPacketEntry } from '../lib/meshcore/meshcoreHookTypes';
 import type {
+  MeshcomRawPacketEntry,
   MeshtasticRawPacketEntry,
   ReticulumRawPacketEntry,
 } from '../lib/rawPacketLogConstants';
 import { formatReticulumWireEnumLabel } from '../lib/reticulum/reticulumRawPacketLog';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import { SELECT_BOX_SM_CLASS } from './ui/formClasses';
+import { PersistedCollapsible } from './ui/PersistedCollapsible';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-type Variant = 'meshtastic' | 'meshcore' | 'reticulum';
+type Variant = 'meshtastic' | 'meshcore' | 'reticulum' | 'meshcom';
 
-type PacketDistributionPanelProps =
+export type PacketDistributionPanelProps =
   | {
       variant: 'meshtastic';
       packets: MeshtasticRawPacketEntry[];
@@ -24,6 +31,11 @@ type PacketDistributionPanelProps =
   | {
       variant: 'meshcore';
       packets: RxPacketEntry[];
+      getNodeLabel: (id: number) => string;
+    }
+  | {
+      variant: 'meshcom';
+      packets: MeshcomRawPacketEntry[];
       getNodeLabel: (id: number) => string;
     }
   | {
@@ -68,20 +80,28 @@ const OTHER_THRESHOLD = 0.02; // < 2% → "Other"
 
 const TIME_FILTER_VALUES: TimeFilter[] = ['hour', 'day', 'all'];
 
-const TOOLTIP_STYLE = {
-  backgroundColor: '#19212d',
-  border: '1px solid #364156',
-  borderRadius: '6px',
-  color: '#e3e8f0',
-  fontSize: '12px',
-};
+function packetPieTooltip() {
+  return chartTooltipStyles();
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function normalize(
   variant: Variant,
-  packets: MeshtasticRawPacketEntry[] | RxPacketEntry[] | ReticulumRawPacketEntry[],
+  packets:
+    | MeshtasticRawPacketEntry[]
+    | RxPacketEntry[]
+    | ReticulumRawPacketEntry[]
+    | MeshcomRawPacketEntry[],
 ): NormalizedPacket[] {
+  if (variant === 'meshcom') {
+    return (packets as MeshcomRawPacketEntry[]).map((p) => ({
+      ts: p.ts,
+      fromNodeId: p.fromNodeId,
+      packetType: p.kind,
+      viaMqtt: !!p.viaServer,
+    }));
+  }
   if (variant === 'reticulum') {
     return (packets as ReticulumRawPacketEntry[]).map((p) => ({
       ts: p.ts,
@@ -123,7 +143,8 @@ function applySourceFilter(
   filter: SourceFilter,
   variant: Variant,
 ): NormalizedPacket[] {
-  if (variant === 'meshcore' || variant === 'reticulum') return packets;
+  // Source control is Meshtastic-only; ignore stale filter state for other variants.
+  if (variant === 'meshcore' || variant === 'reticulum' || variant === 'meshcom') return packets;
   const nonLocal = packets.filter((p) => !p.isLocal);
   if (filter === 'all') return nonLocal;
   if (filter === 'rf') return nonLocal.filter((p) => !p.viaMqtt);
@@ -171,7 +192,7 @@ function resolveNodeKey(
   k: string,
   getNodeLabel: (id: number) => string,
   variant: Variant,
-  t: TFunction,
+  t: Translate,
 ): string {
   if (variant === 'reticulum') return k;
   const id = parseInt(k, 10);
@@ -226,7 +247,7 @@ function DonutChart({ title, slices }: DonutProps) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2">
         <p className="text-ink-400 text-sm font-medium">{title}</p>
-        <p className="text-ink-600 text-xs">{t('packetDistribution.noData')}</p>
+        <p className="text-muted text-xs">{t('packetDistribution.noData')}</p>
       </div>
     );
   }
@@ -248,7 +269,7 @@ function DonutChart({ title, slices }: DonutProps) {
                 strokeWidth={0}
               />
               <Tooltip
-                contentStyle={TOOLTIP_STYLE}
+                {...packetPieTooltip()}
                 formatter={(value) => tooltipFormatter(value, total)}
               />
             </PieChart>
@@ -277,13 +298,14 @@ export default function PacketDistributionPanel({
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [selectedType, setSelectedType] = useState<string>('');
 
-  const normalized = useMemo(() => normalize(variant, packets as never), [variant, packets]);
+  const normalized = useMemo(() => normalize(variant, packets), [variant, packets]);
 
   const filtered = useMemo(() => {
-    let result = applyTimeFilter(normalized, timeFilter);
+    // Time controls are Overall-view only; do not apply a hidden time window in by-type view.
+    let result = applyTimeFilter(normalized, mainView === 'overall' ? timeFilter : 'all');
     result = applySourceFilter(result, sourceFilter, variant);
     return result;
-  }, [normalized, timeFilter, sourceFilter, variant]);
+  }, [mainView, normalized, timeFilter, sourceFilter, variant]);
 
   // ── Overall Distribution data ─────────────────────────────────────────────
 
@@ -305,17 +327,24 @@ export default function PacketDistributionPanel({
     const sorted = [...counts.entries()]
       .map(([k, count]) => ({ key: k, count }))
       .sort((a, b) => b.count - a.count);
-    return buildSlices(sorted, (k) => k, t('packetDistribution.other'));
-  }, [filtered, t]);
+    const labelFn =
+      variant === 'meshcom'
+        ? (k: string) =>
+            t(asAppTranslationKey(`rawPacketLog.meshcomKind.${k}`), {
+              defaultValue: k.toUpperCase(),
+            })
+        : (k: string) => k;
+    return buildSlices(sorted, labelFn, t('packetDistribution.other'));
+  }, [filtered, t, variant]);
 
   // ── Distribution by Type data ─────────────────────────────────────────────
 
   const typeOptions = useMemo(() => {
-    const counts = countBy(normalized, 'packetType');
+    const counts = countBy(filtered, 'packetType');
     return [...counts.entries()]
       .map(([k, count]) => ({ value: k, label: `${k} (${count.toLocaleString()})` }))
       .sort((a, b) => b.label.localeCompare(a.label));
-  }, [normalized]);
+  }, [filtered]);
 
   const effectiveType =
     selectedType && typeOptions.some((o) => o.value === selectedType)
@@ -380,6 +409,7 @@ export default function PacketDistributionPanel({
         {variant === 'meshtastic' && (
           <select
             data-setting-anchor="stats.packets.sourceFilter"
+            aria-label={t('packetDistribution.sourceFilterAria')}
             value={sourceFilter}
             onChange={(e) => {
               setSourceFilter(e.target.value as SourceFilter);
@@ -427,6 +457,7 @@ export default function PacketDistributionPanel({
         {/* Type picker — by-type view only */}
         {mainView === 'by-type' && (
           <select
+            aria-label={t('packetDistribution.packetTypeFilterAria')}
             value={effectiveType}
             onChange={(e) => {
               setSelectedType(e.target.value);
@@ -448,66 +479,77 @@ export default function PacketDistributionPanel({
         <span className="text-muted ml-auto text-xs">
           {t('packetDistribution.packets', { count: filtered.length })}
         </span>
+        <DocsSiteLink href={DIAGNOSTICS_STATS_DOCS_URL} />
       </div>
 
       {/* ── Views ── */}
-      {mainView === 'overall' ? (
-        <div className="flex min-h-0 flex-1 flex-wrap gap-6">
-          <DonutChart title={t('packetDistribution.packetsByDevice')} slices={deviceSlices} />
-          <DonutChart title={t('packetDistribution.packetsByType')} slices={typeSlices} />
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-4">
-          {effectiveType ? (
-            <>
-              <p className="text-ink-400 text-sm">
-                {t('packetDistribution.devicesTransmitting')}{' '}
-                <span className="text-ink-200 font-mono">{effectiveType}</span>
-                {' — '}
-                <span className="text-ink-300">
-                  {t('packetDistribution.packets', { count: typeDeviceTotal })}
-                </span>
-              </p>
-              <div className="flex flex-1 items-start justify-center">
-                <div className="flex flex-col items-center gap-4 md:flex-row md:items-start">
-                  <div className="h-64 w-64 shrink-0">
-                    <ResponsiveContainer width="100%" height={256}>
-                      <PieChart>
-                        <Pie
-                          data={typeDeviceSlices}
-                          cx="50%"
-                          cy="50%"
-                          innerRadius="45%"
-                          outerRadius="80%"
-                          dataKey="value"
-                          strokeWidth={0}
+      <PersistedCollapsible
+        sectionId="stats.packetPie"
+        title={
+          mainView === 'overall'
+            ? t('packetDistribution.overallDistribution')
+            : t('packetDistribution.distributionByType')
+        }
+        summary={t('packetDistribution.packets', { count: filtered.length })}
+      >
+        {mainView === 'overall' ? (
+          <div className="flex min-h-0 flex-1 flex-wrap gap-6">
+            <DonutChart title={t('packetDistribution.packetsByDevice')} slices={deviceSlices} />
+            <DonutChart title={t('packetDistribution.packetsByType')} slices={typeSlices} />
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col gap-4">
+            {effectiveType ? (
+              <>
+                <p className="text-ink-400 text-sm">
+                  {t('packetDistribution.devicesTransmitting')}{' '}
+                  <span className="text-ink-200 font-mono">{effectiveType}</span>
+                  {' — '}
+                  <span className="text-ink-300">
+                    {t('packetDistribution.packets', { count: typeDeviceTotal })}
+                  </span>
+                </p>
+                <div className="flex flex-1 items-start justify-center">
+                  <div className="flex flex-col items-center gap-4 md:flex-row md:items-start">
+                    <div className="h-64 w-64 shrink-0">
+                      <ResponsiveContainer width="100%" height={256}>
+                        <PieChart>
+                          <Pie
+                            data={typeDeviceSlices}
+                            cx="50%"
+                            cy="50%"
+                            innerRadius="45%"
+                            outerRadius="80%"
+                            dataKey="value"
+                            strokeWidth={0}
+                          />
+                          <Tooltip
+                            {...packetPieTooltip()}
+                            formatter={(value) => tooltipFormatter(value, typeDeviceTotal)}
+                          />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="flex flex-col gap-1.5 overflow-auto pt-2">
+                      {typeDeviceSlices.map((s) => (
+                        <LegendEntry
+                          key={s.name}
+                          name={s.name}
+                          value={s.value}
+                          total={typeDeviceTotal}
+                          fill={s.fill}
                         />
-                        <Tooltip
-                          contentStyle={TOOLTIP_STYLE}
-                          formatter={(value) => tooltipFormatter(value, typeDeviceTotal)}
-                        />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div className="flex flex-col gap-1.5 overflow-auto pt-2">
-                    {typeDeviceSlices.map((s) => (
-                      <LegendEntry
-                        key={s.name}
-                        name={s.name}
-                        value={s.value}
-                        total={typeDeviceTotal}
-                        fill={s.fill}
-                      />
-                    ))}
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
-            </>
-          ) : (
-            <p className="text-ink-600 text-sm">{t('packetDistribution.noPacketsYet')}</p>
-          )}
-        </div>
-      )}
+              </>
+            ) : (
+              <p className="text-muted text-sm">{t('packetDistribution.noPacketsYet')}</p>
+            )}
+          </div>
+        )}
+      </PersistedCollapsible>
     </div>
   );
 }

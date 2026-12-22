@@ -154,6 +154,12 @@ export interface ProtocolCapabilities {
   hasCryptoOperations: boolean;
   /** Whether the raw RF packet log viewer is available (MeshCore LOG_RX_DATA) */
   hasRawPacketLog: boolean;
+  /** Whether Monitor → Channel data (MeshCore GRP_DATA) is available. */
+  hasChannelData: boolean;
+  /** Whether chat messages may contain `<key:type:name>` contact cards (official MeshCore app). */
+  hasContactTupleCards: boolean;
+  /** Whether the mesh radar view can plot positioned RF senders (Reticulum has no positioned senders). */
+  hasMeshRadar: boolean;
   /** Node list tab label uses "Contacts" instead of "Nodes" */
   nodeListTabUsesContactsLabel: boolean;
   /** Node list tab label uses "Peers" instead of "Nodes" (Reticulum) */
@@ -219,6 +225,13 @@ export interface ProtocolCapabilities {
   /** Reticulum: Nomad Network sidebar tab */
   hasNomadNetworkPanel: boolean;
   hasRrcPanel: boolean;
+  /** Reticulum: dedicated RRC Hub hosting panel */
+  hasRrcHubPanel: boolean;
+  /**
+   * Whether emoji tapback/reaction packets exist on this protocol's wire.
+   * MeshCom is APRS-style text only — Chat disables React with an explicit reason.
+   */
+  hasTapbackReactions: boolean;
   /** Reticulum: Administration tab (flasher, factory reset) */
   hasReticulumAdminPanel: boolean;
   /** Reticulum: Remote tab (rnsh remote shell + rncp file transfer) */
@@ -233,16 +246,30 @@ export interface ProtocolCapabilities {
   hasReticulumFileAttachments: boolean;
   /** Reticulum: LRGP games (Games tab, Peers / Chat DM Challenge) */
   hasLrgpGames: boolean;
+  /** Reticulum: rngit (Git over Reticulum) repositories + hosting pages */
+  hasRngit: boolean;
   /** Whether Cancel/disconnect should stop GATT BLE scanning (Meshtastic/MeshCore). */
   hasGattBleScanning: boolean;
   /** Reticulum: LXMF encrypted paper message share/scan (Chat DM) */
   hasLxmfPaper: boolean;
   /** DM composer payload limit (Reticulum LXMF only) */
   lxmfPayloadLimit?: number;
+  /**
+   * Which sender block list applies on this protocol. `lora-node`: node id / pubkey / channel
+   * display-name blocks checked at ingest (`lib/loraBlocklist.ts`). `reticulum-lxmf`: Reticulum
+   * identity hash blocks (LXMF and RRC hub identities). `none`: no sender blocking.
+   */
+  senderBlocklist: SenderBlocklistKind;
 }
+
+export type SenderBlocklistKind = 'lora-node' | 'reticulum-lxmf' | 'none';
 
 export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   protocol: 'meshtastic',
+  hasContactTupleCards: false,
+  hasMeshRadar: true,
+  senderBlocklist: 'lora-node',
+  hasTapbackReactions: true,
   composerMaxChunks: 9,
   hasHopCount: true,
   hopLimitRange: [1, 7],
@@ -296,6 +323,7 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasContactImportExport: false,
   hasCryptoOperations: true,
   hasRawPacketLog: true,
+  hasChannelData: false,
   nodeListTabUsesContactsLabel: false,
   nodeListTabUsesPeersLabel: false,
   modulesTabUsesRepeatersLabel: false,
@@ -323,6 +351,7 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumPeerDetailModal: false,
   hasNomadNetworkPanel: false,
   hasRrcPanel: false,
+  hasRrcHubPanel: false,
   hasReticulumAdminPanel: false,
   hasReticulumRemotePanel: false,
   hasRncpTransfer: false,
@@ -330,12 +359,17 @@ export const MESHTASTIC_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumVoiceMemo: false,
   hasReticulumFileAttachments: false,
   hasLrgpGames: false,
+  hasRngit: false,
   hasGattBleScanning: true,
   hasLxmfPaper: false,
 };
 
 export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   protocol: 'meshcore',
+  hasContactTupleCards: true,
+  hasMeshRadar: true,
+  senderBlocklist: 'lora-node',
+  hasTapbackReactions: true,
   composerMaxChunks: 1,
   hasHopCount: true,
   hopLimitRange: [1, 64],
@@ -391,6 +425,7 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasContactImportExport: true,
   hasCryptoOperations: true,
   hasRawPacketLog: true,
+  hasChannelData: true,
   nodeListTabUsesContactsLabel: true,
   nodeListTabUsesPeersLabel: false,
   modulesTabUsesRepeatersLabel: true,
@@ -418,6 +453,7 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumPeerDetailModal: false,
   hasNomadNetworkPanel: false,
   hasRrcPanel: false,
+  hasRrcHubPanel: false,
   hasReticulumAdminPanel: false,
   hasReticulumRemotePanel: false,
   hasRncpTransfer: false,
@@ -425,6 +461,7 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumVoiceMemo: false,
   hasReticulumFileAttachments: false,
   hasLrgpGames: false,
+  hasRngit: false,
   hasGattBleScanning: true,
   hasLxmfPaper: false,
 };
@@ -436,14 +473,20 @@ export const MESHCORE_CAPABILITIES: ProtocolCapabilities = {
  */
 export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
   protocol: 'meshcom',
-  composerMaxChunks: 1,
+  hasContactTupleCards: false,
+  hasMeshRadar: true,
+  senderBlocklist: 'lora-node',
+  hasTapbackReactions: false,
+  // App-level `[i/N]` splits (same as Meshtastic/Reticulum). MeshCore stays at 1 —
+  // its busy-repeater drop issue is not known for MeshCom.
+  composerMaxChunks: 9,
   hasHopCount: true,
   hopLimitRange: [1, 7],
   hasMqttHybrid: false,
   // Custom broker form + own saved-profile list (no Meshtastic/MeshCore network presets).
   hasMqttConnectionPanel: true,
   hasEnvironmentTelemetry: true,
-  hasRfStats: false,
+  hasRfStats: true,
   hasNeighborInfo: false,
   hasChannelConfig: false,
   hasModemPresets: false,
@@ -452,7 +495,7 @@ export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
   hasDistanceBasedHopAnomalies: false,
   hasBatteryTelemetry: true,
   hasRepeaterStatus: false,
-  hasOnDemandNodeStatus: false,
+  hasOnDemandNodeStatus: true,
   // BLE PIN is `--btcode` in MeshCom device commands — not Meshtastic BluetoothConfig.
   hasBluetoothConfig: false,
   hasDeviceRoleConfig: false,
@@ -492,7 +535,8 @@ export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
   hasCryptoOperations: false,
   // No MeshCore-style corescope / live packet sniffer on MeshCom firmware — keep off so
   // Stats/Sniffer do not fall through to Meshtastic/MeshCore packet buffers.
-  hasRawPacketLog: false,
+  hasRawPacketLog: true,
+  hasChannelData: false,
   nodeListTabUsesContactsLabel: true,
   nodeListTabUsesPeersLabel: false,
   modulesTabUsesRepeatersLabel: false,
@@ -522,6 +566,7 @@ export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumPeerDetailModal: false,
   hasNomadNetworkPanel: false,
   hasRrcPanel: false,
+  hasRrcHubPanel: false,
   hasReticulumAdminPanel: false,
   hasReticulumRemotePanel: false,
   hasRncpTransfer: false,
@@ -529,12 +574,17 @@ export const MESHCOM_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumVoiceMemo: false,
   hasReticulumFileAttachments: false,
   hasLrgpGames: false,
+  hasRngit: false,
   hasGattBleScanning: true,
   hasLxmfPaper: false,
 };
 
 export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   protocol: 'reticulum',
+  hasContactTupleCards: false,
+  hasMeshRadar: false,
+  senderBlocklist: 'reticulum-lxmf',
+  hasTapbackReactions: true,
   composerMaxChunks: 9,
   hasHopCount: false,
   hopLimitRange: [1, 128],
@@ -588,6 +638,7 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasContactImportExport: false,
   hasCryptoOperations: false,
   hasRawPacketLog: true,
+  hasChannelData: false,
   nodeListTabUsesContactsLabel: false,
   nodeListTabUsesPeersLabel: true,
   modulesTabUsesRepeatersLabel: false,
@@ -615,6 +666,7 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumPeerDetailModal: true,
   hasNomadNetworkPanel: true,
   hasRrcPanel: true,
+  hasRrcHubPanel: true,
   hasReticulumAdminPanel: true,
   hasReticulumRemotePanel: true,
   hasRncpTransfer: true,
@@ -622,6 +674,7 @@ export const RETICULUM_CAPABILITIES: ProtocolCapabilities = {
   hasReticulumVoiceMemo: true,
   hasReticulumFileAttachments: true,
   hasLrgpGames: true,
+  hasRngit: true,
   hasGattBleScanning: false,
   hasLxmfPaper: true,
   // Keep in sync with RETICULUM_LXMF_PAYLOAD_LIMIT in chatComposerLimits.ts (no import — avoids cycle).

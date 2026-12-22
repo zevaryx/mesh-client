@@ -95,7 +95,7 @@ export class HeadlessIpcRegistry {
         listener(event, ...args);
       } catch (err) {
         console.error(
-          `mcL1524 [headless] ipc listener for ${channel} threw:`,
+          `mcL9017 [headless] ipc listener for ${channel} threw:`,
           err instanceof Error ? err.message : String(err), // log-injection-ok internal handler error
         );
       }

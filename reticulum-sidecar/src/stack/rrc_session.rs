@@ -30,9 +30,10 @@ use super::rrc_codec::{
     parse_welcome_limits, text_body,
 };
 use super::rrc_link::{
-    MAX_CONCURRENT_RRC_RESOURCES, RrcLinkError, RrcLinkEvent, RrcLinkHandle, RrcPathFailoverState,
-    RrcPathRefresh, is_rrc_link_proof_timeout, open_rrc_link_with_path_refresh,
-    rrc_disconnect_should_drop_path, rrc_link_proof_timeout_log_fields, rrc_reconnect_hops,
+    MAX_CONCURRENT_RRC_RESOURCES, MAX_RRC_RESOURCE_BYTES, RrcLinkError, RrcLinkEvent,
+    RrcLinkHandle, RrcPathFailoverState, RrcPathRefresh, is_rrc_link_proof_timeout,
+    open_local_rrc_link, open_rrc_link_with_path_refresh, rrc_disconnect_should_drop_path,
+    rrc_link_proof_timeout_log_fields, rrc_reconnect_hops,
 };
 
 const CLIENT_NAME: &str = "mesh-client";
@@ -44,6 +45,10 @@ const RECONNECT_MAX_MS: u64 = 30_000;
 /// Soft cap on simultaneous hub sessions. Reconnecting an already-tracked hub
 /// never counts as a new session, so it is exempt from this cap.
 const MAX_HUB_SESSIONS: usize = 8;
+/// Re-JOIN attempts after retryable send backpressure (queue full) before the
+/// room is treated as parted.
+const REJOIN_RETRY_MAX_ATTEMPTS: u8 = 3;
+const REJOIN_RETRY_BASE_MS: u64 = 750;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RrcSessionStatus {
@@ -72,6 +77,15 @@ pub struct RrcRoomState {
     pub members: Vec<(String, Option<String>)>,
 }
 
+/// One deferred re-JOIN after retryable link send backpressure.
+#[derive(Debug, Clone)]
+struct RejoinRetry {
+    room: String,
+    key: Option<String>,
+    attempts: u8,
+    due: Instant,
+}
+
 /// Per-hub session state, mutated by that hub's task and read directly by the
 /// manager for snapshots (`Arc<Mutex<_>>` shared between the two).
 struct RrcSessionInner {
@@ -84,6 +98,8 @@ struct RrcSessionInner {
     desired_rooms: HashMap<String, Option<String>>,
     /// Wire room + join key queued after involuntary hub PARTED while still desired.
     pending_rejoins: Vec<(String, Option<String>)>,
+    /// Re-JOIN backoff for retryable send backpressure (normalized room → job).
+    rejoin_retries: HashMap<String, RejoinRetry>,
     last_error: Option<String>,
     identity_hash: [u8; 16],
     capabilities: RrcWelcomeCapabilities,
@@ -104,6 +120,7 @@ impl RrcSessionInner {
             rooms: HashMap::new(),
             desired_rooms: HashMap::new(),
             pending_rejoins: Vec::new(),
+            rejoin_retries: HashMap::new(),
             last_error: None,
             identity_hash,
             capabilities: RrcWelcomeCapabilities::default(),
@@ -142,6 +159,41 @@ impl RrcSessionInner {
             self.pending_rejoins.push((room, join_key));
         }
     }
+
+    /// Schedule a bounded re-JOIN after retryable queue backpressure.
+    /// Returns the attempt number, or `None` when the attempts are exhausted.
+    fn schedule_rejoin_retry(&mut self, room: &str, join_key: Option<String>) -> Option<u8> {
+        let norm = normalize_room(room);
+        if norm.is_empty() || !self.desired_rooms.contains_key(&norm) {
+            return None;
+        }
+        let now = Instant::now();
+        let entry = self
+            .rejoin_retries
+            .entry(norm)
+            .or_insert_with(|| RejoinRetry {
+                room: room.trim().to_string(),
+                key: join_key.clone(),
+                attempts: 0,
+                due: now,
+            });
+        entry.attempts = entry.attempts.saturating_add(1);
+        if entry.attempts > REJOIN_RETRY_MAX_ATTEMPTS {
+            return None;
+        }
+        // Keep a newer join key if one was learned while the retry was queued.
+        if join_key.is_some() {
+            entry.key = join_key;
+        }
+        entry.due = now + Duration::from_millis(REJOIN_RETRY_BASE_MS * u64::from(entry.attempts));
+        Some(entry.attempts)
+    }
+}
+
+/// Local Link queue backpressure is transient; a hub or protocol rejection is not.
+fn rejoin_error_is_retryable(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("queue full") || lower.contains("channel closed or full")
 }
 
 fn reset_hub_metadata(g: &mut RrcSessionInner) {
@@ -179,6 +231,7 @@ enum SessionCommand {
         dest_hash_hex: String,
         hops: u8,
         nickname: String,
+        local_pubkey: Option<[u8; 64]>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Disconnect {
@@ -295,6 +348,30 @@ impl RrcSessionManager {
         hops: u8,
         nickname: String,
     ) -> Result<(), String> {
+        self.connect_with_pubkey(dest_hash, dest_hash_hex, hops, nickname, None)
+            .await
+    }
+
+    /// Connect to a locally hosted hub using its known identity public key.
+    pub async fn connect_local(
+        &self,
+        dest_hash: [u8; 16],
+        dest_hash_hex: String,
+        local_pubkey: [u8; 64],
+        nickname: String,
+    ) -> Result<(), String> {
+        self.connect_with_pubkey(dest_hash, dest_hash_hex, 0, nickname, Some(local_pubkey))
+            .await
+    }
+
+    async fn connect_with_pubkey(
+        &self,
+        dest_hash: [u8; 16],
+        dest_hash_hex: String,
+        hops: u8,
+        nickname: String,
+        local_pubkey: Option<[u8; 64]>,
+    ) -> Result<(), String> {
         let hex_key = dest_hash_hex.trim().to_lowercase();
         let handle = {
             let mut hubs = self.shared.hubs.lock().await;
@@ -329,6 +406,7 @@ impl RrcSessionManager {
                 dest_hash_hex: hex_key,
                 hops,
                 nickname,
+                local_pubkey,
                 reply,
             })
             .await
@@ -575,6 +653,9 @@ fn session_json(hex: &str, g: &RrcSessionInner) -> serde_json::Value {
 
 type RrcEstablishResult = Result<(RrcLinkHandle, u8), String>;
 
+/// (destination, hex, hops, nickname, local hub public key when connecting locally).
+type RrcReconnectIntent = ([u8; 16], String, u8, String, Option<[u8; 64]>);
+
 /// In-flight establish (user connect or auto-reconnect). Dropping cancels the
 /// future so Disconnect / a new Connect can run without waiting for WELCOME.
 struct ConnectJob {
@@ -583,6 +664,7 @@ struct ConnectJob {
     dest_hash: [u8; 16],
     dest_hash_hex: String,
     nickname: String,
+    local_pubkey: Option<[u8; 64]>,
 }
 
 fn cancel_connect_job(job: &mut Option<ConnectJob>) {
@@ -608,6 +690,7 @@ fn spawn_connect_job(
     nickname: String,
     delay_ms: u64,
     path_refresh: RrcPathRefresh,
+    local_pubkey: Option<[u8; 64]>,
     reply: Option<oneshot::Sender<Result<(), String>>>,
 ) -> ConnectJob {
     let hex_for_fut = dest_hash_hex.clone();
@@ -631,6 +714,7 @@ fn spawn_connect_job(
                 hops,
                 &nick_for_fut,
                 path_refresh,
+                local_pubkey,
             )
             .await
         }),
@@ -638,6 +722,7 @@ fn spawn_connect_job(
         dest_hash,
         dest_hash_hex,
         nickname,
+        local_pubkey,
     }
 }
 
@@ -656,12 +741,22 @@ async fn session_loop(
     let event_tx = shared.event_tx.clone();
 
     let mut link: Option<RrcLinkHandle> = None;
-    let mut reconnect_intent: Option<([u8; 16], String, u8, String)> = None;
+    let mut reconnect_intent: Option<RrcReconnectIntent> = None;
     let mut backoff_ms = RECONNECT_BASE_MS;
     let mut connect_job: Option<ConnectJob> = None;
     let mut terminate = false;
 
     loop {
+        // Recompute the next deferred re-JOIN deadline each iteration; `None`
+        // parks the branch until a retry is scheduled. While disconnected,
+        // drop deferred jobs and rely on reconnect replaying `desired_rooms`.
+        let next_rejoin_retry = if link.is_some() {
+            let g = inner.lock().await;
+            g.rejoin_retries.values().map(|retry| retry.due).min()
+        } else {
+            inner.lock().await.rejoin_retries.clear();
+            None
+        };
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
@@ -677,6 +772,7 @@ async fn session_loop(
                         dest_hash_hex,
                         hops,
                         nickname,
+                        local_pubkey,
                         reply,
                     } => {
                         cancel_connect_job(&mut connect_job);
@@ -692,6 +788,7 @@ async fn session_loop(
                             g.rooms.clear();
                             g.desired_rooms.clear();
                             g.pending_rejoins.clear();
+                            g.rejoin_retries.clear();
                             g.last_error = None;
                             reset_hub_metadata(&mut g);
                         }
@@ -714,6 +811,7 @@ async fn session_loop(
                             nickname,
                             0,
                             RrcPathRefresh::Refresh,
+                            local_pubkey,
                             Some(reply),
                         ));
                     }
@@ -730,6 +828,7 @@ async fn session_loop(
                             g.rooms.clear();
                             g.desired_rooms.clear();
                             g.pending_rejoins.clear();
+                            g.rejoin_retries.clear();
                             reset_hub_metadata(&mut g);
                         }
                         emit(
@@ -755,10 +854,10 @@ async fn session_loop(
                         )
                         .await;
                         if result.is_ok() {
-                            inner
-                                .lock()
-                                .await
-                                .remember_desired_room(&room, join_key);
+                            let mut g = inner.lock().await;
+                            g.remember_desired_room(&room, join_key);
+                            // A fresh join supersedes any deferred retry (and its key).
+                            g.rejoin_retries.remove(&normalize_room(&room));
                         }
                         let _ = reply.send(result);
                     }
@@ -797,7 +896,7 @@ async fn session_loop(
                             } else {
                                 g.nickname = Some(nick.clone());
                                 // Keep reconnect HELLO in sync with the live nickname.
-                                if let Some((_, _, _, intent_nick)) = reconnect_intent.as_mut() {
+                                if let Some((_, _, _, intent_nick, _)) = reconnect_intent.as_mut() {
                                     *intent_nick = nick;
                                 }
                                 Ok(())
@@ -839,6 +938,7 @@ async fn session_loop(
                     dest_hash,
                     dest_hash_hex,
                     nickname,
+                    local_pubkey,
                     ..
                 } = job;
                 match result {
@@ -849,8 +949,13 @@ async fn session_loop(
                             let mut g = inner.lock().await;
                             g.path_failover.clear();
                         }
-                        reconnect_intent =
-                            Some((dest_hash, dest_hash_hex, resolved_hops, nickname.clone()));
+                        reconnect_intent = Some((
+                            dest_hash,
+                            dest_hash_hex,
+                            resolved_hops,
+                            nickname.clone(),
+                            local_pubkey,
+                        ));
                         backoff_ms = RECONNECT_BASE_MS;
                         // Re-join desired rooms after welcome (reconnect path).
                         let rooms: Vec<(String, Option<String>)> = {
@@ -926,6 +1031,7 @@ async fn session_loop(
                                 retry_hex,
                                 retry_hops,
                                 intent_nick,
+                                local_pubkey,
                             )) = reconnect_intent.clone()
                             {
                                 let nickname = resolve_reconnect_nickname(
@@ -945,6 +1051,7 @@ async fn session_loop(
                                     retry_hex.clone(),
                                     hops,
                                     intent_nick.clone(),
+                                    local_pubkey,
                                 ));
                                 let delay = backoff_ms;
                                 debug!(
@@ -965,6 +1072,7 @@ async fn session_loop(
                                     nickname,
                                     delay,
                                     RrcPathRefresh::DropAndRefresh,
+                                    local_pubkey,
                                     None,
                                 ));
                             }
@@ -1032,6 +1140,7 @@ async fn session_loop(
                             } else if connect_job.is_none() {
                                 g.status = RrcSessionStatus::Disconnected;
                                 g.rooms.clear();
+                                g.rejoin_retries.clear();
                             }
                             g.last_error = Some(reason.clone());
                         }
@@ -1045,8 +1154,13 @@ async fn session_loop(
                             }),
                         );
                         if should_reconnect
-                            && let Some((dest_hash, dest_hash_hex, hops, intent_nick)) =
-                                reconnect_intent.clone()
+                            && let Some((
+                                dest_hash,
+                                dest_hash_hex,
+                                hops,
+                                intent_nick,
+                                local_pubkey,
+                            )) = reconnect_intent.clone()
                             {
                                 let nickname =
                                     resolve_reconnect_nickname(&inner, &intent_nick).await;
@@ -1074,6 +1188,7 @@ async fn session_loop(
                                     nickname,
                                     delay,
                                     path_refresh,
+                                    local_pubkey,
                                     None,
                                 ));
                             }
@@ -1092,6 +1207,7 @@ async fn session_loop(
                             } else if connect_job.is_none() {
                                 g.status = RrcSessionStatus::Disconnected;
                                 g.rooms.clear();
+                                g.rejoin_retries.clear();
                             }
                             g.last_error = Some(reason.clone());
                         }
@@ -1105,8 +1221,13 @@ async fn session_loop(
                             }),
                         );
                         if should_reconnect
-                            && let Some((dest_hash, dest_hash_hex, hops, intent_nick)) =
-                                reconnect_intent.clone()
+                            && let Some((
+                                dest_hash,
+                                dest_hash_hex,
+                                hops,
+                                intent_nick,
+                                local_pubkey,
+                            )) = reconnect_intent.clone()
                             {
                                 let nickname =
                                     resolve_reconnect_nickname(&inner, &intent_nick).await;
@@ -1134,11 +1255,22 @@ async fn session_loop(
                                     nickname,
                                     delay,
                                     path_refresh,
+                                    local_pubkey,
                                     None,
                                 ));
                             }
                     }
                 }
+            }
+            () = async {
+                match next_rejoin_retry {
+                    Some(due) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                retry_due_rejoins(&mut link, &inner, &event_tx, &hex).await;
             }
         }
 
@@ -1160,20 +1292,25 @@ async fn establish_session(
     hops: u8,
     nickname: &str,
     path_refresh: RrcPathRefresh,
+    local_pubkey: Option<[u8; 64]>,
 ) -> Result<(RrcLinkHandle, u8), String> {
     let mut failover = {
         let g = inner.lock().await;
         g.path_failover.clone()
     };
-    let open = open_rrc_link_with_path_refresh(
-        transport_tx.clone(),
-        identity,
-        dest_hash,
-        hops,
-        path_refresh,
-        &mut failover,
-    )
-    .await;
+    let open = if let Some(pubkey) = local_pubkey {
+        open_local_rrc_link(transport_tx.clone(), identity, dest_hash, pubkey).await
+    } else {
+        open_rrc_link_with_path_refresh(
+            transport_tx.clone(),
+            identity,
+            dest_hash,
+            hops,
+            path_refresh,
+            &mut failover,
+        )
+        .await
+    };
     {
         let mut g = inner.lock().await;
         g.path_failover = failover.clone();
@@ -1296,7 +1433,8 @@ async fn establish_session(
 }
 
 /// Shared JOIN-failure cleanup for reconnect rejoin and pending_rejoins.
-/// Removes the room from desired + live maps and notifies the renderer.
+/// Queue backpressure keeps the room desired and schedules a bounded retry;
+/// other failures remove the room from desired + live maps and notify the renderer.
 async fn handle_rejoin_failure(
     inner: &Arc<Mutex<RrcSessionInner>>,
     event_tx: &broadcast::Sender<String>,
@@ -1304,12 +1442,33 @@ async fn handle_rejoin_failure(
     room: &str,
     err: &str,
 ) {
+    let key = normalize_room(room);
+    if rejoin_error_is_retryable(err) {
+        let mut g = inner.lock().await;
+        let join_key = g.desired_rooms.get(&key).cloned().flatten();
+        if let Some(attempt) = g.schedule_rejoin_retry(room, join_key) {
+            drop(g);
+            warn!(
+                "rrc rejoin {room} deferred after link backpressure \
+                 (attempt {attempt}/{REJOIN_RETRY_MAX_ATTEMPTS}): {err}"
+            );
+            emit(
+                event_tx,
+                "rrc.error",
+                json!({
+                    "hub_dest_hash": hub_hex,
+                    "message": format!("rejoin {room} delayed: {err}"),
+                }),
+            );
+            return;
+        }
+    }
     warn!("rrc rejoin {room} failed: {err}");
     {
         let mut g = inner.lock().await;
-        let key = normalize_room(room);
         g.desired_rooms.remove(&key);
         g.rooms.remove(&key);
+        g.rejoin_retries.remove(&key);
     }
     emit(
         event_tx,
@@ -1324,6 +1483,81 @@ async fn handle_rejoin_failure(
             "message": format!("rejoin {room} failed: {err}"),
         }),
     );
+}
+
+/// Take due deferred re-JOINs out of the queue (attempt counts stay on the job).
+fn take_due_rejoin_retries(g: &mut RrcSessionInner) -> Vec<RejoinRetry> {
+    let now = Instant::now();
+    let due: Vec<RejoinRetry> = g
+        .rejoin_retries
+        .values()
+        .filter(|retry| retry.due <= now)
+        .cloned()
+        .collect();
+    g.rejoin_retries.retain(|_, retry| retry.due > now);
+    due
+}
+
+/// Re-insert a failed retry so `schedule_rejoin_retry` can increment its
+/// attempt count instead of restarting at one.
+fn requeue_failed_retry(g: &mut RrcSessionInner, retry: &RejoinRetry) {
+    g.rejoin_retries
+        .insert(normalize_room(&retry.room), retry.clone());
+}
+
+/// Re-send any due deferred re-JOINs; failures re-enter `handle_rejoin_failure`
+/// (which either schedules the next attempt or parts the room).
+async fn retry_due_rejoins(
+    link: &mut Option<RrcLinkHandle>,
+    inner: &Arc<Mutex<RrcSessionInner>>,
+    event_tx: &broadcast::Sender<String>,
+    hub_hex: &str,
+) {
+    if link.is_none() {
+        // Never send with no Link; reconnect replays desired rooms instead.
+        inner.lock().await.rejoin_retries.clear();
+        return;
+    }
+    let due = {
+        let mut g = inner.lock().await;
+        take_due_rejoin_retries(&mut g)
+    };
+    for retry in due {
+        // The room may have been parted/deselected while the retry waited.
+        if !inner
+            .lock()
+            .await
+            .desired_rooms
+            .contains_key(&normalize_room(&retry.room))
+        {
+            continue;
+        }
+        let result = send_room_control(
+            link,
+            inner,
+            Some(retry.room.clone()),
+            msg_type::JOIN,
+            retry.key.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => {
+                inner
+                    .lock()
+                    .await
+                    .rejoin_retries
+                    .remove(&normalize_room(&retry.room));
+            }
+            Err(e) => {
+                // Preserve the attempt count: schedule_rejoin_retry increments it.
+                {
+                    let mut g = inner.lock().await;
+                    requeue_failed_retry(&mut g, &retry);
+                }
+                handle_rejoin_failure(inner, event_tx, hub_hex, &retry.room, &e).await;
+            }
+        }
+    }
 }
 
 async fn send_room_control(
@@ -1434,6 +1668,8 @@ async fn handle_inbound(
                 let mut g = inner.lock().await;
                 let members = apply_joined_to_room(&mut g, &key, &room, &incoming);
                 g.remember_desired_room(&room, None);
+                // JOINED confirms the room; drop any deferred retry for it.
+                g.rejoin_retries.remove(&key);
                 members
             };
             emit(
@@ -1688,6 +1924,15 @@ async fn dispatch_resource_payload(
     hub_dest_hash: &str,
     data: Vec<u8>,
 ) {
+    if data.is_empty() || data.len() > MAX_RRC_RESOURCE_BYTES {
+        warn!(
+            "rrc resource payload size out of bounds hub={} bytes={} limit={}",
+            hub_dest_hash,
+            data.len(),
+            MAX_RRC_RESOURCE_BYTES
+        );
+        return;
+    }
     let digest: [u8; 32] = Sha256::digest(&data).into();
     let expectation = {
         let mut g = inner.lock().await;
@@ -1701,6 +1946,16 @@ async fn dispatch_resource_payload(
         );
         return;
     };
+    if meta.size > 0 && data.len() as u64 != meta.size {
+        warn!(
+            "rrc resource size mismatch hub={} kind={} expected={} actual={}",
+            hub_dest_hash,
+            meta.kind,
+            meta.size,
+            data.len()
+        );
+        return;
+    }
     if let Some(expected) = meta.sha256
         && expected != digest
     {
@@ -1860,6 +2115,122 @@ mod tests {
     #[test]
     fn normalize_room_trims_and_lowercases() {
         assert_eq!(normalize_room("  #General "), "#general");
+    }
+
+    #[test]
+    fn rejoin_retry_scheduler_only_retries_retryable_errors() {
+        assert!(rejoin_error_is_retryable(
+            "link send not accepted (queue full)"
+        ));
+        assert!(rejoin_error_is_retryable(
+            "transport channel closed or full"
+        ));
+        assert!(!rejoin_error_is_retryable("hub denied the join"));
+
+        let mut inner = RrcSessionInner::new([0u8; 16]);
+        inner.remember_desired_room("#Lobby", Some("key".into()));
+        assert_eq!(inner.schedule_rejoin_retry("#lobby", None), Some(1));
+        assert!(inner.desired_rooms.contains_key("#lobby"));
+        assert_eq!(inner.schedule_rejoin_retry("#lobby", None), Some(2));
+        assert_eq!(inner.schedule_rejoin_retry("#lobby", None), Some(3));
+        assert_eq!(inner.schedule_rejoin_retry("#lobby", None), None);
+        // An undesired room never schedules.
+        assert_eq!(inner.schedule_rejoin_retry("#other", None), None);
+    }
+
+    #[tokio::test]
+    async fn rejoin_backpressure_defers_instead_of_parting_the_room() {
+        let inner = Arc::new(Mutex::new(RrcSessionInner::new([0u8; 16])));
+        inner.lock().await.remember_desired_room("lobby", None);
+        let (event_tx, mut event_rx) = broadcast::channel(8);
+
+        handle_rejoin_failure(
+            &inner,
+            &event_tx,
+            "hubhash",
+            "lobby",
+            "link send not accepted (queue full)",
+        )
+        .await;
+        assert!(inner.lock().await.desired_rooms.contains_key("lobby"));
+        let frame = event_rx.try_recv().expect("visible send rejection");
+        assert!(frame.contains("rrc.error"), "{frame}");
+        assert!(!frame.contains("rrc.room.parted"), "{frame}");
+
+        handle_rejoin_failure(&inner, &event_tx, "hubhash", "lobby", "hub denied").await;
+        assert!(!inner.lock().await.desired_rooms.contains_key("lobby"));
+        let mut frames = Vec::new();
+        while let Ok(frame) = event_rx.try_recv() {
+            frames.push(frame);
+        }
+        assert!(
+            frames.iter().any(|f| f.contains("rrc.room.parted")),
+            "{frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_due_rejoins_never_sends_without_a_link() {
+        let inner = Arc::new(Mutex::new(RrcSessionInner::new([0u8; 16])));
+        inner.lock().await.remember_desired_room("lobby", None);
+        inner.lock().await.rejoin_retries.insert(
+            "lobby".into(),
+            RejoinRetry {
+                room: "lobby".into(),
+                key: None,
+                attempts: 1,
+                due: Instant::now(),
+            },
+        );
+        let (event_tx, _rx) = broadcast::channel(8);
+        let mut link = None;
+        retry_due_rejoins(&mut link, &inner, &event_tx, "hubhash").await;
+        let g = inner.lock().await;
+        assert!(g.rejoin_retries.is_empty());
+        assert!(g.desired_rooms.contains_key("lobby"));
+    }
+
+    #[tokio::test]
+    async fn retry_attempts_accumulate_through_due_retry_processing() {
+        let inner = Arc::new(Mutex::new(RrcSessionInner::new([0u8; 16])));
+        inner.lock().await.remember_desired_room("lobby", None);
+        let (event_tx, _rx) = broadcast::channel(32);
+        let backpressure = "link send not accepted (queue full)";
+        handle_rejoin_failure(&inner, &event_tx, "hubhash", "lobby", backpressure).await;
+
+        let mut seen: Vec<u8> = Vec::new();
+        for _ in 0..3 {
+            let due = {
+                let mut g = inner.lock().await;
+                if let Some(retry) = g.rejoin_retries.get_mut("lobby") {
+                    retry.due = Instant::now()
+                        .checked_sub(Duration::from_millis(1))
+                        .expect("monotonic instant");
+                }
+                seen.push(
+                    g.rejoin_retries
+                        .get("lobby")
+                        .expect("retry queued")
+                        .attempts,
+                );
+                take_due_rejoin_retries(&mut g)
+            };
+            assert_eq!(due.len(), 1);
+            for retry in due {
+                {
+                    let mut g = inner.lock().await;
+                    requeue_failed_retry(&mut g, &retry);
+                }
+                handle_rejoin_failure(&inner, &event_tx, "hubhash", "lobby", backpressure).await;
+            }
+        }
+        assert_eq!(seen, vec![1, 2, 3]);
+
+        // The failure after the third attempt exhausts the retries and parts
+        // the room (the loop's last handler already applied it).
+        let g = inner.lock().await;
+        assert!(!g.desired_rooms.contains_key("lobby"));
+        assert!(g.rejoin_retries.is_empty());
     }
 
     /// Feed one envelope through `handle_inbound` and return the emitted `rrc.message` payload.
@@ -2105,5 +2476,81 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(take_pending_resource_for_digest(&mut pending, [0xCCu8; 32]).is_none());
         assert_eq!(pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_resource_payload_drops_oversized_and_size_mismatched_payloads() {
+        let inner = Arc::new(Mutex::new(RrcSessionInner::new([0x11; 16])));
+        let (event_tx, mut event_rx) = broadcast::channel::<String>(8);
+
+        // 1. Oversized payload (> MAX_RRC_RESOURCE_BYTES) must be dropped even with a matching envelope.
+        let oversized = vec![b'a'; MAX_RRC_RESOURCE_BYTES + 1];
+        let oversized_digest: [u8; 32] = Sha256::digest(&oversized).into();
+        {
+            let mut g = inner.lock().await;
+            g.pending_resources.push_back((
+                RrcResourceEnvelopeMeta {
+                    id: None,
+                    kind: "notice".into(),
+                    size: oversized.len() as u64,
+                    sha256: Some(oversized_digest),
+                    encoding: "utf-8".into(),
+                },
+                Some("#lobby".into()),
+                Instant::now(),
+            ));
+        }
+        dispatch_resource_payload(&inner, &event_tx, "hub1", oversized).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "oversized RRC resource must not emit rrc.message"
+        );
+
+        // 2. Payload whose length disagrees with non-zero meta.size must be dropped.
+        let mismatch = b"hello world".to_vec();
+        let mismatch_digest: [u8; 32] = Sha256::digest(&mismatch).into();
+        {
+            let mut g = inner.lock().await;
+            g.pending_resources.clear();
+            g.pending_resources.push_back((
+                RrcResourceEnvelopeMeta {
+                    id: None,
+                    kind: "notice".into(),
+                    size: 999,
+                    sha256: Some(mismatch_digest),
+                    encoding: "utf-8".into(),
+                },
+                Some("#lobby".into()),
+                Instant::now(),
+            ));
+        }
+        dispatch_resource_payload(&inner, &event_tx, "hub1", mismatch).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "size-mismatched RRC resource must not emit rrc.message"
+        );
+
+        // 3. Valid payload within MAX_RRC_RESOURCE_BYTES matching meta.size emits rrc.message.
+        let valid = b"welcome notice".to_vec();
+        let valid_digest: [u8; 32] = Sha256::digest(&valid).into();
+        {
+            let mut g = inner.lock().await;
+            g.pending_resources.push_back((
+                RrcResourceEnvelopeMeta {
+                    id: None,
+                    kind: "notice".into(),
+                    size: valid.len() as u64,
+                    sha256: Some(valid_digest),
+                    encoding: "utf-8".into(),
+                },
+                Some("#lobby".into()),
+                Instant::now(),
+            ));
+        }
+        dispatch_resource_payload(&inner, &event_tx, "hub1", valid).await;
+        let frame = event_rx
+            .try_recv()
+            .expect("valid RRC resource should emit rrc.message");
+        assert!(frame.contains("welcome notice"));
     }
 }

@@ -18,7 +18,8 @@ vi.mock('electron-updater', () => {
 
 const { BrowserWindow, configureHeadlessApp } = await import('./electronShim');
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
-const { initUpdater } = await import('../updater');
+const { configureUpdaterRuntime, initUpdater } = await import('../updater');
+const { assertIpcSender } = await import('../validate-ipc-sender');
 
 const event = {
   senderFrame: { url: HEADLESS_SENDER_URL },
@@ -35,6 +36,7 @@ describe('headless release-check updater', () => {
     const window = new BrowserWindow((channel, args) => {
       pushes.push({ channel, args });
     });
+    configureUpdaterRuntime({ getDatabase: () => ({}) as never, assertIpcSender });
     initUpdater(window, { releaseCheckOnly: true });
   });
 

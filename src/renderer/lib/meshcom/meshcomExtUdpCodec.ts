@@ -3,21 +3,16 @@
  * Spec: firmware `extudp_functions.cpp`, `extern_msg_json.h`, `docs/ext_udp_telemetry.md`.
  */
 
-import {
-  MESHCOM_EXTUDP_PORT,
-  MESHCOM_MAX_MSG_ID_LEN,
-  MESHCOM_MAX_TEXT_LEN,
-} from '@/shared/meshcomConstants';
+import { MESHCOM_MAX_MSG_ID_LEN, MESHCOM_MAX_TEXT_LEN } from '@/shared/meshcomConstants';
 
 import {
-  MESHCOM_CALLSIGN_MAX_LEN,
   MESHCOM_EXTUDP_DST_MAX_LEN,
   normalizeMeshcomCallsign,
+  normalizeMeshcomSrcPath,
 } from './meshcomCallsign';
-import { truncateToWireBytes } from './meshcomWireLimits';
+import { MESHCOM_EXTUDP_MSG_MAX_LEN, truncateToWireBytes } from './meshcomWireLimits';
 
-export { MESHCOM_EXTUDP_PORT, MESHCOM_MAX_MSG_ID_LEN };
-export const MESHCOM_EXTUDP_MSG_MAX_LEN = 150;
+/** Firmware EXTUDP `msg` gate: reject when `strlen(msg) > 150` (UTF-8 bytes). */
 /** Bound firmware / src_type / aprs metadata strings retained from EXTUDP peers. */
 const MESHCOM_EXTUDP_META_MAX_LEN = 64;
 
@@ -148,6 +143,17 @@ export function serializeMeshcomExtUdp(outbound: MeshcomExtUdpOutbound): string 
   return JSON.stringify(tele);
 }
 
+/**
+ * Addressee of an inbound `dst`. A sender with `--via on` routes through a digipeater, and the
+ * firmware then reports the whole destination path (`VIA,...,<dest>`: `*`, a group id or a
+ * callsign last). The addressee is the text after the last comma, as in firmware `decodeAPRS`
+ * (`msg_destination_call`); read whole, a routed group message looked like a DM to the digipeater.
+ */
+function meshcomExtUdpAddressee(dstRaw: string): string {
+  const lastComma = dstRaw.lastIndexOf(',');
+  return (lastComma === -1 ? dstRaw : dstRaw.slice(lastComma + 1)).trim();
+}
+
 /** Parse node→client EXTUDP JSON; returns null when invalid / unknown type. */
 export function parseMeshcomExtUdp(raw: string | Uint8Array): MeshcomExtUdpInbound | null {
   const text =
@@ -170,13 +176,14 @@ export function parseMeshcomExtUdp(raw: string | Uint8Array): MeshcomExtUdpInbou
     const dstRaw = asOptionalString(parsed.dst);
     const msgRaw = asOptionalString(parsed.msg);
     if (srcRaw == null || dstRaw == null || msgRaw == null) return null;
-    const src = normalizeMeshcomCallsign(srcRaw).slice(0, MESHCOM_CALLSIGN_MAX_LEN);
+    const src = normalizeMeshcomSrcPath(srcRaw);
+    const addressee = meshcomExtUdpAddressee(dstRaw);
     const dst =
-      dstRaw === '*'
+      addressee === '*'
         ? '*'
-        : /^\d+$/.test(dstRaw.trim())
-          ? dstRaw.trim().slice(0, MESHCOM_EXTUDP_DST_MAX_LEN)
-          : normalizeMeshcomCallsign(dstRaw).slice(0, MESHCOM_EXTUDP_DST_MAX_LEN);
+        : /^\d+$/.test(addressee)
+          ? addressee.slice(0, MESHCOM_EXTUDP_DST_MAX_LEN)
+          : normalizeMeshcomCallsign(addressee).slice(0, MESHCOM_EXTUDP_DST_MAX_LEN);
     const msg = msgRaw.slice(0, MESHCOM_EXTUDP_MSG_MAX_LEN);
     if (!src || !dst || !msg) return null;
     return {
@@ -198,7 +205,7 @@ export function parseMeshcomExtUdp(raw: string | Uint8Array): MeshcomExtUdpInbou
   if (type === 'pos') {
     const srcRaw = asOptionalString(parsed.src);
     if (srcRaw == null) return null;
-    const src = normalizeMeshcomCallsign(srcRaw).slice(0, MESHCOM_CALLSIGN_MAX_LEN);
+    const src = normalizeMeshcomSrcPath(srcRaw);
     if (!src) return null;
     const posMsg = asOptionalBoundedString(parsed.msg, MESHCOM_MAX_TEXT_LEN);
     return {
@@ -233,9 +240,7 @@ export function parseMeshcomExtUdp(raw: string | Uint8Array): MeshcomExtUdpInbou
     // injection (ext_udp_telemetry.md) still uses temp/press/gasres — accept both.
     return {
       type: 'tele',
-      src: teleSrc
-        ? normalizeMeshcomCallsign(teleSrc).slice(0, MESHCOM_CALLSIGN_MAX_LEN) || undefined
-        : undefined,
+      src: teleSrc ? normalizeMeshcomSrcPath(teleSrc) || undefined : undefined,
       temp: asOptionalNumber(parsed.temp) ?? asOptionalNumber(parsed.temp1),
       hum: asOptionalNumber(parsed.hum),
       press: asOptionalNumber(parsed.press) ?? asOptionalNumber(parsed.qfe),

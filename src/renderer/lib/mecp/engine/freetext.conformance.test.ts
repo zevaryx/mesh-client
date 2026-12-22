@@ -1,5 +1,5 @@
 /**
- * MECP 1.4.1 freetext conformance — mirrors mecp-org/MECP scripts/check-freetext.mjs
+ * MECP 1.5.0 freetext conformance — mirrors mecp-org/MECP scripts/check-freetext.mjs
  * against vendored freetext/tests.json and patterns.json.
  *
  * Upstream cases use `{ title, input, expect }` (manifest schemaVersion 2):
@@ -17,6 +17,7 @@ import patterns from './freetext/patterns.json';
 import tests from './freetext/tests.json';
 import {
   extractFreetextConventions,
+  FREETEXT_EXTRACT_MAX_CHARS,
   matchMessageEnvelope,
   MESSAGE_ENVELOPE_RE,
 } from './freetextExtract';
@@ -29,7 +30,7 @@ interface FreetextTestCase {
   expect: Record<string, unknown> | null;
 }
 
-const CASES = tests as FreetextTestCase[];
+const CASES = tests satisfies FreetextTestCase[];
 
 /** Match upstream check-freetext.mjs: omit null expect entries (same as absent). */
 function stripNullExpect(expectMap: Record<string, unknown>): Record<string, unknown> {
@@ -42,6 +43,7 @@ function decodeMessageConventions(input: string): Record<string, unknown> | null
   if (!env) return null;
   const extracted = extractFreetextConventions(env.freetext, env.codes);
   const got: Record<string, unknown> = {};
+  if (extracted.appDesignator != null) got.appDesignator = extracted.appDesignator;
   if (extracted.count != null) got.pax = extracted.count;
   if (extracted.gps != null) got.gps = extracted.gps;
   if (extracted.duration != null) got.duration = extracted.duration;
@@ -52,7 +54,7 @@ function decodeMessageConventions(input: string): Record<string, unknown> | null
   return got;
 }
 
-describe('MECP 1.4.1 freetext patterns fixture', () => {
+describe('MECP 1.5.0 freetext patterns fixture', () => {
   it('keeps every pattern string loadable from patterns.json', () => {
     expect(typeof patterns.message.decode).toBe('string');
     expect(MESSAGE_ENVELOPE_RE.test('MECP/1/T05')).toBe(true);
@@ -69,11 +71,14 @@ describe('MECP 1.4.1 freetext patterns fixture', () => {
       schemaVersion: number;
       tests: string;
       patterns: string;
+      schema?: string;
     };
-    expect(manifest.protocolVersion).toBe('1.4.1');
+    expect(manifest.protocolVersion).toBe('1.5.0');
     expect(manifest.schemaVersion).toBe(2);
     expect(manifest.tests).toBe('tests.json');
     expect(manifest.patterns).toBe('patterns.json');
+    expect(manifest.schema).toBe('schema.json');
+    expect(readFileSync(join(ROOT, 'freetext/schema.json'), 'utf8').length).toBeGreaterThan(0);
   });
 
   it('drops seconds from duration encode patterns (1.4.0+)', () => {
@@ -86,7 +91,7 @@ describe('MECP 1.4.1 freetext patterns fixture', () => {
   });
 });
 
-describe('MECP 1.4.1 freetext conformance (upstream tests.json)', () => {
+describe('MECP 1.5.0 freetext conformance (upstream tests.json)', () => {
   it.each(CASES)('$title', (t) => {
     const got = decodeMessageConventions(t.input);
     if (t.expect === null) {
@@ -141,5 +146,14 @@ describe('MECP 1.4.1 freetext conformance (upstream tests.json)', () => {
     expect(decode('MECP/1/T05 T05 damaged\r\n').valid).toBe(true);
     expect(decode('MECP/1/T05 foo\nbar').valid).toBe(false);
     expect(decode('MECP/1/T05 ').valid).toBe(false);
+  });
+
+  it('skips convention extraction for oversized freetext (inbound DoS bound)', () => {
+    const huge = `MECP/2/R03 ${'9'.repeat(FREETEXT_EXTRACT_MAX_CHARS + 1)}min`;
+    const parsed = decode(huge);
+    expect(parsed.valid).toBe(true);
+    expect(parsed.codes).toEqual(['R03']);
+    expect(parsed.extracted.duration).toBeNull();
+    expect(parsed.extracted.count).toBeNull();
   });
 });

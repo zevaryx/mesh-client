@@ -62,6 +62,15 @@ describe('electron-builder-before-build usocket strip', () => {
     expect(stripUsocketPackages(root)).toEqual([]);
   });
 
+  it('keeps usocket and the request advisory chain out of the lockfile', () => {
+    // dbus-next (the only usocket consumer) is gone; the beforeBuild strip stays as defense in
+    // depth if usocket ever reappears transitively.
+    const lockfile = readFileSync(path.join(import.meta.dirname, '..', 'pnpm-lock.yaml'), 'utf8');
+    for (const banned of ['usocket@0.3.0:', 'request@2.88.2:', 'qs@6.5.5:']) {
+      expect(lockfile).not.toContain(banned);
+    }
+  });
+
   it('returns true so electron-builder continues pack-time native rebuild', async () => {
     // Use an empty temp tree so the hook cannot touch the project's real node_modules.
     const root = mkdtempSync(path.join(tmpdir(), 'mesh-usocket-before-build-'));

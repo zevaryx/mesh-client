@@ -1,33 +1,50 @@
 /* eslint-disable react-hooks/set-state-in-effect */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { LoraBlockedNodesSection } from '@/renderer/components/LoraBlockedNodesSection';
 import { MecpBlockedSendersSection } from '@/renderer/components/mecp/MecpBlockedSendersSection';
 import { MecpRebroadcastSettings } from '@/renderer/components/mecp/MecpRebroadcastSettings';
+import { SarnegSettingsSection } from '@/renderer/components/sarneg/SarnegSettingsSection';
 import { copyDebugSnapshotToClipboard } from '@/renderer/lib/debugSnapshot';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { exportSupportBundleToDisk } from '@/renderer/lib/exportSupportBundle';
+import { isWebHost } from '@/renderer/lib/hostKind';
 import type { MessageClearRefreshOptions } from '@/renderer/lib/hydrateIdentityStoresFromDb';
 import { DetailsChevron } from '@/renderer/lib/icons/detailsChevron';
 import { isLoraBlocklistProtocol } from '@/renderer/lib/loraBlocklist';
 import { MECP_PROTOCOL_VERSION } from '@/renderer/lib/mecp/mecpMessages';
+import type { Translate } from '@/renderer/lib/translateTypes';
 import { autoUpdateDownloadEnabledFromStored } from '@/shared/autoUpdateDownload';
 import { closeToTrayEnabledFromStored } from '@/shared/closeToTray';
 import { parseDatabaseSchemaTooNewFromMessage } from '@/shared/databaseSchemaTooNew';
-import { SETTINGS_DOCS_URL } from '@/shared/docsSite';
+import { convertExactDistance, displayedDistanceInteger, milesToKm } from '@/shared/distanceUnits';
+import {
+  CHAT_REACH_CHECK_DOCS_URL,
+  LOCAL_API_DOCS_URL,
+  LOG_ANALYSIS_DOCS_URL,
+  MAPS_DOCS_URL,
+  MESHCORE_DOCS_URL,
+  NOTIFICATION_SOUNDS_DOCS_URL,
+  SETTINGS_APP_TAB_DOCS_URL,
+  SETTINGS_DATA_DOCS_URL,
+  SETTINGS_DOCS_URL,
+} from '@/shared/docsSite';
 import { powerSaveModeFromStored } from '@/shared/powerSavePolicy';
 import type { SupportBundleMode } from '@/shared/support-bundle.types';
 
 import type { LocationFilter } from '../App';
 import {
+  commitDistanceFilterMax,
   getAppSettingsRaw,
+  getMeshcoreReachCheckServerUrl,
   getOperationalAlertSettings,
   MECP_REPEAT_ALERT_MAX_MINUTES,
   mergeAppSetting,
+  setMeshcoreReachCheckServerUrl,
 } from '../lib/appSettingsStorage';
 import { formatCoordPair } from '../lib/coordUtils';
-import { DEFAULT_APP_SETTINGS_SHARED } from '../lib/defaultAppSettings';
+import { DEFAULT_APP_SETTINGS_SHARED, type MeshcoreReactionWire } from '../lib/defaultAppSettings';
 import { enabledProtocolsFrom, sanitizeHiddenProtocols } from '../lib/enabledProtocols';
 import {
   applyFontScale,
@@ -41,11 +58,14 @@ import {
   resetFontScale,
 } from '../lib/fontScale';
 import type { OurPosition } from '../lib/gpsSource';
-import { getIdentityIdForProtocol } from '../lib/identityByProtocol';
+import { asAppTranslationKey } from '../lib/i18nKeys';
+import { getIdentityIdForProtocol, getIdentityIdForProtocolClear } from '../lib/identityByProtocol';
+import { meshcomGrcChannelLabel } from '../lib/meshcom/meshcomGrcGroups';
 import {
   acknowledgeMeshcomLicense,
   isMeshcomLicenseAcknowledged,
 } from '../lib/meshcom/meshcomLicenseAck';
+import { meshcomPersistIdentityId } from '../lib/meshcom/meshcomPersistIdentity';
 import {
   DEFAULT_MESSAGE_RETENTION,
   MESSAGE_RETENTION_KEYS,
@@ -56,12 +76,27 @@ import {
 } from '../lib/messageRetention';
 import { getNodeStatus, haversineDistanceKm } from '../lib/nodeStatus';
 import { parseStoredJson } from '../lib/parseStoredJson';
+import type { MeshcoreChannelEvent } from '../lib/protocols/Protocol';
 import { PROTOCOL_THEME } from '../lib/protocolTheme';
 import { useRadioProvider } from '../lib/radio/providerFactory';
+import {
+  getReachCheckCodePrefixText,
+  readReachCheckCodePrefixesInput,
+  setReachCheckCodePrefixes,
+} from '../lib/reachCheck/reachCheckCodePrefix';
+import {
+  clearReachCheckPreferredChannel,
+  getReachCheckPreferredChannel,
+  type ReachCheckPreferredChannel,
+  setReachCheckPreferredChannel,
+} from '../lib/reachCheck/reachCheckPreferredChannel';
 import { writeReduceMotion } from '../lib/reduceMotionPreference';
+import { advanceReticulumInboundCatchUpWatermark } from '../lib/reticulum/reticulumInboundLxmfDiagnostics';
+import { isReticulumSidecarNotRunningError } from '../lib/reticulum/reticulumSidecarReads';
 import { getActiveSavedLocation, useSavedLocations } from '../lib/savedLocations';
 import { SCHEDULED_BROADCASTS_ENABLED_SETTING } from '../lib/scheduledBroadcasts/constants';
-import { nodeRecordsToMeshNodeMap } from '../lib/storeRecordAdapters';
+import { MAX_MESH_ENTITY_CAP } from '../lib/sessionMemoryCaps';
+import { nodeRecordBucketToMeshNodeMap } from '../lib/storeRecordAdapters';
 import {
   applyThemeColors,
   DEFAULT_THEME_COLORS,
@@ -90,7 +125,9 @@ import {
 } from '../lib/themePresets';
 import { type MeshNode, type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from '../lib/types';
 import { useCoordFormatStore } from '../stores/coordFormatStore';
+import { useDeviceStore } from '../stores/deviceStore';
 import { useDiagnosticsStore } from '../stores/diagnosticsStore';
+import { useDisplayUnitsStore } from '../stores/displayUnitsStore';
 import { useEnvironmentTelemetryStore } from '../stores/environmentTelemetryStore';
 import { getLiveChannelKey } from '../stores/liveChannelKeyStore';
 import { useNodeStore } from '../stores/nodeStore';
@@ -99,23 +136,31 @@ import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
 import { useScheduledBroadcastsStore } from '../stores/scheduledBroadcastsStore';
 import { useTimeFormatStore } from '../stores/timeFormatStore';
 import { AppAiSection } from './AppAiSection';
+import { AppStorageCleanupSection } from './AppStorageCleanupSection';
 import { AppSupportSection } from './AppSupportSection';
 import { AppTranslationSection } from './AppTranslationSection';
+import { AppUnitsSection } from './AppUnitsSection';
 import { ChatNotificationPolicySettings } from './ChatNotificationPolicySettings';
 import { ConfirmModal } from './ConfirmModal';
 import { HelpTooltip } from './HelpTooltip';
+import LocalApiSettingsSection from './LocalApiSettingsSection';
 import { MeshComCallsignWatchlistSettings } from './MeshComCallsignWatchlistSettings';
+import { MeshProfilesSection } from './MeshProfilesSection';
 import NotificationSoundSettings from './NotificationSoundSettings';
+import ReachCheckServerField from './ReachCheckServerField';
 import SavedLocationsSection from './SavedLocationsSection';
 import { ThemePicker } from './ThemePicker';
 import { useToast } from './Toast';
 import { buttonClassName, DANGER_ROW_CLASS } from './ui/Button';
 import { DocsSiteLink } from './ui/DocsSiteLink';
-import { CHECKBOX_CLASS, INPUT_BOX_CLASS, SELECT_BOX_CLASS } from './ui/formClasses';
+import { CHECKBOX_CLASS, INPUT_BOX_CLASS, INPUT_CLASS, SELECT_BOX_CLASS } from './ui/formClasses';
 import { SettingsCollapsible } from './ui/SettingsSection';
 
 /** Sentinel for "clear all channels" so MeshCore DM (`channel_idx === -1`) does not collide with "All". */
 const CLEAR_ALL_CHANNELS_VALUE = -999_999;
+
+/** Stable empty list for Zustand selectors (avoid infinite re-renders from `?? []`). */
+const EMPTY_MESHCORE_CHANNELS: readonly MeshcoreChannelEvent[] = [];
 
 type DangerActionId =
   | 'resetDiagnostics'
@@ -153,11 +198,10 @@ const MESSAGE_PRUNE_ACTIONS: DangerActionId[] = ['clearMessages', 'clearAllData'
 function readNodesMapForProtocol(protocol: MeshProtocol): Map<number, MeshNode> {
   const identityId = getIdentityIdForProtocol(protocol);
   if (!identityId) return new Map();
-  const byId = useNodeStore.getState().nodes[identityId] ?? {};
-  return nodeRecordsToMeshNodeMap(Object.values(byId));
+  return nodeRecordBucketToMeshNodeMap(useNodeStore.getState().nodes[identityId]);
 }
 
-function gpsIntervalLabel(t: (key: string) => string, secs: number): string {
+function gpsIntervalLabel(t: Translate, secs: number): string {
   switch (secs) {
     case 0:
       return t('appPanel.gpsIntervalManual');
@@ -196,7 +240,6 @@ interface AppSettings {
   reticulumDestinationCapCount: number;
   distanceFilterEnabled: boolean;
   distanceFilterMax: number;
-  distanceUnit: 'miles' | 'km';
   coordinateFormat: 'decimal' | 'mgrs';
   filterMqttOnly: boolean;
   messageLimitEnabled: boolean;
@@ -220,12 +263,17 @@ interface AppSettings {
   /** App → Window: keep the computer awake while connected. */
   preventSleepWhileConnected: 'off' | 'rf' | 'always';
   meshcoreOpenWireCompatEnabled: boolean;
+  meshcoreReactionWire: MeshcoreReactionWire;
+  meshcoreReachCheckServerUrl: string;
   meshcorePathHashMode: 0 | 1 | 2;
   rrcUnreadAllRoomMessages: boolean;
   mecpComposeEnabled: boolean;
+  sarnegComposeEnabled: boolean;
+  sarnegIncidentAutoDecode: boolean;
   nodeSilenceAlertMinutes: number | null;
   nodeBatteryLowThreshold: number;
   notifyOnLinkDown: boolean;
+  notifyOnLinkUp: boolean;
   notifyOnDiagnosticErrors: boolean;
   mecpStandingAlertEnabled: boolean;
   mecpRepeatAlertMinutes: number | null;
@@ -240,6 +288,20 @@ const DEFAULT_SETTINGS: AppSettings = {
   messageLimitCount: 1000,
   autoFloodAdvertIntervalHours: DEFAULT_APP_SETTINGS_SHARED.autoFloodAdvertIntervalHours,
 };
+
+function loadStoredDistanceExact(fallback: number): number {
+  try {
+    const parsed = parseStoredJson<Record<string, unknown>>(
+      getAppSettingsRaw(),
+      'AppPanel distance exact',
+    );
+    const exact = parsed?.distanceFilterExact;
+    if (typeof exact === 'number' && Number.isFinite(exact) && exact > 0) return exact;
+  } catch (e: unknown) {
+    console.debug('[AppPanel] distance exact ' + errLikeToLogString(e));
+  }
+  return fallback;
+}
 
 function loadSettings(): AppSettings {
   const parsed = parseStoredJson<Partial<AppSettings>>(
@@ -268,10 +330,12 @@ function loadSettings(): AppSettings {
     shareMyLocation: parsed.shareMyLocation === true,
     hiddenProtocols: sanitizeHiddenProtocols(parsed.hiddenProtocols),
     mecpStandingAlertEnabled: getOperationalAlertSettings().mecpStandingAlertEnabled,
+    // The field reads this as text, so a stored value of any other type shows as blank.
+    meshcoreReachCheckServerUrl: getMeshcoreReachCheckServerUrl(),
   };
 }
 
-interface Props {
+export interface Props {
   protocol: MeshProtocol;
   logPanelVisible?: boolean;
   onLogPanelVisibleChange?: (visible: boolean) => void;
@@ -303,6 +367,10 @@ interface Props {
   /** Reticulum LXMF identity for DM-only message clear in Danger Zone. */
   reticulumIdentityId?: string | null;
   reticulumSidecarReady?: boolean;
+  /** Licensed amateur mode — hard-disables SARNEG encode/decode tooling. */
+  isLicensed?: boolean;
+  /** App GPS waterfall for SARDOT reference / compose helpers. */
+  resolveShareLocation?: () => Promise<{ lat: number; lon: number } | null>;
 }
 
 interface PendingAction {
@@ -328,7 +396,137 @@ interface ChannelClearGuard {
   channelLabel: string;
 }
 
-export default function AppPanel({
+function ReachCheckPreferredChannelField(): React.JSX.Element {
+  const { t } = useTranslation();
+  const meshcoreIdentityId = getIdentityIdForProtocol('meshcore');
+  const meshcoreChannels = useDeviceStore((s) => {
+    if (!meshcoreIdentityId) return EMPTY_MESHCORE_CHANNELS;
+    return s.devices[meshcoreIdentityId]?.meshcoreChannels ?? EMPTY_MESHCORE_CHANNELS;
+  });
+  const [preferred, setPreferred] = useState<ReachCheckPreferredChannel | null>(() =>
+    getReachCheckPreferredChannel(),
+  );
+
+  const selectValue =
+    preferred?.identityId === meshcoreIdentityId ? String(preferred?.channelIndex) : '';
+
+  return (
+    <div data-setting-anchor="app.reachCheck.preferredChannel" className="space-y-1">
+      <label htmlFor="app-reach-check-preferred-channel" className="text-ink-300 text-sm">
+        {t('reachCheck.preferredChannelLabel')}
+      </label>
+      <select
+        id="app-reach-check-preferred-channel"
+        aria-label={t('reachCheck.preferredChannelAria')}
+        className={`${SELECT_BOX_CLASS} w-full`}
+        value={selectValue}
+        onChange={(e) => {
+          const raw = e.target.value;
+          if (!raw || !meshcoreIdentityId) {
+            clearReachCheckPreferredChannel();
+            setPreferred(null);
+            return;
+          }
+          const index = Number(raw);
+          const ch = meshcoreChannels.find((c) => c.index === index);
+          if (!ch) return;
+          const channelKey =
+            getLiveChannelKey('meshcore', index) ??
+            `meshcore:${index}:${(ch.name ?? '').toLowerCase()}`;
+          const next: ReachCheckPreferredChannel = {
+            identityId: meshcoreIdentityId,
+            channelKey,
+            channelName: ch.name ?? '',
+            channelIndex: index,
+          };
+          if (setReachCheckPreferredChannel(next)) {
+            setPreferred(next);
+          }
+        }}
+      >
+        <option value="">{t('reachCheck.preferredChannelAny')}</option>
+        {meshcoreChannels.map((ch) => (
+          <option key={ch.index} value={String(ch.index)}>
+            {ch.name?.trim() ? ch.name : `#${ch.index}`}
+          </option>
+        ))}
+      </select>
+      <p className="text-muted text-xs">{t('reachCheck.preferredChannelHelp')}</p>
+    </div>
+  );
+}
+
+function ReachCheckCodePrefixField(): React.JSX.Element {
+  const { t } = useTranslation();
+  const [saved, setSaved] = useState(() => getReachCheckCodePrefixText());
+  const [draft, setDraft] = useState(saved);
+  const [error, setError] = useState<'invalid' | 'save_failed' | null>(null);
+
+  const commit = (): void => {
+    const result = readReachCheckCodePrefixesInput(draft);
+    if (!result.ok) {
+      setError('invalid');
+      return;
+    }
+    setDraft(result.text);
+    if (result.text === saved) {
+      setError(null);
+      return;
+    }
+    // A refused save keeps the typed list in the field, so the next blur or Enter retries it.
+    if (setReachCheckCodePrefixes(result.text)) {
+      setSaved(result.text);
+      setError(null);
+    } else {
+      setError('save_failed');
+    }
+  };
+
+  const helpId = 'app-reach-check-code-prefix-help';
+  const errorId = 'app-reach-check-code-prefix-error';
+  return (
+    <div data-setting-anchor="app.reachCheck.codePrefix" className="space-y-1">
+      <label htmlFor="app-reach-check-code-prefix" className="text-ink-300 text-sm">
+        {t('reachCheck.codePrefixLabel')}
+      </label>
+      <input
+        id="app-reach-check-code-prefix"
+        type="text"
+        autoComplete="off"
+        spellCheck={false}
+        value={draft}
+        placeholder={t('reachCheck.codePrefixPlaceholder')}
+        aria-label={t('reachCheck.codePrefixAria')}
+        aria-invalid={error && error !== 'save_failed' ? true : undefined}
+        aria-describedby={error ? `${helpId} ${errorId}` : helpId}
+        onChange={(e) => {
+          setDraft(e.target.value);
+        }}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          // The Enter that commits input-method text belongs to the composition.
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            commit();
+          }
+        }}
+        className={INPUT_CLASS}
+      />
+      <p id={helpId} className="text-muted text-xs">
+        {t('reachCheck.codePrefixHelp')}
+      </p>
+      {error ? (
+        <p id={errorId} role="alert" className="text-xs text-red-400">
+          {error === 'invalid'
+            ? t('reachCheck.codePrefixInvalid')
+            : t('reachCheck.codePrefixSaveFailed')}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function AppPanel({
   protocol,
   logPanelVisible = false,
   onLogPanelVisibleChange,
@@ -355,6 +553,8 @@ export default function AppPanel({
   onHiddenProtocolsChange,
   reticulumIdentityId = null,
   reticulumSidecarReady = false,
+  isLicensed = false,
+  resolveShareLocation,
 }: Props) {
   const [soundNotifEnabled, setSoundNotifEnabled] = useState(
     () => localStorage.getItem('mesh-client:notifMuted') !== '1',
@@ -431,12 +631,28 @@ export default function AppPanel({
     };
   }, [t]);
 
-  const { nodeStaleThresholdMs, nodeOfflineThresholdMs, hasReticulumInterfaceConfig, hasRrcPanel } =
-    useRadioProvider(protocol);
+  const {
+    nodeStaleThresholdMs,
+    nodeOfflineThresholdMs,
+    hasReticulumInterfaceConfig,
+    hasRrcPanel,
+    hasCompanionContactManagementConfig,
+    hasNodeDbReset,
+    hasMeshcomDeviceCommands,
+    hasReticulumPeersList,
+  } = useRadioProvider(protocol);
   const isReticulumDmOnly = hasReticulumInterfaceConfig;
+  const hasLoraNodeDangerActions =
+    hasNodeDbReset || hasCompanionContactManagementConfig || hasMeshcomDeviceCommands;
 
   // ─── Node retention settings ────────────────────────────────
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
+  const distanceUnit = useDisplayUnitsStore((s) => s.units.distance);
+  const prevDistanceUnitRef = useRef(distanceUnit);
+  /** Unrounded radius in the current display unit. Unit flips convert this, not the rounded field. */
+  const distanceExactRef = useRef(loadStoredDistanceExact(settings.distanceFilterMax));
+  /** Rounded value last written by a unit flip, so that write does not replace the exact radius. */
+  const distanceFlipDisplayRef = useRef<number | null>(null);
   /** Last auto-download value SQLite confirmed; a missing row means the updater default (on). */
   const autoUpdateDownloadConfirmedRef = useRef<boolean>(
     DEFAULT_APP_SETTINGS_SHARED.autoUpdateDownloadEnabled,
@@ -453,11 +669,28 @@ export default function AppPanel({
   const preventSleepTouchedRef = useRef(false);
   const [themeColors, setThemeColors] = useState<Record<ThemeColorKey, string>>(loadThemeColors);
   const [themeSurfaceId, setThemeSurfaceId] = useState<ThemeSurfaceId>(loadThemeSurfaceId);
+  const [localApiSectionOpen, setLocalApiSectionOpen] = useState(false);
   const [hasSavedThemeSnapshot, setHasSavedThemeSnapshot] = useState<boolean>(hasThemeSnapshot);
   const [messageActionsBarBgVisible, setMessageActionsBarBgVisibleState] = useState<boolean>(
     isMessageActionsBarBgVisible(),
   );
   const [fontScale, setFontScale] = useState<number>(loadFontScale);
+
+  // The Chat reach check setup dialog saves the server address too; follow it while App stays open.
+  useEffect(() => {
+    const syncReachCheckServer = () => {
+      const saved = getMeshcoreReachCheckServerUrl();
+      setSettings((prev) =>
+        prev.meshcoreReachCheckServerUrl === saved
+          ? prev
+          : { ...prev, meshcoreReachCheckServerUrl: saved },
+      );
+    };
+    window.addEventListener('mesh-client:appSettings', syncReachCheckServer);
+    return () => {
+      window.removeEventListener('mesh-client:appSettings', syncReachCheckServer);
+    };
+  }, []);
 
   const updateFontScale = useCallback((next: number) => {
     const clamped = clampFontScale(next);
@@ -582,16 +815,47 @@ export default function AppPanel({
   );
 
   useEffect(() => {
+    const prevUnit = prevDistanceUnitRef.current;
+    let maxDistance = settings.distanceFilterMax;
+    if (prevUnit !== distanceUnit) {
+      const exactNext = convertExactDistance(distanceExactRef.current, prevUnit, distanceUnit);
+      const displayed = displayedDistanceInteger(exactNext);
+      if (!commitDistanceFilterMax(displayed, exactNext)) {
+        // Storage still has the previous pair. Put the unit back so the ref is not
+        // advanced over a conversion that did not persist.
+        useDisplayUnitsStore.getState().setDistance(prevUnit);
+        onLocationFilterChange({
+          enabled: settings.distanceFilterEnabled,
+          maxDistance: settings.distanceFilterMax,
+          unit: prevUnit,
+          hideMqttOnly: settings.filterMqttOnly,
+        });
+        return;
+      }
+      distanceExactRef.current = exactNext;
+      distanceFlipDisplayRef.current = displayed;
+      prevDistanceUnitRef.current = distanceUnit;
+      maxDistance = displayed;
+      if (displayed !== settings.distanceFilterMax) {
+        setSettings((prev) =>
+          prev.distanceFilterMax === displayed ? prev : { ...prev, distanceFilterMax: displayed },
+        );
+      }
+    } else if (settings.distanceFilterMax !== distanceFlipDisplayRef.current) {
+      distanceExactRef.current = settings.distanceFilterMax;
+      distanceFlipDisplayRef.current = null;
+      prevDistanceUnitRef.current = distanceUnit;
+    }
     onLocationFilterChange({
       enabled: settings.distanceFilterEnabled,
-      maxDistance: settings.distanceFilterMax,
-      unit: settings.distanceUnit,
+      maxDistance,
+      unit: distanceUnit,
       hideMqttOnly: settings.filterMqttOnly,
     });
   }, [
     settings.distanceFilterEnabled,
     settings.distanceFilterMax,
-    settings.distanceUnit,
+    distanceUnit,
     settings.filterMqttOnly,
     onLocationFilterChange,
   ]);
@@ -895,6 +1159,15 @@ export default function AppPanel({
         .catch((e: unknown) => {
           console.debug('[AppPanel] getMeshcoreMessageChannels ' + errLikeToLogString(e));
         });
+    } else if (protocol === 'meshcom') {
+      window.electronAPI.db
+        .getMeshcomMessageChannels(meshcomPersistIdentityId())
+        .then((rows) => {
+          setMsgChannels([...new Set(rows.map((r) => r.channel))].sort((a, b) => a - b));
+        })
+        .catch((e: unknown) => {
+          console.debug('[AppPanel] getMeshcomMessageChannels ' + errLikeToLogString(e));
+        });
     } else {
       window.electronAPI.db
         .getMessageChannels()
@@ -919,6 +1192,12 @@ export default function AppPanel({
 
   const getChannelLabel = useCallback(
     (ch: number) => {
+      if (protocol === 'meshcom') {
+        // MeshCom: 0 = ALL, -1 = DM, positive = GRC group.
+        if (ch === 0) return t('meshcom.channelAll');
+        if (ch < 0) return t('radioPanel.directMessages');
+        return meshcomGrcChannelLabel(ch, (id) => t('meshcom.channelGroup', { id }));
+      }
       if (ch === -1) return t('radioPanel.directMessages');
       if (ch === -2) return t('appPanel.roomMessages');
       const named = channels.find((c) => c.index === ch);
@@ -926,7 +1205,7 @@ export default function AppPanel({
         ? t('appPanel.channelOption', { index: ch, name: named.name })
         : t('appPanel.channelOptionUnnamed', { index: ch });
     },
-    [channels, t],
+    [channels, protocol, t],
   );
 
   // ─── Confirmation flow ──────────────────────────────────────
@@ -989,113 +1268,333 @@ export default function AppPanel({
         <DocsSiteLink href={SETTINGS_DOCS_URL} />
       </div>
 
+      <AppAiSection />
       <SettingsCollapsible
-        title={t('appPanel.protocolsSection')}
-        summaryExtra={
-          // Inside <summary>: must not be a nested focusable control (axe nested-interactive).
-          <HelpTooltip text={t('appPanel.protocolsEnabledDesc')} nonFocusableWrapper>
-            <span className="text-muted cursor-help text-xs select-none" aria-hidden="true">
-              ⓘ
-            </span>
-          </HelpTooltip>
-        }
+        title={t('appPanel.appearanceSection')}
+        docsHref={SETTINGS_APP_TAB_DOCS_URL}
       >
-        <div data-setting-anchor="app.protocols.enabled" className="space-y-2">
-          {REGISTERED_MESH_PROTOCOLS.map((proto) => {
-            const enabled = !settings.hiddenProtocols.includes(proto);
-            const isLastEnabled =
-              enabled && enabledProtocolsFrom(settings.hiddenProtocols).length === 1;
-            const name = PROTOCOL_THEME[proto].displayName;
-            const inputId = `protocol-enabled-${proto}`;
-            return (
-              <div key={proto} className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id={inputId}
-                  checked={enabled}
-                  disabled={isLastEnabled}
-                  onChange={(e) => {
-                    if (
-                      e.target.checked &&
-                      proto === 'meshcom' &&
-                      !isMeshcomLicenseAcknowledged()
-                    ) {
-                      e.target.checked = false;
-                      setMeshcomLicensePending(true);
-                      return;
-                    }
-                    const next = e.target.checked
-                      ? settings.hiddenProtocols.filter((p) => p !== proto)
-                      : [...settings.hiddenProtocols, proto];
-                    updateSetting('hiddenProtocols', sanitizeHiddenProtocols(next));
-                  }}
-                  aria-label={t('appPanel.protocolEnabled', { name })}
-                  title={isLastEnabled ? t('appPanel.protocolLastEnabled') : undefined}
-                  className="accent-brand-green disabled:cursor-not-allowed"
-                />
-                <label
-                  htmlFor={inputId}
-                  className={`text-ink-300 text-sm ${isLastEnabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
-                >
-                  {name}
-                </label>
-                {isLastEnabled && <HelpTooltip text={t('appPanel.protocolLastEnabled')} />}
-              </div>
-            );
-          })}
-        </div>
-      </SettingsCollapsible>
-
-      {/* Log panel visibility + on-disk debug/info gate */}
-      <SettingsCollapsible title={t('appPanel.logPanelSection')}>
-        {onLogPanelVisibleChange && (
-          <div data-setting-anchor="app.logPanel.showLogPanel">
-            <div className="flex items-center gap-2">
-              <input
-                id="log-panel-visible-checkbox"
-                type="checkbox"
-                checked={logPanelVisible}
-                onChange={(e) => {
-                  onLogPanelVisibleChange(e.target.checked);
-                }}
-                aria-label={t('appPanel.showLogPanel')}
-                className="border-ink-600 rounded"
-              />
-              <label
-                htmlFor="log-panel-visible-checkbox"
-                className="text-ink-300 cursor-pointer text-sm"
-              >
-                {t('appPanel.showLogPanel')}
-              </label>
-            </div>
-            <p className="text-muted mt-2 text-xs">{t('appPanel.logPanelHelp')}</p>
-          </div>
-        )}
-        <div
-          data-setting-anchor="app.logPanel.verboseLogging"
-          className={onLogPanelVisibleChange ? 'mt-3 space-y-1' : 'space-y-1'}
-        >
-          <label className="text-ink-300 flex cursor-pointer items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              className={CHECKBOX_CLASS}
-              checked={verboseLogging}
-              onChange={(e) => {
-                void onVerboseLoggingChange(e.target.checked);
-              }}
-              aria-describedby="app-log-panel-verbose-logging-desc"
-            />
-            {t('appPanel.verboseLogging')}
+        <div data-setting-anchor="app.appearance.reduceMotion" className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            id="reduceMotion"
+            checked={settings.reduceMotion}
+            onChange={(e) => {
+              updateSetting('reduceMotion', e.target.checked);
+            }}
+            aria-label={t('appPanel.reduceMotion')}
+            className="accent-brand-green"
+          />
+          <label htmlFor="reduceMotion" className="text-ink-300 cursor-pointer text-sm">
+            {t('appPanel.reduceMotion')}
           </label>
-          <p id="app-log-panel-verbose-logging-desc" className="text-muted text-xs">
-            {t('appPanel.verboseLoggingDesc')}
-          </p>
+          <HelpTooltip text={t('appPanel.reduceMotionDesc')} />
+        </div>
+        <div data-setting-anchor="app.appearance.use24HourTime" className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            id="use24HourTime"
+            checked={settings.use24HourTime}
+            onChange={(e) => {
+              updateSetting('use24HourTime', e.target.checked);
+              useTimeFormatStore.getState().setUse24HourTime(e.target.checked);
+            }}
+            aria-label={t('appPanel.use24HourTime')}
+            className="accent-brand-green"
+          />
+          <label htmlFor="use24HourTime" className="text-ink-300 cursor-pointer text-sm">
+            {t('appPanel.use24HourTime')}
+          </label>
+          <HelpTooltip text={t('appPanel.use24HourTimeDesc')} />
+        </div>
+        <div data-setting-anchor="app.appearance.fontSize" className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <label htmlFor="fontScale" className="text-ink-300 cursor-pointer text-sm">
+              {t('appPanel.fontSize')}
+            </label>
+            <HelpTooltip text={t('appPanel.fontSizeDesc')} />
+            <span className="text-muted ml-auto text-xs" aria-live="polite">
+              {Math.round(fontScale * 100)}%
+            </span>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-label={t('appPanel.decreaseFontSize')}
+              onClick={() => {
+                updateFontScale(fontScale - FONT_SCALE_STEP);
+              }}
+              disabled={fontScale <= FONT_SCALE_MIN}
+              className="border-ink-600 text-ink-300 hover:bg-ink-600 rounded border px-2 py-1 text-sm transition-colors disabled:opacity-40"
+            >
+              −
+            </button>
+            <input
+              id="fontScale"
+              type="range"
+              min={FONT_SCALE_MIN}
+              max={FONT_SCALE_MAX}
+              step={FONT_SCALE_STEP}
+              value={fontScale}
+              aria-label={t('appPanel.fontSize')}
+              onChange={(e) => {
+                updateFontScale(Number.parseFloat(e.target.value));
+              }}
+              className="accent-brand-green flex-1"
+            />
+            <button
+              type="button"
+              aria-label={t('appPanel.increaseFontSize')}
+              onClick={() => {
+                updateFontScale(fontScale + FONT_SCALE_STEP);
+              }}
+              disabled={fontScale >= FONT_SCALE_MAX}
+              className="border-ink-600 text-ink-300 hover:bg-ink-600 rounded border px-2 py-1 text-sm transition-colors disabled:opacity-40"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              aria-label={t('appPanel.resetFontSizeAria')}
+              onClick={handleResetFontScale}
+              className="text-muted hover:text-ink-300 text-xs underline transition-colors"
+            >
+              {t('appPanel.resetFontSize')}
+            </button>
+          </div>
+        </div>
+        <div data-setting-anchor="app.appearance.themePresets">
+          <ThemePicker
+            colors={themeColors}
+            surfaceId={themeSurfaceId}
+            onSurfaceSelect={handleThemeSurfaceSelect}
+            onAccentSelect={handleThemeAccentSelect}
+          />
+        </div>
+        <details
+          data-setting-anchor="app.appearance.colorScheme"
+          className="group bg-deep-black border-secondary-dark rounded-lg border"
+        >
+          <summary className="text-muted hover:bg-ink-800/40 flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-4 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
+            <span>{t('appPanel.colorScheme')}</span>
+            <DetailsChevron className="text-muted h-4 w-4 shrink-0 transition-transform group-open:rotate-180" />
+          </summary>
+          <div className="border-ink-700 space-y-3 border-t px-4 pt-1 pb-4">
+            <p className="text-muted text-xs">{t('appPanel.themeColorsApplyHint')}</p>
+            {THEME_TOKEN_META.map((meta) => {
+              const hex = themeColors[meta.key];
+              // messageActionsBarBg is hidden (opacity 0) until the "Show background"
+              // checkbox is on — fade the preview swatch to match what's actually applied.
+              const swatchOpacity =
+                meta.key === 'messageActionsBarBg' && !messageActionsBarBgVisible ? 0.15 : 1;
+              return (
+                <div
+                  key={meta.key}
+                  className="border-ink-600/80 flex flex-wrap items-center gap-2 border-b pb-2 last:border-0 last:pb-0"
+                >
+                  <span
+                    className="border-ink-600 h-6 w-6 shrink-0 rounded border"
+                    style={{ backgroundColor: hex, opacity: swatchOpacity }}
+                    title={hex}
+                    aria-hidden="true"
+                  />
+                  <div
+                    id={`theme-color-heading-${meta.key}`}
+                    className="max-w-[9rem] min-w-[6.5rem] shrink-0"
+                  >
+                    <div className="text-ink-200 text-sm font-medium">
+                      {t(asAppTranslationKey(meta.labelKey))}
+                    </div>
+                    <div className="text-muted text-2xs mt-0.5 leading-tight">
+                      {t(asAppTranslationKey(meta.descriptionKey))}
+                    </div>
+                  </div>
+                  {/* Phones (under md, SHELL_COMPACT_QUERY): wraps rather than scrolling on its
+                      own (no nested strips, #356), and the 18rem basis drops the swatches below
+                      the label. From md up the row stays on one line, as on desktop before. */}
+                  <div
+                    className="flex max-w-full min-w-0 flex-[1_1_18rem] flex-wrap gap-1 py-0.5 md:flex-1 md:flex-nowrap"
+                    role="group"
+                    aria-labelledby={`theme-color-heading-${meta.key}`}
+                  >
+                    {THEME_COLOR_PRESETS.map((p) => {
+                      const selected = p.hex === hex;
+                      const presetLabel = t(asAppTranslationKey(p.labelKey));
+                      return (
+                        <button
+                          key={`${meta.key}-${p.hex}`}
+                          type="button"
+                          title={presetLabel}
+                          aria-label={`${presetLabel} ${p.hex}`}
+                          aria-pressed={selected}
+                          onClick={() => {
+                            commitThemeColor(meta.key, p.hex);
+                          }}
+                          className={`focus:ring-brand-green/50 h-6 w-6 shrink-0 rounded border transition-transform hover:scale-110 focus:ring-2 focus:outline-none ${
+                            selected
+                              ? 'ring-brand-green ring-offset-deep-black ring-2 ring-offset-1'
+                              : 'border-ink-600'
+                          }`}
+                          style={{ backgroundColor: p.hex }}
+                        />
+                      );
+                    })}
+                    {meta.key === 'messageActionsBarBg' && (
+                      <label
+                        data-setting-anchor="app.appearance.messageActionsBackground"
+                        className="ml-2 flex items-center gap-1.5"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={messageActionsBarBgVisible}
+                          onChange={(e) => {
+                            const newValue = e.target.checked;
+                            setMessageActionsBarBgVisibleState(newValue);
+                            setMessageActionsBarBgVisible(newValue);
+                          }}
+                          className="h-4 w-4"
+                          aria-label={t('appPanel.messageActionsBarBgVisible')}
+                        />
+                        <span className="text-2xs text-ink-400">
+                          {t('appPanel.messageActionsBarBgVisible')}
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            <div data-setting-anchor="app.appearance.saveTheme" className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleSaveThemeSnapshot}
+                aria-label={t('appPanel.saveTheme')}
+                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors"
+              >
+                {t('appPanel.saveThemeButton')}
+              </button>
+              <button
+                type="button"
+                onClick={handleRestoreThemeSnapshot}
+                disabled={!hasSavedThemeSnapshot}
+                aria-label={t('appPanel.restoreTheme')}
+                title={hasSavedThemeSnapshot ? undefined : t('appPanel.noSavedThemeTooltip')}
+                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {t('appPanel.restoreThemeButton')}
+              </button>
+              <button
+                type="button"
+                onClick={handleResetThemeColors}
+                aria-label={t('appPanel.resetAllColors')}
+                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors"
+              >
+                {t('appPanel.resetAllColorsButton')}
+              </button>
+            </div>
+          </div>
+        </details>
+      </SettingsCollapsible>
+      {isLoraBlocklistProtocol(protocol) ? (
+        <div data-setting-anchor="app.blockedNodes">
+          <LoraBlockedNodesSection protocol={protocol} nodes={nodesProp} />
+        </div>
+      ) : null}
+      <SettingsCollapsible
+        title={t('appPanel.dataManagementSection')}
+        description={t('appPanel.dataManagementDesc')}
+        docsHref={SETTINGS_DATA_DOCS_URL}
+      >
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+          <button
+            data-setting-anchor="app.data.exportDatabase"
+            type="button"
+            aria-label={t('appPanel.exportDatabase')}
+            onClick={async () => {
+              try {
+                console.debug('[AppPanel] exportDb');
+                const path = await window.electronAPI.db.exportDb();
+                if (path) {
+                  addToast(t('appPanel.exportedTo', { path }), 'success');
+                }
+              } catch (err) {
+                console.warn('mcL0372 [AppPanel] export failed ' + errLikeToLogString(err));
+                addToast(
+                  t('appPanel.exportFailed', {
+                    message: err instanceof Error ? err.message : t('appPanel.unknownError'),
+                  }),
+                  'error',
+                );
+              }
+            }}
+            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
+          >
+            {t('appPanel.exportDatabaseButton')}
+          </button>
+
+          <button
+            data-setting-anchor="app.data.copyDebugSnapshot"
+            type="button"
+            aria-label={t('appPanel.copyDebugSnapshot')}
+            onClick={async () => {
+              try {
+                const copied = await copyDebugSnapshotToClipboard();
+                if (copied) {
+                  addToast(t('appPanel.debugSnapshotCopied'), 'success');
+                } else {
+                  addToast(t('appPanel.debugSnapshotFailed'), 'error');
+                }
+              } catch (err) {
+                console.warn('mcL0373 [AppPanel] debug snapshot failed ' + errLikeToLogString(err));
+                addToast(t('appPanel.debugSnapshotFailed'), 'error');
+              }
+            }}
+            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
+          >
+            {t('appPanel.copyDebugSnapshotButton')}
+          </button>
+
+          <button
+            data-setting-anchor="app.data.importMerge"
+            type="button"
+            aria-label={t('appPanel.importMerge')}
+            onClick={async () => {
+              try {
+                console.debug('[AppPanel] importDb');
+                const result = await window.electronAPI.db.importDb();
+                if (result) {
+                  addToast(
+                    t('appPanel.dbMerged', {
+                      nodesAdded: result.nodesAdded,
+                      messagesAdded: result.messagesAdded,
+                    }),
+                    'success',
+                  );
+                }
+              } catch (err) {
+                console.warn('mcL0374 [AppPanel] import failed ' + errLikeToLogString(err));
+                const schemaTooNew =
+                  err instanceof Error ? parseDatabaseSchemaTooNewFromMessage(err.message) : null;
+                addToast(
+                  schemaTooNew
+                    ? t('appPanel.importSchemaTooNew', {
+                        dbVersion: schemaTooNew.dbVersion,
+                        appVersion: schemaTooNew.appVersion,
+                      })
+                    : t('appPanel.importFailed', {
+                        message: err instanceof Error ? err.message : t('appPanel.unknownError'),
+                      }),
+                  'error',
+                );
+              }
+            }}
+            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
+          >
+            {t('appPanel.importMergeButton')}
+          </button>
         </div>
       </SettingsCollapsible>
-
-      {/* Flood Advert schedule (MeshCore only) */}
       {protocol === 'meshcore' && (
-        <SettingsCollapsible title={t('appPanel.floodAdvertSection')}>
+        <SettingsCollapsible title={t('appPanel.floodAdvertSection')} docsHref={MESHCORE_DOCS_URL}>
           <div className="space-y-2">
             <label htmlFor="flood-advert-interval" className="text-ink-300 text-sm">
               {t('appPanel.floodAdvertScheduleLabel')}
@@ -1136,9 +1635,7 @@ export default function AppPanel({
           </div>
         </SettingsCollapsible>
       )}
-
-      {/* GPS / Location */}
-      <SettingsCollapsible title={t('appPanel.gpsSection')}>
+      <SettingsCollapsible title={t('appPanel.gpsSection')} docsHref={MAPS_DOCS_URL}>
         <div className="space-y-4">
           <div data-setting-anchor="app.gps.shareLocation" className="flex items-center gap-2">
             <input
@@ -1181,9 +1678,21 @@ export default function AppPanel({
                     ? t('appPanel.gpsSourceBrowser', {
                         coords: formatCoordPair(ourPosition.lat, ourPosition.lon, coordinateFormat),
                       })
-                    : t('appPanel.gpsSourceIp', {
-                        coords: formatCoordPair(ourPosition.lat, ourPosition.lon, coordinateFormat),
-                      })}
+                    : ourPosition.source === 'advert'
+                      ? t('appPanel.gpsSourceAdvert', {
+                          coords: formatCoordPair(
+                            ourPosition.lat,
+                            ourPosition.lon,
+                            coordinateFormat,
+                          ),
+                        })
+                      : t('appPanel.gpsSourceIp', {
+                          coords: formatCoordPair(
+                            ourPosition.lat,
+                            ourPosition.lon,
+                            coordinateFormat,
+                          ),
+                        })}
             </p>
           )}
           {!ourPosition && <p className="text-muted text-xs">{t('appPanel.noGpsPositionYet')}</p>}
@@ -1256,9 +1765,66 @@ export default function AppPanel({
           </button>
         </div>
       </SettingsCollapsible>
-
-      {/* Map & Node Filtering */}
-      <SettingsCollapsible title={t('appPanel.mapFilterSection')}>
+      {/* The headless server has no local API: every open tab would act on each request. */}
+      {!isWebHost() && (
+        <SettingsCollapsible
+          title={t('localApi.sectionTitle')}
+          docsHref={LOCAL_API_DOCS_URL}
+          onToggle={setLocalApiSectionOpen}
+        >
+          <LocalApiSettingsSection open={localApiSectionOpen} />
+        </SettingsCollapsible>
+      )}
+      <SettingsCollapsible title={t('appPanel.logPanelSection')} docsHref={LOG_ANALYSIS_DOCS_URL}>
+        {onLogPanelVisibleChange && (
+          <div data-setting-anchor="app.logPanel.showLogPanel">
+            <div className="flex items-center gap-2">
+              <input
+                id="log-panel-visible-checkbox"
+                type="checkbox"
+                checked={logPanelVisible}
+                onChange={(e) => {
+                  onLogPanelVisibleChange(e.target.checked);
+                }}
+                aria-label={t('appPanel.showLogPanel')}
+                className="border-ink-600 rounded"
+              />
+              <label
+                htmlFor="log-panel-visible-checkbox"
+                className="text-ink-300 cursor-pointer text-sm"
+              >
+                {t('appPanel.showLogPanel')}
+              </label>
+            </div>
+            <p className="text-muted mt-2 text-xs">{t('appPanel.logPanelHelp')}</p>
+          </div>
+        )}
+        <div
+          data-setting-anchor="app.logPanel.verboseLogging"
+          className={onLogPanelVisibleChange ? 'mt-3 space-y-1' : 'space-y-1'}
+        >
+          <label className="text-ink-300 flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className={CHECKBOX_CLASS}
+              checked={verboseLogging}
+              onChange={(e) => {
+                void onVerboseLoggingChange(e.target.checked);
+              }}
+              aria-describedby="app-log-panel-verbose-logging-desc"
+            />
+            {t('appPanel.verboseLogging')}
+          </label>
+          <p id="app-log-panel-verbose-logging-desc" className="text-muted text-xs">
+            {t('appPanel.verboseLoggingDesc')}
+          </p>
+        </div>
+      </SettingsCollapsible>
+      <SettingsCollapsible
+        anchorId="app.mapFilter.section"
+        title={t('appPanel.mapFilterSection')}
+        docsHref={MAPS_DOCS_URL}
+      >
         <div className="space-y-4">
           <p className="text-muted text-xs leading-relaxed">{t('appPanel.mapFilterDesc')}</p>
           <div data-setting-anchor="app.mapFilter.distantNodes" className="flex items-center gap-2">
@@ -1286,33 +1852,29 @@ export default function AppPanel({
               min={1}
               value={settings.distanceFilterMax}
               onChange={(e) => {
-                updateSetting('distanceFilterMax', Math.max(1, parseInt(e.target.value) || 1));
+                const next = Math.max(1, parseInt(e.target.value) || 1);
+                distanceExactRef.current = next;
+                updateSetting('distanceFilterMax', next);
+                mergeAppSetting('distanceFilterExact', next, 'AppPanel distance exact edit');
               }}
               disabled={!settings.distanceFilterEnabled}
               aria-label={t('appPanel.maxDistanceAria', { value: settings.distanceFilterMax })}
               className={`${INPUT_BOX_CLASS} w-24 text-right`}
             />
-            <label htmlFor="apppanel-distance-unit" className="text-ink-300 text-sm">
-              {t('appPanel.unitLabel')}
-            </label>
-            <select
-              id="apppanel-distance-unit"
-              value={settings.distanceUnit}
-              onChange={(e) => {
-                updateSetting('distanceUnit', e.target.value as 'miles' | 'km');
-              }}
-              disabled={!settings.distanceFilterEnabled}
+            <span
+              className="text-ink-300 text-sm"
               aria-label={t('appPanel.unitAria', {
                 unit:
-                  settings.distanceUnit === 'km'
+                  distanceUnit === 'km'
                     ? t('appPanel.distanceUnitKm')
                     : t('appPanel.distanceUnitMiles'),
               })}
-              className={SELECT_BOX_CLASS}
             >
-              <option value="miles">{t('appPanel.distanceUnitMiles')}</option>
-              <option value="km">{t('appPanel.distanceUnitKm')}</option>
-            </select>
+              {t('appPanel.unitLabel')}{' '}
+              {distanceUnit === 'km'
+                ? t('appPanel.distanceUnitKm')
+                : t('appPanel.distanceUnitMiles')}
+            </span>
           </div>
           {settings.distanceFilterEnabled &&
             (() => {
@@ -1386,9 +1948,419 @@ export default function AppPanel({
           </div>
         </div>
       </SettingsCollapsible>
-
-      {/* Retention & limits (config only — destructive actions are in Danger Zone below) */}
-      <SettingsCollapsible title={t('appPanel.retentionLimitsHeading')}>
+      <details className="group rounded-lg border border-red-900/40 bg-red-950/10">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-4 py-3 hover:bg-red-950/30 [&::-webkit-details-marker]:hidden">
+          <h3 className="text-sm font-semibold text-red-200">{t('mecp.section.title')}</h3>
+          <DetailsChevron className="text-muted h-4 w-4 shrink-0 transition-transform group-open:rotate-180" />
+        </summary>
+        <div className="space-y-3 border-t border-red-900/40 px-4 pt-3 pb-4">
+          <div className="space-y-1">
+            <p className="text-muted text-xs leading-relaxed">{t('mecp.section.hint')}</p>
+            <p className="text-muted text-xs">
+              {t('mecp.section.protocolVersion', { version: MECP_PROTOCOL_VERSION })}
+            </p>
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              <a
+                href="https://mecp.radio/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-brand-green text-xs underline-offset-2 hover:underline"
+                aria-label={t('mecp.section.learnMore')}
+              >
+                {t('mecp.section.learnMore')}
+              </a>
+              <a
+                href="https://github.com/mecp-org/MECP"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-muted text-xs underline-offset-2 hover:underline"
+                aria-label={t('mecp.section.protocolSource')}
+              >
+                {t('mecp.section.protocolSource')}
+              </a>
+            </div>
+          </div>
+          <div data-setting-anchor="app.mecp.showComposeButton" className="space-y-1">
+            <div className="flex items-center gap-3">
+              <input
+                type="checkbox"
+                id="mecpComposeEnabled"
+                checked={settings.mecpComposeEnabled}
+                onChange={(e) => {
+                  updateSetting('mecpComposeEnabled', e.target.checked);
+                }}
+                aria-label={t('mecp.section.showComposeButtons')}
+                className="accent-brand-green h-4 w-4 rounded"
+              />
+              <label htmlFor="mecpComposeEnabled" className="text-ink-300 cursor-pointer text-sm">
+                {t('mecp.section.showComposeButtons')}
+              </label>
+            </div>
+            <p className="text-muted pl-7 text-xs leading-relaxed">
+              {t('mecp.section.showComposeButtonsHint')}
+            </p>
+          </div>
+          <div data-setting-anchor="app.mecp.standingAlert" className="space-y-1">
+            <div className="flex items-center gap-3">
+              <input
+                type="checkbox"
+                id="mecpStandingAlertEnabled"
+                checked={settings.mecpStandingAlertEnabled}
+                onChange={(e) => {
+                  updateSetting('mecpStandingAlertEnabled', e.target.checked);
+                }}
+                aria-label={t('mecp.section.standingAlert')}
+                className="accent-brand-green h-4 w-4 rounded"
+              />
+              <label
+                htmlFor="mecpStandingAlertEnabled"
+                className="text-ink-300 cursor-pointer text-sm"
+              >
+                {t('mecp.section.standingAlert')}
+              </label>
+            </div>
+            <p className="text-muted pl-7 text-xs leading-relaxed">
+              {t('mecp.section.standingAlertHint')}
+            </p>
+          </div>
+          <div data-setting-anchor="app.mecp.repeatAlert" className="flex flex-col gap-1 pl-7">
+            <label htmlFor="mecpRepeatAlertMinutes" className="text-ink-300 text-sm">
+              {t('appPanel.mecpRepeatAlertMinutes')}
+            </label>
+            <input
+              id="mecpRepeatAlertMinutes"
+              type="number"
+              min={1}
+              max={MECP_REPEAT_ALERT_MAX_MINUTES}
+              disabled={!settings.mecpStandingAlertEnabled}
+              placeholder={t('appPanel.mecpRepeatAlertMinutesPlaceholder')}
+              aria-label={t('appPanel.mecpRepeatAlertMinutes')}
+              value={settings.mecpRepeatAlertMinutes ?? ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                updateSetting(
+                  'mecpRepeatAlertMinutes',
+                  raw === ''
+                    ? null
+                    : Math.min(MECP_REPEAT_ALERT_MAX_MINUTES, Math.max(1, parseInt(raw, 10) || 1)),
+                );
+              }}
+              className={`${INPUT_BOX_CLASS} w-40 disabled:opacity-50`}
+            />
+            <p className="text-muted text-xs">{t('appPanel.mecpRepeatAlertMinutesHint')}</p>
+          </div>
+          <div data-setting-anchor="app.mecp.blockedSenders">
+            <MecpBlockedSendersSection />
+          </div>
+          <button
+            data-setting-anchor="app.mecp.exportLog"
+            type="button"
+            disabled={mecpExportBusy}
+            className="border-ink-600 bg-ink-900/60 text-ink-200 hover:bg-ink-800 rounded-lg border px-3 py-2 text-sm disabled:opacity-50"
+            aria-label={t('mecp.exportLog')}
+            onClick={() => {
+              if (mecpExportBusy) return;
+              setMecpExportBusy(true);
+              void window.electronAPI.mecp
+                .exportReceivedLog()
+                .then((res) => {
+                  if (res.success) {
+                    addToast(
+                      res.path
+                        ? t('mecp.exportLogSuccessPath', { path: res.path })
+                        : t('mecp.exportLogSuccess'),
+                      'success',
+                    );
+                    return;
+                  }
+                  if (res.reason === 'empty') {
+                    addToast(t('mecp.exportLogEmpty'), 'info');
+                    return;
+                  }
+                  if (res.reason === 'cancelled') return;
+                  addToast(t('mecp.exportLogFailed'), 'error');
+                })
+                .catch((err: unknown) => {
+                  console.warn(
+                    'mcL0375 [AppPanel] MECP export failed',
+                    err instanceof Error ? err.message : err,
+                  );
+                  addToast(t('mecp.exportLogFailed'), 'error');
+                })
+                .finally(() => {
+                  setMecpExportBusy(false);
+                });
+            }}
+          >
+            {t('mecp.exportLog')}
+          </button>
+          <div data-setting-anchor="app.mecp.rebroadcast">
+            <MecpRebroadcastSettings />
+          </div>
+        </div>
+      </details>
+      <SarnegSettingsSection
+        isLicensed={isLicensed}
+        resolveShareLocation={resolveShareLocation}
+        composeEnabled={settings.sarnegComposeEnabled}
+        onComposeEnabledChange={(enabled) => {
+          updateSetting('sarnegComposeEnabled', enabled);
+        }}
+        incidentAutoDecode={settings.sarnegIncidentAutoDecode}
+        onIncidentAutoDecodeChange={(enabled) => {
+          updateSetting('sarnegIncidentAutoDecode', enabled);
+        }}
+      />
+      <SettingsCollapsible title={t('meshProfiles.sectionTitle')}>
+        <MeshProfilesSection />
+      </SettingsCollapsible>
+      <SettingsCollapsible
+        title={t('appPanel.notificationsSection')}
+        docsHref={NOTIFICATION_SOUNDS_DOCS_URL}
+      >
+        <div data-setting-anchor="app.notifications.sound" className="flex items-center gap-3">
+          <input
+            type="checkbox"
+            id="soundNotifications"
+            checked={soundNotifEnabled}
+            onChange={(e) => {
+              setSoundNotifEnabled(e.target.checked);
+            }}
+            aria-label={t('appPanel.soundNotifications')}
+            className="accent-brand-green h-4 w-4 rounded"
+          />
+          <label htmlFor="soundNotifications" className="text-ink-300 cursor-pointer text-sm">
+            {t('appPanel.soundNotifications')}
+          </label>
+        </div>
+        <div data-setting-anchor="app.notifications.mode">
+          <ChatNotificationPolicySettings />
+        </div>
+        <div data-setting-anchor="app.notifications.linkDown" className="flex items-center gap-3">
+          <input
+            type="checkbox"
+            id="notifyOnLinkDownSound"
+            checked={settings.notifyOnLinkDown}
+            onChange={(e) => {
+              updateSetting('notifyOnLinkDown', e.target.checked);
+            }}
+            aria-label={t('appPanel.notifyOnLinkDown')}
+            className="accent-brand-green h-4 w-4 rounded"
+          />
+          <label htmlFor="notifyOnLinkDownSound" className="text-ink-300 cursor-pointer text-sm">
+            {t('appPanel.notifyOnLinkDown')}
+          </label>
+        </div>
+        <div data-setting-anchor="app.notifications.linkUp" className="flex items-center gap-3">
+          <input
+            type="checkbox"
+            id="notifyOnLinkUpSound"
+            checked={settings.notifyOnLinkUp}
+            onChange={(e) => {
+              updateSetting('notifyOnLinkUp', e.target.checked);
+            }}
+            aria-label={t('appPanel.notifyOnLinkUp')}
+            className="accent-brand-green h-4 w-4 rounded"
+          />
+          <label htmlFor="notifyOnLinkUpSound" className="text-ink-300 cursor-pointer text-sm">
+            {t('appPanel.notifyOnLinkUp')}
+          </label>
+        </div>
+        <div data-setting-anchor="app.notifications.sounds">
+          <NotificationSoundSettings />
+        </div>
+        <div
+          className="border-ink-700/60 space-y-2 border-t pt-2"
+          data-setting-anchor="app.notifications.meshcomWatchlist"
+        >
+          <h4 className="text-muted text-xs font-medium">
+            {t('appPanel.meshcomWatchlistHeading')}
+          </h4>
+          <MeshComCallsignWatchlistSettings />
+        </div>
+        <div className="border-ink-700/60 space-y-2 border-t pt-2">
+          <h4 className="text-muted text-xs font-medium">{t('appPanel.opsAlertsHeading')}</h4>
+          <div
+            data-setting-anchor="app.notifications.nodeSilenceAlert"
+            className="flex flex-col gap-1"
+          >
+            <label htmlFor="nodeSilenceAlertMinutes" className="text-ink-300 text-sm">
+              {t('appPanel.nodeSilenceAlertMinutes')}
+            </label>
+            <input
+              id="nodeSilenceAlertMinutes"
+              type="number"
+              min={1}
+              max={10080}
+              placeholder={t('appPanel.nodeSilenceAlertMinutesPlaceholder')}
+              aria-label={t('appPanel.nodeSilenceAlertMinutes')}
+              value={settings.nodeSilenceAlertMinutes ?? ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                updateSetting(
+                  'nodeSilenceAlertMinutes',
+                  raw === '' ? null : Math.max(1, parseInt(raw, 10) || 1),
+                );
+              }}
+              className={`${INPUT_BOX_CLASS} w-40`}
+            />
+            <p className="text-muted text-xs">{t('appPanel.nodeSilenceAlertMinutesHint')}</p>
+          </div>
+          <div data-setting-anchor="app.notifications.batteryLow" className="flex flex-col gap-1">
+            <label htmlFor="nodeBatteryLowThreshold" className="text-ink-300 text-sm">
+              {t('appPanel.nodeBatteryLowThreshold')}
+            </label>
+            <input
+              id="nodeBatteryLowThreshold"
+              type="number"
+              min={1}
+              max={100}
+              aria-label={t('appPanel.nodeBatteryLowThreshold')}
+              value={settings.nodeBatteryLowThreshold}
+              onChange={(e) => {
+                updateSetting(
+                  'nodeBatteryLowThreshold',
+                  Math.min(100, Math.max(1, parseInt(e.target.value, 10) || 10)),
+                );
+              }}
+              className={`${INPUT_BOX_CLASS} w-40`}
+            />
+          </div>
+          <div
+            data-setting-anchor="app.notifications.diagnosticErrors"
+            className="flex items-center gap-3"
+          >
+            <input
+              type="checkbox"
+              id="notifyOnDiagnosticErrors"
+              checked={settings.notifyOnDiagnosticErrors}
+              onChange={(e) => {
+                updateSetting('notifyOnDiagnosticErrors', e.target.checked);
+              }}
+              aria-label={t('appPanel.notifyOnDiagnosticErrors')}
+              className="accent-brand-green h-4 w-4 rounded"
+            />
+            <label
+              htmlFor="notifyOnDiagnosticErrors"
+              className="text-ink-300 cursor-pointer text-sm"
+            >
+              {t('appPanel.notifyOnDiagnosticErrors')}
+            </label>
+          </div>
+          <p className="text-muted text-xs">{t('appPanel.notifyOnDiagnosticErrorsHint')}</p>
+        </div>
+        {hasRrcPanel && (
+          <div data-setting-anchor="app.notifications.rrcUnreadAll" className="space-y-1">
+            <div className="flex items-center gap-3">
+              <input
+                type="checkbox"
+                id="rrcUnreadAllRoomMessages"
+                checked={settings.rrcUnreadAllRoomMessages}
+                onChange={(e) => {
+                  updateSetting('rrcUnreadAllRoomMessages', e.target.checked);
+                }}
+                aria-label={t('appPanel.rrcUnreadAllRoomMessages')}
+                className="accent-brand-green h-4 w-4 rounded"
+              />
+              <label
+                htmlFor="rrcUnreadAllRoomMessages"
+                className="text-ink-300 cursor-pointer text-sm"
+              >
+                {t('appPanel.rrcUnreadAllRoomMessages')}
+              </label>
+            </div>
+            <p className="text-muted pl-7 text-xs leading-relaxed">
+              {t('appPanel.rrcUnreadAllRoomMessagesHint')}
+            </p>
+          </div>
+        )}
+      </SettingsCollapsible>
+      <SettingsCollapsible
+        title={t('appPanel.protocolsSection')}
+        docsHref={SETTINGS_APP_TAB_DOCS_URL}
+        summaryExtra={
+          // Inside <summary>: must not be a nested focusable control (axe nested-interactive).
+          <HelpTooltip text={t('appPanel.protocolsEnabledDesc')} nonFocusableWrapper>
+            <span className="text-muted cursor-help text-xs select-none" aria-hidden="true">
+              ⓘ
+            </span>
+          </HelpTooltip>
+        }
+      >
+        <div data-setting-anchor="app.protocols.enabled" className="space-y-2">
+          {REGISTERED_MESH_PROTOCOLS.map((proto) => {
+            const enabled = !settings.hiddenProtocols.includes(proto);
+            const isLastEnabled =
+              enabled && enabledProtocolsFrom(settings.hiddenProtocols).length === 1;
+            const name = PROTOCOL_THEME[proto].displayName;
+            const inputId = `protocol-enabled-${proto}`;
+            return (
+              <div key={proto} className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id={inputId}
+                  checked={enabled}
+                  disabled={isLastEnabled}
+                  onChange={(e) => {
+                    if (
+                      e.target.checked &&
+                      proto === 'meshcom' &&
+                      !isMeshcomLicenseAcknowledged()
+                    ) {
+                      e.target.checked = false;
+                      setMeshcomLicensePending(true);
+                      return;
+                    }
+                    const next = e.target.checked
+                      ? settings.hiddenProtocols.filter((p) => p !== proto)
+                      : [...settings.hiddenProtocols, proto];
+                    updateSetting('hiddenProtocols', sanitizeHiddenProtocols(next));
+                  }}
+                  aria-label={t('appPanel.protocolEnabled', { name })}
+                  title={isLastEnabled ? t('appPanel.protocolLastEnabled') : undefined}
+                  className="accent-brand-green disabled:cursor-not-allowed"
+                />
+                <label
+                  htmlFor={inputId}
+                  className={`text-ink-300 text-sm ${isLastEnabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                >
+                  {name}
+                </label>
+                {isLastEnabled && <HelpTooltip text={t('appPanel.protocolLastEnabled')} />}
+              </div>
+            );
+          })}
+        </div>
+      </SettingsCollapsible>
+      {hasCompanionContactManagementConfig && (
+        <SettingsCollapsible
+          title={t('appPanel.reachCheckSection')}
+          docsHref={CHAT_REACH_CHECK_DOCS_URL}
+        >
+          <div className="space-y-3">
+            <div data-setting-anchor="app.reachCheck.server">
+              <ReachCheckServerField
+                id="app-reach-check-server"
+                value={settings.meshcoreReachCheckServerUrl}
+                onCommit={(origin) => {
+                  // Shown as saved only once storage took it; the field reports a refusal.
+                  const saved = setMeshcoreReachCheckServerUrl(origin);
+                  if (saved) {
+                    setSettings((prev) => ({ ...prev, meshcoreReachCheckServerUrl: origin }));
+                  }
+                  return saved;
+                }}
+              />
+            </div>
+            <ReachCheckCodePrefixField />
+            <ReachCheckPreferredChannelField />
+          </div>
+        </SettingsCollapsible>
+      )}
+      <SettingsCollapsible
+        title={t('appPanel.retentionLimitsHeading')}
+        docsHref={SETTINGS_DATA_DOCS_URL}
+      >
         <div className="space-y-3">
           {/* Meshtastic node retention */}
           {protocol === 'meshtastic' && (
@@ -1479,9 +2451,13 @@ export default function AppPanel({
                   id="apppanel-node-cap-count"
                   type="number"
                   min={1}
+                  max={MAX_MESH_ENTITY_CAP}
                   value={settings.nodeCapCount}
                   onChange={(e) => {
-                    updateSetting('nodeCapCount', Math.max(1, parseInt(e.target.value) || 1));
+                    updateSetting(
+                      'nodeCapCount',
+                      Math.max(1, Math.min(MAX_MESH_ENTITY_CAP, parseInt(e.target.value) || 1)),
+                    );
                   }}
                   disabled={!settings.nodeCapEnabled}
                   aria-labelledby="apppanel-node-cap-label"
@@ -1638,12 +2614,12 @@ export default function AppPanel({
                   id="apppanel-meshcore-contact-cap-count"
                   type="number"
                   min={1}
-                  max={10000}
+                  max={MAX_MESH_ENTITY_CAP}
                   value={settings.meshcoreContactCapCount}
                   onChange={(e) => {
                     updateSetting(
                       'meshcoreContactCapCount',
-                      Math.max(1, Math.min(10000, parseInt(e.target.value) || 1)),
+                      Math.max(1, Math.min(MAX_MESH_ENTITY_CAP, parseInt(e.target.value) || 1)),
                     );
                   }}
                   disabled={!settings.meshcoreContactCapEnabled}
@@ -2161,9 +3137,31 @@ export default function AppPanel({
           </div>
         </div>
       </SettingsCollapsible>
-
-      {/* Window — close button hides to the tray while connected. */}
-      <SettingsCollapsible title={t('appPanel.windowSection')}>
+      <AppSupportSection exporting={supportBundleExporting} onExport={handleExportSupportBundle} />
+      <AppTranslationSection />
+      <AppUnitsSection />
+      <SettingsCollapsible title={t('appPanel.updatesSection')}>
+        <div data-setting-anchor="app.updates.autoDownload" className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            id="autoUpdateDownloadEnabled"
+            checked={settings.autoUpdateDownloadEnabled}
+            onChange={(e) => {
+              updateSetting('autoUpdateDownloadEnabled', e.target.checked);
+            }}
+            aria-label={t('appPanel.autoUpdateDownload')}
+            className="accent-brand-green"
+          />
+          <label
+            htmlFor="autoUpdateDownloadEnabled"
+            className="text-ink-300 cursor-pointer text-sm"
+          >
+            {t('appPanel.autoUpdateDownload')}
+          </label>
+          <HelpTooltip text={t('appPanel.autoUpdateDownloadDesc')} />
+        </div>
+      </SettingsCollapsible>
+      <SettingsCollapsible title={t('appPanel.windowSection')} docsHref={SETTINGS_DOCS_URL}>
         <div data-setting-anchor="app.window.closeToTray" className="flex items-center gap-2">
           <input
             type="checkbox"
@@ -2202,660 +3200,12 @@ export default function AppPanel({
           <HelpTooltip text={t('appPanel.preventSleepHint')} />
         </div>
       </SettingsCollapsible>
-
-      {/* Updates — auto-download of packaged update artifacts (install stays manual). */}
-      <SettingsCollapsible title={t('appPanel.updatesSection')}>
-        <div data-setting-anchor="app.updates.autoDownload" className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            id="autoUpdateDownloadEnabled"
-            checked={settings.autoUpdateDownloadEnabled}
-            onChange={(e) => {
-              updateSetting('autoUpdateDownloadEnabled', e.target.checked);
-            }}
-            aria-label={t('appPanel.autoUpdateDownload')}
-            className="accent-brand-green"
-          />
-          <label
-            htmlFor="autoUpdateDownloadEnabled"
-            className="text-ink-300 cursor-pointer text-sm"
-          >
-            {t('appPanel.autoUpdateDownload')}
-          </label>
-          <HelpTooltip text={t('appPanel.autoUpdateDownloadDesc')} />
-        </div>
-      </SettingsCollapsible>
-
-      {/* Appearance — collapsible; preset-only colors (no text input — Electron macOS menu warnings). */}
-      <SettingsCollapsible title={t('appPanel.appearanceSection')}>
-        <div data-setting-anchor="app.appearance.reduceMotion" className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            id="reduceMotion"
-            checked={settings.reduceMotion}
-            onChange={(e) => {
-              updateSetting('reduceMotion', e.target.checked);
-            }}
-            aria-label={t('appPanel.reduceMotion')}
-            className="accent-brand-green"
-          />
-          <label htmlFor="reduceMotion" className="text-ink-300 cursor-pointer text-sm">
-            {t('appPanel.reduceMotion')}
-          </label>
-          <HelpTooltip text={t('appPanel.reduceMotionDesc')} />
-        </div>
-        <div data-setting-anchor="app.appearance.use24HourTime" className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            id="use24HourTime"
-            checked={settings.use24HourTime}
-            onChange={(e) => {
-              updateSetting('use24HourTime', e.target.checked);
-              useTimeFormatStore.getState().setUse24HourTime(e.target.checked);
-            }}
-            aria-label={t('appPanel.use24HourTime')}
-            className="accent-brand-green"
-          />
-          <label htmlFor="use24HourTime" className="text-ink-300 cursor-pointer text-sm">
-            {t('appPanel.use24HourTime')}
-          </label>
-          <HelpTooltip text={t('appPanel.use24HourTimeDesc')} />
-        </div>
-        <div data-setting-anchor="app.appearance.fontSize" className="flex flex-col gap-2">
-          <div className="flex items-center gap-2">
-            <label htmlFor="fontScale" className="text-ink-300 cursor-pointer text-sm">
-              {t('appPanel.fontSize')}
-            </label>
-            <HelpTooltip text={t('appPanel.fontSizeDesc')} />
-            <span className="text-muted ml-auto text-xs" aria-live="polite">
-              {Math.round(fontScale * 100)}%
-            </span>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              aria-label={t('appPanel.decreaseFontSize')}
-              onClick={() => {
-                updateFontScale(fontScale - FONT_SCALE_STEP);
-              }}
-              disabled={fontScale <= FONT_SCALE_MIN}
-              className="border-ink-600 text-ink-300 hover:bg-ink-600 rounded border px-2 py-1 text-sm transition-colors disabled:opacity-40"
-            >
-              −
-            </button>
-            <input
-              id="fontScale"
-              type="range"
-              min={FONT_SCALE_MIN}
-              max={FONT_SCALE_MAX}
-              step={FONT_SCALE_STEP}
-              value={fontScale}
-              aria-label={t('appPanel.fontSize')}
-              onChange={(e) => {
-                updateFontScale(Number.parseFloat(e.target.value));
-              }}
-              className="accent-brand-green flex-1"
-            />
-            <button
-              type="button"
-              aria-label={t('appPanel.increaseFontSize')}
-              onClick={() => {
-                updateFontScale(fontScale + FONT_SCALE_STEP);
-              }}
-              disabled={fontScale >= FONT_SCALE_MAX}
-              className="border-ink-600 text-ink-300 hover:bg-ink-600 rounded border px-2 py-1 text-sm transition-colors disabled:opacity-40"
-            >
-              +
-            </button>
-            <button
-              type="button"
-              aria-label={t('appPanel.resetFontSizeAria')}
-              onClick={handleResetFontScale}
-              className="text-muted hover:text-ink-300 text-xs underline transition-colors"
-            >
-              {t('appPanel.resetFontSize')}
-            </button>
-          </div>
-        </div>
-        <div data-setting-anchor="app.appearance.themePresets">
-          <ThemePicker
-            colors={themeColors}
-            surfaceId={themeSurfaceId}
-            onSurfaceSelect={handleThemeSurfaceSelect}
-            onAccentSelect={handleThemeAccentSelect}
-          />
-        </div>
-        <details
-          data-setting-anchor="app.appearance.colorScheme"
-          className="group bg-deep-black border-secondary-dark rounded-lg border"
-        >
-          <summary className="text-muted hover:bg-ink-800/40 flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-4 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
-            <span>{t('appPanel.colorScheme')}</span>
-            <DetailsChevron className="text-muted h-4 w-4 shrink-0 transition-transform group-open:rotate-180" />
-          </summary>
-          <div className="border-ink-700 space-y-3 border-t px-4 pt-1 pb-4">
-            <p className="text-muted text-xs">{t('appPanel.themeColorsApplyHint')}</p>
-            {THEME_TOKEN_META.map((meta) => {
-              const hex = themeColors[meta.key];
-              // messageActionsBarBg is hidden (opacity 0) until the "Show background"
-              // checkbox is on — fade the preview swatch to match what's actually applied.
-              const swatchOpacity =
-                meta.key === 'messageActionsBarBg' && !messageActionsBarBgVisible ? 0.15 : 1;
-              return (
-                <div
-                  key={meta.key}
-                  className="border-ink-600/80 flex flex-wrap items-center gap-2 border-b pb-2 last:border-0 last:pb-0"
-                >
-                  <span
-                    className="border-ink-600 h-6 w-6 shrink-0 rounded border"
-                    style={{ backgroundColor: hex, opacity: swatchOpacity }}
-                    title={hex}
-                    aria-hidden="true"
-                  />
-                  <div
-                    id={`theme-color-heading-${meta.key}`}
-                    className="max-w-[9rem] min-w-[6.5rem] shrink-0"
-                  >
-                    <div className="text-ink-200 text-sm font-medium">{t(meta.labelKey)}</div>
-                    <div className="text-muted text-2xs mt-0.5 leading-tight">
-                      {t(meta.descriptionKey)}
-                    </div>
-                  </div>
-                  {/* Phones (under md, SHELL_COMPACT_QUERY): wraps rather than scrolling on its
-                      own (no nested strips, #356), and the 18rem basis drops the swatches below
-                      the label. From md up the row stays on one line, as on desktop before. */}
-                  <div
-                    className="flex max-w-full min-w-0 flex-[1_1_18rem] flex-wrap gap-1 py-0.5 md:flex-1 md:flex-nowrap"
-                    role="group"
-                    aria-labelledby={`theme-color-heading-${meta.key}`}
-                  >
-                    {THEME_COLOR_PRESETS.map((p) => {
-                      const selected = p.hex === hex;
-                      const presetLabel = t(p.labelKey);
-                      return (
-                        <button
-                          key={`${meta.key}-${p.hex}`}
-                          type="button"
-                          title={presetLabel}
-                          aria-label={`${presetLabel} ${p.hex}`}
-                          aria-pressed={selected}
-                          onClick={() => {
-                            commitThemeColor(meta.key, p.hex);
-                          }}
-                          className={`focus:ring-brand-green/50 h-6 w-6 shrink-0 rounded border transition-transform hover:scale-110 focus:ring-2 focus:outline-none ${
-                            selected
-                              ? 'ring-brand-green ring-offset-deep-black ring-2 ring-offset-1'
-                              : 'border-ink-600'
-                          }`}
-                          style={{ backgroundColor: p.hex }}
-                        />
-                      );
-                    })}
-                    {meta.key === 'messageActionsBarBg' && (
-                      <label
-                        data-setting-anchor="app.appearance.messageActionsBackground"
-                        className="ml-2 flex items-center gap-1.5"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={messageActionsBarBgVisible}
-                          onChange={(e) => {
-                            const newValue = e.target.checked;
-                            setMessageActionsBarBgVisibleState(newValue);
-                            setMessageActionsBarBgVisible(newValue);
-                          }}
-                          className="h-4 w-4"
-                          aria-label={t('appPanel.messageActionsBarBgVisible')}
-                        />
-                        <span className="text-2xs text-ink-400">
-                          {t('appPanel.messageActionsBarBgVisible')}
-                        </span>
-                      </label>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            <div data-setting-anchor="app.appearance.saveTheme" className="flex gap-2">
-              <button
-                type="button"
-                onClick={handleSaveThemeSnapshot}
-                aria-label={t('appPanel.saveTheme')}
-                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors"
-              >
-                {t('appPanel.saveThemeButton')}
-              </button>
-              <button
-                type="button"
-                onClick={handleRestoreThemeSnapshot}
-                disabled={!hasSavedThemeSnapshot}
-                aria-label={t('appPanel.restoreTheme')}
-                title={hasSavedThemeSnapshot ? undefined : t('appPanel.noSavedThemeTooltip')}
-                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {t('appPanel.restoreThemeButton')}
-              </button>
-              <button
-                type="button"
-                onClick={handleResetThemeColors}
-                aria-label={t('appPanel.resetAllColors')}
-                className="bg-deep-black border-ink-600 text-ink-300 hover:bg-ink-700 flex-1 rounded-lg border px-3 py-2 text-sm font-medium transition-colors"
-              >
-                {t('appPanel.resetAllColorsButton')}
-              </button>
-            </div>
-          </div>
-        </details>
-      </SettingsCollapsible>
-
-      {/* Notifications */}
-      <SettingsCollapsible title={t('appPanel.notificationsSection')}>
-        <div data-setting-anchor="app.notifications.sound" className="flex items-center gap-3">
-          <input
-            type="checkbox"
-            id="soundNotifications"
-            checked={soundNotifEnabled}
-            onChange={(e) => {
-              setSoundNotifEnabled(e.target.checked);
-            }}
-            aria-label={t('appPanel.soundNotifications')}
-            className="accent-brand-green h-4 w-4 rounded"
-          />
-          <label htmlFor="soundNotifications" className="text-ink-300 cursor-pointer text-sm">
-            {t('appPanel.soundNotifications')}
-          </label>
-        </div>
-        <div data-setting-anchor="app.notifications.mode">
-          <ChatNotificationPolicySettings />
-        </div>
-        <div data-setting-anchor="app.notifications.sounds">
-          <NotificationSoundSettings />
-        </div>
-        <div
-          className="border-ink-700/60 space-y-2 border-t pt-2"
-          data-setting-anchor="app.notifications.meshcomWatchlist"
-        >
-          <h4 className="text-muted text-xs font-medium">
-            {t('appPanel.meshcomWatchlistHeading')}
-          </h4>
-          <MeshComCallsignWatchlistSettings />
-        </div>
-        <div className="border-ink-700/60 space-y-2 border-t pt-2">
-          <h4 className="text-muted text-xs font-medium">{t('appPanel.opsAlertsHeading')}</h4>
-          <div
-            data-setting-anchor="app.notifications.nodeSilenceAlert"
-            className="flex flex-col gap-1"
-          >
-            <label htmlFor="nodeSilenceAlertMinutes" className="text-ink-300 text-sm">
-              {t('appPanel.nodeSilenceAlertMinutes')}
-            </label>
-            <input
-              id="nodeSilenceAlertMinutes"
-              type="number"
-              min={1}
-              max={10080}
-              placeholder={t('appPanel.nodeSilenceAlertMinutesPlaceholder')}
-              aria-label={t('appPanel.nodeSilenceAlertMinutes')}
-              value={settings.nodeSilenceAlertMinutes ?? ''}
-              onChange={(e) => {
-                const raw = e.target.value.trim();
-                updateSetting(
-                  'nodeSilenceAlertMinutes',
-                  raw === '' ? null : Math.max(1, parseInt(raw, 10) || 1),
-                );
-              }}
-              className={`${INPUT_BOX_CLASS} w-40`}
-            />
-            <p className="text-muted text-xs">{t('appPanel.nodeSilenceAlertMinutesHint')}</p>
-          </div>
-          <div data-setting-anchor="app.notifications.batteryLow" className="flex flex-col gap-1">
-            <label htmlFor="nodeBatteryLowThreshold" className="text-ink-300 text-sm">
-              {t('appPanel.nodeBatteryLowThreshold')}
-            </label>
-            <input
-              id="nodeBatteryLowThreshold"
-              type="number"
-              min={1}
-              max={100}
-              aria-label={t('appPanel.nodeBatteryLowThreshold')}
-              value={settings.nodeBatteryLowThreshold}
-              onChange={(e) => {
-                updateSetting(
-                  'nodeBatteryLowThreshold',
-                  Math.min(100, Math.max(1, parseInt(e.target.value, 10) || 10)),
-                );
-              }}
-              className={`${INPUT_BOX_CLASS} w-40`}
-            />
-          </div>
-          <div data-setting-anchor="app.notifications.linkDown" className="flex items-center gap-3">
-            <input
-              type="checkbox"
-              id="notifyOnLinkDown"
-              checked={settings.notifyOnLinkDown}
-              onChange={(e) => {
-                updateSetting('notifyOnLinkDown', e.target.checked);
-              }}
-              aria-label={t('appPanel.notifyOnLinkDown')}
-              className="accent-brand-green h-4 w-4 rounded"
-            />
-            <label htmlFor="notifyOnLinkDown" className="text-ink-300 cursor-pointer text-sm">
-              {t('appPanel.notifyOnLinkDown')}
-            </label>
-          </div>
-          <div
-            data-setting-anchor="app.notifications.diagnosticErrors"
-            className="flex items-center gap-3"
-          >
-            <input
-              type="checkbox"
-              id="notifyOnDiagnosticErrors"
-              checked={settings.notifyOnDiagnosticErrors}
-              onChange={(e) => {
-                updateSetting('notifyOnDiagnosticErrors', e.target.checked);
-              }}
-              aria-label={t('appPanel.notifyOnDiagnosticErrors')}
-              className="accent-brand-green h-4 w-4 rounded"
-            />
-            <label
-              htmlFor="notifyOnDiagnosticErrors"
-              className="text-ink-300 cursor-pointer text-sm"
-            >
-              {t('appPanel.notifyOnDiagnosticErrors')}
-            </label>
-          </div>
-          <p className="text-muted text-xs">{t('appPanel.notifyOnDiagnosticErrorsHint')}</p>
-        </div>
-        {hasRrcPanel && (
-          <div data-setting-anchor="app.notifications.rrcUnreadAll" className="space-y-1">
-            <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                id="rrcUnreadAllRoomMessages"
-                checked={settings.rrcUnreadAllRoomMessages}
-                onChange={(e) => {
-                  updateSetting('rrcUnreadAllRoomMessages', e.target.checked);
-                }}
-                aria-label={t('appPanel.rrcUnreadAllRoomMessages')}
-                className="accent-brand-green h-4 w-4 rounded"
-              />
-              <label
-                htmlFor="rrcUnreadAllRoomMessages"
-                className="text-ink-300 cursor-pointer text-sm"
-              >
-                {t('appPanel.rrcUnreadAllRoomMessages')}
-              </label>
-            </div>
-            <p className="text-muted pl-7 text-xs leading-relaxed">
-              {t('appPanel.rrcUnreadAllRoomMessagesHint')}
-            </p>
-          </div>
-        )}
-      </SettingsCollapsible>
-
-      <AppTranslationSection />
-      <AppAiSection />
-
-      {/* Data Management */}
-      <SettingsCollapsible
-        title={t('appPanel.dataManagementSection')}
-        description={t('appPanel.dataManagementDesc')}
-      >
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-          <button
-            data-setting-anchor="app.data.exportDatabase"
-            type="button"
-            aria-label={t('appPanel.exportDatabase')}
-            onClick={async () => {
-              try {
-                console.debug('[AppPanel] exportDb');
-                const path = await window.electronAPI.db.exportDb();
-                if (path) {
-                  addToast(t('appPanel.exportedTo', { path }), 'success');
-                }
-              } catch (err) {
-                console.warn('mcL0372 [AppPanel] export failed ' + errLikeToLogString(err));
-                addToast(
-                  t('appPanel.exportFailed', {
-                    message: err instanceof Error ? err.message : t('appPanel.unknownError'),
-                  }),
-                  'error',
-                );
-              }
-            }}
-            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
-          >
-            {t('appPanel.exportDatabaseButton')}
-          </button>
-
-          <button
-            data-setting-anchor="app.data.copyDebugSnapshot"
-            type="button"
-            aria-label={t('appPanel.copyDebugSnapshot')}
-            onClick={async () => {
-              try {
-                const copied = await copyDebugSnapshotToClipboard();
-                if (copied) {
-                  addToast(t('appPanel.debugSnapshotCopied'), 'success');
-                } else {
-                  addToast(t('appPanel.debugSnapshotFailed'), 'error');
-                }
-              } catch (err) {
-                console.warn('mcL0373 [AppPanel] debug snapshot failed ' + errLikeToLogString(err));
-                addToast(t('appPanel.debugSnapshotFailed'), 'error');
-              }
-            }}
-            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
-          >
-            {t('appPanel.copyDebugSnapshotButton')}
-          </button>
-
-          <button
-            data-setting-anchor="app.data.importMerge"
-            type="button"
-            aria-label={t('appPanel.importMerge')}
-            onClick={async () => {
-              try {
-                console.debug('[AppPanel] importDb');
-                const result = await window.electronAPI.db.importDb();
-                if (result) {
-                  addToast(
-                    t('appPanel.dbMerged', {
-                      nodesAdded: result.nodesAdded,
-                      messagesAdded: result.messagesAdded,
-                    }),
-                    'success',
-                  );
-                }
-              } catch (err) {
-                console.warn('mcL0374 [AppPanel] import failed ' + errLikeToLogString(err));
-                const schemaTooNew =
-                  err instanceof Error ? parseDatabaseSchemaTooNewFromMessage(err.message) : null;
-                addToast(
-                  schemaTooNew
-                    ? t('appPanel.importSchemaTooNew', {
-                        dbVersion: schemaTooNew.dbVersion,
-                        appVersion: schemaTooNew.appVersion,
-                      })
-                    : t('appPanel.importFailed', {
-                        message: err instanceof Error ? err.message : t('appPanel.unknownError'),
-                      }),
-                  'error',
-                );
-              }
-            }}
-            className="bg-secondary-dark text-ink-300 hover:bg-ink-600 rounded-lg px-4 py-3 text-sm font-medium transition-colors"
-          >
-            {t('appPanel.importMergeButton')}
-          </button>
-        </div>
-      </SettingsCollapsible>
-
-      <AppSupportSection exporting={supportBundleExporting} onExport={handleExportSupportBundle} />
-
-      {isLoraBlocklistProtocol(protocol) ? (
-        <div data-setting-anchor="app.blockedNodes">
-          <LoraBlockedNodesSection protocol={protocol} nodes={nodesProp} />
-        </div>
-      ) : null}
-
-      <details className="group rounded-lg border border-red-900/40 bg-red-950/10">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-4 py-3 hover:bg-red-950/30 [&::-webkit-details-marker]:hidden">
-          <h3 className="text-sm font-semibold text-red-200">{t('mecp.section.title')}</h3>
-          <DetailsChevron className="text-muted h-4 w-4 shrink-0 transition-transform group-open:rotate-180" />
-        </summary>
-        <div className="space-y-3 border-t border-red-900/40 px-4 pt-3 pb-4">
-          <div className="space-y-1">
-            <p className="text-muted text-xs leading-relaxed">{t('mecp.section.hint')}</p>
-            <p className="text-muted text-xs">
-              {t('mecp.section.protocolVersion', { version: MECP_PROTOCOL_VERSION })}
-            </p>
-            <div className="flex flex-wrap gap-x-3 gap-y-1">
-              <a
-                href="https://mecp.radio/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-brand-green text-xs underline-offset-2 hover:underline"
-                aria-label={t('mecp.section.learnMore')}
-              >
-                {t('mecp.section.learnMore')}
-              </a>
-              <a
-                href="https://github.com/mecp-org/MECP"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-muted text-xs underline-offset-2 hover:underline"
-                aria-label={t('mecp.section.protocolSource')}
-              >
-                {t('mecp.section.protocolSource')}
-              </a>
-            </div>
-          </div>
-          <div data-setting-anchor="app.mecp.showComposeButton" className="space-y-1">
-            <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                id="mecpComposeEnabled"
-                checked={settings.mecpComposeEnabled}
-                onChange={(e) => {
-                  updateSetting('mecpComposeEnabled', e.target.checked);
-                }}
-                aria-label={t('mecp.section.showComposeButtons')}
-                className="accent-brand-green h-4 w-4 rounded"
-              />
-              <label htmlFor="mecpComposeEnabled" className="text-ink-300 cursor-pointer text-sm">
-                {t('mecp.section.showComposeButtons')}
-              </label>
-            </div>
-            <p className="text-muted pl-7 text-xs leading-relaxed">
-              {t('mecp.section.showComposeButtonsHint')}
-            </p>
-          </div>
-          <div data-setting-anchor="app.mecp.standingAlert" className="space-y-1">
-            <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                id="mecpStandingAlertEnabled"
-                checked={settings.mecpStandingAlertEnabled}
-                onChange={(e) => {
-                  updateSetting('mecpStandingAlertEnabled', e.target.checked);
-                }}
-                aria-label={t('mecp.section.standingAlert')}
-                className="accent-brand-green h-4 w-4 rounded"
-              />
-              <label
-                htmlFor="mecpStandingAlertEnabled"
-                className="text-ink-300 cursor-pointer text-sm"
-              >
-                {t('mecp.section.standingAlert')}
-              </label>
-            </div>
-            <p className="text-muted pl-7 text-xs leading-relaxed">
-              {t('mecp.section.standingAlertHint')}
-            </p>
-          </div>
-          <div data-setting-anchor="app.mecp.repeatAlert" className="flex flex-col gap-1 pl-7">
-            <label htmlFor="mecpRepeatAlertMinutes" className="text-ink-300 text-sm">
-              {t('appPanel.mecpRepeatAlertMinutes')}
-            </label>
-            <input
-              id="mecpRepeatAlertMinutes"
-              type="number"
-              min={1}
-              max={MECP_REPEAT_ALERT_MAX_MINUTES}
-              disabled={!settings.mecpStandingAlertEnabled}
-              placeholder={t('appPanel.mecpRepeatAlertMinutesPlaceholder')}
-              aria-label={t('appPanel.mecpRepeatAlertMinutes')}
-              value={settings.mecpRepeatAlertMinutes ?? ''}
-              onChange={(e) => {
-                const raw = e.target.value.trim();
-                updateSetting(
-                  'mecpRepeatAlertMinutes',
-                  raw === ''
-                    ? null
-                    : Math.min(MECP_REPEAT_ALERT_MAX_MINUTES, Math.max(1, parseInt(raw, 10) || 1)),
-                );
-              }}
-              className={`${INPUT_BOX_CLASS} w-40 disabled:opacity-50`}
-            />
-            <p className="text-muted text-xs">{t('appPanel.mecpRepeatAlertMinutesHint')}</p>
-          </div>
-          <div data-setting-anchor="app.mecp.blockedSenders">
-            <MecpBlockedSendersSection />
-          </div>
-          <button
-            data-setting-anchor="app.mecp.exportLog"
-            type="button"
-            disabled={mecpExportBusy}
-            className="border-ink-600 bg-ink-900/60 text-ink-200 hover:bg-ink-800 rounded-lg border px-3 py-2 text-sm disabled:opacity-50"
-            aria-label={t('mecp.exportLog')}
-            onClick={() => {
-              if (mecpExportBusy) return;
-              setMecpExportBusy(true);
-              void window.electronAPI.mecp
-                .exportReceivedLog()
-                .then((res) => {
-                  if (res.success) {
-                    addToast(
-                      res.path
-                        ? t('mecp.exportLogSuccessPath', { path: res.path })
-                        : t('mecp.exportLogSuccess'),
-                      'success',
-                    );
-                    return;
-                  }
-                  if (res.reason === 'empty') {
-                    addToast(t('mecp.exportLogEmpty'), 'info');
-                    return;
-                  }
-                  if (res.reason === 'cancelled') return;
-                  addToast(t('mecp.exportLogFailed'), 'error');
-                })
-                .catch((err: unknown) => {
-                  console.warn(
-                    'mcL0375 [AppPanel] MECP export failed',
-                    err instanceof Error ? err.message : err,
-                  );
-                  addToast(t('mecp.exportLogFailed'), 'error');
-                })
-                .finally(() => {
-                  setMecpExportBusy(false);
-                });
-            }}
-          >
-            {t('mecp.exportLog')}
-          </button>
-          <div data-setting-anchor="app.mecp.rebroadcast">
-            <MecpRebroadcastSettings />
-          </div>
-        </div>
-      </details>
-
-      {/* Danger Zone — collapsible; same pattern as Appearance → Color scheme */}
+      <AppStorageCleanupSection />
       <SettingsCollapsible
         variant="danger"
         title={t('appPanel.dangerZoneSection')}
         description={t('appPanel.destructiveActions')}
+        docsHref={SETTINGS_DATA_DOCS_URL}
       >
         <p className="text-xs text-red-400/80">{t('appPanel.dangerZoneIntro')}</p>
 
@@ -2890,32 +3240,34 @@ export default function AppPanel({
           </button>
         </div>
 
-        <div className="space-y-2 border-t border-red-900/50 pt-4">
-          <div className="text-xs font-medium text-red-400/90">
-            {t('appPanel.dangerZoneGpsHeading')}
+        {hasNodeDbReset && (
+          <div className="space-y-2 border-t border-red-900/50 pt-4">
+            <div className="text-xs font-medium text-red-400/90">
+              {t('appPanel.dangerZoneGpsHeading')}
+            </div>
+            <p className="text-muted text-xs leading-relaxed">{t('appPanel.dangerZoneGpsDesc')}</p>
+            <button
+              data-setting-anchor="app.danger.clearGpsData"
+              type="button"
+              aria-label={t('appPanel.clearGpsData')}
+              onClick={() => {
+                executeWithConfirmation({
+                  actionId: 'clearGpsData',
+                  title: t('appPanel.clearGpsData'),
+                  message: t('appPanel.clearGpsDataConfirm'),
+                  confirmLabel: t('appPanel.clearGpsData'),
+                  danger: true,
+                  action: async () => {
+                    await window.electronAPI.db.clearNodePositions();
+                  },
+                });
+              }}
+              className={buttonClassName('danger', 'md')}
+            >
+              {t('appPanel.clearGpsData')}
+            </button>
           </div>
-          <p className="text-muted text-xs leading-relaxed">{t('appPanel.dangerZoneGpsDesc')}</p>
-          <button
-            data-setting-anchor="app.danger.clearGpsData"
-            type="button"
-            aria-label={t('appPanel.clearGpsData')}
-            onClick={() => {
-              executeWithConfirmation({
-                actionId: 'clearGpsData',
-                title: t('appPanel.clearGpsData'),
-                message: t('appPanel.clearGpsDataConfirm'),
-                confirmLabel: t('appPanel.clearGpsData'),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.clearNodePositions();
-                },
-              });
-            }}
-            className={buttonClassName('danger', 'md')}
-          >
-            {t('appPanel.clearGpsData')}
-          </button>
-        </div>
+        )}
 
         <div className="space-y-2 border-t border-red-900/50 pt-4">
           <div className="text-xs font-medium text-red-400/90">
@@ -2976,282 +3328,311 @@ export default function AppPanel({
           </button>
         </div>
 
-        {/* Nodes */}
-        <div className="space-y-3 border-t border-red-900/50 pt-4">
-          <div className="text-xs font-medium text-red-400/90">
-            {t('appPanel.dangerZoneNodesHeading')}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="apppanel-delete-age-days" className="text-ink-300 text-sm">
-              {t('appPanel.deleteNodesOlderThanLabel')}
-            </label>
-            <input
-              id="apppanel-delete-age-days"
-              type="number"
-              min={1}
-              value={settings.deleteNodesDays}
-              onChange={(e) => {
-                updateSetting('deleteNodesDays', Math.max(1, parseInt(e.target.value) || 1));
-              }}
-              aria-label={t('appPanel.deleteNodesOlderThanAria', {
-                days: settings.deleteNodesDays,
-              })}
-              className="bg-app-bg text-body text-ink-200 h-8 w-20 rounded-lg border border-red-800/60 px-2.5 text-right focus:border-red-500 focus:outline-none pointer-coarse:h-10"
-            />
-            <span className="text-ink-300 text-sm">{t('common.days')}</span>
-            <button
-              data-setting-anchor="app.danger.deleteOldNodes"
-              type="button"
-              aria-label={t('appPanel.deleteOldNodes')}
-              onClick={() => {
-                executeWithConfirmation({
-                  actionId: 'deleteOldNodes',
-                  title: t('appPanel.deleteOldNodes'),
-                  message: t('appPanel.deleteOldNodesConfirm', {
-                    days: settings.deleteNodesDays,
-                    count: settings.deleteNodesDays,
-                  }),
-                  confirmLabel: t('appPanel.deleteOldNodes'),
-                  danger: true,
-                  action: async () => {
-                    await window.electronAPI.db.deleteNodesByAge(settings.deleteNodesDays);
-                  },
-                });
-              }}
-              className={buttonClassName('danger', 'md')}
-            >
-              {t('appPanel.deleteOldNodes')}
-            </button>
-          </div>
-          <button
-            data-setting-anchor="app.danger.pruneMqttOnlyNodes"
-            type="button"
-            aria-label={t('appPanel.pruneMqttOnlyNodes')}
-            onClick={() => {
-              executeWithConfirmation({
-                actionId: 'pruneMqttOnlyNodes',
-                title: t('appPanel.pruneMqttOnlyNodes'),
-                message: t('appPanel.pruneMqttOnlyNodesConfirm'),
-                confirmLabel: t('appPanel.pruneMqttNodesConfirmLabel'),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.deleteNodesBySource('mqtt');
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            {t('appPanel.pruneMqttOnlyNodes')}
-          </button>
-          <button
-            data-setting-anchor="app.danger.pruneUnnamedNodes"
-            type="button"
-            aria-label={t('appPanel.pruneUnnamedNodes')}
-            onClick={() => {
-              executeWithConfirmation({
-                actionId: 'pruneUnnamedNodes',
-                title: t('appPanel.pruneUnnamedNodes'),
-                message: t('appPanel.pruneUnnamedNodesConfirm'),
-                confirmLabel: t('appPanel.pruneUnnamedNodes'),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.deleteNodesWithoutLongname();
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            {t('appPanel.pruneUnnamedNodes')}
-          </button>
-          <button
-            data-setting-anchor="app.danger.pruneNoFixNodes"
-            type="button"
-            aria-label={t('appPanel.pruneNoFixNodes')}
-            onClick={() => {
-              const zeroIslandNodes = Array.from(resolveNodes().values()).filter(
-                (n) => Math.abs(n.latitude ?? 0) < 0.5 && Math.abs(n.longitude ?? 0) < 0.5,
-              );
-              if (zeroIslandNodes.length === 0) {
-                addToast(t('appPanel.noNoFixNodes'), 'success');
-                return;
-              }
-              executeWithConfirmation({
-                actionId: 'pruneNoFixNodes',
-                title: t('appPanel.pruneNoFixNodesTitle'),
-                message: t('appPanel.pruneNoFixNodesConfirm', {
-                  count: zeroIslandNodes.length,
-                }),
-                confirmLabel: t('appPanel.pruneNoFixDeleteConfirm', {
-                  count: zeroIslandNodes.length,
-                }),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.deleteNodesBatch(
-                    zeroIslandNodes.map((n) => n.node_id),
-                  );
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            <div className="font-medium">{t('appPanel.pruneNoFixNodesTitle')}</div>
-            <div className="text-muted text-xs font-normal">{t('appPanel.pruneNoFixSubtitle')}</div>
-          </button>
-          <button
-            data-setting-anchor="app.danger.pruneDistantNodes"
-            type="button"
-            aria-label={t('appPanel.pruneDistantNodes')}
-            onClick={() => {
-              const nodes = resolveNodes();
-              const homeNode = myNodeNum != null ? nodes.get(myNodeNum) : undefined;
-              const homeLat = homeNode?.latitude ?? ourPosition?.lat;
-              const homeLon = homeNode?.longitude ?? ourPosition?.lon;
-              const hasHome =
-                homeLat != null && homeLon != null && (homeLat !== 0 || homeLon !== 0);
-              if (!hasHome) {
-                addToast(t('appPanel.noGpsPosition'), 'error');
-                return;
-              }
-              const maxKm =
-                settings.distanceUnit === 'miles'
-                  ? settings.distanceFilterMax * 1.60934
-                  : settings.distanceFilterMax;
-              const distantNodes = Array.from(nodes.values()).filter((n) => {
-                if (n.node_id === myNodeNum) return false;
-                if (n.latitude == null || n.longitude == null) return false;
-                const d = haversineDistanceKm(homeLat, homeLon, n.latitude, n.longitude);
-                return d > maxKm;
-              });
-              if (distantNodes.length === 0) {
-                addToast(t('appPanel.noNodesAboveDistance'), 'success');
-                return;
-              }
-              executeWithConfirmation({
-                actionId: 'pruneDistantNodes',
-                title: t('appPanel.pruneDistantNodesTitle'),
-                message: t('appPanel.pruneDistantNodesConfirm', {
-                  count: distantNodes.length,
-                  distance: settings.distanceFilterMax,
-                  unit: settings.distanceUnit,
-                }),
-                confirmLabel: t('appPanel.pruneDistantDeleteConfirm', {
-                  count: distantNodes.length,
-                }),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.deleteNodesBatch(distantNodes.map((n) => n.node_id));
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            <div className="font-medium">{t('appPanel.pruneDistantNodesTitle')}</div>
-            <div className="text-muted text-xs font-normal">
-              {t('appPanel.pruneDistantSubtitle')}
+        {/* Nodes (Meshtastic SQLite `nodes` pruners are capability-gated; MeshCore/MeshCom clear their own contact tables) */}
+        {hasLoraNodeDangerActions && (
+          <div className="space-y-3 border-t border-red-900/50 pt-4">
+            <div className="text-xs font-medium text-red-400/90">
+              {t('appPanel.dangerZoneNodesHeading')}
             </div>
-          </button>
-          <button
-            data-setting-anchor="app.danger.pruneOfflineNodes"
-            type="button"
-            aria-label={t('appPanel.pruneOfflineNodes')}
-            onClick={() => {
-              const offlineNodes = Array.from(resolveNodes().values()).filter(
-                (n) =>
-                  n.node_id !== myNodeNum &&
-                  !n.favorited &&
-                  getNodeStatus(n.last_heard, nodeStaleThresholdMs, nodeOfflineThresholdMs) ===
-                    'offline',
-              );
-              if (offlineNodes.length === 0) {
-                addToast(t('appPanel.noOfflineNodes'), 'success');
-                return;
-              }
-              const offlineDays = Math.round(nodeOfflineThresholdMs / (24 * 60 * 60 * 1000));
-              executeWithConfirmation({
-                actionId: 'pruneOfflineNodes',
-                title: t('appPanel.pruneOfflineNodesTitle'),
-                message: t('appPanel.pruneOfflineNodesConfirm', {
-                  count: offlineNodes.length,
-                  days: offlineDays,
-                  daysLabel: offlineDays === 1 ? t('appPanel.daySingular') : t('common.days'),
-                }),
-                confirmLabel: t('appPanel.pruneOfflineDeleteConfirm', {
-                  count: offlineNodes.length,
-                }),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.deleteNodesBatch(offlineNodes.map((n) => n.node_id));
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            <div className="font-medium">{t('appPanel.pruneOfflineNodesTitle')}</div>
-            <div className="text-muted text-xs font-normal">
-              {t('appPanel.pruneOfflineSubtitle', {
-                days: Math.round(nodeOfflineThresholdMs / (24 * 60 * 60 * 1000)),
-              })}
-            </div>
-          </button>
-          <button
-            data-setting-anchor="app.danger.clearAllNodes"
-            type="button"
-            aria-label={t('appPanel.clearAllNodesButton', { count: nodeCount })}
-            onClick={() => {
-              executeWithConfirmation({
-                actionId: 'clearNodes',
-                title: t('appPanel.clearAllNodesButton', { count: nodeCount }),
-                message: t('appPanel.clearNodesConfirm', { count: nodeCount }),
-                confirmLabel: t('appPanel.clearNodesConfirmLabel', { count: nodeCount }),
-                danger: true,
-                action: async () => {
-                  await window.electronAPI.db.clearNodes();
-                },
-              });
-            }}
-            className={DANGER_ROW_CLASS}
-          >
-            {t('appPanel.clearAllNodesButton', { count: nodeCount })}
-          </button>
-
-          {/* MeshCore contacts cleanup */}
-          {protocol === 'meshcore' && (
-            <button
-              data-setting-anchor="app.danger.deleteContactsWithoutPubkeys"
-              type="button"
-              aria-label={t('appPanel.deleteNodesWithoutPubkeys')}
-              onClick={() => {
-                executeWithConfirmation({
-                  actionId: 'deleteContactsNoPubkeys',
-                  title: t('appPanel.deleteContactsNoPubkeysTitle'),
-                  message: t('appPanel.deleteContactsNoPubkeysConfirm'),
-                  confirmLabel: t('appPanel.deleteContactsNoPubkeysConfirmButton'),
-                  danger: true,
-                  action: async () => {
-                    const result =
-                      await window.electronAPI.db.deleteMeshcoreContactsWithoutPubkey();
-                    addToast(
-                      t('appPanel.deletedContactsNoPubkey', {
-                        deleted: result.deleted,
-                        excludedStubCount: result.excludedStubCount,
-                      }),
-                      'success',
+            {hasNodeDbReset && (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="apppanel-delete-age-days" className="text-ink-300 text-sm">
+                    {t('appPanel.deleteNodesOlderThanLabel')}
+                  </label>
+                  <input
+                    id="apppanel-delete-age-days"
+                    type="number"
+                    min={1}
+                    value={settings.deleteNodesDays}
+                    onChange={(e) => {
+                      updateSetting('deleteNodesDays', Math.max(1, parseInt(e.target.value) || 1));
+                    }}
+                    aria-label={t('appPanel.deleteNodesOlderThanAria', {
+                      days: settings.deleteNodesDays,
+                    })}
+                    className="bg-app-bg text-body text-ink-200 h-8 w-20 rounded-lg border border-red-800/60 px-2.5 text-right focus:border-red-500 focus:outline-none pointer-coarse:h-10"
+                  />
+                  <span className="text-ink-300 text-sm">{t('common.days')}</span>
+                  <button
+                    data-setting-anchor="app.danger.deleteOldNodes"
+                    type="button"
+                    aria-label={t('appPanel.deleteOldNodes')}
+                    onClick={() => {
+                      executeWithConfirmation({
+                        actionId: 'deleteOldNodes',
+                        title: t('appPanel.deleteOldNodes'),
+                        message: t('appPanel.deleteOldNodesConfirm', {
+                          days: settings.deleteNodesDays,
+                          count: settings.deleteNodesDays,
+                        }),
+                        confirmLabel: t('appPanel.deleteOldNodes'),
+                        danger: true,
+                        action: async () => {
+                          await window.electronAPI.db.deleteNodesByAge(settings.deleteNodesDays);
+                        },
+                      });
+                    }}
+                    className={buttonClassName('danger', 'md')}
+                  >
+                    {t('appPanel.deleteOldNodes')}
+                  </button>
+                </div>
+                <button
+                  data-setting-anchor="app.danger.pruneMqttOnlyNodes"
+                  type="button"
+                  aria-label={t('appPanel.pruneMqttOnlyNodes')}
+                  onClick={() => {
+                    executeWithConfirmation({
+                      actionId: 'pruneMqttOnlyNodes',
+                      title: t('appPanel.pruneMqttOnlyNodes'),
+                      message: t('appPanel.pruneMqttOnlyNodesConfirm'),
+                      confirmLabel: t('appPanel.pruneMqttNodesConfirmLabel'),
+                      danger: true,
+                      action: async () => {
+                        await window.electronAPI.db.deleteNodesBySource('mqtt');
+                      },
+                    });
+                  }}
+                  className={DANGER_ROW_CLASS}
+                >
+                  {t('appPanel.pruneMqttOnlyNodes')}
+                </button>
+                <button
+                  data-setting-anchor="app.danger.pruneUnnamedNodes"
+                  type="button"
+                  aria-label={t('appPanel.pruneUnnamedNodes')}
+                  onClick={() => {
+                    executeWithConfirmation({
+                      actionId: 'pruneUnnamedNodes',
+                      title: t('appPanel.pruneUnnamedNodes'),
+                      message: t('appPanel.pruneUnnamedNodesConfirm'),
+                      confirmLabel: t('appPanel.pruneUnnamedNodes'),
+                      danger: true,
+                      action: async () => {
+                        await window.electronAPI.db.deleteNodesWithoutLongname();
+                      },
+                    });
+                  }}
+                  className={DANGER_ROW_CLASS}
+                >
+                  {t('appPanel.pruneUnnamedNodes')}
+                </button>
+                <button
+                  data-setting-anchor="app.danger.pruneNoFixNodes"
+                  type="button"
+                  aria-label={t('appPanel.pruneNoFixNodes')}
+                  onClick={() => {
+                    const zeroIslandNodes = Array.from(resolveNodes().values()).filter(
+                      (n) => Math.abs(n.latitude ?? 0) < 0.5 && Math.abs(n.longitude ?? 0) < 0.5,
                     );
+                    if (zeroIslandNodes.length === 0) {
+                      addToast(t('appPanel.noNoFixNodes'), 'success');
+                      return;
+                    }
+                    executeWithConfirmation({
+                      actionId: 'pruneNoFixNodes',
+                      title: t('appPanel.pruneNoFixNodesTitle'),
+                      message: t('appPanel.pruneNoFixNodesConfirm', {
+                        count: zeroIslandNodes.length,
+                      }),
+                      confirmLabel: t('appPanel.pruneNoFixDeleteConfirm', {
+                        count: zeroIslandNodes.length,
+                      }),
+                      danger: true,
+                      action: async () => {
+                        await window.electronAPI.db.deleteNodesBatch(
+                          zeroIslandNodes.map((n) => n.node_id),
+                        );
+                      },
+                    });
+                  }}
+                  className={DANGER_ROW_CLASS}
+                >
+                  <div className="font-medium">{t('appPanel.pruneNoFixNodesTitle')}</div>
+                  <div className="text-muted text-xs font-normal">
+                    {t('appPanel.pruneNoFixSubtitle')}
+                  </div>
+                </button>
+                <button
+                  data-setting-anchor="app.danger.pruneDistantNodes"
+                  type="button"
+                  aria-label={t('appPanel.pruneDistantNodes')}
+                  onClick={() => {
+                    const nodes = resolveNodes();
+                    const homeNode = myNodeNum != null ? nodes.get(myNodeNum) : undefined;
+                    const homeLat = homeNode?.latitude ?? ourPosition?.lat;
+                    const homeLon = homeNode?.longitude ?? ourPosition?.lon;
+                    const hasHome =
+                      homeLat != null && homeLon != null && (homeLat !== 0 || homeLon !== 0);
+                    if (!hasHome) {
+                      addToast(t('appPanel.noGpsPosition'), 'error');
+                      return;
+                    }
+                    const exactRadius = distanceExactRef.current;
+                    const maxKm = distanceUnit === 'miles' ? milesToKm(exactRadius) : exactRadius;
+                    const distantNodes = Array.from(nodes.values()).filter((n) => {
+                      if (n.node_id === myNodeNum) return false;
+                      if (n.latitude == null || n.longitude == null) return false;
+                      const d = haversineDistanceKm(homeLat, homeLon, n.latitude, n.longitude);
+                      return d > maxKm;
+                    });
+                    if (distantNodes.length === 0) {
+                      addToast(t('appPanel.noNodesAboveDistance'), 'success');
+                      return;
+                    }
+                    executeWithConfirmation({
+                      actionId: 'pruneDistantNodes',
+                      title: t('appPanel.pruneDistantNodesTitle'),
+                      message: t('appPanel.pruneDistantNodesConfirm', {
+                        count: distantNodes.length,
+                        distance: settings.distanceFilterMax,
+                        unit: distanceUnit,
+                      }),
+                      confirmLabel: t('appPanel.pruneDistantDeleteConfirm', {
+                        count: distantNodes.length,
+                      }),
+                      danger: true,
+                      action: async () => {
+                        await window.electronAPI.db.deleteNodesBatch(
+                          distantNodes.map((n) => n.node_id),
+                        );
+                      },
+                    });
+                  }}
+                  className={DANGER_ROW_CLASS}
+                >
+                  <div className="font-medium">{t('appPanel.pruneDistantNodesTitle')}</div>
+                  <div className="text-muted text-xs font-normal">
+                    {t('appPanel.pruneDistantSubtitle')}
+                  </div>
+                </button>
+                <button
+                  data-setting-anchor="app.danger.pruneOfflineNodes"
+                  type="button"
+                  aria-label={t('appPanel.pruneOfflineNodes')}
+                  onClick={() => {
+                    const offlineNodes = Array.from(resolveNodes().values()).filter(
+                      (n) =>
+                        n.node_id !== myNodeNum &&
+                        !n.favorited &&
+                        getNodeStatus(
+                          n.last_heard,
+                          nodeStaleThresholdMs,
+                          nodeOfflineThresholdMs,
+                        ) === 'offline',
+                    );
+                    if (offlineNodes.length === 0) {
+                      addToast(t('appPanel.noOfflineNodes'), 'success');
+                      return;
+                    }
+                    const offlineDays = Math.round(nodeOfflineThresholdMs / (24 * 60 * 60 * 1000));
+                    executeWithConfirmation({
+                      actionId: 'pruneOfflineNodes',
+                      title: t('appPanel.pruneOfflineNodesTitle'),
+                      message: t('appPanel.pruneOfflineNodesConfirm', {
+                        count: offlineNodes.length,
+                        days: offlineDays,
+                        daysLabel: offlineDays === 1 ? t('appPanel.daySingular') : t('common.days'),
+                      }),
+                      confirmLabel: t('appPanel.pruneOfflineDeleteConfirm', {
+                        count: offlineNodes.length,
+                      }),
+                      danger: true,
+                      action: async () => {
+                        await window.electronAPI.db.deleteNodesBatch(
+                          offlineNodes.map((n) => n.node_id),
+                        );
+                      },
+                    });
+                  }}
+                  className={DANGER_ROW_CLASS}
+                >
+                  <div className="font-medium">{t('appPanel.pruneOfflineNodesTitle')}</div>
+                  <div className="text-muted text-xs font-normal">
+                    {t('appPanel.pruneOfflineSubtitle', {
+                      days: Math.round(nodeOfflineThresholdMs / (24 * 60 * 60 * 1000)),
+                    })}
+                  </div>
+                </button>
+              </>
+            )}
+            <button
+              data-setting-anchor="app.danger.clearAllNodes"
+              type="button"
+              aria-label={t('appPanel.clearAllNodesButton', { count: nodeCount })}
+              onClick={() => {
+                executeWithConfirmation({
+                  actionId: 'clearNodes',
+                  title: t('appPanel.clearAllNodesButton', { count: nodeCount }),
+                  message: t('appPanel.clearNodesConfirm', { count: nodeCount }),
+                  confirmLabel: t('appPanel.clearNodesConfirmLabel', { count: nodeCount }),
+                  danger: true,
+                  action: async () => {
+                    if (hasMeshcomDeviceCommands) {
+                      // MeshCom nodes are its saved contacts; `db.clearNodes` is Meshtastic-only.
+                      await window.electronAPI.db.clearMeshcomContacts(meshcomPersistIdentityId());
+                      return;
+                    }
+                    if (hasCompanionContactManagementConfig) {
+                      // MeshCore contacts live in `meshcore_contacts`; never wipe Meshtastic's `nodes`.
+                      await window.electronAPI.db.clearMeshcoreContacts(
+                        getIdentityIdForProtocolClear('meshcore'),
+                      );
+                      return;
+                    }
+                    if (hasNodeDbReset) {
+                      await window.electronAPI.db.clearNodes();
+                    }
                   },
                 });
               }}
               className={DANGER_ROW_CLASS}
             >
-              <div className="font-medium">{t('appPanel.deleteContactsNoPubkeysTitle')}</div>
-              <div className="text-muted text-xs font-normal">
-                {t('appPanel.deleteContactsWithoutPubkeysSubtitle')}
-              </div>
+              {t('appPanel.clearAllNodesButton', { count: nodeCount })}
             </button>
-          )}
-        </div>
+
+            {/* MeshCore contacts cleanup */}
+            {hasCompanionContactManagementConfig && (
+              <button
+                data-setting-anchor="app.danger.deleteContactsWithoutPubkeys"
+                type="button"
+                aria-label={t('appPanel.deleteNodesWithoutPubkeys')}
+                onClick={() => {
+                  executeWithConfirmation({
+                    actionId: 'deleteContactsNoPubkeys',
+                    title: t('appPanel.deleteContactsNoPubkeysTitle'),
+                    message: t('appPanel.deleteContactsNoPubkeysConfirm'),
+                    confirmLabel: t('appPanel.deleteContactsNoPubkeysConfirmButton'),
+                    danger: true,
+                    action: async () => {
+                      const result =
+                        await window.electronAPI.db.deleteMeshcoreContactsWithoutPubkey(
+                          getIdentityIdForProtocolClear('meshcore'),
+                        );
+                      addToast(
+                        t('appPanel.deletedContactsNoPubkey', {
+                          deleted: result.deleted,
+                          excludedStubCount: result.excludedStubCount,
+                        }),
+                        'success',
+                      );
+                    },
+                  });
+                }}
+                className={DANGER_ROW_CLASS}
+              >
+                <div className="font-medium">{t('appPanel.deleteContactsNoPubkeysTitle')}</div>
+                <div className="text-muted text-xs font-normal">
+                  {t('appPanel.deleteContactsWithoutPubkeysSubtitle')}
+                </div>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Reticulum contacts */}
-        {protocol === 'reticulum' && (
+        {hasReticulumPeersList && (
           <div className="space-y-2 border-t border-red-900/50 pt-4">
             <div className="text-xs font-medium text-red-400/90">
               {t('appPanel.dangerZoneReticulumHeading')}
@@ -3349,6 +3730,40 @@ export default function AppPanel({
                 });
                 return;
               }
+              if (protocol === 'meshcom') {
+                const isAll = clearChannelTarget === CLEAR_ALL_CHANNELS_VALUE;
+                const channelName = isAll ? '' : getChannelLabel(clearChannelTarget);
+                executeWithConfirmation({
+                  actionId: 'clearMessages',
+                  title: t('appPanel.clearMessagesTitle'),
+                  message: isAll
+                    ? t('appPanel.clearMessagesAllConfirm', { count: messageCount })
+                    : t('appPanel.clearMessagesChannelConfirm', { channel: channelName }),
+                  confirmLabel: isAll
+                    ? t('appPanel.clearMessagesAllConfirmLabel', { count: messageCount })
+                    : t('appPanel.clearMessagesChannelConfirmLabel', { channel: channelName }),
+                  danger: true,
+                  messageClearMeta: isAll
+                    ? { clearedAll: true, replaceFromDb: true, messagesMode: 'replace' }
+                    : {
+                        clearedChannel: clearChannelTarget,
+                        replaceFromDb: true,
+                        messagesMode: 'replace',
+                      },
+                  action: async () => {
+                    const identityId = meshcomPersistIdentityId();
+                    if (isAll) {
+                      await window.electronAPI.db.clearMeshcomMessages(identityId);
+                    } else {
+                      await window.electronAPI.db.clearMeshcomMessagesByChannel(
+                        clearChannelTarget,
+                        identityId,
+                      );
+                    }
+                  },
+                });
+                return;
+              }
               const isAll = clearChannelTarget === CLEAR_ALL_CHANNELS_VALUE;
               const channelName = isAll ? '' : getChannelLabel(clearChannelTarget);
               const radioNodeId = myNodeNum ?? 0;
@@ -3381,23 +3796,29 @@ export default function AppPanel({
                       channelLabel: channelName,
                     },
                 action: async () => {
+                  // Same history bucket as clear-all, including before a protocol identity exists.
                   if (protocol === 'meshcore') {
+                    const identityId = getIdentityIdForProtocolClear('meshcore');
                     if (isAll) {
-                      await window.electronAPI.db.clearMeshcoreMessages();
+                      await window.electronAPI.db.clearMeshcoreMessages(identityId);
                     } else {
                       await window.electronAPI.db.clearMeshcoreMessagesByChannel(
                         clearChannelTarget,
                         radioNodeId,
                         channelKey ?? undefined,
+                        identityId,
                       );
                     }
                   } else if (isAll) {
-                    await window.electronAPI.db.clearMessages();
+                    await window.electronAPI.db.clearMessages(
+                      getIdentityIdForProtocolClear('meshtastic'),
+                    );
                   } else {
                     await window.electronAPI.db.clearMessagesByChannel(
                       clearChannelTarget,
                       radioNodeId,
                       channelKey ?? undefined,
+                      getIdentityIdForProtocolClear('meshtastic'),
                     );
                   }
                 },
@@ -3471,7 +3892,7 @@ export default function AppPanel({
               executeWithConfirmation({
                 actionId: 'clearAllData',
                 title: t('appPanel.clearAllLocalDataTitle'),
-                message: t('appPanel.clearAllLocalDataConfirm'),
+                message: t('appPanel.clearAllLocalDataConfirmEveryProfile'),
                 confirmLabel: t('appPanel.clearEverythingConfirmButton'),
                 danger: true,
                 messageClearMeta: {
@@ -3480,13 +3901,45 @@ export default function AppPanel({
                   messagesMode: 'replace',
                 },
                 action: async () => {
-                  if (protocol === 'meshcore') {
-                    await window.electronAPI.db.clearMeshcoreMessages();
-                    await window.electronAPI.db.clearMeshcoreContacts();
-                  } else {
-                    await window.electronAPI.db.clearMessages();
+                  // Reticulum: clear sidecar LXMF contacts (same delete as clearAllContacts)
+                  // before SQLite wipe. Stopped sidecar → continue local wipe (nothing to clear
+                  // remotely). Any other sidecar failure aborts so sources stay aligned.
+                  if (protocol === 'reticulum') {
+                    try {
+                      await clearAllReticulumContacts();
+                    } catch (err) {
+                      if (isReticulumSidecarNotRunningError(err)) {
+                        console.warn(
+                          'mcL1563 [AppPanel] clearAllLocalData: sidecar not running; ' +
+                            'continuing local reticulum wipe ' +
+                            errLikeToLogString(err),
+                        );
+                      } else {
+                        console.warn(
+                          'mcL1563 [AppPanel] clearAllLocalData: reticulum contacts not cleared ' +
+                            errLikeToLogString(err),
+                        );
+                        throw err;
+                      }
+                    }
+                  }
+                  // Every mesh profile's history, not only the profile shown now.
+                  await window.electronAPI.db.clearAllProfilesChatHistory(protocol);
+                  // Fence catch-up so Start cannot replay cleared LXMF; later receipts still ingest.
+                  if (protocol === 'reticulum') {
+                    advanceReticulumInboundCatchUpWatermark(Date.now());
                   }
                   await window.electronAPI.db.clearNodes();
+                  // Before clearSessionData, which fences IPC. Wardrive is optional: when its
+                  // handlers failed to load, the reset still runs and the failure is logged.
+                  try {
+                    await window.electronAPI.wardrive.clearAll();
+                  } catch (err) {
+                    console.warn(
+                      'mcL1552 [AppPanel] clearAllLocalData: wardrive sessions not cleared ' +
+                        errLikeToLogString(err),
+                    );
+                  }
                   // Disable the master switch first so the scheduler cannot fire mid-clear.
                   mergeAppSetting(
                     SCHEDULED_BROADCASTS_ENABLED_SETTING,
@@ -3545,3 +3998,5 @@ export default function AppPanel({
     </div>
   );
 }
+
+export default memo(AppPanel);

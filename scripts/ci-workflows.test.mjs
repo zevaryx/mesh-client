@@ -114,6 +114,35 @@ describe('CI workflow contracts', () => {
     expect(violations, 'mutable external action references').toEqual([]);
   });
 
+  it('submits the locked dependency graph from main only', () => {
+    // GitHub's native pnpm parser stalled and Dependabot matched advisories against
+    // retired versions; this workflow makes the resolved graph authoritative.
+    const path = '.github/workflows/dependency-submission.yaml';
+    const workflow = load(read(path));
+    expect(Object.keys(workflow.on).sort()).toEqual(['push', 'workflow_dispatch']);
+    expect(workflow.on).not.toHaveProperty('pull_request');
+    expect(workflow.on.push.branches).toEqual(['main']);
+    expect(workflow.jobs.submit.if).toBe("github.ref == 'refs/heads/main'");
+    expect(workflow.permissions).toEqual({ contents: 'write' });
+    expect(workflow.permissions).not.toHaveProperty('id-token');
+    expect(workflow.env.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24).toBe(true);
+
+    const steps = workflow.jobs.submit.steps;
+    const checkout = steps.find((step) => String(step.uses).startsWith('actions/checkout@'));
+    expect(checkout.uses).toBe(`actions/checkout@${CHECKOUT_SHA}`);
+    expect(checkout.with['persist-credentials']).toBe(false);
+
+    const submit = steps.find((step) => step.name === 'Submit dependency snapshot');
+    expect(submit.uses).toBeUndefined();
+    expect(submit.run).toBe('node scripts/submit-pnpm-dependency-snapshot.mjs');
+    expect(submit.env.GITHUB_TOKEN).toBe('${{ github.token }}');
+    const source = read('.github/workflows/dependency-submission.yaml');
+    expect(source).not.toContain('component-detection');
+    expect(source).not.toContain('id-token');
+    // A disabled workflow would silently stop refreshing the graph.
+    expect(source).not.toMatch(/if:\s*false/);
+  });
+
   it.each([
     ['spaced key', 'steps:\n  - uses : actions/checkout@v6'],
     ['quoted key', "steps:\n  - 'uses': actions/checkout@v6"],
@@ -349,6 +378,11 @@ describe('CI workflow contracts', () => {
     expect(mergeJob).toContain('name: vitest-report');
     expect(mergeJob).toContain('retention-days: 7');
     expect(mergeJob).toContain('run: pnpm run test:coverage:merge');
+
+    // Vitest 5 defaults --mergeReports to `.vitest/blob`; shards write `.vitest-reports`.
+    const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    expect(packageJson.scripts['test:coverage:merge']).toContain('--mergeReports=.vitest-reports');
+    expect(testsWorkflow).toContain('path: .vitest-reports');
   });
 
   it('uploads only the selected report format and retains reports from failing shards', () => {

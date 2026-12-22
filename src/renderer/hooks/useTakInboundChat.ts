@@ -9,6 +9,8 @@ import type {
 } from '@/shared/tak-types';
 
 import { errLikeToLogString } from '../lib/errLikeToLogString';
+import { asAppTranslationKey } from '../lib/i18nKeys';
+import { isTakIncidentSenderBlocked } from '../lib/tak/takBlockedSender';
 import { listTakConversationPeers, listTakDmProtocols } from '../lib/tak/takDirectMessages';
 import { startTakDmStatus } from '../lib/tak/takDmStatus';
 import { enqueueTakChatRelay } from '../lib/tak/takInboundChat';
@@ -26,12 +28,18 @@ import {
   toTakChatChannels,
 } from '../lib/tak/takServedChannels';
 import type { IdentityId } from '../lib/types';
+import { useBlockStore } from '../stores/blockStore';
 import { useConnectionStore } from '../stores/connectionStore';
 import { useIncidentStore } from '../stores/incidentStore';
-import { mecpBlockKey, useMecpBlockStore } from '../stores/mecpBlockStore';
+import { useMecpBlockStore } from '../stores/mecpBlockStore';
 import { useMessageStore } from '../stores/messageStore';
 import { useNodeStore } from '../stores/nodeStore';
-import { setTakChannels, setTakRadio, type TakChannelInfo } from '../stores/takChannelStore';
+import {
+  clearTakChannels,
+  setTakChannels,
+  setTakRadio,
+  type TakChannelInfo,
+} from '../stores/takChannelStore';
 import {
   bindTakPendingSlots,
   getTakRetiredRooms,
@@ -41,7 +49,7 @@ import { useTakSinkStore } from '../stores/takSinkStore';
 
 /** First wait before re-sending a refused channel list; it doubles up to the maximum. */
 export const TAK_SEND_ROOMS_RETRY_MS = 5_000;
-export const TAK_SEND_ROOMS_RETRY_MAX_MS = 60_000;
+const TAK_SEND_ROOMS_RETRY_MAX_MS = 60_000;
 
 /**
  * Keep main told a setting while `sinkActive` (a sink is up, or whatever else says it must be
@@ -130,6 +138,13 @@ export function useTakInboundChat(sources: TakChannelSources): void {
     setTakChannels(meshcoreId, meshcoreInfos);
   }, [meshcoreId, meshcoreInfos]);
 
+  useEffect(() => {
+    if (!meshcoreId) return;
+    return () => {
+      clearTakChannels(meshcoreId);
+    };
+  }, [meshcoreId]);
+
   // Tell each device how its direct messages went, as their automatic resends settle.
   useEffect(() => startTakDmStatus(), []);
 
@@ -146,6 +161,13 @@ export function useTakInboundChat(sources: TakChannelSources): void {
   }, [meshtasticId, meshtasticInfos]);
 
   useEffect(() => {
+    if (!meshtasticId) return;
+    return () => {
+      clearTakChannels(meshtasticId);
+    };
+  }, [meshtasticId]);
+
+  useEffect(() => {
     return window.electronAPI.tak.onInboundChat((message) => {
       void enqueueTakChatRelay(message, sendTakTextOnMesh);
     });
@@ -159,7 +181,9 @@ export function useTakInboundChat(sources: TakChannelSources): void {
   useEffect(() => {
     if (!sinkActive) return;
     let cancelled = false;
-    void setTakMecpLocale(i18n.language, (key, opts) => t(key, opts)).then(() => {
+    void setTakMecpLocale(i18n.language, (key: string, opts?: Record<string, unknown>) =>
+      t(asAppTranslationKey(key), opts ?? {}),
+    ).then(() => {
       if (!cancelled) setMecpLocaleLoads((n) => n + 1);
     });
     return () => {
@@ -172,6 +196,7 @@ export function useTakInboundChat(sources: TakChannelSources): void {
   const incidents = useIncidentStore((s) => s.incidents);
   const mecpAlarm = useTakRelayPrefsStore((s) => s.mecpAlarm);
   const blockedSenders = useMecpBlockStore((s) => s.blocked);
+  const blockedByProtocol = useBlockStore((s) => s.byProtocol);
   const incidentMarkers = useMemo(() => {
     // Only built while a sink is up: nothing is sent otherwise.
     if (!sinkActive) {
@@ -184,16 +209,18 @@ export function useTakInboundChat(sources: TakChannelSources): void {
           // The sender's id belongs to the protocol the report was first heard on; a relay on
           // another protocol keeps it, and the same id there would be someone else.
           isBlocked: (incident) =>
-            Object.hasOwn(
+            isTakIncidentSenderBlocked(
+              incident.protocolsSeen[0] ?? incident.protocol,
+              incident.senderId,
               blockedSenders,
-              mecpBlockKey(incident.protocolsSeen[0] ?? incident.protocol, incident.senderId),
+              blockedByProtocol,
             ),
         }
       : undefined;
     return takIncidentMarkers(incidents, alarm);
     // The markers' words follow the app's language once its pack has loaded.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mecpLocaleLoads only triggers a rebuild.
-  }, [sinkActive, incidents, mecpLocaleLoads, mecpAlarm, blockedSenders]);
+  }, [sinkActive, incidents, mecpLocaleLoads, mecpAlarm, blockedSenders, blockedByProtocol]);
   const incidentMarkersJson = useMemo(() => JSON.stringify(incidentMarkers), [incidentMarkers]);
   useSendWhileSinkActive(
     sinkActive,
@@ -262,7 +289,8 @@ export function useTakInboundChat(sources: TakChannelSources): void {
           ? listTakConversationPeers(reticulumMessages, reticulumNodes, reticulumSelf)
           : [],
       ),
-    [reticulumDms, reticulumMessages, reticulumNodes, reticulumSelf],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- blockedByProtocol triggers re-filtering when contacts are blocked/unblocked.
+    [reticulumDms, reticulumMessages, reticulumNodes, reticulumSelf, blockedByProtocol],
   );
   useSendWhileSinkActive(sinkActive, peersJson, sendDirectPeers, 'setDirectPeers');
 }

@@ -11,9 +11,10 @@ import {
 import {
   type ChatOutboxSendFn,
   drainChatOutboxOnce,
-  earliestEmergencyRetryAt,
+  earliestOutboxRetryAt,
   isAppDrainedOutboxRow,
   outboxRetryTimerDelayMs,
+  outboxRowMatchesConnectedIdentity,
 } from './useChatOutbox';
 
 export interface EmergencyOutboxDrainTarget {
@@ -22,6 +23,8 @@ export interface EmergencyOutboxDrainTarget {
   sendFn: ChatOutboxSendFn;
   /** Identity whose radio is up. Omitted keeps the legacy drain. */
   connectedIdentityId?: string | null;
+  /** Hold channel-slot rows until the connected radio publishes its channel dump. */
+  channelSendBlockedUntilDump?: boolean;
 }
 
 export interface UseEmergencyOutboxDrainOptions {
@@ -125,10 +128,22 @@ export function useEmergencyOutboxDrain({
             drainsRef.current.find((d) => d.protocol === protocol)?.isSendAvailable === true,
           getConnectedIdentityId: () =>
             drainsRef.current.find((d) => d.protocol === protocol)?.connectedIdentityId,
-          rowFilter: isAppDrainedOutboxRow,
+          rowFilter: (row) =>
+            isAppDrainedOutboxRow(row) &&
+            !(
+              drainsRef.current.find((d) => d.protocol === protocol)
+                ?.channelSendBlockedUntilDump === true && row.toNode == null
+            ),
           ...(reticulumReceiptTimeoutMs != null ? { reticulumReceiptTimeoutMs } : {}),
         });
-        const at = earliestEmergencyRetryAt(result.rows);
+        const at = earliestOutboxRetryAt(
+          result.rows,
+          Date.now(),
+          (row) =>
+            isAppDrainedOutboxRow(row) &&
+            !(target?.channelSendBlockedUntilDump === true && row.toNode == null) &&
+            outboxRowMatchesConnectedIdentity(row, target?.connectedIdentityId),
+        );
         if (at == null) retryAtByProtocolRef.current.delete(protocol);
         else retryAtByProtocolRef.current.set(protocol, at);
         scheduleTimer();
@@ -160,7 +175,10 @@ export function useEmergencyOutboxDrain({
   }, [protocolsKey]);
 
   const availabilityKey = drains
-    .map((d) => `${d.protocol}:${d.isSendAvailable ? 1 : 0}:${d.connectedIdentityId ?? ''}`)
+    .map(
+      (d) =>
+        `${d.protocol}:${d.isSendAvailable ? 1 : 0}:${d.connectedIdentityId ?? ''}:${d.channelSendBlockedUntilDump ? 1 : 0}`,
+    )
     .join(',');
   useEffect(() => {
     for (const d of drainsRef.current) {

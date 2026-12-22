@@ -133,6 +133,20 @@ describe('AI verified model downloads', () => {
     expect(macList[1]?.recommendation).toBeUndefined();
   });
 
+  it.each(['linux', 'darwin', 'win32'])(
+    'rejects traversal and dot-segment pack ids on %s without touching parent files',
+    async () => {
+      const sentinel = path.join(temp, 'keep.txt');
+      await fs.writeFile(sentinel, 'do-not-delete');
+      await fs.mkdir(path.join(temp, 'models', 'model-1'), { recursive: true });
+      const packs = create(async () => new Response(data));
+      for (const badId of ['.', '..', '...', '.hidden', 'a..b', 'a.', '../outside', 'a/b']) {
+        await expect(packs.delete(badId)).rejects.toThrow('Unknown ai pack');
+      }
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('do-not-delete');
+      expect(await fs.readdir(path.join(temp, 'models'))).toEqual(['model-1']);
+    },
+  );
   it('lists and deletes retired packs that are no longer in the catalog', async () => {
     const modelsRoot = path.join(temp, 'models');
     const orphanId = 'llama3.2-1b-instruct-q4';
@@ -184,6 +198,9 @@ describe('AI verified model downloads', () => {
       expect(await fs.readFile(noticePath, 'utf8')).toBe(notice);
       expect(await packs.verify('model-1')).toBe(true);
       await fs.writeFile(noticePath, notice.replace('Synthetic', 'Incorrect'));
+      // Same-millisecond rewrites can keep mtimeMs, which is part of the verify cache key.
+      const later = new Date(Date.now() + 2_000);
+      await fs.utimes(noticePath, later, later);
       expect(await packs.verify('model-1')).toBe(false);
     },
   );
@@ -229,7 +246,11 @@ it.each(['linux', 'darwin', 'win32'])(
       expect(hashReads).not.toHaveBeenCalled();
       expect(await restarted.verify('model-1')).toBe(true);
       expect(hashReads).toHaveBeenCalledOnce();
-      await fs.writeFile(packs.assetPath('model-1', 'model.gguf'), Buffer.alloc(data.length));
+      const ggufPath = packs.assetPath('model-1', 'model.gguf');
+      await fs.writeFile(ggufPath, Buffer.alloc(data.length));
+      // Same-millisecond rewrites can keep mtimeMs, which is part of the verify cache key.
+      const later = new Date(Date.now() + 2_000);
+      await fs.utimes(ggufPath, later, later);
       expect(await restarted.verify('model-1')).toBe(false);
       const third = create(vi.fn());
       expect((await third.list())[0].installed).toBe(false);

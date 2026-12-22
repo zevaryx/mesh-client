@@ -76,9 +76,70 @@ describe('mapLayerStore', () => {
     expect(readPersistedBoolean(true, false)).toBe(true);
   });
 
+  it('toggles measured RF, hearability, who-can-hear-me, and crisis mode (forces incidents)', () => {
+    useMapLayerStore.getState().setShowMeasuredRfLinks(true);
+    useMapLayerStore.getState().setShowBusyPaths(true);
+    useMapLayerStore.getState().setShowHearability(true);
+    useMapLayerStore.getState().setShowWhoCanHearMe(true);
+    useMapLayerStore.getState().setShowIncidents(false);
+    useMapLayerStore.getState().setCrisisMode(true);
+    expect(useMapLayerStore.getState().showMeasuredRfLinks).toBe(true);
+    expect(useMapLayerStore.getState().showBusyPaths).toBe(true);
+    expect(useMapLayerStore.getState().showHearability).toBe(true);
+    expect(useMapLayerStore.getState().showWhoCanHearMe).toBe(true);
+    expect(useMapLayerStore.getState().crisisMode).toBe(true);
+    expect(useMapLayerStore.getState().showIncidents).toBe(true);
+  });
+
+  it('persists auto day/night without rewriting basemapId on enable', () => {
+    useMapLayerStore.getState().setBasemapId('dark');
+    useMapLayerStore.getState().setBasemapAutoDayNight(true);
+    expect(useMapLayerStore.getState().basemapAutoDayNight).toBe(true);
+    expect(useMapLayerStore.getState().basemapId).toBe('dark');
+    const parsed = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(parsed.mapBasemapAutoDayNight).toBe(true);
+    expect(parsed.mapBasemapId).toBe('dark');
+  });
+
+  it('clears auto day/night when selecting a non-OSM basemap', () => {
+    useMapLayerStore.setState({ basemapId: 'osm', basemapAutoDayNight: true });
+    useMapLayerStore.getState().setBasemapId('opentopo');
+    expect(useMapLayerStore.getState().basemapId).toBe('opentopo');
+    expect(useMapLayerStore.getState().basemapAutoDayNight).toBe(false);
+  });
+
   it('seeds SQLite from current basemap when DB has no value', async () => {
     useMapLayerStore.setState({ basemapId: 'dark' });
     await useMapLayerStore.getState().hydrateFromDatabase();
     expect(window.electronAPI.appSettings.set).toHaveBeenCalledWith('mapBasemapId', 'dark');
+  });
+
+  it('syncs basemap changes from another window via storage events without echoing writes', () => {
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: APP_SETTINGS_STORAGE_KEY,
+        newValue: JSON.stringify({ mapBasemapId: 'opentopo' }),
+      }),
+    );
+    expect(useMapLayerStore.getState().basemapId).toBe('opentopo');
+    expect(window.electronAPI.appSettings.set).not.toHaveBeenCalled();
+
+    // Unrelated keys and invalid basemap ids are ignored.
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: 'other-key',
+        newValue: JSON.stringify({ mapBasemapId: 'dark' }),
+      }),
+    );
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: APP_SETTINGS_STORAGE_KEY,
+        newValue: JSON.stringify({ mapBasemapId: 'not-a-basemap' }),
+      }),
+    );
+    expect(useMapLayerStore.getState().basemapId).toBe('opentopo');
   });
 });

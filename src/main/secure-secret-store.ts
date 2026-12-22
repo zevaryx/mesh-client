@@ -9,7 +9,11 @@ import { withFullSqliteSync } from './sqliteDurability';
 
 const MAX_SECRET_BYTES = 64 * 1024;
 const SECRET_KEY_PATTERN =
-  /^(?:meshcore:identity|mqtt:(?:meshcore|meshtastic|meshcom|profiles(?::meshcom)?)|meshcore:(?:room|repeater):\d{1,10}|backup:(?:meshcore|meshtastic):\d{1,10}|backup-index:(?:meshcore|meshtastic))$/;
+  /^(?:meshcore:identity|mqtt:(?:meshcore(?::feeds)?|meshtastic(?::feeds)?|meshcom|profiles(?::meshcom)?)|meshcore:(?:room|repeater):\d{1,10}|meshcom:node-passwd|meshcom:node-passwd:[a-f0-9]{64}|backup:(?:meshcore|meshtastic):\d{1,10}|backup-index:(?:meshcore|meshtastic)|localApi:basicAuth|sarneg:bundle)$/;
+
+/** Profile-scoped MQTT credentials for travel/mesh profile switches (separate to avoid nested regex). */
+const MESH_PROFILE_MQTT_SECRET_KEY_PATTERN =
+  /^mqtt:(?:meshcore(?::feeds)?|meshtastic(?::feeds)?|meshcom|profiles(?::meshcom)?):meshProfile:[A-Za-z0-9_-]{1,128}$/;
 
 export interface SecureSecretStoreStatus {
   available: boolean;
@@ -23,8 +27,12 @@ export interface SecureSecretWriteResult extends SecureSecretStoreStatus {
 export type LegacyBackupProtocol = 'meshcore' | 'meshtastic';
 export type LegacyBackupFormat = 'per-node' | 'meshtastic-single';
 
+function isAllowedSecretKey(key: string): boolean {
+  return SECRET_KEY_PATTERN.test(key) || MESH_PROFILE_MQTT_SECRET_KEY_PATTERN.test(key);
+}
+
 function assertSecretKey(key: unknown): asserts key is string {
-  if (typeof key !== 'string' || !SECRET_KEY_PATTERN.test(key)) {
+  if (typeof key !== 'string' || !isAllowedSecretKey(key)) {
     throw new Error('secureSecrets: invalid key');
   }
   const numericSuffix = /:(\d+)$/.exec(key)?.[1];
@@ -157,8 +165,9 @@ export class SecureSecretStore {
   /** Commit legacy-copy retirement with the secret so a failed renderer ACK cannot undo it. */
   private markLegacyHandled(db: NodeSqliteDB, key: string): void {
     const setting = `rendererDeletedStorage:mesh-client:credentialCompatibility:${key}`;
-    const row = db.prepareOnce('SELECT value FROM app_settings WHERE key = ?').get(setting) as
-      { value: string } | undefined;
+    const row = db
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get<{ value: string }>(setting);
     const state = parseRendererStorageDeletionState(row?.value);
     db.prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)').run(
       setting,
@@ -174,8 +183,7 @@ export class SecureSecretStore {
   private legacyRetired(key: string): boolean {
     const row = this.db()
       .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-      .get(`rendererDeletedStorage:mesh-client:credentialCompatibility:${key}`) as
-      { value: string } | undefined;
+      .get<{ value: string }>(`rendererDeletedStorage:mesh-client:credentialCompatibility:${key}`);
     return row !== undefined && parseRendererStorageDeletionState(row.value).deleted;
   }
 
@@ -220,7 +228,7 @@ export class SecureSecretStore {
           .run(key, ciphertext, Date.now());
         const row = db
           .prepareOnce('SELECT ciphertext AS ciphertext FROM secure_secrets WHERE key = ?')
-          .get(key) as { ciphertext?: unknown } | undefined;
+          .get<{ ciphertext?: unknown }>(key);
         const stored = typeof row?.ciphertext === 'string' ? row.ciphertext : '';
         if (stored !== ciphertext) {
           throw new Error(
@@ -241,7 +249,7 @@ export class SecureSecretStore {
     if (!(await strongStorageAvailable())) return null;
     const row = this.db()
       .prepareOnce('SELECT ciphertext AS ciphertext FROM secure_secrets WHERE key = ?')
-      .get(key) as { ciphertext?: unknown } | undefined;
+      .get<{ ciphertext?: unknown }>(key);
     if (typeof row?.ciphertext !== 'string' || row.ciphertext.length === 0) return null;
     try {
       const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(
@@ -284,11 +292,11 @@ export class SecureSecretStore {
   list(): string[] {
     const keys = new Set(this.session.keys());
     // SQLite resolves identifiers without case; returned JS property names retain schema case.
-    const rows = this.db().prepareOnce('SELECT key AS key FROM secure_secrets').all() as {
+    const rows = this.db().prepareOnce('SELECT key AS key FROM secure_secrets').all<{
       key?: unknown;
-    }[];
+    }>();
     for (const row of rows) {
-      if (typeof row.key === 'string' && SECRET_KEY_PATTERN.test(row.key)) keys.add(row.key);
+      if (typeof row.key === 'string' && isAllowedSecretKey(row.key)) keys.add(row.key);
     }
     return [...keys].sort();
   }

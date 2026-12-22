@@ -14,6 +14,7 @@ import {
   saveStarred,
   type StarredMessage,
 } from '@/renderer/lib/chatPanelProtocolStorage';
+import { latestChatReadMs } from '@/renderer/lib/chatReceiveOrder';
 import { CHAT_SCROLL_END_THRESHOLD } from '@/renderer/lib/chatScrollUtils';
 import { serializeMeshcoreUserMessage } from '@/renderer/lib/meshcore/meshcoreMessageI18n';
 import { buildMeshcoreRoomIncomingMessage } from '@/renderer/lib/meshcoreChannelText';
@@ -44,6 +45,8 @@ import { buildUnifiedInboxItems } from '@/renderer/lib/unifiedInbox';
 import { starInboxItems } from '@/renderer/lib/unifiedInboxActions';
 import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
 import { disposeAiSummaries, useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
+import { useWeatherFilterStore } from '@/renderer/stores/weatherFilterStore';
+import { useWordFilterStore } from '@/renderer/stores/wordFilterStore';
 import { formatIsoDate, formatIsoDateTime } from '@/shared/formatIsoDate';
 
 import * as chatScrollUtils from '../lib/chatScrollUtils';
@@ -147,6 +150,15 @@ function renderRoomsPanel(
 }
 
 /** The text of every toast currently shown (needs `renderRoomsPanel(..., { toasts: true })`). */
+function resetRoomStreamFilters(): void {
+  useWordFilterStore.setState({
+    enabled: false,
+    words: [],
+    disabledConversations: new Set(),
+  });
+  useWeatherFilterStore.setState({ hideInChannels: false });
+}
+
 function shownToasts(): string[] {
   const stack = document.querySelector('[data-toast-stack]');
   return stack ? [...stack.querySelectorAll('span')].map((s) => s.textContent ?? '') : [];
@@ -160,6 +172,72 @@ describe('RoomsPanel', () => {
     localStorage.clear();
     meshcoreClearAllRoomSessions();
     clearAllMeshcoreRoomAutoLoginFailures();
+    resetRoomStreamFilters();
+  });
+
+  it('auto-selects a logged-in room on mount, preferring the first starred', async () => {
+    // Favorites sort ahead of plain rooms; among favorites, name order picks Alpha Starred.
+    const plain = { ...makeRoom(0x1101, 'Plain Logged In'), favorited: false };
+    const alphaStarred = makeRoom(0x1102, 'Alpha Starred');
+    const betaStarred = makeRoom(0x1103, 'Beta Starred');
+    meshcoreApplyRoomSession(plain.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    meshcoreApplyRoomSession(alphaStarred.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    meshcoreApplyRoomSession(betaStarred.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readonly',
+    });
+    renderRoomsPanel(
+      new Map([
+        [plain.node_id, plain],
+        [alphaStarred.node_id, alphaStarred],
+        [betaStarred.node_id, betaStarred],
+      ]),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Alpha Starred' })).toBeInTheDocument();
+    });
+    expect(screen.queryByText('roomsPanel.selectRoom')).not.toBeInTheDocument();
+  });
+
+  it('auto-selects the first logged-in room when none are starred', async () => {
+    const first = { ...makeRoom(0x1110, 'Alpha Room'), favorited: false };
+    const second = { ...makeRoom(0x1111, 'Beta Room'), favorited: false };
+    meshcoreApplyRoomSession(first.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    meshcoreApplyRoomSession(second.node_id, {
+      guestPassword: '',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    renderRoomsPanel(
+      new Map([
+        [first.node_id, first],
+        [second.node_id, second],
+      ]),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Alpha Room' })).toBeInTheDocument();
+    });
+  });
+
+  it('keeps the select-a-room prompt when no room is logged in', () => {
+    const room = { ...makeRoom(0x1112, 'Saved Only'), favorited: true };
+    renderRoomsPanel(new Map([[room.node_id, room]]));
+    expect(screen.getByText('roomsPanel.selectRoom')).toBeInTheDocument();
   });
 
   it('does not summarize room history after its unread divider clears', async () => {
@@ -232,7 +310,7 @@ describe('RoomsPanel', () => {
     expect(screen.getByText('roomsPanel.rememberPassword')).toBeInTheDocument();
   });
 
-  it('disables composer when session is read-only and shows upgrade form', () => {
+  it('disables composer when session is read-only and shows upgrade form', async () => {
     meshcoreClearAllRoomSessions();
     const room = makeRoom(0x1002, 'Readonly Room');
     const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
@@ -244,11 +322,16 @@ describe('RoomsPanel', () => {
     });
 
     renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
 
     expect(screen.getByText('roomsPanel.readOnlyHint')).toBeInTheDocument();
     expect(screen.getByLabelText('roomsPanel.guestPasswordLabel')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'roomsPanel.upgradeAccess' })).toBeInTheDocument();
-    expect(screen.getByText('roomsPanel.autoSync')).toBeInTheDocument();
+    // jsdom's default viewport matches the side-overlay query, so Room details start closed.
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoSync' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoSync' })).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
   });
 
@@ -289,7 +372,7 @@ describe('RoomsPanel', () => {
     const onOpenRepeaterOps = vi.fn();
     renderRoomsPanel(nodes, { initialRoomTarget: room.node_id, onOpenRepeaterOps });
 
-    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.moreActions' }));
+    fireEvent.click(screen.getByRole('button', { name: 'conversationToolbar.moreActions' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'roomsPanel.manageRoom' }));
 
     expect(onOpenRepeaterOps).toHaveBeenCalledWith(room.node_id);
@@ -374,6 +457,65 @@ describe('RoomsPanel', () => {
     await waitFor(() => {
       expect(screen.getByText('roomsPanel.loginTitle')).toBeInTheDocument();
     });
+  });
+
+  it('cancels the locally pending room even after selecting another room', () => {
+    meshcoreClearAllRoomSessions();
+    const roomA = makeRoom(0x1007, 'Pending Room A');
+    const roomB = makeRoom(0x1008, 'Selected Room B');
+    const nodes = new Map<number, MeshNode>([
+      [roomA.node_id, roomA],
+      [roomB.node_id, roomB],
+    ]);
+    const onLoginRoom = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          /* hang */
+        }),
+    );
+    const onCancelRoomLogin = vi.fn();
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: roomA.node_id,
+      onLoginRoom,
+      onCancelRoomLogin,
+    });
+    fireEvent.click(screen.getByText('roomsPanel.loginButton'));
+    fireEvent.click(screen.getByText('Selected Room B'));
+    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.cancelLogin' }));
+
+    expect(onCancelRoomLogin).toHaveBeenCalledTimes(1);
+    expect(onCancelRoomLogin).toHaveBeenCalledWith(roomA.node_id);
+    expect(onCancelRoomLogin).not.toHaveBeenCalledWith(roomB.node_id);
+  });
+
+  it('cancels every locally pending room before clearing loading state', () => {
+    meshcoreClearAllRoomSessions();
+    const roomA = makeRoom(0x1009, 'Multi Room A');
+    const roomB = makeRoom(0x100a, 'Multi Room B');
+    const nodes = new Map<number, MeshNode>([
+      [roomA.node_id, roomA],
+      [roomB.node_id, roomB],
+    ]);
+    const onLoginRoom = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          /* hang */
+        }),
+    );
+    const onCancelRoomLogin = vi.fn();
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: roomA.node_id,
+      onLoginRoom,
+      onCancelRoomLogin,
+    });
+    fireEvent.click(screen.getByText('roomsPanel.loginButton'));
+    fireEvent.click(screen.getByText('Multi Room B'));
+    fireEvent.click(screen.getByText('roomsPanel.loginButton'));
+    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.cancelLogin' }));
+
+    expect(onCancelRoomLogin).toHaveBeenCalledTimes(2);
+    expect(onCancelRoomLogin).toHaveBeenCalledWith(roomA.node_id);
+    expect(onCancelRoomLogin).toHaveBeenCalledWith(roomB.node_id);
   });
 
   it('translates meshcore roomLogin.noRoute instead of showing the raw key', async () => {
@@ -589,6 +731,11 @@ describe('RoomsPanel', () => {
     });
     const onSendRoomAdminCli = vi.fn().mockResolvedValue('aabbccdd 3\n');
     renderRoomsPanel(nodes, { initialRoomTarget: room.node_id, onSendRoomAdminCli });
+    await act(async () => {});
+    // jsdom's default viewport matches the side-overlay query, so Room details start closed.
+    if (!screen.queryByText(/roomsPanel.membersHeading/)) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
     fireEvent.click(screen.getByText(/roomsPanel.membersHeading/));
     fireEvent.click(screen.getByLabelText('roomsPanel.membersRefreshAcl'));
     await waitFor(() => {
@@ -621,7 +768,7 @@ describe('RoomsPanel', () => {
         onOpenRepeaterOps={onOpenRepeaterOps}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.moreActions' }));
+    fireEvent.click(screen.getByRole('button', { name: 'conversationToolbar.moreActions' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'roomsPanel.manageRoom' }));
     expect(onOpenRepeaterOps).toHaveBeenCalledWith(room.node_id);
     expect(screen.queryByText('roomsPanel.manageHeading')).not.toBeInTheDocument();
@@ -1312,6 +1459,32 @@ describe('RoomsPanel', () => {
     }
   });
 
+  it('loads saved sync controls for a room opened directly as the initial target', async () => {
+    meshcoreClearAllRoomSessions();
+    const room = makeRoom(0x1027, 'Initial Sync Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: 'hello' });
+    mergeAppSetting(
+      meshcoreRoomSyncSettingForNode(room.node_id),
+      JSON.stringify({ enabled: true, intervalMinutes: 240, autoLoginOnConnect: true }),
+      'RoomsPanel.test initial sync config',
+    );
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
+    await act(async () => {});
+    if (!screen.queryByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })) {
+      fireEvent.click(screen.getByRole('button', { name: 'roomsPanel.details' }));
+    }
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoLoginOnConnect' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByRole('switch', { name: 'roomsPanel.autoSync' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByRole('combobox')).toHaveValue('240');
+  });
+
   it('a failed auto-login save for one room does not reset the newly selected room switch', async () => {
     meshcoreClearAllRoomSessions();
     const roomA = makeRoom(0x1025, 'Switch Room A');
@@ -1402,6 +1575,39 @@ describe('RoomsPanel', () => {
     await waitFor(() => {
       expect(screen.getByText('roomsPanel.loginTitle')).toBeInTheDocument();
     });
+  });
+
+  it('offers saved-password login for a room with a stored credential', async () => {
+    const room = makeRoom(0x1051, 'Saved Login Room');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    await setMeshcoreRoomCredential(room.node_id, { guestPassword: 'hello' });
+    const onLoginRoomWithSaved = vi.fn().mockResolvedValue(undefined);
+
+    renderRoomsPanel(nodes, {
+      initialRoomTarget: room.node_id,
+      onLoginRoomWithSaved,
+    });
+
+    const button = await screen.findByRole('button', {
+      name: 'roomsPanel.loginWithSavedPassword',
+    });
+    await userEvent.click(button);
+
+    await waitFor(() => {
+      expect(onLoginRoomWithSaved).toHaveBeenCalledWith(room.node_id);
+    });
+  });
+
+  it('hides saved-password login when no credential is stored', () => {
+    const room = makeRoom(0x1052, 'Unsaved Login Room');
+    renderRoomsPanel(new Map<number, MeshNode>([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      onLoginRoomWithSaved: vi.fn(),
+    });
+
+    expect(
+      screen.queryByRole('button', { name: 'roomsPanel.loginWithSavedPassword' }),
+    ).not.toBeInTheDocument();
   });
 
   it('shows red ring on room marker when auto-login failed', () => {
@@ -1654,7 +1860,11 @@ describe('RoomsPanel', () => {
   it('saves the session guest password when auto-login is enabled on an admin-only record', async () => {
     const room = makeRoom(0x102c2, 'Admin Plus Session Room');
     const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
-    await setMeshcoreRoomCredential(room.node_id, { adminPassword: 'ops' });
+    const roomKeyHex = 'ab'.repeat(32);
+    await setMeshcoreRoomCredential(room.node_id, {
+      adminPassword: 'ops',
+      publicKeyHex: roomKeyHex,
+    });
     mergeAppSetting(
       meshcoreRoomSyncSettingForNode(room.node_id),
       JSON.stringify({ enabled: false, intervalMinutes: 60, autoLoginOnConnect: false }),
@@ -1664,6 +1874,7 @@ describe('RoomsPanel', () => {
       guestPassword: 'hello',
       adminPassword: '',
       role: 'readwrite',
+      publicKeyHex: roomKeyHex,
     });
 
     renderRoomsPanel(nodes, { initialRoomTarget: room.node_id });
@@ -1679,6 +1890,7 @@ describe('RoomsPanel', () => {
     expect(getMeshcoreRoomCredential(room.node_id)).toEqual({
       guestPassword: 'hello',
       adminPassword: 'ops',
+      publicKeyHex: roomKeyHex,
     });
   });
 
@@ -2420,6 +2632,175 @@ describe('RoomsPanel', () => {
       hasFocusSpy.mockRestore();
     }
   });
+
+  function loginReadWrite(nodeId: number) {
+    meshcoreApplyRoomSession(nodeId, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+  }
+
+  it('hides room posts that match the word filter until they are revealed', () => {
+    useWordFilterStore.setState({
+      enabled: true,
+      words: ['spam'],
+      disabledConversations: new Set(),
+    });
+    const room = makeRoom(0x10c0, 'Filter Room');
+    loginReadWrite(room.node_id);
+    renderRoomsPanel(new Map([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      messages: [
+        buildMeshcoreRoomIncomingMessage({
+          rawText: 'hello room',
+          roomServerId: room.node_id,
+          authorId: 2,
+          authorName: 'Ada',
+          timestamp: Date.now() - 20_000,
+          receivedVia: 'rf',
+        }),
+        buildMeshcoreRoomIncomingMessage({
+          rawText: 'this is spam',
+          roomServerId: room.node_id,
+          authorId: 3,
+          authorName: 'Bea',
+          timestamp: Date.now() - 10_000,
+          receivedVia: 'rf',
+        }),
+      ],
+    });
+
+    expect(screen.getByText('hello room')).toBeInTheDocument();
+    expect(screen.queryByText('this is spam')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'globalMessageSearch.openFromChat' }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'wordFilter.toolbar' }));
+    const wordFilterSettings = screen.getByTestId('word-filter-settings');
+    expect(wordFilterSettings).toBeInTheDocument();
+    expect(wordFilterSettings.closest('details')).toHaveProperty('open', true);
+    fireEvent.click(screen.getByRole('button', { name: 'wordFilter.showFiltered' }));
+    expect(screen.getByText('this is spam')).toBeInTheDocument();
+  });
+
+  it('hides weather posts in the room stream and lists them in the weather view', () => {
+    useWeatherFilterStore.setState({ hideInChannels: true });
+    const room = makeRoom(0x10c2, 'Weather Room');
+    loginReadWrite(room.node_id);
+    const weatherText = 'Clear. 60F now. Hi 93/Lo 65';
+    renderRoomsPanel(new Map([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      messages: [
+        buildMeshcoreRoomIncomingMessage({
+          rawText: 'hello room',
+          roomServerId: room.node_id,
+          authorId: 2,
+          authorName: 'Ada',
+          timestamp: Date.now() - 20_000,
+          receivedVia: 'rf',
+        }),
+        buildMeshcoreRoomIncomingMessage({
+          rawText: weatherText,
+          roomServerId: room.node_id,
+          authorId: 4,
+          authorName: 'Wx',
+          timestamp: Date.now() - 10_000,
+          receivedVia: 'rf',
+        }),
+      ],
+    });
+
+    expect(screen.getByText('hello room')).toBeInTheDocument();
+    expect(screen.queryByText(weatherText)).not.toBeInTheDocument();
+    expect(screen.getByTestId('weather-count-chip')).toHaveTextContent('1');
+    fireEvent.click(screen.getByRole('button', { name: 'weatherFilter.viewAria' }));
+    expect(screen.getByText(weatherText)).toBeInTheDocument();
+    expect(screen.queryByText('hello room')).not.toBeInTheDocument();
+    expect(screen.getByTestId('weather-filter-settings')).toBeInTheDocument();
+  });
+
+  it('lowers the room read watermark so the newest inbound post is unread', async () => {
+    const room = makeRoom(0x10c3, 'Unread Room');
+    const myNodeNum = 0x100;
+    const inboundTs = Date.now() - 120_000;
+    const ownTs = inboundTs + 30_000;
+    const inbound = buildMeshcoreRoomIncomingMessage({
+      rawText: 'inbound post',
+      roomServerId: room.node_id,
+      authorId: 0x200,
+      authorName: 'Other',
+      timestamp: inboundTs,
+      receivedVia: 'rf',
+    });
+    const own = buildMeshcoreRoomIncomingMessage({
+      rawText: 'my post',
+      roomServerId: room.node_id,
+      authorId: myNodeNum,
+      authorName: 'Me',
+      timestamp: ownTs,
+      receivedVia: 'rf',
+    });
+    savePersistedRoomsLastRead({ [room.node_id]: ownTs + 10_000 });
+    loginReadWrite(room.node_id);
+    renderRoomsPanel(new Map([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      messages: [inbound, own],
+      myNodeNum,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'chatPanel.markUnread' }));
+    const expected = latestChatReadMs([inbound]) - 1;
+    await waitFor(() => {
+      expect(loadPersistedRoomsLastRead()[room.node_id]).toBe(expected);
+    });
+    expect(expected).toBeLessThan(latestChatReadMs([own]));
+  });
+
+  it('opens global message search from the room toolbar when a callback is provided', () => {
+    const room = makeRoom(0x10c4, 'Search Room');
+    loginReadWrite(room.node_id);
+    const onOpenGlobalMessageSearch = vi.fn();
+    renderRoomsPanel(new Map([[room.node_id, room]]), {
+      initialRoomTarget: room.node_id,
+      onOpenGlobalMessageSearch,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'globalMessageSearch.openFromChat' }));
+    expect(onOpenGlobalMessageSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it('pins a room to the top of the list and hides archived rooms until show archived is on', () => {
+    const alpha = makeRoom(0x10d1, 'Alpha Room');
+    const bravo = makeRoom(0x10d2, 'Bravo Room');
+    loginReadWrite(alpha.node_id);
+    loginReadWrite(bravo.node_id);
+    renderRoomsPanel(
+      new Map<number, MeshNode>([
+        [alpha.node_id, alpha],
+        [bravo.node_id, bravo],
+      ]),
+      { initialRoomTarget: bravo.node_id },
+    );
+
+    const list = () => screen.getByRole('list', { name: 'roomsPanel.title' });
+    const names = () =>
+      within(list())
+        .getAllByRole('button')
+        .map((button) => button.textContent ?? '');
+
+    fireEvent.click(screen.getByRole('button', { name: 'chatPanel.pinConversation' }));
+    expect(names()[0]).toContain('Bravo Room');
+    expect(names()[1]).toContain('Alpha Room');
+    expect(within(list()).getByTestId('conversation-pinned-indicator')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'chatPanel.archiveConversation' }));
+    fireEvent.click(within(list()).getByRole('button', { name: /Alpha Room/ }));
+    expect(within(list()).queryByRole('button', { name: /Bravo Room/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'chatPanel.showArchivedConversations' }));
+    expect(within(list()).getByRole('button', { name: /Bravo Room/ })).toBeInTheDocument();
+    expect(within(list()).getByTestId('conversation-archived-indicator')).toBeInTheDocument();
+  });
 });
 
 describe('RoomsPanel layout', () => {
@@ -2442,6 +2823,7 @@ describe('RoomsPanel layout', () => {
     localStorage.clear();
     meshcoreClearAllRoomSessions();
     clearAllMeshcoreRoomAutoLoginFailures();
+    resetRoomStreamFilters();
   });
 
   afterEach(() => {
@@ -2499,6 +2881,22 @@ describe('RoomsPanel layout', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'roomsPanel.backToList' }));
     expect(screen.getByRole('complementary', { name: 'roomsPanel.title' })).toBeInTheDocument();
+  });
+
+  it('does not clear search on Escape while the rooms tab is inactive', async () => {
+    const room = makeRoom(0x1042, 'Kept Alive');
+    const nodes = new Map<number, MeshNode>([[room.node_id, room]]);
+    meshcoreApplyRoomSession(room.node_id, {
+      guestPassword: 'hello',
+      adminPassword: '',
+      role: 'readwrite',
+    });
+    renderRoomsPanel(nodes, { initialRoomTarget: room.node_id, isActive: false });
+    await userEvent.click(screen.getByRole('button', { name: 'chatPanel.searchMessages' }));
+    const search = screen.getByRole('textbox', { name: 'chatPanel.searchMessagesPlaceholder' });
+    await userEvent.type(search, 'hello');
+    await userEvent.keyboard('{Escape}');
+    expect(search).toHaveValue('hello');
   });
 
   it('opens room details as a sheet below 1280px and closes it with Escape', async () => {
@@ -2589,6 +2987,7 @@ describe('RoomsPanel receive order', () => {
   beforeEach(() => {
     localStorage.clear();
     meshcoreClearAllRoomSessions();
+    resetRoomStreamFilters();
   });
 
   it('lists posts in the order they arrived, under the day they arrived', async () => {

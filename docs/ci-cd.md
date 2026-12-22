@@ -6,24 +6,25 @@ Mesh-Client uses GitHub Actions for continuous integration and deployment.
 
 ## Workflows
 
-| Workflow                      | Trigger                                                        | Purpose                                                                                    |
-| ----------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `ci.yaml`                     | Push/PR/`merge_group`/`workflow_dispatch`                      | Lint, typecheck, build, policy scanners, Flatpak manifest validation                       |
-| `tests.yaml`                  | Push/PR/`merge_group`/`workflow_dispatch`                      | Vitest coverage + merge; Reticulum sidecar `llvm-cov` when sidecar paths change            |
-| `bundle-size.yaml`            | All PRs; main push/`merge_group`/manual                        | Independent production main bundle size regression                                         |
-| `codeql.yaml`                 | PR/manual validation; push/merge queue/weekly after activation | Six-language CodeQL; Swift PR input scoping; see [activation](../.github/codeql/README.md) |
-| `buttonmash.yaml`             | PR/`merge_group`/`workflow_dispatch`                           | Browser-based chaos testing of the Vite renderer                                           |
-| `e2e.yaml`                    | Daily on `main` + manual `workflow_dispatch`                   | Playwright Electron E2E (unpackaged build, 3-OS) + Release preflight; no PR gate           |
-| `e2e-meshcore-repeaters.yaml` | Path-filtered PR to `main` + manual `workflow_dispatch`        | MeshCore repeater ping/admin Electron E2E (Linux) against the fake radio; not required     |
-| `e2e-panels.yaml`             | Path-filtered PR to `main` + manual `workflow_dispatch`        | Per-protocol panel matrix Electron E2E (Linux); not required                               |
-| `build.yaml`                  | Manual `workflow_dispatch`                                     | Native 3-OS packaging smoke build (+ schema compare vs last official)                      |
-| `reticulum-sidecar.yaml`      | Path-filtered push/PR to `main`                                | Sidecar fmt + Clippy (ubuntu); multi-OS matrix build/test                                  |
-| `release.yaml`                | Version tags (`v*`)                                            | Build & publish releases (AppImage/deb/rpm)                                                |
-| `flatpak.yaml`                | Version tags (`v*`), manual                                    | Build Flatpak (+ schema compare vs last official); publish to release on tags              |
-| `cut-release.yaml`            | Manual `workflow_dispatch` on `main`                           | **Primary** release cut via protected `release-cut` / `RELEASE_CUT_TOKEN`                  |
-| `docs.yml`                    | Push to `main`                                                 | Deploy MkDocs to GitHub Pages                                                              |
-| `headless-image.yaml`         | Path-filtered PR, push to `main`, `v*` tags, manual            | Headless web UI image: size budget + browser smoke; multi-arch GHCR publish (not on PRs)   |
-| `third-party-licenses.yaml`   | Path-filtered push to `main`                                   | Regenerate licenses and open a documentation PR using license-only automation              |
+| Workflow                      | Trigger                                                        | Purpose                                                                                        |
+| ----------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `ci.yaml`                     | Push/PR/`merge_group`/`workflow_dispatch`                      | Lint, typecheck, build, policy scanners, Flatpak manifest validation                           |
+| `tests.yaml`                  | Push/PR/`merge_group`/`workflow_dispatch`                      | Vitest coverage + merge; Reticulum sidecar `llvm-cov` when sidecar paths change                |
+| `bundle-size.yaml`            | All PRs; main push/`merge_group`/manual                        | Independent production main bundle size regression                                             |
+| `codeql.yaml`                 | PR/manual validation; push/merge queue/weekly after activation | Six-language CodeQL; Swift PR input scoping; see [activation](../.github/codeql/README.md)     |
+| `buttonmash.yaml`             | PR/`merge_group`/`workflow_dispatch`                           | Browser-based chaos testing of the Vite renderer                                               |
+| `e2e.yaml`                    | Daily on `main` + manual `workflow_dispatch`                   | Playwright Electron E2E (unpackaged build, 3-OS) + Release preflight; no PR gate               |
+| `e2e-meshcore-repeaters.yaml` | Path-filtered PR to `main` + manual `workflow_dispatch`        | MeshCore repeater ping/admin Electron E2E (Linux) against the fake radio; not required         |
+| `e2e-panels.yaml`             | Path-filtered PR to `main` + manual `workflow_dispatch`        | Per-protocol panel matrix Electron E2E (Linux); not required                                   |
+| `build.yaml`                  | Manual `workflow_dispatch`                                     | Native 3-OS packaging smoke build (+ schema compare vs last official)                          |
+| `reticulum-sidecar.yaml`      | Path-filtered push/PR to `main`                                | Sidecar fmt + Clippy (ubuntu); multi-OS matrix build/test                                      |
+| `release.yaml`                | Version tags (`v*`)                                            | Build & publish macOS, Windows, and Linux release artifacts                                    |
+| `flatpak.yaml`                | Version tags (`v*`), manual                                    | Build Flatpak (+ schema compare vs last official); publish to release on tags                  |
+| `cut-release.yaml`            | Manual `workflow_dispatch` on `main`                           | **Primary** release cut via protected `release-cut` / `RELEASE_CUT_TOKEN`                      |
+| `docs.yml`                    | Push to `main`                                                 | Deploy MkDocs to GitHub Pages                                                                  |
+| `headless-image.yaml`         | Path-filtered PR, push to `main`, `v*` tags, manual            | Headless web UI image: size budget + browser smoke; multi-arch GHCR publish (not on PRs)       |
+| `third-party-licenses.yaml`   | Path-filtered push to `main`                                   | Regenerate licenses and open a documentation PR using license-only automation                  |
+| `dependency-submission.yaml`  | Push to `main`; manual dispatch only on `main`                 | Submit the resolved pnpm graph to GitHub's dependency graph (keeps Dependabot alerts accurate) |
 
 ---
 
@@ -31,8 +32,8 @@ Mesh-Client uses GitHub Actions for continuous integration and deployment.
 
 Runs on every push, pull request, and merge-queue `merge_group` for `main` (and `workflow_dispatch`). Independent lanes start concurrently; only Flatpak waits for change detection:
 
-- **Code quality:** format, markdownlint, license allowlist, actionlint, dependency audit, and yamllint
-- **ESLint:** full repository lint, split over four parallel shards (`ESLint (1/4)` to `ESLint (4/4)`). `scripts/ci-eslint-shard.mjs` deals every Git-visible file to exactly one shard and runs ESLint on that list with two workers, using `eslint.ci.config.mjs` to avoid running Prettier again for extensions already covered by the required Code quality job. All type-aware rules and the zero-warning gate remain enabled on every shard. Local development uses the default ESLint config via `pnpm run lint` (single process, raised heap). CI runs the sharded `eslint.ci.config.mjs` pass; release preflight runs `pnpm run lint --concurrency 2 --config eslint.ci.config.mjs` from `scripts/release.sh`. To change the shard count, edit the `shard` list in `ci.yaml`.
+- **Code quality:** format, markdownlint, license allowlist, actionlint (from the `github-actionlint` devDependency), dependency audit, and yamllint
+- **ESLint:** full repository lint, split over four parallel shards (`ESLint (1/4)` to `ESLint (4/4)`). `scripts/ci-eslint-shard.mjs` deals every Git-visible file to exactly one shard and runs ESLint on that list with two workers and an 8 GB heap, using `eslint.ci.config.mjs` to avoid running Prettier again for extensions already covered by the required Code quality job. All type-aware rules and the zero-warning gate remain enabled on every shard. Local development uses the default ESLint config via `pnpm run lint` (single process, raised heap). CI runs the sharded `eslint.ci.config.mjs` pass; release preflight runs `pnpm run lint --concurrency 2 --config eslint.ci.config.mjs` from `scripts/release.sh`. To change the shard count, edit the `shard` list in `ci.yaml`.
 - **Typecheck:** `pnpm run typecheck`
 - **Application build:** `pnpm run build`
 - **Flatpak checks:** only when Flatpak inputs change; runs `check:flatpak`, `check:flatpak-offline-pnpm`, `desktop-file-validate`, and `appstreamcli validate`
@@ -171,6 +172,23 @@ PR review comments come from [CodeRabbit](https://docs.coderabbit.ai/) via [`.co
 
 ## Release (`release.yaml`)
 
+### Build targets
+
+What release CI actually produces, and how much of it is exercised:
+
+| Target        | Artifacts                   | Architectures                                       | Runner                               | Cross-built                       | Verified by                                                                                  |
+| ------------- | --------------------------- | --------------------------------------------------- | ------------------------------------ | --------------------------------- | -------------------------------------------------------------------------------------------- |
+| macOS 13+     | `.dmg`, `.zip`              | x64 + arm64, separate bundles (no universal binary) | `macos-latest` (arm64 host)          | x64                               | `verify-mac-packaging.mjs`; signed-bundle launch smoke                                       |
+| Windows       | NSIS `Setup.exe` per arch   | x64 + arm64 (WoA)                                   | `windows-latest` (x64 host)          | arm64 (`nsis.useZip: true`)       | `verify-win-packaging.mjs`; install + launch on `windows-latest` and `windows-11-vs2026-arm` |
+| Linux         | `.AppImage`, `.deb`, `.rpm` | x86_64 + aarch64                                    | `ubuntu-latest` (x64 host)           | aarch64 (`gcc-aarch64-linux-gnu`) | `verify-linux-packaging.mjs`; headless AppImage launch smoke is x64 only                     |
+| Linux Flatpak | `.flatpak`                  | x86_64 + aarch64                                    | `ubuntu-latest` + `ubuntu-24.04-arm` | neither — native on each runner   | in-sandbox install plus 20 s launch smoke, both arches                                       |
+| Nix           | none published              | `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`   | —                                    | local source build only           | `flake-stack-pins.test.mjs` checks toolchain majors only; no CI job builds the flake         |
+
+- **Nothing else ships.** No 32-bit x86, no universal macOS binary, no Snap, and no macOS `x86_64-darwin` Nix build. The Arch AUR `mesh-client` package is third-party and not built here.
+- **Windows 10 version 1809+ is Electron's floor, not an `electron-builder.yml` setting** — the `win:` block declares no minimum version. CI never installs on Windows 10: the packaging runners are `windows-latest` (Windows Server) and `windows-11-vs2026-arm`. Treat Win10 as a documented claim, not a gated target.
+- **macOS x64 and Linux aarch64 are cross-built** on the opposite-architecture runner. Flatpak aarch64 is the only target built _and_ launched natively on the same host.
+- Keep this table in sync with [`electron-builder.yml`](../electron-builder.yml) `mac`/`win`/`linux` targets, [`scripts/resolve-release-matrix.mjs`](../scripts/resolve-release-matrix.mjs), and the three `verify-*-packaging.mjs` scripts.
+
 Triggered by pushing a version tag (e.g., `v1.2.3`):
 
 1. **`schema-release-compare`** — first job; compares this SHA’s `CURRENT_SCHEMA_VERSION` to the last **published** GitHub Release (paginated Releases API; highest semver among non-draft/non-prerelease rows; recovers `vX.Y.Z` from release **name** only when `tag_name` is missing or `untagged-*`), writes the Actions step summary, and uploads a schema readme artifact. Job outputs feed installer notices and the draft release body.
@@ -183,6 +201,7 @@ Triggered by pushing a version tag (e.g., `v1.2.3`):
    - `ubuntu-latest` → `pnpm run dist:linux`
    - `windows-latest` → `pnpm run dist:win`
 7. **`ci-upload-release-assets.mjs`** attaches installers / update metadata to the prepare `release_id` (never `POST /releases`) via `gh api --input` path uploads (avoids CodeQL `js/file-access-to-http` from `readFile` → `fetch`). `finalize-github-release` still consolidates if anything external forked drafts.
+8. After `packaging-smoke` passes, **`sign-update-manifest`** runs in the protected **`release-manifest`** environment. It downloads the smoke-tested artifact digests, downloads the draft Electron installers to hash their final bytes and reject any smoke/draft mismatch, signs `update-manifest.json` with the `UPDATE_MANIFEST_SIGNING_KEY` Ed25519 key, uploads `update-manifest.json` + `update-manifest.json.sig`, and re-downloads both to verify exact draft coverage and digests. The key is never exposed to build jobs, PR workflows, or `build.yaml`. See [Signed update manifests](release-process.md#signed-update-manifests).
 
 Linux packaging smoke (`verify-linux-packaging.mjs`) asserts `.deb` **Description** metadata is ASCII-only. See [Release Process](release-process.md).
 
@@ -210,16 +229,16 @@ Builds Flatpak bundles using [`flatpak/flatpak-github-actions`](https://github.c
 
 **Triggers:** version tags (`v*`) and manual `workflow_dispatch` (**Build Flatpak (no release)**).
 
-A matrix builds **x86_64** and **aarch64** in parallel. Both use the same privileged `ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08@sha256:66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc` multi-architecture OCI index (Flathub remote, `flatpak-builder`, and system-scope runtime installs). **x86_64** runs on `ubuntu-latest`; **aarch64** runs on `ubuntu-24.04-arm` (native ARM runners — not QEMU on bare Ubuntu). Update that digest only after reviewing the upstream image and confirming the replacement index contains both `linux/amd64` and `linux/arm64`; keep the workflow, `scripts/flatpak-builder-provenance.mjs`, and `scripts/run-act.mjs` in sync.
+A matrix builds **x86_64** and **aarch64** in parallel. Both use the same privileged `ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60` multi-architecture OCI index (Flathub remote, `flatpak-builder`, and system-scope runtime installs). **x86_64** runs on `ubuntu-latest`; **aarch64** runs on `ubuntu-24.04-arm` (native ARM runners — not QEMU on bare Ubuntu). Update that digest only after reviewing the upstream image and confirming the replacement index contains both `linux/amd64` and `linux/arm64`; keep the workflow, `scripts/flatpak-builder-provenance.mjs`, and `scripts/run-act.mjs` in sync.
 
 1. **`schema-release-compare`** — same compare as Build Binaries / Release; uploads `READ-ME-FIRST-flatpak.md` and feeds `write-schema-upgrade-notice.mjs` so bumped schemas embed `SCHEMA-UPGRADE.txt` under Flatpak `resources/`
 2. Builds the Reticulum sidecar on bare Ubuntu runners, then generates `flatpak/generated-sources.json` via `flatpak-node-generator`
 3. Stamps CI build info (`test` on dispatch / `release` on tag), then **copies the image’s Flatpak runtimes into a writable overlay layer** so Sdk/Platform updates do not fail with overlayfs `EXDEV` (`Invalid cross-device link`) when Flathub is ahead of the pinned builder image
 4. Builds from `org.coloradomesh.MeshClient.yml` with offline pnpm sources
-5. Smoke-installs the unstamped local bundle; on **dispatch only**, renames the **intermediate** smoke-install basename to `org.coloradomesh.MeshClient-run{N}.flatpak` (repo-root intermediate — not the Actions artifact name).
+5. Smoke-installs the unstamped local bundle, then launches it under `dbus-run-session xvfb-run` for a 20s window; on **dispatch only**, renames the **intermediate** smoke-install basename to `org.coloradomesh.MeshClient-run{N}.flatpak` (repo-root intermediate — not the Actions artifact name). The builder container runs as **uid 0**, where Chromium cannot create its sandbox; the wrapper **refuses** a root launch rather than silently dropping the renderer sandbox (the renderer loads peer-controlled content), so this smoke is the one explicit opt-in — `flatpak run --env=MESH_CLIENT_NO_SANDBOX=1 …`, the same switch documented in [troubleshooting.md](troubleshooting.md). The pass/fail rule lives in [`scripts/flatpak-smoke-verdict.mjs`](../scripts/flatpak-smoke-verdict.mjs) (exit 124 = app stayed alive; any other exit code, or a known fatal in the output, fails closed), and `check:flatpak` unit-tests it plus the explicit opt-in in pre-commit.
 6. Uploads each arch as an **`archive: false`** artifact whose **final** basename is `org.coloradomesh.MeshClient.flatpak-{arch}.flatpak` (test dispatch: `org.coloradomesh.MeshClient.flatpak-{arch}-run{N}.flatpak`) plus per-arch `flatpak-schema-warning-*`
 
-On **version tag pushes**, a bare `publish` job signs a custom Sigstore attestation that binds both final bundle SHA-256 digests to the source commit and reviewed builder image. It independently verifies the signer workflow, source SHA/ref, predicate, and both digests before waiting for the Electron `prepare-github-release` draft (`ci-wait-github-draft-release.mjs`) and attaching the **clean-named** bundles plus attestation with `ci-upload-release-assets.mjs` (never creates a release). aarch64 is the primary ARM Linux install path (release `build.yaml` only produces x86_64 AppImage/deb/rpm).
+On **version tag pushes**, a bare `publish` job signs a custom Sigstore attestation that binds both final bundle SHA-256 digests to the source commit and reviewed builder image. It independently verifies the signer workflow, source SHA/ref, predicate, and both digests before waiting for the Electron `prepare-github-release` draft (`ci-wait-github-draft-release.mjs`) and attaching the **clean-named** bundles plus attestation with `ci-upload-release-assets.mjs` (never creates a release). Both ARM Linux routes ship: `dist:linux` produces native aarch64 AppImage/`.deb`/`.rpm`, and aarch64 Flatpak is the additional sandboxed path for Flatpak/Flathub users.
 
 `flatpak/generated-sources.json` is generated automatically in CI by `flatpak-node-generator` before each build — it does not need to be committed to the repo. For local builds, generate it manually; see [development-environment.md](development-environment.md) for steps. If submitting to Flathub's dedicated submission repo, the file must be committed there.
 
@@ -277,6 +296,38 @@ Automated dependency updates are configured in `.github/dependabot.yml`:
   (`electron_<major>`, `pnpm_<major>`, `nodejs_<major>`) in `flake.nix`, plus
   `nix flake update` when the locked nixpkgs lacks it. Otherwise
   `scripts/flake-stack-pins.test.mjs` fails the full suite.
+
+### Dependency graph submission (`dependency-submission.yaml`)
+
+Dependabot alerts are evaluated against GitHub's dependency graph for `main`. GitHub's
+native pnpm parser can stall — in late November 2026 its SBOM kept serving pre-Nov-25
+versions (`electron 40.8.5`, `protobufs 2.7.20`, no `fallow`/`oxlint`) while `main` moved
+on, so newly published advisories were matched against retired versions and produced
+false-positive alerts.
+
+`dependency-submission.yaml` makes the graph authoritative from the lockfile:
+
+- Runs on every push to `main`. Manual `workflow_dispatch` runs only when
+  `github.ref == refs/heads/main`. It never runs on `pull_request`.
+- The job permission is `contents: write`, which is what the Dependency submission API
+  requires of `GITHUB_TOKEN`. The snapshot is not bound by an OIDC identity token
+  (`id-token`); the request is the token plus the commit SHA and ref in the body.
+- `scripts/submit-pnpm-dependency-snapshot.mjs` reads `pnpm-lock.yaml` in the runner and
+  submits that snapshot under the correlator `pnpm-lockfile`. It does not download or
+  execute a detector binary. An empty parse fails before the upload.
+
+To check the graph after a run:
+
+```bash
+gh run list --workflow dependency-submission.yaml --limit 3
+gh api repos/Colorado-Mesh/mesh-client/dependency-graph/sbom \
+  --jq '.sbom.packages[] | select(.name=="node-forge") | .versionInfo'
+```
+
+If a Dependabot alert names a version that is absent from `pnpm-lock.yaml`, read the SBOM
+first: a stale graph, not a real finding, is the usual cause. Dismiss the alert as
+inaccurate only after confirming the resolved version against the lockfile and
+`pnpm audit`.
 
 ### Testing Dependabot PRs locally
 
@@ -419,7 +470,8 @@ Each required check is pinned with `integration_id` **15368** (GitHub Actions) i
 **Do not** add these as required (they skip or are not PR/`merge_group` gates and would stall the queue):
 
 - `Reticulum sidecar coverage` (path-filtered)
-- `fmt + clippy` / sidecar build matrix (`reticulum-sidecar.yaml`, path-filtered)
+- `fmt + clippy` / sidecar build matrix (`reticulum-sidecar.yaml`, path-filtered) — Clippy runs on both default/stub and full `rns-stack,rns-ble,rns-rnode-tcp` features with `-D warnings`.
+- CI Linux dependency installs use `scripts/ci-apt-install.sh`, which updates/installs only from official Ubuntu sources so unrelated third-party runner repositories cannot break builds or Release preflight. `scripts/ci-setup-linux-arm64-apt.sh` is not that installer: arm64 cross-builds need `ports.ubuntu.com`.
 - CodeQL `Analyze (*)` — **default setup does not run on `merge_group`**. The advanced workflow supports merge groups after [activation](../.github/codeql/README.md), but no CodeQL ruleset requirement is added by that migration. `Analyze (swift)` in particular is path-filtered on pull requests: when no Swift input changes, `codeql.yaml` leaves Swift out of the matrix, so that check never reports on the PR. `scripts/main-merge-queue-ruleset.test.mjs` fails if any `Analyze (...)` context is added to the ruleset JSON.
 - E2E, packaging smoke, Flatpak, release jobs (including the path-filtered `Repeater E2E (Linux)` and `Panel matrix E2E (Linux)`)
 
@@ -458,7 +510,7 @@ gh api "repos/Colorado-Mesh/mesh-client/rulesets/${RULESET_ID}" \
   --input .github/rulesets/release-tags.json
 ```
 
-Privileged workflows are additionally restricted by protected environments: `release` accepts only protected `v*` tags (the release tags ruleset limits tag creation to admins, so the approved cut is the human gate); `release-cut` accepts `main`, requires maintainer approval, and contains `RELEASE_CUT_TOKEN`; `release-repair` gates **manual** `workflow_dispatch` repair on `main` (maintainer approval). Auto-repair on `release: published` uses job-scoped `GITHUB_TOKEN` only and does not enter that environment. Release credentials live only in these environments; none are repository-scoped.
+Privileged workflows are additionally restricted by protected environments: `release` accepts only protected `v*` tags (the release tags ruleset limits tag creation to admins, so the approved cut is the human gate); `release-manifest` accepts only protected `v*` tags and requires reviewer approval before the post-smoke manifest-signing job can use `UPDATE_MANIFEST_SIGNING_KEY`; `release-cut` accepts `main`, requires maintainer approval, and contains `RELEASE_CUT_TOKEN`; `release-repair` gates **manual** `workflow_dispatch` repair on `main` (maintainer approval). Auto-repair on `release: published` uses job-scoped `GITHUB_TOKEN` only and does not enter that environment. Release credentials live only in these environments; none are repository-scoped.
 
 ---
 
@@ -466,7 +518,7 @@ Privileged workflows are additionally restricted by protected environments: `rel
 
 All PRs (and merge-queue groups) for `main` must pass the **required check names** listed above. Those jobs cover:
 
-- Lint, format, markdown, licenses, actionlint, yamllint (`pnpm run lint` and related steps in `ci.yaml`)
+- Lint, format, markdown, licenses, actionlint (`pnpm exec github-actionlint`, no separate install), yamllint (`pnpm run lint` and related steps in `ci.yaml`)
 - Cheap always-on policy scanners (`check:electron-security`, log/XSS/console/IPC/protocol-string gates, and the matching cheap `check:*` set; Semgrep is not in CI — use `core.hooksPath=.githooks` locally)
 - Typecheck and build (`pnpm run typecheck`, `pnpm run build`)
 - Affected Vitest tests on pull requests; full Vitest with global coverage thresholds on `merge_group`, `main`, and manual runs
@@ -480,9 +532,9 @@ The pre-commit hook (`.githooks/pre-commit`) runs checks beyond what GitHub Acti
 - **Staged-file** Prettier + markdownlint (not a full-tree `pnpm run format` / `lint:md`)
 - `pnpm dedupe` when dependency manifests are staged
 - `pnpm run i18n:auto-translate` when `en/translation.json` is staged (fills new English keys vs `HEAD`) + re-stages locales
-- Staged ESLint (`--cache`) + full `typecheck`; path-gated `typecheck:strict-shared` when shared paths staged; always-on cheap `check:*` scanners; path-gated flatpak / DB / IPC / reticulum catalog / full-feature sidecar checks (sidecar also requires `cargo` on `PATH` when sidecar paths are staged; `check:i18n` when English locale staged, else `check:i18n:branch`)
+- Staged ESLint (`--cache --concurrency 2`, 8 GB heap, one process) + staged oxlint + full `typecheck` (parallel renderer/main/e2e via `scripts/run-typecheck.mjs`); path-gated `typecheck:strict-shared` when shared paths staged; always-on cheap `check:*` scanners in a bounded parallel wave (`scripts/run-precommit-checks.mjs`) after typecheck; path-gated flatpak / DB / IPC / reticulum catalog / full-feature sidecar checks; local Semgrep (one argv pass) + ast-grep; `fallow audit --type-aware --staged`; `check:i18n` when English locale staged, else `check:i18n:branch`
 - Before PR: `pnpm run check:pr` (full lint + typecheck + strict-shared + `test:run` + path-aware sidecar)
-- `pnpm audit` only when dependency manifests staged; `actionlint` / `yamllint` only when relevant files are staged
+- `pnpm audit` only when dependency manifests staged; `pnpm exec github-actionlint` / `yamllint` only when relevant files are staged
 - `pnpm run test:staged` (`scripts/precommit-tests.mjs`: staged-only `vitest related`; full suite when vitest config/setup mocks or dependency manifests change; skip when no source/test staged)
 
 **PR CI** ([`tests.yaml`](../.github/workflows/tests.yaml)) selects merge-base-related Vitest work and fails closed to the full suite when scoping is unsafe. The merge queue and **`pnpm run release`** always run full Vitest; green pre-commit does not replace those gates.
@@ -502,7 +554,7 @@ CI focuses on lint, typecheck, build, cheap always-on policy scanners, Flatpak m
 ### Release workflow fails
 
 - Verify the tag follows semantic versioning (`v1.2.3`)
-- Ensure `GH_TOKEN` secret is set in repository settings
+- Release jobs run in the protected `release` environment and use the job-scoped `GITHUB_TOKEN` as `GH_TOKEN` for `ci-upload-release-assets.mjs`; do **not** add a repository-scoped `GH_TOKEN` secret. Confirm the job has `contents: write` and `RELEASE_ID` from `prepare-github-release` (see [Release Process — upload to draft release fails](release-process.md#upload-to-draft-release-fails))
 - Check that `dist:*` / `dist:*:publish` scripts exist in `package.json` (tag release CI uses `dist:*` + `ci-upload-release-assets.mjs`)
 
 ### Docs deployment fails
@@ -518,6 +570,8 @@ CI focuses on lint, typecheck, build, cheap always-on policy scanners, Flatpak m
 `build.yaml` and `release.yaml` call `packaging-sidecars.yaml` to build the x64 and ARM64 Reticulum sidecars in parallel on separate runners (job UI: **Stage Reticulum**). Each OS runs the full-feature host tests once in its native architecture job. Release platform selection applies to both the sidecar and Electron matrices. Packaging starts after the selected sidecars succeed, so a failed build or test blocks the installers.
 
 The sidecars reach the packaging jobs as tar archives from the same workflow run (`ci-reticulum-staged-{platform}-{arch}` — internal handoff only; not installer downloads). Tar preserves Unix executable permissions; each architecture also carries its own `RESOLVED_SHAS.txt` for the freshly cloned Ratspeak sources. The download action verifies that both platform binaries are staged before Electron packaging. Installer names, signing, updater metadata, and the four packaging smoke jobs remain the same. The existing `reticulum-sidecar.yaml` checks remain independent.
+
+On Linux, `build.yaml` also runs the packaged connection smoke right after `dist:linux`: [`e2e/packaged-artifact.spec.ts`](../e2e/packaged-artifact.spec.ts) (`--grep 'connects to a fake TCP radio'`) launches the unpacked x64 bundle under `xvfb`, connects to a fake TCP radio, drops it, restarts it on the same port, and checks a manual disconnect stays down. Run it locally against any packaged app with `MESH_PACKAGED_EXECUTABLE=<path to executable>`.
 
 **Actions artifact names (installer downloads):**
 
@@ -563,6 +617,7 @@ To test sidecar staging or compare cold and warm cache timings without building 
 **CI wiring:**
 
 - `packaging-sidecars.yaml` installs a **pinned** Zig (`0.15.1` via [`mlugg/setup-zig`](https://github.com/mlugg/setup-zig)) and **pinned** `cargo-zigbuild` (`0.24.1`, `cargo install … --version … --locked`) on Linux jobs, then `scripts/build-reticulum-sidecar-release.mjs` runs `cargo zigbuild` for `platform === 'linux'` (macOS/Windows stay on plain `cargo build`; host `cargo test` stays plain). Do **not** float `version: latest` / unversioned `cargo install` on this release path — bump pins deliberately after review. The action still _declares_ Node 20 (CI annotation) until upstream ships node24; `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24` already runs it on Node 24.
+- `flatpak.yaml` builds its own sidecar payload for the sandbox and uses the **same** pins and floor: `cargo zigbuild` with the target resolved by `check-reticulum-sidecar-glibc.mjs --zig-target`, then asserts the staged ELF. The Flatpak runtime (`org.freedesktop.Platform` 26.08) ships **glibc 2.44**, so a plain `cargo build` on floating `ubuntu-latest` regresses the bundle with the exact `GLIBC_2.43` loader abort. The in-sandbox smoke also executes the sidecar (`--help`), because `test -x` cannot detect a dynamic-linker failure.
 - Shared constant: `MAX_SIDECAR_GLIBC = '2.35'` in `scripts/check-reticulum-sidecar-glibc.mjs` (also `linuxZigbuildTarget()`). Fail-closed step asserts the staged ELF; HTTP smoke still runs on the (newer) runner glibc — that is fine.
 - Do **not** “fix” a floor failure by removing zigbuild or raising the max without an intentional support-policy change.
 
@@ -633,6 +688,7 @@ Post-build smoke tests:
   - **Developer ID–signed builds:** `codesign --verify --deep --strict` on the finished `.app` (DMG mount / ZIP extract / on-disk), `xcrun stapler validate` (stapled notarization ticket), and Developer ID plus `codesign --verify --strict` checks on the bundled Reticulum sidecar. Unsigned or ad-hoc local `dist:mac` builds use optional mode; release workflow jobs and `dist:mac:publish` require the exact `APPLE_TEAM_ID` for both binaries before any upload.
   - CI uploads **DMG/ZIP only** — never raw `Mesh-client.app` (see comment in `release.yaml` **Upload macOS Artifact**)
   - Official tag releases receive signing values only from the protected `release` environment on `macos-latest`; manual `build.yaml` packaging is always unsigned (`CSC_IDENTITY_AUTO_DISCOVERY=false`). Layout checks do not require credentials, but signed release builds must pass the codesign/stapler gate above
+  - In-app update integrity is separately enforced by the signed `update-manifest.json` verified before download and before `quitAndInstall`; it covers unsigned Windows/Linux artifacts too and does not replace Authenticode or Apple code signing. See [Signed update manifests](release-process.md#signed-update-manifests)
 - `scripts/test-linux-appimage-reticulum-sidecar.mjs` — x64 uses `--appimage-extract`; arm64 on x64 runners uses `unsquashfs` for cross-arch extract; also asserts each AppImage’s embedded `app.asar` version and `X-AppImage-Version` match `package.json`, and that the **bundled sidecar** ELF arch matches the image (AppImage runtime ELF host-matching is separate from sidecar arch)
 - **`scripts/test-linux-appimage-launch.mjs`** — headless launch smoke that proves the packaged Linux AppImage actually **boots and loads the renderer**, not just that its files are well-formed or that the main process wrote a log line. Shared wait/assert logic lives in **`scripts/packaged-launch-smoke.mjs`** (`launchAndAssert`); this script remains the Linux caller (sandbox flags + `MESH_CLIENT_DISABLE_GPU`). Runs under `xvfb-run` in the `packaging-smoke` Linux leg (`build.yaml` / `release.yaml`), with a 5-minute step timeout. Extracts the AppImage (the file listing is kept out of the CI log unless extraction fails), launches its `AppRun` with `MESH_CLIENT_DISABLE_GPU=1`, `--no-sandbox --disable-setuid-sandbox`, and a throwaway `--user-data-dir`, then asserts the process stays alive past a startup threshold with no crash exit, that `mesh-client.log` contains a renderer-loaded signal (`[Startup] renderer loaded:` after the final `loadURL` resolves; URL-intent and early renderer console lines do not count), and that the log and captured stderr have no renderer-gone, failed-load, or child-process-gone lines (those paths block on an error dialog, so the process can stay alive). Only the **native-arch** AppImage is launched (a cross-arch runtime cannot execute on the runner; that image is still covered by the sidecar extract smoke above). If no AppImage matches the host architecture, the smoke exits non-zero. The step **gates** `build.yaml` and `release.yaml`. Requires `xvfb` + Electron runtime libs (`libnss3`, `libgtk-3-0t64`, `libgbm1`, `libasound2t64`, …), installed by `scripts/ci-install-linux-appimage-smoke-deps.sh` from the Linux smoke step in both workflows.
 - **`scripts/test-mac-app-launch.mjs`** — launch smoke for the packaged macOS `.app` from the **host-arch ZIP** only (release/`packaging-smoke` on `release.yaml`; not `build.yaml`, whose mac artifacts are unsigned). Spawns `Contents/MacOS/Mesh-client` directly (not `open -n`) via `packaged-launch-smoke.mjs`. On failure, writes diagnostics to fixed `$RUNNER_TEMP/mesh-client-mac-launch-diagnostics/` (CI) or a unique mkdtemp under `os.tmpdir()` locally. Optional local keep: `MESH_CLIENT_KEEP_TEMP=1`.

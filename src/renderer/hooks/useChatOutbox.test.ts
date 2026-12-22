@@ -223,6 +223,87 @@ describe('useChatOutbox', () => {
     });
   });
 
+  it('rowFilter holds channel rows without sending them', async () => {
+    const channelRow = makeEntry({ id: 21, toNode: null, channel: 0, viewKey: 'ch:0' });
+    const dmRow = makeEntry({
+      id: 22,
+      toNode: 42,
+      channel: -1,
+      viewKey: 'dm:42',
+      payload: 'dm',
+    });
+    vi.mocked(mockOutbox.list).mockResolvedValue([channelRow, dmRow]);
+    const sendFn = vi.fn().mockResolvedValue(undefined);
+    renderHook(() =>
+      useChatOutbox({
+        protocol: 'meshtastic',
+        isSendAvailable: true,
+        sendFn,
+        rowFilter: (row) => row.toNode != null,
+      }),
+    );
+    await waitFor(() => {
+      expect(sendFn).toHaveBeenCalledTimes(1);
+    });
+    expect(sendFn.mock.calls[0]?.[0]).toBe('dm');
+    expect(mockOutbox.remove).toHaveBeenCalledWith(22);
+    expect(mockOutbox.remove).not.toHaveBeenCalledWith(21);
+  });
+
+  it('replays a drain requested while a previous pass is still sending', async () => {
+    const channelRow = makeEntry({ id: 31, toNode: null, channel: 0, viewKey: 'ch:0' });
+    const dmRow = makeEntry({
+      id: 32,
+      toNode: 42,
+      channel: -1,
+      viewKey: 'dm:42',
+      payload: 'dm',
+    });
+    let remaining = [channelRow, dmRow];
+    vi.mocked(mockOutbox.list).mockImplementation(() => Promise.resolve(remaining));
+    vi.mocked(mockOutbox.remove).mockImplementation((id) => {
+      remaining = remaining.filter((row) => row.id !== id);
+      return Promise.resolve(undefined);
+    });
+    let releaseDm: (() => void) | undefined;
+    const sendFn = vi.fn((text: string) => {
+      if (text === 'dm') {
+        return new Promise<undefined>((resolve) => {
+          releaseDm = () => {
+            resolve(undefined);
+          };
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    const initialProps: { rowFilter?: (row: OutboxEntry) => boolean } = {
+      rowFilter: (row) => row.toNode != null,
+    };
+    const hook = renderHook(
+      ({ rowFilter }: { rowFilter?: (row: OutboxEntry) => boolean }) =>
+        useChatOutbox({
+          protocol: 'meshcore',
+          isSendAvailable: true,
+          sendFn,
+          rowFilter,
+        }),
+      { initialProps },
+    );
+    await waitFor(() => {
+      expect(sendFn).toHaveBeenCalledTimes(1);
+    });
+    hook.rerender({ rowFilter: undefined });
+    expect(sendFn).toHaveBeenCalledTimes(1);
+    act(() => {
+      releaseDm?.();
+    });
+    await waitFor(() => {
+      expect(sendFn).toHaveBeenCalledTimes(2);
+    });
+    expect(sendFn.mock.calls[1]?.[0]).toBe('hello');
+    expect(mockOutbox.remove).toHaveBeenCalledWith(31);
+  });
+
   it('drain removes row from state on success', async () => {
     const entry = makeEntry({ id: 5 });
     vi.mocked(mockOutbox.list).mockResolvedValue([entry]);
@@ -1361,6 +1442,48 @@ describe('useChatOutbox', () => {
       }
     });
 
+    it('wakes a drain at the earliest normal nextRetryAt after a failed send', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const { restore } = mockConsoleWarn();
+      try {
+        const entry = makeEntry({ id: 801, protocol: 'meshcore', priority: 'normal' });
+        vi.mocked(mockOutbox.list).mockResolvedValue([entry]);
+        const sendFn = vi
+          .fn()
+          .mockRejectedValueOnce(new Error('radio busy'))
+          .mockResolvedValue(undefined);
+        renderHook(() => useChatOutbox({ protocol: 'meshcore', isSendAvailable: true, sendFn }));
+        await waitFor(() => {
+          expect(sendFn).toHaveBeenCalledTimes(1);
+        });
+        await waitFor(() => {
+          expect(mockOutbox.updateStatus).toHaveBeenCalledWith(
+            801,
+            'failed',
+            expect.any(String),
+            expect.any(Number),
+            1,
+          );
+        });
+        const retryAt = Number(
+          vi
+            .mocked(mockOutbox.updateStatus)
+            .mock.calls.find((call: unknown[]) => call[0] === 801 && call[1] === 'failed')?.[3],
+        );
+        expect(retryAt - Date.now()).toBeGreaterThan(29_000);
+        vi.mocked(mockOutbox.list).mockResolvedValue([
+          { ...entry, status: 'failed', attemptCount: 1, nextRetryAt: retryAt },
+        ]);
+        await vi.advanceTimersByTimeAsync(31_000);
+        await waitFor(() => {
+          expect(sendFn).toHaveBeenCalledTimes(2);
+        });
+      } finally {
+        restore();
+        vi.useRealTimers();
+      }
+    });
+
     it('does not enforce the soft cap at or below the limit', async () => {
       const existing = Array.from({ length: EMERGENCY_OUTBOX_SOFT_CAP - 1 }, (_, i) =>
         makeEntry({ id: 300 + i, priority: 'emergency', status: 'failed' }),
@@ -1392,6 +1515,87 @@ describe('useChatOutbox', () => {
         'blocked',
         'chatPanel.outboxEmergencyCapBlocked',
         undefined,
+      );
+    });
+
+    it('retires orphan Reticulum outbox rows returning null as blocked without marking incident ACKed', async () => {
+      useIncidentStore.setState({ incidents: {}, resolvedTombstones: {} });
+      const parsed = tryParseMecp('MECP/0/M01 help')!;
+      const incidentId = useIncidentStore.getState().upsertFromMecp({
+        protocol: 'reticulum',
+        parsed,
+        senderId: '999',
+        receivedAt: 1,
+      })!;
+      const row = makeEntry({
+        id: 91,
+        protocol: 'reticulum',
+        toNode: 999,
+        viewKey: `ackIncident:${incidentId}:dm:999`,
+        payload: 'MECP/0/R01 M01',
+      });
+      const sendFn = vi.fn().mockReturnValue(null);
+      const updateRow = vi.fn();
+      const removeRow = vi.fn();
+      vi.mocked(mockOutbox.list).mockResolvedValue([row]);
+
+      await drainChatOutboxOnce({
+        protocol: 'reticulum',
+        sendFn,
+        isSendAvailable: () => true,
+        updateRow,
+        removeRow,
+      });
+
+      expect(sendFn).toHaveBeenCalledTimes(1);
+      expect(mockOutbox.remove).not.toHaveBeenCalled();
+      expect(mockOutbox.updateStatus).toHaveBeenCalledWith(
+        91,
+        'blocked',
+        'chatPanel.sendErrors.missingDestinationKey',
+        undefined,
+        1,
+      );
+      expect(updateRow).toHaveBeenCalledWith(
+        91,
+        expect.objectContaining({ status: 'blocked', nextRetryAt: null }),
+      );
+      expect(useIncidentStore.getState().incidents[incidentId].ackCount).toBe(0);
+    });
+
+    it('retires legacy toNode:null Reticulum emergency outbox rows as blocked without calling sendFn', async () => {
+      const row = makeEntry({
+        id: 92,
+        protocol: 'reticulum',
+        toNode: null,
+        priority: 'emergency',
+        viewKey: 'ackIncident:inc-rrc:ch:0',
+        payload: 'MECP/0/R01 M01',
+      });
+      const sendFn = vi.fn();
+      const updateRow = vi.fn();
+      const removeRow = vi.fn();
+      vi.mocked(mockOutbox.list).mockResolvedValue([row]);
+
+      await drainChatOutboxOnce({
+        protocol: 'reticulum',
+        sendFn,
+        isSendAvailable: () => true,
+        updateRow,
+        removeRow,
+      });
+
+      expect(sendFn).not.toHaveBeenCalled();
+      expect(mockOutbox.updateStatus).toHaveBeenCalledWith(
+        92,
+        'blocked',
+        'chatPanel.sendErrors.missingDestinationKey',
+        undefined,
+        1,
+      );
+      expect(updateRow).toHaveBeenCalledWith(
+        92,
+        expect.objectContaining({ status: 'blocked', nextRetryAt: null }),
       );
     });
   });

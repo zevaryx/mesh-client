@@ -6,7 +6,7 @@
  */
 import { ipcMain } from 'electron';
 
-import { fetchLinkPreview } from '../fetchLinkPreview';
+import { fetchLinkPreview } from '../loadFetchLinkPreview';
 import { sanitizeLogMessage } from '../log-service';
 import { appendMecpReceivedLog, isValidMecpAppendPayload } from '../mecp-received-log';
 import {

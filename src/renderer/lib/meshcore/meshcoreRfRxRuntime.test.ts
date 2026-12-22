@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { encodeMeshcoreGroupData } from '@/shared/meshcoreGroupData';
 import { encodeMeshcoreGroupText } from '@/shared/meshcoreGroupText';
 
 import { useDiagnosticsStore } from '../../stores/diagnosticsStore';
+import {
+  resetMeshcoreChannelDataStoreForTests,
+  useMeshcoreChannelDataStore,
+} from '../../stores/meshcoreChannelDataStore';
 import { upsertMessage, useMessageStore } from '../../stores/messageStore';
 import { upsertNodeRecord, useNodeStore } from '../../stores/nodeStore';
 import { flushNodeWrites, resetCoalescedNodeWritesForTests } from '../ingest/coalescedNodeWrites';
@@ -19,6 +24,7 @@ import { useRelayCoverageStore } from '../relayCoverage/relayCoverageStore';
 import { meshNodeToNodeRecord } from '../storeRecordAdapters';
 import type { MeshNode, TelemetryPoint } from '../types';
 import {
+  clearMeshcoreHeardRepeatChannelSecrets,
   openHeardRepeatWindow,
   resetHeardRepeatWindowsForTests,
   setMeshcoreHeardRepeatChannelSecrets,
@@ -102,6 +108,8 @@ describe('handleMeshcoreRfRx', () => {
     useNodeStore.setState({ nodes: {} });
     setMeshtasticConnectedMyNodeNum(0);
     resetMeshcoreLocallyDeletedContactsForTests();
+    resetMeshcoreChannelDataStoreForTests();
+    clearMeshcoreHeardRepeatChannelSecrets();
     vi.restoreAllMocks();
   });
 
@@ -110,6 +118,32 @@ describe('handleMeshcoreRfRx', () => {
     handleMeshcoreRfRx({ lastSnr: 4, lastRssi: -70, raw: Uint8Array.from([0x15, 0]) }, deps);
     expect(deps.rawPacketsRef.current).toHaveLength(1);
     expect(deps.rawPacketsRef.current[0]).toMatchObject({ source: 'rf', snr: 4, rssi: -70 });
+  });
+
+  it('ingests decrypted RF GRP_DATA into the channel-data store', () => {
+    const secret = Uint8Array.from(Array.from({ length: 16 }, (_, i) => i + 11));
+    setMeshcoreHeardRepeatChannelSecrets([{ index: 4, secret }]);
+    const inner = encodeMeshcoreGroupData(
+      secret,
+      0x0140,
+      Uint8Array.from([0xde, 0xad, 0xbe, 0xef]),
+    );
+    const raw = new Uint8Array(2 + inner.length);
+    raw[0] = 0x19; // FLOOD + GRP_DATA
+    raw[1] = 0x00;
+    raw.set(inner, 2);
+    const { deps } = makeDeps();
+    handleMeshcoreRfRx({ lastSnr: 6.5, lastRssi: -52, raw }, deps);
+    const entries = useMeshcoreChannelDataStore.getState().byIdentity[ID] ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      source: 'rf',
+      channelIdx: 4,
+      dataType: 0x0140,
+      dataHex: 'deadbeef',
+      snr: 6.5,
+      rssi: -52,
+    });
   });
 
   it('updates a known Meshtastic-class node last_heard/snr/rssi from the node map', async () => {
@@ -201,6 +235,19 @@ describe('handleMeshcoreRfRx', () => {
 
     expect(publish).toHaveBeenCalledTimes(1);
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({ snr: 3, rssi: -70 }));
+  });
+
+  it('publishes an MQTT packet log when only an analyzer feed is connected', () => {
+    const { deps } = makeDeps({
+      mqttStatusRef: ref('disconnected' as const),
+      isMqttPublishEligible: () => true,
+    });
+    const publish = vi.mocked(window.electronAPI.mqtt.publishMeshcorePacketLog);
+    publish.mockClear();
+
+    handleMeshcoreRfRx({ lastSnr: 3, lastRssi: -70, raw: null }, deps);
+
+    expect(publish).toHaveBeenCalledTimes(1);
   });
 
   it('does not publish an MQTT packet log when MQTT is disconnected', () => {
@@ -369,6 +416,7 @@ describe('handleMeshcoreRfRx advert identity', () => {
 
     expect(useNodeStore.getState().nodes[ID][nodeId].longName).toBe('Bob');
     expect(window.electronAPI.db.updateMeshcoreContactAdvert).toHaveBeenCalledWith(
+      ID,
       nodeId,
       Math.floor(nowMs / 1000),
       null,
@@ -415,6 +463,7 @@ describe('handleMeshcoreRfRx advert identity', () => {
     expect(record.lastHeardAt).toBe(nowSec);
     expect(getNodeStatus(record.lastHeardAt ?? 0, undefined, undefined, nowMs)).toBe('online');
     expect(window.electronAPI.db.updateMeshcoreContactAdvert).toHaveBeenCalledWith(
+      ID,
       nodeId,
       nowSec,
       null,
@@ -500,6 +549,7 @@ describe('handleMeshcoreRfRx heard-repeat coverage', () => {
     useNodeStore.setState({ nodes: {} });
     setMeshtasticConnectedMyNodeNum(0);
     resetHeardRepeatWindowsForTests();
+    resetMeshcoreChannelDataStoreForTests();
     useRelayCoverageStore.setState({ coverage: {} });
     vi.restoreAllMocks();
   });
@@ -796,5 +846,33 @@ describe('handleMeshcoreRfRx DM-type packets (1-byte source hash)', () => {
     expect(useMessageStore.getState().messages[ID][storedId].rxHops).toBe(2);
     expect(saveMeshcoreMessage).not.toHaveBeenCalled();
     useMessageStore.setState({ messages: {} });
+  });
+
+  it('LORA-70/RF-28: publishes MQTT packet log for distant MeshCore RF packets even when a Meshtastic radio is attached', () => {
+    const { deps } = setup();
+    const publishMeshcorePacketLog = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(window.electronAPI.mqtt, 'publishMeshcorePacketLog').mockImplementation(
+      publishMeshcorePacketLog,
+    );
+    const recordForeignLora = vi.spyOn(useDiagnosticsStore.getState(), 'recordForeignLora');
+
+    // Dual-radio mode: Meshtastic radio is attached.
+    setMeshtasticConnectedMyNodeNum(0x12345678);
+    try {
+      const distantDeps: MeshcoreRfRxDeps = {
+        ...deps,
+        isMqttPublishEligible: () => true,
+      };
+      // Distant multi-hop packet (weak RSSI/SNR -> proximity gate skips foreign-LoRa bridge).
+      handleMeshcoreRfRx(
+        { lastSnr: -8, lastRssi: -115, raw: txtMsgToUs('FLOOD', [0x3a, 0x4b]) },
+        distantDeps,
+      );
+
+      expect(recordForeignLora).not.toHaveBeenCalled();
+      expect(publishMeshcorePacketLog).toHaveBeenCalledTimes(1);
+    } finally {
+      setMeshtasticConnectedMyNodeNum(0);
+    }
   });
 });

@@ -18,11 +18,13 @@ import { clearNodeIdentity } from '../../stores/nodeStore';
 import { errLikeToLogString } from '../errLikeToLogString';
 import { flushNodeWrites } from '../ingest/coalescedNodeWrites';
 import { mergeOfflineStoreIntoIdentity } from '../mergeOfflineIdentityStore';
+import { preferredRfIdentityIdForActiveMeshProfile } from '../meshProfiles/meshProfileHistoryIdentity';
 import { tryReuseOfflineProtocolIdentity } from '../offlineProtocolIdentities';
-import { ensureMeshcomProtocolLoaded } from '../protocols/meshcomProtocolLoader';
 import { meshtasticProtocol } from '../protocols/MeshtasticProtocol';
 import type { DiscoveryInfo, DomainEvent, Protocol } from '../protocols/Protocol';
 import { getProtocolForType } from '../protocols/protocolRegistry';
+import { isSerialClaimPeerReleaseActive } from '../serialClaimPeerRelease';
+import { releasePublishedSerialOpenHold } from '../serialPortClaim';
 import type {
   ConnectionType,
   IdentityId,
@@ -32,6 +34,12 @@ import type {
   TransportType,
 } from '../types';
 import { packetRouter } from './PacketRouter';
+
+/** Result of {@link ConnectionDriver.connect} — identity plus the slot created for this open. */
+interface ConnectionDriverConnectResult {
+  identityId: IdentityId;
+  transportId: string;
+}
 
 interface TransportSlot {
   transportId: string;
@@ -75,12 +83,14 @@ function transportTypeToConnectionType(type: TransportType): ConnectionType | nu
  * `connectionStore` is updated from runtime MQTT IPC handlers via
  * `mirrorMqttStatusForProtocol` until MQTT moves fully into drivers (see AGENTS.md).
  */
-export class ConnectionDriver {
+class ConnectionDriver {
   private slots = new Map<string, TransportSlot>();
   /** transport-key → identityId; persists identity across reconnects of the same physical device. */
   private transportKeyMap = new Map<string, IdentityId>();
   /** Serializes connect/disconnect so teardown cannot interleave with GATT setup. */
   private lifecycleGate: Promise<unknown> = Promise.resolve();
+  /** identity to the teardown still destroying its devices, so a later disconnect can wait. */
+  private teardownByIdentity = new Map<IdentityId, Promise<void>>();
 
   private async withLifecycle<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.lifecycleGate;
@@ -124,6 +134,11 @@ export class ConnectionDriver {
       // Re-insert so a refreshed alias moves to the young end for eviction.
       this.transportKeyMap.delete(key);
       this.transportKeyMap.set(key, identityId);
+      // Drop the same signature from other identity records so reconnect cannot revive them.
+      const conflict = findIdentityBySignature(key);
+      if (conflict && conflict.id !== identityId && conflict.signature === key) {
+        updateIdentity(conflict.id, { signature: '' });
+      }
     }
     this.pruneTransportKeys();
   }
@@ -163,38 +178,58 @@ export class ConnectionDriver {
     protocolType: string,
     params: TransportParams,
     opts?: { skipDiscoverSelf?: boolean },
-  ): Promise<IdentityId> {
+  ): Promise<ConnectionDriverConnectResult> {
     if (protocolType === 'meshcom') {
+      // Dynamic import: a static edge to meshcomProtocolLoader pulled ConnectionDriver +
+      // MeshCore/Meshtastic protocols into the meshcom-runtime Rolldown group (mis-attributed
+      // log sourceIds). Keep MeshCom registration lazy and out of the shared driver chunk.
+      const { ensureMeshcomProtocolLoaded } = await import('../protocols/meshcomProtocolLoader');
       await ensureMeshcomProtocolLoaded();
     }
     const protocol = getProtocolForType(protocolType);
     if (!protocol) throw new Error(`Unknown protocol: ${protocolType}`);
 
     const provisionalKey = protocol.identitySignature(params);
-    let identityId = this.lookupIdentityId(provisionalKey) ?? '';
+    const meshType = protocol.type as MeshProtocol;
+    const profilePreferred =
+      meshType === 'meshtastic' || meshType === 'meshcore'
+        ? preferredRfIdentityIdForActiveMeshProfile(meshType)
+        : null;
+    let identityId = '';
     let createdProvisional = false;
+    /** Stay on this bucket even if discoverSelf matches another signature (A→B isolation). */
+    const boundToMeshProfile = profilePreferred != null;
 
-    if (!identityId || !getIdentity(identityId)) {
-      const reusableOffline = tryReuseOfflineProtocolIdentity(protocol.type as MeshProtocol);
-      if (reusableOffline && getIdentity(reusableOffline)) {
-        identityId = reusableOffline;
-        // MeshCom offline identities start with a type-only stub; swap in the loaded protocol.
-        replaceIdentityProtocol(reusableOffline, protocol);
-        updateIdentity(reusableOffline, {
-          signature: provisionalKey,
-          lastSeenAt: Date.now(),
-        });
-      } else {
-        identityId = randomPrefixedId('id');
-        addIdentity({
-          id: identityId,
-          protocol,
-          signature: provisionalKey,
-          transports: [],
-          createdAt: Date.now(),
-          lastSeenAt: Date.now(),
-        });
-        createdProvisional = true;
+    if (profilePreferred) {
+      identityId = profilePreferred;
+      updateIdentity(identityId, {
+        signature: provisionalKey,
+        lastSeenAt: Date.now(),
+      });
+    } else {
+      identityId = this.lookupIdentityId(provisionalKey) ?? '';
+      if (!identityId || !getIdentity(identityId)) {
+        const reusableOffline = tryReuseOfflineProtocolIdentity(meshType);
+        if (reusableOffline && getIdentity(reusableOffline)) {
+          identityId = reusableOffline;
+          // MeshCom offline identities start with a type-only stub; swap in the loaded protocol.
+          replaceIdentityProtocol(reusableOffline, protocol);
+          updateIdentity(reusableOffline, {
+            signature: provisionalKey,
+            lastSeenAt: Date.now(),
+          });
+        } else {
+          identityId = randomPrefixedId('id');
+          addIdentity({
+            id: identityId,
+            protocol,
+            signature: provisionalKey,
+            transports: [],
+            createdAt: Date.now(),
+            lastSeenAt: Date.now(),
+          });
+          createdProvisional = true;
+        }
       }
     }
 
@@ -207,106 +242,321 @@ export class ConnectionDriver {
         throw err;
       }
 
-      let info: DiscoveryInfo | undefined;
-      // OpenHop user-TX reopen: skip getSelfInfo so the parked user command is the first RPC.
-      if (protocol.discoverSelf && !opts?.skipDiscoverSelf) {
-        try {
+      let teardown: (() => void) | undefined;
+      let slotRegistered = false;
+      let transportId = '';
+      try {
+        let info: DiscoveryInfo | undefined;
+        // OpenHop user-TX reopen: skip getSelfInfo so the parked user command is the first RPC.
+        if (protocol.discoverSelf && !opts?.skipDiscoverSelf) {
           info = await protocol.discoverSelf(handle);
-        } catch (err) {
-          await protocol.destroyDevice(handle).catch((e: unknown) => {
-            console.warn(
-              'mcL0820 [ConnectionDriver] destroy after discoverSelf failure ' + String(e),
-            );
-          });
-          if (createdProvisional) removeIdentityFromStore(identityId);
-          throw err;
         }
-      }
 
-      if (info) {
-        const resolvedKey = protocol.identitySignature(params, info);
-        if (resolvedKey !== provisionalKey) {
-          const matched = findIdentityBySignature(resolvedKey);
-          if (matched && matched.id !== identityId) {
-            if (createdProvisional) removeIdentityFromStore(identityId);
-            identityId = matched.id;
+        if (info) {
+          const resolvedKey = protocol.identitySignature(params, info);
+          if (resolvedKey !== provisionalKey) {
+            const matched = findIdentityBySignature(resolvedKey);
+            if (matched && matched.id !== identityId && !boundToMeshProfile) {
+              if (createdProvisional) removeIdentityFromStore(identityId);
+              createdProvisional = false;
+              identityId = matched.id;
+            }
+          }
+          updateIdentity(identityId, {
+            signature: resolvedKey,
+            publicKey: info.publicKey,
+            selfNodeNum: info.myNodeNum,
+          });
+          this.registerTransportKeys(identityId, provisionalKey, resolvedKey);
+        } else {
+          this.registerTransportKeys(identityId, provisionalKey);
+        }
+
+        transportId = randomPrefixedId('t');
+        const resolvedIdentityId = identityId;
+        const touch = () => {
+          const slot = this.slots.get(transportId);
+          if (slot) slot.lastDataAt = Date.now();
+        };
+        // protocol-specific: MeshCom KISS/NET Console replays bytes queued before onData.
+        // Destination matching needs the stored operator callsign already on the handle.
+        if (protocol.type === 'meshcom') {
+          const { applyStoredMeshcomOperatorCallsign } =
+            await import('../meshcom/meshcomOperatorCallsign');
+          applyStoredMeshcomOperatorCallsign(handle, resolvedIdentityId);
+        }
+        teardown = protocol.subscribe(
+          handle,
+          (event: DomainEvent) => {
+            touch();
+            try {
+              packetRouter.dispatch(event, resolvedIdentityId);
+            } catch (err) {
+              console.error(
+                'mcL0821 [ConnectionDriver] packetRouter.dispatch failed:',
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+          },
+          touch,
+        );
+
+        const transportRef: TransportRef = {
+          transportId,
+          type: params.type,
+          status: 'connected',
+          params,
+          lastDataReceivedAt: Date.now(),
+        };
+        addTransport(identityId, transportRef);
+
+        this.slots.set(transportId, {
+          transportId,
+          identityId,
+          protocol,
+          handle,
+          type: params.type,
+          params,
+          teardown,
+          lastDataAt: Date.now(),
+        });
+        slotRegistered = true;
+
+        setConnection(identityId, {
+          status: 'connecting',
+          connectionType: transportTypeToConnectionType(params.type),
+        });
+        setActiveIdentity(identityId);
+        mergeOfflineStoreIntoIdentity(protocol.type as MeshProtocol, identityId);
+
+        return { identityId, transportId };
+      } catch (err) {
+        if (teardown) {
+          try {
+            teardown();
+          } catch (teardownErr) {
+            console.warn(
+              'mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(teardownErr),
+            );
           }
         }
-        updateIdentity(identityId, {
-          signature: resolvedKey,
-          publicKey: info.publicKey,
-          selfNodeNum: info.myNodeNum,
-        });
-        this.registerTransportKeys(identityId, provisionalKey, resolvedKey);
-      } else {
-        this.registerTransportKeys(identityId, provisionalKey);
-      }
-
-      const transportId = randomPrefixedId('t');
-      const resolvedIdentityId = identityId;
-      const teardown = protocol.subscribe(handle, (event: DomainEvent) => {
-        const slot = this.slots.get(transportId);
-        if (slot) slot.lastDataAt = Date.now();
-        try {
-          packetRouter.dispatch(event, resolvedIdentityId);
-        } catch (err) {
-          console.error(
-            'mcL0821 [ConnectionDriver] packetRouter.dispatch failed:',
-            err instanceof Error ? err.message : String(err),
-          );
+        if (slotRegistered) {
+          this.slots.delete(transportId);
+          removeTransport(identityId, transportId);
         }
-      });
+        await protocol.destroyDevice(handle).catch((e: unknown) => {
+          console.warn(
+            'mcL0820 [ConnectionDriver] destroy after connect setup failure ' + String(e),
+          );
+        });
+        if (createdProvisional) removeIdentityFromStore(identityId);
+        throw err;
+      }
+    });
+  }
 
-      const transportRef: TransportRef = {
-        transportId,
-        type: params.type,
-        status: 'connected',
-        params,
-        lastDataReceivedAt: Date.now(),
-      };
-      addTransport(identityId, transportRef);
+  /**
+   * Tear down a single transport slot without removing other slots on the same identity.
+   * Use for superseded / raced opens that must not kill a concurrent live session.
+   */
+  async disconnectTransport(transportId: string): Promise<void> {
+    await this.withLifecycle(async () => {
+      const slot = this.slots.get(transportId);
+      if (!slot) return;
+      await this.destroySlot(slot);
+    });
+  }
 
-      this.slots.set(transportId, {
-        transportId,
-        identityId,
-        protocol,
-        handle,
-        type: params.type,
-        params,
-        teardown,
-        lastDataAt: Date.now(),
-      });
+  /**
+   * Remove one slot without destroying its device or peer session.
+   * Use after an ownership-aware cleanup already retired a superseded device: the slot must stop
+   * shadowing the live session (`getHandle` returns the first slot) without a second
+   * `destroyDevice` that would close a shared BLE/TCP/HTTP session.
+   */
+  async releaseSlot(transportId: string): Promise<void> {
+    await this.withLifecycle(async () => {
+      const slot = this.slots.get(transportId);
+      if (!slot) return;
+      await this.removeSlotWithoutDestroy(slot);
+    });
+  }
 
-      setConnection(identityId, {
-        status: 'connecting',
-        connectionType: transportTypeToConnectionType(params.type),
-      });
-      setActiveIdentity(identityId);
-      mergeOfflineStoreIntoIdentity(protocol.type as MeshProtocol, identityId);
+  /**
+   * Retire a superseded open in one lifecycle critical section: decide under the gate whether a
+   * live sibling already owns the session, then release or destroy exactly this slot.
+   *
+   * `sharedSession` also treats a different identity on the same protocol as a live owner
+   * (BLE/TCP/HTTP keep one main-process session), so the older open never closes it. Serial is
+   * exclusive: only a sibling on the same port keeps the device open.
+   *
+   * @returns liveSibling true when another RF slot was preserved (do not close a shared socket);
+   * samePortSibling true when a serial sibling still owns this port (do not release its hold).
+   */
+  async retireOpenTransport(
+    transportId: string,
+    opts: { sharedSession?: boolean } = {},
+  ): Promise<{ liveSibling: boolean; samePortSibling: boolean }> {
+    return this.withLifecycle(async () => {
+      const slot = this.slots.get(transportId);
+      if (!slot) {
+        // Already retired. Another protocol's serial slot is not this port's sibling.
+        const anyRf = [...this.slots.values()].some((s) => s.type !== 'mqtt');
+        return { liveSibling: anyRf, samePortSibling: false };
+      }
+      // A radio has one serial port, so a serial sibling on the same identity is the same
+      // port. BLE/TCP/HTTP siblings must not keep an exclusive serial device open.
+      const samePortSibling =
+        slot.type === 'serial' &&
+        [...this.slots.values()].some(
+          (s) =>
+            s.transportId !== transportId &&
+            s.type === 'serial' &&
+            s.identityId === slot.identityId,
+        );
+      const liveSibling =
+        slot.type === 'serial'
+          ? samePortSibling
+          : [...this.slots.values()].some(
+              (s) =>
+                s.transportId !== transportId &&
+                s.type !== 'mqtt' &&
+                (s.identityId === slot.identityId ||
+                  (opts.sharedSession === true && s.protocol.type === slot.protocol.type)),
+            );
+      if (liveSibling) {
+        await this.removeSlotWithoutDestroy(slot);
+        return { liveSibling: true, samePortSibling };
+      }
+      await this.destroySlot(slot);
+      return { liveSibling: false, samePortSibling };
+    });
+  }
 
-      return identityId;
+  private async removeSlotWithoutDestroy(slot: TransportSlot): Promise<void> {
+    try {
+      slot.teardown();
+    } catch (e) {
+      console.warn('mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(e));
+    }
+    this.slots.delete(slot.transportId);
+    removeTransport(slot.identityId, slot.transportId);
+    const stillLive = [...this.slots.values()].some(
+      (s) => s.identityId === slot.identityId && s.type !== 'mqtt',
+    );
+    if (!stillLive) {
+      setConnection(slot.identityId, { status: 'disconnected' });
+      await this.releaseSerialHoldIfIdle(slot);
+    }
+  }
+
+  private async destroySlot(slot: TransportSlot): Promise<void> {
+    try {
+      slot.teardown();
+    } catch (e) {
+      console.warn('mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(e));
+    }
+    await slot.protocol.destroyDevice(slot.handle).catch((e: unknown) => {
+      console.warn('mcL0823 [ConnectionDriver] destroy error ' + errLikeToLogString(e));
+    });
+    this.slots.delete(slot.transportId);
+    removeTransport(slot.identityId, slot.transportId);
+    const stillLive = [...this.slots.values()].some(
+      (s) => s.identityId === slot.identityId && s.type !== 'mqtt',
+    );
+    if (!stillLive) {
+      setConnection(slot.identityId, { status: 'disconnected' });
+      await this.releaseSerialHoldIfIdle(slot);
+    }
+  }
+
+  /**
+   * Clear a published serial open hold only when no other RF slot for the protocol survives the
+   * teardown. A live sibling (any identity on that protocol) owns the hold; releasing it then
+   * could close a newer open's port.
+   */
+  private async releaseSerialHoldIfIdle(slot: TransportSlot): Promise<void> {
+    if (slot.type !== 'serial') return;
+    const otherProtocolRf = [...this.slots.values()].some(
+      (s) =>
+        s.transportId !== slot.transportId &&
+        s.type !== 'mqtt' &&
+        s.protocol.type === slot.protocol.type,
+    );
+    if (otherProtocolRf) return;
+    await releasePublishedSerialOpenHold(slot.protocol.type as MeshProtocol).catch((e: unknown) => {
+      console.debug('[ConnectionDriver] serial hold release failed ' + errLikeToLogString(e));
     });
   }
 
   async disconnect(identityId: IdentityId): Promise<void> {
-    await this.withLifecycle(async () => {
-      // Drain coalesced node writes before tearing down so a mid-burst quit keeps integrity.
-      await flushNodeWrites();
-      const slotsToRemove = [...this.slots.values()].filter((s) => s.identityId === identityId);
-      for (const slot of slotsToRemove) {
-        try {
-          slot.teardown();
-        } catch (e) {
-          console.warn('mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(e));
-        }
-        await slot.protocol.destroyDevice(slot.handle).catch((e: unknown) => {
-          console.warn('mcL0823 [ConnectionDriver] destroy error ' + errLikeToLogString(e));
-        });
-        this.slots.delete(slot.transportId);
-        removeTransport(identityId, slot.transportId);
+    const protocolType = getIdentity(identityId)?.protocol.type;
+    if (protocolType && isSerialClaimPeerReleaseActive(protocolType)) {
+      // Called from a cross-protocol serial claim, which runs inside another protocol's connect
+      // and so inside withLifecycle. Waiting for the lock here would wait for that connect,
+      // which is waiting for this release: a deadlock. Only this identity's slots are touched.
+      await this.disconnectSlots(identityId);
+      return;
+    }
+    await this.withLifecycle(() => this.disconnectSlots(identityId));
+  }
+
+  private async disconnectSlots(identityId: IdentityId): Promise<void> {
+    // Drain coalesced node writes before tearing down so a mid-burst quit keeps integrity.
+    await flushNodeWrites();
+    const slotsToRemove = [...this.slots.values()].filter((s) => s.identityId === identityId);
+    if (slotsToRemove.length === 0) {
+      // An earlier disconnect already took the slots and may still be destroying the device.
+      // Returning now would let a serial claim open the port before it is released.
+      const inFlight = this.teardownByIdentity.get(identityId);
+      if (inFlight) {
+        await inFlight;
+        return;
       }
       setConnection(identityId, { status: 'disconnected' });
-    });
+      this.dropTransportAliases(identityId);
+      return;
+    }
+    // Take the slots out before any await: during a serial claim release this runs outside the
+    // lifecycle lock, and a second disconnect of the same identity must find nothing to destroy.
+    for (const slot of slotsToRemove) this.slots.delete(slot.transportId);
+    const teardown = this.destroySlots(identityId, slotsToRemove);
+    this.teardownByIdentity.set(identityId, teardown);
+    try {
+      await teardown;
+    } finally {
+      if (this.teardownByIdentity.get(identityId) === teardown) {
+        this.teardownByIdentity.delete(identityId);
+      }
+    }
+  }
+
+  private async destroySlots(
+    identityId: IdentityId,
+    slotsToRemove: TransportSlot[],
+  ): Promise<void> {
+    for (const slot of slotsToRemove) {
+      try {
+        slot.teardown();
+      } catch (e) {
+        console.warn('mcL0822 [ConnectionDriver] teardown error ' + errLikeToLogString(e));
+      }
+      await slot.protocol.destroyDevice(slot.handle).catch((e: unknown) => {
+        console.warn('mcL0823 [ConnectionDriver] destroy error ' + errLikeToLogString(e));
+      });
+      removeTransport(identityId, slot.transportId);
+    }
+    setConnection(identityId, { status: 'disconnected' });
+    this.dropTransportAliases(identityId);
+    for (const slot of slotsToRemove) {
+      await this.releaseSerialHoldIfIdle(slot);
+    }
+  }
+
+  /** Drop transport aliases so a later profile's RF reconnect cannot revive this identity. */
+  private dropTransportAliases(identityId: IdentityId): void {
+    for (const [key, id] of this.transportKeyMap.entries()) {
+      if (id === identityId) this.transportKeyMap.delete(key);
+    }
   }
 
   /** "Forget this device": disconnects + clears every per-identity store slice. */
@@ -378,6 +628,29 @@ export class ConnectionDriver {
   /** Lookup a slot by transportId (for tests / debugging). */
   getSlot(transportId: string): TransportSlot | undefined {
     return this.slots.get(transportId);
+  }
+
+  /** Reverse lookup for an already-connected handle (e.g. superseded cleanup paths). */
+  findTransportIdForHandle(handle: unknown): string | null {
+    if (handle == null) return null;
+    for (const slot of this.slots.values()) {
+      if (slot.handle === handle) return slot.transportId;
+    }
+    return null;
+  }
+
+  /**
+   * Record inbound traffic on the slot holding `handle` (transports registered with
+   * {@link registerExternalTransport} subscribe outside the driver). A no-op for unknown handles.
+   */
+  noteInboundActivity(handle: unknown): void {
+    if (handle == null) return;
+    for (const slot of this.slots.values()) {
+      if (slot.handle === handle) {
+        slot.lastDataAt = Date.now();
+        return;
+      }
+    }
   }
 
   /** Latest inbound activity timestamp for an identity's RF transport (excludes MQTT). */

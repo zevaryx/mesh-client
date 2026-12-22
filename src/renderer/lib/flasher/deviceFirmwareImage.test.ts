@@ -316,6 +316,45 @@ describe('planDeviceFirmware — MeshCore', () => {
 describe('planDeviceFirmware — nRF52 DFU', () => {
   const mtRak = board('meshtastic:rak4631');
   const mcRak = board('meshcore:rak4631');
+  const mcMeshPocketV2 = board('meshcore:heltec-meshpocket-v2');
+
+  it('accepts the MeshPocket V2 companion DFU zip by its asset name', async () => {
+    const dfu = makeDfuEntries();
+    const bytes = fakeZipBytes(11);
+    const plan = await planDeviceFirmware(
+      {
+        name: 'heltec_meshpocket_v2_companion_radio_ble-v1.19.0-a292187.zip',
+        bytes,
+      },
+      mcMeshPocketV2,
+      { readEntries: () => Promise.resolve(dfu.entries) },
+    );
+    expect(plan.kind).toBe('nrf52');
+  });
+
+  it('accepts the RC52 without-display DFU zip under its own board row', async () => {
+    const plan = await planDeviceFirmware(
+      {
+        name: 'heltec_rc52_without_display_companion_radio_ble-v1.19.0-a292187.zip',
+        bytes: fakeZipBytes(13),
+      },
+      board('meshcore:heltec-rc52-no-display'),
+      { readEntries: () => Promise.resolve(makeDfuEntries().entries) },
+    );
+    expect(plan.kind).toBe('nrf52');
+  });
+
+  it('refuses the RC52 without-display asset under the display board row', async () => {
+    const plan = await planDeviceFirmware(
+      {
+        name: 'heltec_rc52_without_display_companion_radio_ble-v1.19.0-a292187.zip',
+        bytes: fakeZipBytes(12),
+      },
+      board('meshcore:heltec-rc52'),
+      { readEntries: () => Promise.resolve(makeDfuEntries().entries) },
+    ).catch((e: unknown) => e);
+    expect(plan).toBeInstanceOf(Error);
+  });
 
   it('accepts a DFU zip whose own name identifies the board', async () => {
     const dfu = makeDfuEntries();
@@ -512,17 +551,18 @@ describe('checksum handling', () => {
   });
 });
 
-describe('readZipEntries (real zip.js round trip)', () => {
+describe('readZipEntries (real fflate round trip)', () => {
   it('lists files and reads their bytes, skipping directories', async () => {
-    const { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } = await import('@zip.js/zip.js');
-    const writer = new ZipWriter(new Uint8ArrayWriter());
-    await writer.add('dir/a.bin', new Uint8ArrayReader(new Uint8Array([1, 2, 3])));
-    const zipBytes = await writer.close();
+    const { zipSync } = await import('fflate');
+    const zipBytes = zipSync({
+      'dir/': new Uint8Array(),
+      'dir/a.bin': new Uint8Array([1, 2, 3]),
+      'dir/b.bin': new Uint8Array([4, 5]),
+    });
 
     const entries = await readZipEntries(zipBytes);
-    expect(entries.map((entry) => entry.name)).toEqual(['dir/a.bin']);
-    expect(Array.from(await (entries[0]?.read() ?? Promise.resolve(new Uint8Array())))).toEqual([
-      1, 2, 3,
-    ]);
+    expect(entries.map((entry) => entry.name)).toEqual(['dir/a.bin', 'dir/b.bin']);
+    expect(Array.from(await entries[0].read())).toEqual([1, 2, 3]);
+    expect(Array.from(await entries[1].read())).toEqual([4, 5]);
   });
 });

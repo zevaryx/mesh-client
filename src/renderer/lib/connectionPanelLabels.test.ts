@@ -1,4 +1,3 @@
-import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
 import type { TAKRemoteStatus } from '@/shared/tak-types';
@@ -12,14 +11,15 @@ import {
   statusBarTransportLabel,
   takStatusBarLabels,
 } from './connectionPanelLabels';
+import type { Translate } from './translateTypes';
 import type { ConnectionStatus, ConnectionType, MeshProtocol, MQTTStatus } from './types';
 
-function mockT(): TFunction {
-  return ((key: string) => key) as TFunction;
+function mockT(): Translate {
+  return (key: string) => key;
 }
 
 /** Stable English keys so status-bar copy stays aligned with Connection tiles. */
-function englishT(): TFunction {
+function englishT(): Translate {
   const en: Record<string, string> = {
     'connectionPanel.bluetooth': 'Bluetooth',
     'connectionPanel.usbSerial': 'USB Serial',
@@ -27,7 +27,7 @@ function englishT(): TFunction {
     'connectionPanel.wifiHttp': 'WiFi/HTTP',
     'connectionPanel.tcpIp': 'TCP/IP',
   };
-  return ((key: string) => en[key] ?? key) as TFunction;
+  return (key: string) => en[key] ?? key;
 }
 
 describe('connectionPanelRadioStatusLabel', () => {
@@ -52,6 +52,9 @@ describe('connectionPanelConnectionTypeLabel', () => {
     ['http', 'meshcore', 'connectionPanel.tcpIp'],
     ['ble', 'meshcore', 'connectionPanel.bluetooth'],
     ['http', 'reticulum', 'connectionPanel.wifiHttp'],
+    ['http', 'meshcom', 'connectionPanel.kissTcp'],
+    ['netconsole', 'meshcom', 'connectionPanel.netConsole'],
+    ['udp', 'meshcom', 'connectionPanel.extUdp'],
   ])('maps %s/%s to %s', (type, protocol, key) => {
     expect(connectionPanelConnectionTypeLabel(mockT(), type, protocol)).toBe(key);
   });
@@ -115,7 +118,7 @@ describe('connectionPanelTakRemoteLabel', () => {
 
 describe('takStatusBarLabels', () => {
   const tWithOpts = ((key: string, opts?: Record<string, unknown>) =>
-    opts ? `${key}:${JSON.stringify(opts)}` : key) as TFunction;
+    opts ? `${key}:${JSON.stringify(opts)}` : key) as unknown as Translate;
   const OFF = { state: 'disconnected' as const };
 
   it('uses the local-only labels while the relay is off', () => {

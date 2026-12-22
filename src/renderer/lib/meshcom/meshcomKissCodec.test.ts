@@ -93,11 +93,57 @@ describe('meshcomKissCodec', () => {
     });
   });
 
+  it('marks gatewayRelay when RX meta is snr=0 rssi=99', () => {
+    const session = new MeshcomKissSession();
+    const ax25 = buildAx25UiFrame({
+      dest: 'APRSMC',
+      src: 'OE1XYZ-15',
+      info: ':ALL      :gw',
+    });
+    expect(session.pushBytes(wrapKiss(MESHCOM_KISS_TYPE_DATA, ax25))).toEqual([]);
+    // rssi 99 little-endian: 0x63, 0x00
+    const events = session.pushBytes(
+      wrapKiss(MESHCOM_KISS_TYPE_RX_META, new Uint8Array([0, 0x63, 0x00])),
+    );
+    expect(events[0]).toMatchObject({
+      type: 'data',
+      frame: { meta: { snr: 0, rssi: 99, gatewayRelay: true } },
+    });
+  });
+
   it('parses TX result accepted with msg_id', () => {
     const session = new MeshcomKissSession();
     const body = new Uint8Array([0x01, 0x78, 0x56, 0x34, 0x12]);
     const events = session.pushBytes(wrapKiss(MESHCOM_KISS_TYPE_TX_RESULT, body));
     expect(events).toEqual([{ type: 'tx_result', result: { status: 0x01, msgId: 0x12345678 } }]);
+  });
+
+  it('LORA-06: decodes bit-31-set TX result msg_id as unsigned uint32', () => {
+    const session = new MeshcomKissSession();
+    const body = new Uint8Array([0x01, 0x78, 0x56, 0x34, 0x92]);
+    const events = session.pushBytes(wrapKiss(MESHCOM_KISS_TYPE_TX_RESULT, body));
+    expect(events).toEqual([{ type: 'tx_result', result: { status: 0x01, msgId: 0x92345678 } }]);
+  });
+
+  it('tracks hasPendingData while DATA awaits RX_META and clears on flush/RX_META', () => {
+    const session = new MeshcomKissSession();
+    const ax25 = buildAx25UiFrame({
+      dest: 'APRSMC',
+      src: 'DH1FR-2',
+      info: ':ALL      :hello',
+    });
+    expect(session.hasPendingData).toBe(false);
+    expect(session.pendingDataId).toBeNull();
+    expect(session.pushBytes(wrapKiss(MESHCOM_KISS_TYPE_DATA, ax25))).toEqual([]);
+    expect(session.hasPendingData).toBe(true);
+    const firstId = session.pendingDataId;
+    expect(firstId).toBeTypeOf('number');
+    // FEND-only chunk does not replace or clear the pending DATA id.
+    expect(session.pushBytes(new Uint8Array([0xc0]))).toEqual([]);
+    expect(session.pendingDataId).toBe(firstId);
+    expect(session.flush()).toHaveLength(1);
+    expect(session.hasPendingData).toBe(false);
+    expect(session.pendingDataId).toBeNull();
   });
 
   it('flushes pending data when a non-meta frame follows', () => {

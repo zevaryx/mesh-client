@@ -1,4 +1,3 @@
-import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
 import { computeTabMappings } from './appTabMappings';
@@ -11,18 +10,21 @@ import {
   resolveSectionTargetTab,
 } from './navSections';
 import {
+  MESHCOM_CAPABILITIES,
   MESHCORE_CAPABILITIES,
   MESHTASTIC_CAPABILITIES,
   RETICULUM_CAPABILITIES,
 } from './radio/BaseRadioProvider';
 import { TAB_SLOT_IDS } from './tabSlotIds';
+import type { Translate } from './translateTypes';
 
-const identityT = ((key: string) => key) as TFunction;
+const identityT = ((key: string) => key) as unknown as Translate;
 
 const PROTOCOLS = [
   ['meshtastic', MESHTASTIC_CAPABILITIES],
   ['meshcore', MESHCORE_CAPABILITIES],
   ['reticulum', RETICULUM_CAPABILITIES],
+  ['meshcom', MESHCOM_CAPABILITIES],
 ] as const;
 
 function slotsBySection(protocol: (typeof PROTOCOLS)[number]) {
@@ -78,25 +80,30 @@ describe('computeNavSections', () => {
         'ScheduledBroadcasts',
       ],
       map: ['Map'],
-      monitor: ['Diagnostics', 'Stats', 'Sniffer', 'RF', 'Graph'],
-      device: ['Connection', 'Radio', 'Telemetry', 'Admin', 'Security'],
+      monitor: ['Diagnostics', 'Stats', 'Sniffer', 'ChannelData', 'RF', 'Graph'],
+      device: ['Connection', 'Radio', 'Terminal', 'Telemetry', 'Admin', 'Security'],
       incident: ['Incident'],
       app: ['App'],
     });
   });
 
-  it('places Reticulum-only panels in Chat and Network, with Nomad Network on the rail', () => {
+  it('places Reticulum RRC Chat/Hub and Nomad Network on the rail above Monitor', () => {
     const sections = slotsBySection(PROTOCOLS[2]);
-    expect(sections.chat).toEqual(expect.arrayContaining(['Chat', 'RRC', 'Games']));
+    expect(sections.chat).toEqual(expect.arrayContaining(['Chat', 'Games']));
+    expect(sections.chat).not.toContain('RRC');
     expect(sections.network).toEqual(expect.arrayContaining(['Nodes', 'Topology', 'Remote']));
+    expect(sections.rrc).toEqual(['RRC', 'RrcHub']);
     expect(sections.nomad).toEqual(['NomadNetwork']);
     expect(sections.network).not.toContain('NomadNetwork');
     expect(sections.device).toContain('Radio');
+    expect(NAV_SECTION_ORDER.indexOf('rrc')).toBeLessThan(NAV_SECTION_ORDER.indexOf('nomad'));
   });
 
-  it('shows no Nomad rail entry on protocols without Nomad Network', () => {
+  it('shows no Nomad or RRC rail entry on protocols without those panels', () => {
     expect(slotsBySection(PROTOCOLS[0]).nomad).toBeUndefined();
     expect(slotsBySection(PROTOCOLS[1]).nomad).toBeUndefined();
+    expect(slotsBySection(PROTOCOLS[0]).rrc).toBeUndefined();
+    expect(slotsBySection(PROTOCOLS[1]).rrc).toBeUndefined();
   });
 
   it('keeps Meshtastic Modules in Device', () => {

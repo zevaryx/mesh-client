@@ -1,5 +1,6 @@
 import { CHAT_SEND_ERROR_DEST_KEY_KEY } from '@/renderer/lib/chatSendErrorI18n';
 import i18n from '@/renderer/lib/i18n';
+import { asAppTranslationKey } from '@/renderer/lib/i18nKeys';
 import { markOutboundBlocked } from '@/renderer/lib/markOutboundBlocked';
 import { clearSfHistoryFetchForWirePacket } from '@/renderer/lib/meshtasticBacklogUtils';
 import { meshtasticPacketIdsEqual } from '@/renderer/lib/meshtasticMessageDedup';
@@ -72,7 +73,7 @@ export function humanizeMeshtasticSdkQueueRejectionError(reason: unknown): strin
   const parsed = parseMeshtasticSdkQueueRejection(reason);
   if (!parsed) return null;
   const i18nKey = chatRoutingErrorKeyForSdkErrorName(parsed.errorName);
-  return i18nKey ? i18n.t(i18nKey) : parsed.errorName;
+  return i18nKey ? i18n.t(asAppTranslationKey(i18nKey)) : parsed.errorName;
 }
 
 /**
@@ -199,7 +200,7 @@ function resolveStoreMessageId(target: ChatMessage, wirePacketId: number): strin
 }
 
 /** Apply parsed SDK routing error to outbound chat rows (async post-send failures). */
-export function applyMeshtasticOutboundRoutingError(
+function applyMeshtasticOutboundRoutingError(
   parsed: MeshtasticSdkRoutingErrorLog,
   ctx: ApplyMeshtasticOutboundRoutingErrorContext,
 ): boolean {
@@ -207,7 +208,7 @@ export function applyMeshtasticOutboundRoutingError(
   if (!i18nKey) {
     return false;
   }
-  const errorText = i18n.t(i18nKey);
+  const errorText = i18n.t(asAppTranslationKey(i18nKey));
   const { identityId } = ctx;
   // Known non-chat packet (e.g. share-location Waypoint / S&F CLIENT_HISTORY):
   // its NAK must never be applied to a chat row — the same log line is
@@ -278,7 +279,7 @@ export function applyMeshtasticOutboundRoutingError(
   // not the wire id from the radio NAK, or the UPDATE matches zero rows.
   const dbPacketId = target.packetId ?? parsed.packetId;
   void window.electronAPI.db
-    .updateMessageStatus(dbPacketId, status, persistError)
+    .updateMessageStatus(identityId, dbPacketId, status, persistError)
     .catch((err: unknown) => {
       console.debug(
         '[meshtasticSdkRoutingErrorLog] DB update failed',

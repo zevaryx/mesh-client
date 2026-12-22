@@ -4,6 +4,7 @@ import { getAppSettingsRaw } from '@/renderer/lib/appSettingsStorage';
 import { loadMutedViews } from '@/renderer/lib/chatPanelProtocolStorage';
 import { chatViewKeyForMessage } from '@/renderer/lib/chatUnreadCounts';
 import i18n from '@/renderer/lib/i18n';
+import { isChatMessageSenderBlocked } from '@/renderer/lib/loraBlocklist';
 import { beaconCancelToNodeForMessage } from '@/renderer/lib/mecp/beaconCancel';
 import { isBeacon, isBeaconCancel } from '@/renderer/lib/mecp/engine';
 import { notifyMecpAlertsSuppressed, triggerMecpAlert } from '@/renderer/lib/mecp/mecpAlert';
@@ -25,6 +26,7 @@ import {
   resolveMecpSourceChannelName,
   sendMecpRebroadcastOnProtocol,
 } from '@/renderer/lib/mecp/sendMecpRebroadcast';
+import { MAX_MECP_SEEN_KEYS } from '@/renderer/lib/sessionMemoryCaps';
 import type { MeshProtocol } from '@/renderer/lib/types';
 import { INCIDENT_SEED_MAX_AGE_MS, useIncidentStore } from '@/renderer/stores/incidentStore';
 import {
@@ -33,18 +35,32 @@ import {
   useMecpBlockStore,
 } from '@/renderer/stores/mecpBlockStore';
 import { type MessageRecord, wasMessageBulkLoaded } from '@/renderer/stores/messageStore';
+import { canonicalizeReticulumDestinationHash } from '@/shared/reticulumDestinationHash';
 
 export interface MecpWatcherProtocolSlice {
   protocol: MeshProtocol;
   messages: readonly MessageRecord[];
   ownNodeIds: ReadonlySet<number>;
   ownSenderId?: number | null;
+  /**
+   * MeshCom: treat `from === 0` with a non-empty senderName as own (local send before/without
+   * callsign→node-id repair). Remote rows without from_call typically lack senderName.
+   */
+  zeroFromNamedSenderIsOwn?: boolean;
   /** Optional last-known position lookup for the message sender (map pins without GPS in freetext). */
   resolveLastKnown?: (senderId: string) => { lat: number; lon: number } | null;
 }
 
 function messageDedupKey(protocol: string, id: string): string {
   return `${protocol}:${id}`;
+}
+
+function mecpSenderIdForMessage(protocol: MeshProtocol, msg: MessageRecord): string {
+  if (protocol === 'reticulum' && msg.reticulumSenderHash) {
+    const hash = canonicalizeReticulumDestinationHash(msg.reticulumSenderHash);
+    if (hash) return hash;
+  }
+  return String(msg.from);
 }
 
 /** Upsert into the Incident Command store (no alert/audit). Safe for hydrate + live paths. */
@@ -55,8 +71,8 @@ function upsertIncidentFromMessage(
 ): void {
   const parsed = tryParseMecp(msg.payload);
   if (parsed?.severity == null) return;
-  const senderId = String(msg.from);
-  const lastKnown = slice.resolveLastKnown?.(senderId) ?? null;
+  const senderId = mecpSenderIdForMessage(slice.protocol, msg);
+  const lastKnown = slice.resolveLastKnown?.(String(msg.from)) ?? null;
   const localOrigin = opts?.localOrigin === true;
   const beaconCancelToNode = localOrigin
     ? beaconCancelToNodeForMessage(slice.protocol, msg.to)
@@ -86,12 +102,23 @@ function isOwnMessage(
   msg: MessageRecord,
   ownNodeIds: ReadonlySet<number>,
   ownSenderId?: number | null,
+  zeroFromNamedSenderIsOwn = false,
 ): boolean {
   // Persisted rows are stamped 'acked', including other stations.
   // Only in-flight or failed local sends are own by status.
   if (msg.status === 'sending' || msg.status === 'failed') return true;
   if (ownSenderId != null && msg.from === ownSenderId) return true;
-  if (ownNodeIds.has(msg.from)) return true;
+  if (msg.from !== 0 && ownNodeIds.has(msg.from)) return true;
+  // MeshCom local bubble: from stays 0 until callsign hashing repairs sender; senderName was
+  // stamped on send. Do not treat bare from:0 (remote, no from_call) as own.
+  if (
+    zeroFromNamedSenderIsOwn &&
+    msg.from === 0 &&
+    typeof msg.senderName === 'string' &&
+    msg.senderName.trim().length > 0
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -122,16 +149,43 @@ function seedIncidentFromHistory(slice: MecpWatcherProtocolSlice, msg: MessageRe
   }
   const parsed = tryParseMecp(msg.payload);
   if (!parsed) return;
-  const own = isOwnMessage(msg, slice.ownNodeIds, slice.ownSenderId);
+  const own = isOwnMessage(
+    msg,
+    slice.ownNodeIds,
+    slice.ownSenderId,
+    slice.zeroFromNamedSenderIsOwn,
+  );
   if (shouldSkipMecpInboundHandling(msg, parsed, own)) {
-    // Keep a recent own beacon so the originator can still cancel it.
+    // Keep a recent own beacon so the originator can still cancel it (incl. from:0 local).
     if (isOwnBeaconControl(parsed, own) && !msg.tapback && !msg.viaStoreForward) {
       upsertIncidentFromMessage(slice, msg, { fromSeed: true, localOrigin: true });
     }
     return;
   }
-  if (isMecpSenderBlocked(slice.protocol, String(msg.from))) return;
+  if (
+    isMecpSenderBlocked(slice.protocol, String(msg.from), msg.reticulumSenderHash) ||
+    isFullyBlockedRecord(slice, msg)
+  ) {
+    return;
+  }
   upsertIncidentFromMessage(slice, msg, { fromSeed: true });
+}
+
+/**
+ * A fully blocked sender (Block from Node Detail / Reticulum contacts) is treated like an
+ * MECP-blocked one. Rows that reached the store before the block still get no incident.
+ */
+function isFullyBlockedRecord(slice: MecpWatcherProtocolSlice, msg: MessageRecord): boolean {
+  return isChatMessageSenderBlocked(
+    slice.protocol,
+    {
+      sender_id: msg.from,
+      sender_name: msg.senderName,
+      channel: msg.channelIndex,
+      reticulum_sender_hash: msg.reticulumSenderHash,
+    },
+    slice.ownSenderId ?? undefined,
+  );
 }
 
 function loadRules() {
@@ -218,7 +272,12 @@ async function processNewMessages(
       continue;
     }
 
-    const own = isOwnMessage(msg, slice.ownNodeIds, slice.ownSenderId);
+    const own = isOwnMessage(
+      msg,
+      slice.ownNodeIds,
+      slice.ownSenderId,
+      slice.zeroFromNamedSenderIsOwn,
+    );
     if (shouldSkipMecpInboundHandling(msg, parsed, own)) {
       // Record our own beacon so Resolve can transmit B03. History/S&F/tapback stay skipped.
       if (
@@ -235,10 +294,13 @@ async function processNewMessages(
 
     const decoded = localizeMecpCodes(parsed, lang);
 
-    const senderId = String(msg.from);
+    const senderId = mecpSenderIdForMessage(slice.protocol, msg);
+    const legacyNumericSenderId = String(msg.from);
     const senderLabel = msg.senderName ?? senderId;
     // Blocked senders are audited only: no incident, alert, or rebroadcast.
-    const blocked = isMecpSenderBlocked(slice.protocol, senderId);
+    const blocked =
+      isMecpSenderBlocked(slice.protocol, senderId, legacyNumericSenderId) ||
+      isFullyBlockedRecord(slice, msg);
 
     // Claim before any await so concurrent effect runs cannot double-process.
     inFlight.add(key);
@@ -331,6 +393,34 @@ async function processNewMessages(
   }
 }
 
+const EMPTY_MESHCOM_MECP_SLICE: MecpWatcherProtocolSlice = {
+  protocol: 'meshcom',
+  messages: [],
+  ownNodeIds: new Set(),
+};
+
+/**
+ * Bound the watcher's dedup sets. Once either set passes `max`, keep only keys whose message is
+ * still in a live slice (anything evicted from memory cannot re-enter as a live message;
+ * bulk-loaded history is ignored via `wasMessageBulkLoaded`). There is deliberately no further
+ * hard cap: every remaining key is live and already bounded by the per-store in-memory caps, and
+ * evicting a live key would make the watcher treat that message as new (duplicate audit row and
+ * rebroadcast).
+ */
+export function pruneMecpDedupSets(
+  seen: Set<string>,
+  alerted: Set<string>,
+  liveKeys: ReadonlySet<string>,
+  max: number = MAX_MECP_SEEN_KEYS,
+): void {
+  if (seen.size <= max && alerted.size <= max) return;
+  for (const set of [seen, alerted]) {
+    for (const key of set) {
+      if (!liveKeys.has(key)) set.delete(key);
+    }
+  }
+}
+
 /**
  * Mount once from App. Watches per-protocol message stores for new inbound MECP:
  * audit log, severity-aware alerts, optional RF rebroadcast.
@@ -339,18 +429,22 @@ export function useMecpAlertWatcher(
   meshtastic: MecpWatcherProtocolSlice,
   meshcore: MecpWatcherProtocolSlice,
   reticulum: MecpWatcherProtocolSlice,
+  meshcom: MecpWatcherProtocolSlice = EMPTY_MESHCOM_MECP_SLICE,
 ): void {
   const seenRef = useRef<Set<string> | null>(null);
   const alertedRef = useRef<Set<string>>(new Set());
   const inFlightRef = useRef<Set<string>>(new Set());
   const seededRef = useRef(false);
+  // Prune trigger. Starts at the base cap; after a prune it moves above the live set so a legitimately
+  // large live set (several busy protocols) is not rescanned on every store update.
+  const pruneAtRef = useRef(MAX_MECP_SEEN_KEYS);
 
   // Seed once from the current snapshot so hydration does not alert/audit.
   // Still upsert recent non-own incidents silently so the Incident tab has a COP on cold start (S4).
   useEffect(() => {
     if (seededRef.current) return;
     const seed = new Set<string>();
-    for (const slice of [meshtastic, meshcore, reticulum]) {
+    for (const slice of [meshtastic, meshcore, reticulum, meshcom]) {
       for (const msg of slice.messages) {
         seed.add(messageDedupKey(slice.protocol, msg.id));
         seedIncidentFromHistory(slice, msg);
@@ -358,7 +452,7 @@ export function useMecpAlertWatcher(
     }
     seenRef.current = seed;
     seededRef.current = true;
-  }, [meshtastic, meshcore, reticulum]);
+  }, [meshtastic, meshcore, reticulum, meshcom]);
 
   useEffect(() => {
     const seen = seenRef.current;
@@ -369,6 +463,28 @@ export function useMecpAlertWatcher(
       await processNewMessages(seen, alerted, inFlight, meshtastic);
       await processNewMessages(seen, alerted, inFlight, meshcore);
       await processNewMessages(seen, alerted, inFlight, reticulum);
+      await processNewMessages(seen, alerted, inFlight, meshcom);
+      if (seen.size > pruneAtRef.current || alerted.size > pruneAtRef.current) {
+        const liveKeys = new Set<string>();
+        for (const slice of [meshtastic, meshcore, reticulum, meshcom]) {
+          for (const msg of slice.messages) liveKeys.add(messageDedupKey(slice.protocol, msg.id));
+        }
+        for (const key of inFlight) liveKeys.add(key);
+        pruneMecpDedupSets(seen, alerted, liveKeys, pruneAtRef.current);
+        pruneAtRef.current = Math.max(
+          MAX_MECP_SEEN_KEYS,
+          Math.max(seen.size, alerted.size) + MAX_MECP_SEEN_KEYS / 2,
+        );
+      }
     })();
-  }, [meshtastic.messages, meshcore.messages, reticulum.messages, meshtastic, meshcore, reticulum]);
+  }, [
+    meshtastic.messages,
+    meshcore.messages,
+    reticulum.messages,
+    meshcom.messages,
+    meshtastic,
+    meshcore,
+    reticulum,
+    meshcom,
+  ]);
 }

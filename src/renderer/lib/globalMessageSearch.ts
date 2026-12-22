@@ -1,8 +1,16 @@
 import type { MeshProtocol } from '@/shared/meshProtocol';
 
 import { chatReceivedAtMs, compareChatReceiveOrder } from './chatReceiveOrder';
-import { reticulumHashToNodeId } from './reticulum/destHash';
-import type { ChatMessage } from './types';
+import type { GlobalMessageSearchHit, PendingMessageFocus } from './globalMessageSearchTypes';
+import { registerMeshcomCallsign } from './meshcom/meshcomCallRegistry';
+import {
+  callsignToNodeId,
+  isMeshcomLegacyBroadcastPlaceholder,
+  normalizeMeshcomCallsign,
+} from './meshcom/meshcomCallsign';
+import { isMeshcomGroupDest, resolveMeshcomDestination } from './meshcom/meshcomChannel';
+
+export type { GlobalMessageSearchHit, PendingMessageFocus } from './globalMessageSearchTypes';
 
 /** Cap per protocol so a single query stays responsive. */
 export const GLOBAL_MESSAGE_SEARCH_LIMIT = 50;
@@ -32,33 +40,7 @@ export interface GlobalMessageSearchFilters {
   ownReticulumHashes?: ReadonlySet<string>;
 }
 
-export interface GlobalMessageSearchHit {
-  protocol: MeshProtocol;
-  /** Database row id when available. */
-  dbId: number | null;
-  /** Stamped time, as the bubble shows it. */
-  timestamp: number;
-  /** When this app received the row, if saved with it; hits are ordered and dated by it. */
-  receivedAt?: number;
-  senderId: number | null;
-  senderName: string;
-  payload: string;
-  /** Channel index for broadcast; null for DM / Reticulum DM-only. */
-  channel: number | null;
-  /** LoRa DM peer node id, or Reticulum synthetic node id after open. */
-  dmPeer: number | null;
-  /** LoRa DM recipient (`to_node`). Kept so an inbound row still names our node. */
-  toNode?: number | null;
-  /** Reticulum conversation peer hash (counterparty), not necessarily the wire sender. */
-  reticulumPeerHash: string | null;
-  /** Reticulum `sender_id` / from-hash for direction filtering (preserved separately from peer). */
-  reticulumSenderHash?: string | null;
-  /** LXMF message hash for scroll targeting. */
-  reticulumMessageHash: string | null;
-  packetId: number | null;
-}
-
-interface MeshtasticSearchRow {
+export interface MeshtasticSearchRow {
   id?: number;
   sender_id?: number;
   sender_name?: string | null;
@@ -72,7 +54,7 @@ interface MeshtasticSearchRow {
   packet_id?: number | null;
 }
 
-interface MeshcoreSearchRow {
+export interface MeshcoreSearchRow {
   id?: number;
   sender_id?: number;
   sender_name?: string | null;
@@ -83,7 +65,7 @@ interface MeshcoreSearchRow {
   to_node?: number | null;
 }
 
-interface ReticulumSearchRow {
+export interface ReticulumSearchRow {
   id?: number;
   sender_id?: string | null;
   sender_name?: string | null;
@@ -92,6 +74,21 @@ interface ReticulumSearchRow {
   received_at?: number | null;
   to_hash?: string | null;
   message_hash?: string | null;
+}
+
+export interface MeshcomSearchRow {
+  id?: number;
+  msg_id?: string | null;
+  from_call?: string | null;
+  sender_name?: string | null;
+  sender_id?: number | null;
+  to_call_or_group?: string | null;
+  to_node?: number | null;
+  text?: string | null;
+  payload?: string | null;
+  channel_idx?: number | null;
+  timestamp?: number | null;
+  received_at?: number | null;
 }
 
 /** The saved arrival time, when the row has one. */
@@ -118,7 +115,7 @@ function asString(value: unknown): string {
 }
 
 /** DM counterparty: `to` only when we sent the row; otherwise the sender is the peer. */
-export function resolveLoRaDmPeer(
+function resolveLoRaDmPeer(
   senderId: number | null,
   toNode: number | null,
   ownNodeIds?: ReadonlySet<number>,
@@ -201,6 +198,79 @@ export function normalizeReticulumSearchRow(
   };
 }
 
+function resolveMeshcomRowDest(
+  toCallOrGroup: string,
+  channelIdx: number | null,
+  explicitToNode: number | null,
+): { isDm: boolean; channel: number | null; toNode: number | null } {
+  const raw = toCallOrGroup.trim().replace(/^#/, '');
+  if (!raw) {
+    if (channelIdx === -1) {
+      return {
+        isDm: true,
+        channel: null,
+        toNode: explicitToNode != null && explicitToNode > 0 ? explicitToNode : null,
+      };
+    }
+    return { isDm: false, channel: channelIdx ?? 0, toNode: null };
+  }
+  if (raw === '*' || isMeshcomLegacyBroadcastPlaceholder(raw)) {
+    return { isDm: false, channel: channelIdx ?? 0, toNode: null };
+  }
+  if (isMeshcomGroupDest(raw)) {
+    const groupId = Number.parseInt(raw, 10);
+    return {
+      isDm: false,
+      channel: channelIdx != null && channelIdx > 0 ? channelIdx : groupId,
+      toNode: null,
+    };
+  }
+  const dest = resolveMeshcomDestination(raw);
+  if (dest.channelIndex !== -1 || dest.toNodeId <= 0) {
+    return { isDm: false, channel: channelIdx ?? dest.channelIndex, toNode: null };
+  }
+  if (channelIdx != null && channelIdx >= 0) {
+    return { isDm: false, channel: channelIdx, toNode: null };
+  }
+  const peerCall = normalizeMeshcomCallsign(raw);
+  if (peerCall && !isMeshcomLegacyBroadcastPlaceholder(peerCall) && !isMeshcomGroupDest(peerCall)) {
+    registerMeshcomCallsign(peerCall);
+  }
+  return { isDm: true, channel: null, toNode: dest.toNodeId };
+}
+
+export function normalizeMeshcomSearchRow(
+  row: MeshcomSearchRow,
+  ownNodeIds?: ReadonlySet<number>,
+): GlobalMessageSearchHit {
+  const fromCall = asString(row.from_call ?? row.sender_name).trim();
+  if (fromCall && !isMeshcomLegacyBroadcastPlaceholder(fromCall)) {
+    registerMeshcomCallsign(fromCall);
+  }
+  const senderId = asNumber(row.sender_id) ?? (fromCall ? callsignToNodeId(fromCall) : null);
+  const channelIdx = asNumber(row.channel_idx);
+  const { isDm, channel, toNode } = resolveMeshcomRowDest(
+    asString(row.to_call_or_group),
+    channelIdx,
+    asNumber(row.to_node),
+  );
+  return {
+    protocol: 'meshcom',
+    dbId: asNumber(row.id),
+    timestamp: asNumber(row.timestamp) ?? 0,
+    ...arrivalOf(row),
+    senderId,
+    senderName: fromCall,
+    payload: asString(row.text ?? row.payload),
+    channel,
+    dmPeer: isDm ? resolveLoRaDmPeer(senderId, toNode, ownNodeIds) : null,
+    toNode: isDm ? toNode : null,
+    reticulumPeerHash: null,
+    reticulumMessageHash: null,
+    packetId: null,
+  };
+}
+
 function matchesSender(hit: GlobalMessageSearchHit, senderQuery: string | undefined): boolean {
   const q = senderQuery?.trim().toLowerCase();
   if (!q) return true;
@@ -272,14 +342,23 @@ export function filterGlobalMessageSearchHits(
 }
 
 export interface GlobalMessageSearchApi {
-  searchMessages: (query: string, limit?: number) => Promise<unknown[]>;
-  searchMeshcoreMessages: (query: string, limit?: number) => Promise<unknown[]>;
+  searchMessages: (identityId: string, query: string, limit?: number) => Promise<unknown[]>;
+  searchMeshcoreMessages: (identityId: string, query: string, limit?: number) => Promise<unknown[]>;
   searchReticulumMessages: (
     identityId: string,
     query: string,
     limit?: number,
   ) => Promise<unknown[]>;
+  searchMeshcomMessages?: (identityId: string, query: string, limit?: number) => Promise<unknown[]>;
+  getMeshcomMessages?: (
+    identityId?: string,
+    channelIdx?: number,
+    limit?: number,
+  ) => Promise<unknown[]>;
 }
+
+/** Max MeshCom SQLite rows scanned when falling back to `db:getMeshcomMessages`. */
+const MESHCOM_SEARCH_SCAN_LIMIT = 2000;
 
 /**
  * Run FTS across enabled protocols and return filtered hits, newest arrival first.
@@ -288,7 +367,10 @@ export async function runGlobalMessageSearch(opts: {
   query: string;
   filters: GlobalMessageSearchFilters;
   api: GlobalMessageSearchApi;
+  meshtasticIdentityId?: string | null;
+  meshcoreIdentityId?: string | null;
   reticulumIdentityId?: string | null;
+  meshcomIdentityId?: string | null;
   enabledProtocols: readonly MeshProtocol[];
   limitPerProtocol?: number;
 }): Promise<GlobalMessageSearchHit[]> {
@@ -300,21 +382,21 @@ export async function runGlobalMessageSearch(opts: {
     (opts.filters.protocol === 'all' || opts.filters.protocol === p);
 
   const tasks: Promise<GlobalMessageSearchHit[]>[] = [];
-  if (want('meshtastic')) {
+  if (want('meshtastic') && opts.meshtasticIdentityId) {
     const own = opts.filters.ownNodeIdsByProtocol?.meshtastic;
     tasks.push(
       opts.api
-        .searchMessages(q, limit)
+        .searchMessages(opts.meshtasticIdentityId, q, limit)
         .then((rows) =>
           (rows as MeshtasticSearchRow[]).map((row) => normalizeMeshtasticSearchRow(row, own)),
         ),
     );
   }
-  if (want('meshcore')) {
+  if (want('meshcore') && opts.meshcoreIdentityId) {
     const own = opts.filters.ownNodeIdsByProtocol?.meshcore;
     tasks.push(
       opts.api
-        .searchMeshcoreMessages(q, limit)
+        .searchMeshcoreMessages(opts.meshcoreIdentityId, q, limit)
         .then((rows) =>
           (rows as MeshcoreSearchRow[]).map((row) => normalizeMeshcoreSearchRow(row, own)),
         ),
@@ -330,68 +412,69 @@ export async function runGlobalMessageSearch(opts: {
         ),
     );
   }
+  if (want('meshcom') && opts.meshcomIdentityId) {
+    const own = opts.filters.ownNodeIdsByProtocol?.meshcom;
+    if (opts.api.searchMeshcomMessages) {
+      tasks.push(
+        opts.api
+          .searchMeshcomMessages(opts.meshcomIdentityId, q, limit)
+          .then((rows) =>
+            (rows as MeshcomSearchRow[]).map((row) => normalizeMeshcomSearchRow(row, own)),
+          ),
+      );
+    } else if (opts.api.getMeshcomMessages) {
+      const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+      tasks.push(
+        opts.api
+          .getMeshcomMessages(opts.meshcomIdentityId, undefined, MESHCOM_SEARCH_SCAN_LIMIT)
+          .then((rows) => {
+            const matched = (rows as MeshcomSearchRow[])
+              .filter((row) => {
+                const haystack =
+                  `${asString(row.text ?? row.payload)} ${asString(row.from_call ?? row.sender_name)} ${asString(row.to_call_or_group)}`.toLowerCase();
+                return tokens.every((tok) => haystack.includes(tok));
+              })
+              .map((row) => normalizeMeshcomSearchRow(row, own));
+            matched.sort((a, b) => compareChatReceiveOrder(b, a));
+            return matched.slice(0, limit);
+          }),
+      );
+    }
+  }
 
   const nested = await Promise.all(tasks);
   const merged = nested.flat();
   const filtered = filterGlobalMessageSearchHits(merged, opts.filters);
   filtered.sort((a, b) => compareChatReceiveOrder(b, a));
-  return filtered.slice(0, limit * 3);
+  return filtered.slice(0, limit * 4);
 }
 
-/** Pending ChatPanel focus after opening a search hit. */
-export interface PendingMessageFocus {
-  timestamp: number;
-  packetId?: number | null;
-  reticulumMessageHash?: string | null;
-  dbId?: number | null;
-  /** Highlight query for in-bubble mark tags. The dialog query, never a payload prefix. */
-  highlightQuery?: string;
-  /** Row to insert when the open thread does not already contain the hit. */
-  focusRow?: ChatMessage;
-  /** Protocol the focus belongs to, so a panel can keep the row after focus is consumed. */
-  protocol?: MeshProtocol;
+function normalizeFocusDmDestination(value?: number): number | undefined {
+  return value != null && value !== 0 ? value : undefined;
 }
 
-/** Build a chat row from a search/inbox hit so the open thread can show it. */
-export function chatMessageFromSearchHit(hit: GlobalMessageSearchHit): ChatMessage {
-  const dm = hit.channel == null;
-  const senderFromHash =
-    hit.protocol === 'reticulum' && hit.reticulumSenderHash
-      ? reticulumHashToNodeId(hit.reticulumSenderHash)
-      : null;
-  const senderId = senderFromHash ?? hit.senderId ?? hit.dmPeer ?? 0;
-  const inbound =
-    hit.protocol === 'reticulum'
-      ? hit.dmPeer != null && senderId === hit.dmPeer
-      : hit.dmPeer != null && hit.senderId != null && hit.senderId === hit.dmPeer;
-  const to = !dm
-    ? undefined
-    : inbound
-      ? hit.toNode != null && hit.toNode !== 0
-        ? hit.toNode
-        : undefined
-      : (hit.dmPeer ?? undefined);
-  return {
-    id: hit.dbId ?? undefined,
-    storeId: hit.reticulumMessageHash ?? undefined,
-    sender_id: senderId,
-    sender_name: hit.senderName,
-    payload: hit.payload,
-    channel: dm ? (hit.protocol === 'meshcore' ? -1 : 0) : (hit.channel ?? 0),
-    to,
-    timestamp: hit.timestamp,
-    ...(hit.receivedAt != null ? { receivedAt: hit.receivedAt } : {}),
-    packetId: hit.packetId ?? undefined,
-    reticulum_message_hash: hit.reticulumMessageHash ?? undefined,
-    reticulum_sender_hash: hit.reticulumSenderHash ?? undefined,
-    status: 'acked',
-  };
+function sameConversationForFocusFallback(
+  candidate: { channel?: number; to?: number },
+  focusRow: { channel?: number; to?: number },
+): boolean {
+  if ((candidate.channel ?? 0) !== (focusRow.channel ?? 0)) return false;
+  const candidateTo = normalizeFocusDmDestination(candidate.to);
+  const focusTo = normalizeFocusDmDestination(focusRow.to);
+  if (candidateTo === focusTo) return true;
+  // Inbound MeshCore/MeshCom DMs (channel -1) may omit `to` (or store 0) on either the search
+  // hit or hydrated row while already uniquely scoped by `channel === -1` and `sender_id`.
+  return focusRow.channel === -1 && (candidateTo == null || focusTo == null);
 }
 
 /** Prepend nothing: append the focus row only when the thread does not already contain it. */
 export function withFocusRowLoaded<
   T extends {
     id?: number;
+    storeId?: string;
+    sender_id?: number;
+    payload?: string;
+    channel?: number;
+    to?: number;
     timestamp: number;
     packetId?: number;
     reticulum_message_hash?: string;
@@ -405,6 +488,11 @@ export function withFocusRowLoaded<
 export function findMessageIndexForFocus(
   messages: readonly {
     id?: number;
+    storeId?: string;
+    sender_id?: number;
+    payload?: string;
+    channel?: number;
+    to?: number;
     timestamp: number;
     packetId?: number;
     reticulum_message_hash?: string;
@@ -427,6 +515,34 @@ export function findMessageIndexForFocus(
       if (messages[i].id === focus.dbId) return i;
     }
   }
+  const focusRow = focus.focusRow;
+  if (focusRow) {
+    // MeshCore hydrated rows omit SQLite `id` (`storeRecordAdapters`), so `focus.dbId` never
+    // equals `messages[i].id === undefined`. Match by storeId or conversation + (timestamp,
+    // sender_id, payload) only against rows without a conflicting stable id so jumping focuses
+    // in place without duplicating or cross-matching another channel/DM.
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (focus.dbId != null && m.id != null && m.id !== focus.dbId) continue;
+      if (focus.packetId != null && m.packetId != null && m.packetId !== focus.packetId) continue;
+      if (
+        focus.reticulumMessageHash &&
+        m.reticulum_message_hash &&
+        m.reticulum_message_hash.toLowerCase() !== focus.reticulumMessageHash.toLowerCase()
+      ) {
+        continue;
+      }
+      if (focusRow.storeId && m.storeId && m.storeId === focusRow.storeId) return i;
+      if (
+        m.timestamp === focus.timestamp &&
+        m.sender_id === focusRow.sender_id &&
+        m.payload === focusRow.payload &&
+        sameConversationForFocusFallback(m, focusRow)
+      ) {
+        return i;
+      }
+    }
+  }
   const hasStableId =
     Boolean(focus.reticulumMessageHash) || focus.packetId != null || focus.dbId != null;
   if (!hasStableId) {
@@ -438,7 +554,3 @@ export function findMessageIndexForFocus(
 }
 
 /** Ctrl/Cmd+Shift+F — global message search (not the launcher). */
-export function isGlobalMessageSearchShortcut(e: KeyboardEvent, platform: string): boolean {
-  const mod = platform === 'darwin' ? e.metaKey : e.ctrlKey;
-  return mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f';
-}

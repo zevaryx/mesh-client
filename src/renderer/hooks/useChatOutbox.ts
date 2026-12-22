@@ -8,19 +8,25 @@ import { REGULAR_MESSAGE_MAX_AUTO_RESENDS } from '../lib/autoResend/autoResendPo
 import {
   abortOutboxRowSend,
   beginOutboxRowSend,
+  clearOutboxRowRevocation,
   endOutboxRowSend,
+  isOutboxRowRevoked,
+  markOutboxRowRevoked,
   registerChatOutboxDrainListener,
+  registerPendingOutboxRemoval,
+  retryPendingOutboxRemovals,
   setOutboxRowAwaitingAck,
   subscribeChatOutboxRowsChanged,
   withChatOutboxDrainLock,
 } from '../lib/chatOutboxDrain';
 import {
   CHAT_OUTBOX_REMOVE_FAILED_KEY,
+  CHAT_SEND_ERROR_DEST_KEY_KEY,
   isEncryptionBlockedSendError,
   persistableChatSendError,
 } from '../lib/chatSendErrorI18n';
 import { isBeaconAck } from '../lib/mecp/engine';
-import { parseIncidentAckViewKey } from '../lib/mecp/incidentAck';
+import { isFiniteUint32NodeId, parseIncidentAckViewKey } from '../lib/mecp/incidentAck';
 import { tryParseMecp } from '../lib/mecp/mecpMessages';
 import { recordMeshcoreSend } from '../lib/meshcoreSendRateNotice';
 import { withMeshtasticTextSendPacing } from '../lib/meshtasticTextSendPacing';
@@ -49,7 +55,7 @@ export type { OutboxEntry };
 const RETRY_DELAYS_MS = [30_000, 120_000, 600_000];
 export const MAX_ATTEMPTS = 1 + REGULAR_MESSAGE_MAX_AUTO_RESENDS;
 /** Emergency rows retry until acknowledged: 30s, 1m, 2m, then every 5m. */
-export const EMERGENCY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000];
+const EMERGENCY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000];
 /** Drop outbox rows older than this from automatic drain (manual retry still allowed). */
 export const OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
@@ -60,7 +66,7 @@ export const OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const EMERGENCY_OUTBOX_SOFT_CAP = 20;
 const EMERGENCY_CAP_BLOCKED_KEY = 'chatPanel.outboxEmergencyCapBlocked';
 /** Per-row send watchdog so a hung TX cannot hold {@link withChatOutboxDrainLock} forever. */
-export const OUTBOX_DRAIN_ROW_TIMEOUT_MS = NETWORK_ACK_MAX_TIMEOUT_MS + 15_000;
+const OUTBOX_DRAIN_ROW_TIMEOUT_MS = NETWORK_ACK_MAX_TIMEOUT_MS + 15_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MECP_MAYDAY_PAYLOAD_RE = /^MECP\/0\b/i;
 const MECP_SEVERITY_PAYLOAD_RE = /^MECP\/(\d)\b/i;
@@ -70,12 +76,12 @@ export function isEmergencyOutboxPriority(row: Pick<OutboxEntry, 'priority'>): b
 }
 
 /** Incident ACK rows tagged via {@link incidentAckViewKey} (normal priority, App-drained). */
-export function isIncidentAckOutboxRow(row: Pick<OutboxEntry, 'viewKey'>): boolean {
+function isIncidentAckOutboxRow(row: Pick<OutboxEntry, 'viewKey'>): boolean {
   return parseIncidentAckViewKey(row.viewKey) != null;
 }
 
 /** Rows the App-level drain may send without ChatPanel mounted. */
-export function isAppManagedOutboxRow(row: Pick<OutboxEntry, 'priority' | 'viewKey'>): boolean {
+function isAppManagedOutboxRow(row: Pick<OutboxEntry, 'priority' | 'viewKey'>): boolean {
   return isEmergencyOutboxPriority(row) || isIncidentAckOutboxRow(row);
 }
 
@@ -163,7 +169,7 @@ const LEGACY_MULTIPART_PREFIX_RE = /^\[\d+\/\d+\]\s/;
  * (`groupTotal > 1`) and/or payloads already prefixed with `[i/N] `. Single-packet protocols
  * must not TX these on upgrade — quarantine for user cancel/edit instead.
  */
-export function isLegacySinglePacketMultipartOutboxRow(row: OutboxEntry): boolean {
+function isLegacySinglePacketMultipartOutboxRow(row: OutboxEntry): boolean {
   if (!isMeshProtocol(row.protocol)) return false;
   if (getRadioCapabilities(row.protocol).composerMaxChunks > 1) return false;
   if (row.groupTotal != null && row.groupTotal > 1) return true;
@@ -180,14 +186,38 @@ async function recoverStuckSendingRows(listed: OutboxEntry[]): Promise<OutboxEnt
   return listed.map((r) => (r.status === 'sending' ? { ...r, status: 'queued' as const } : r));
 }
 
-function isEligibleForDrain(row: OutboxEntry, now: number): boolean {
+function isRetryableOutboxRow(row: OutboxEntry, now: number): boolean {
   return (
     (row.status === 'queued' || row.status === 'failed') &&
-    (row.nextRetryAt == null || row.nextRetryAt <= now) &&
     (isAppManagedOutboxRow(row) || now - outboxRowAgeAnchorMs(row) <= OUTBOX_MAX_AGE_MS) &&
     // Exhausted normal rows stay out of automatic drain; manual retry resets attemptCount to 0.
     (isAppManagedOutboxRow(row) || row.attemptCount < MAX_ATTEMPTS)
   );
+}
+
+function isEligibleForDrain(row: OutboxEntry, now: number): boolean {
+  return isRetryableOutboxRow(row, now) && (row.nextRetryAt == null || row.nextRetryAt <= now);
+}
+
+/**
+ * Earliest `nextRetryAt` among queued/failed rows that `isDrainable` accepts. A row already
+ * due (nextRetryAt <= now) clamps to `now` so the timer fires immediately; callers must apply
+ * the same identity/row-filter gate as their drain so an excluded row cannot hot-loop.
+ */
+export function earliestOutboxRetryAt(
+  rows: readonly OutboxEntry[],
+  now: number,
+  isDrainable: (row: OutboxEntry) => boolean,
+): number | null {
+  let earliest: number | null = null;
+  for (const r of rows) {
+    if (!isRetryableOutboxRow(r, now)) continue;
+    if (r.nextRetryAt == null) continue;
+    if (!isDrainable(r)) continue;
+    const at = r.nextRetryAt <= now ? now : r.nextRetryAt;
+    if (earliest == null || at < earliest) earliest = at;
+  }
+  return earliest;
 }
 
 /** Drain order: emergency rows first, then oldest first. */
@@ -380,6 +410,32 @@ async function enforceEmergencyOutboxSoftCap(
   }
 }
 
+/**
+ * Retire an outbox row whose destination is permanently unroutable (e.g. orphan Reticulum DM
+ * returning `null` or a DM-only row with a missing `toNode`). Marks `'blocked'` without retry
+ * and without calling `applyIncidentAckAfterOutboxSend`.
+ */
+async function retireLocallyBlockedOutboxRow(
+  row: OutboxEntry,
+  updateRow: (id: number, patch: Partial<OutboxEntry>) => void,
+): Promise<void> {
+  const error = CHAT_SEND_ERROR_DEST_KEY_KEY;
+  const attemptCount = row.attemptCount + 1;
+  try {
+    await window.electronAPI.chat.outbox.updateStatus(
+      row.id,
+      'blocked',
+      error,
+      undefined,
+      attemptCount,
+    );
+  } catch (persistErr: unknown) {
+    console.debug('[useChatOutbox] retire locally blocked row failed', row.id, persistErr);
+  }
+  updateRow(row.id, { status: 'blocked', error, nextRetryAt: null, attemptCount });
+  console.debug('[useChatOutbox] retired unroutable outbox row as blocked', row.id);
+}
+
 async function sendOneOutboxRow(
   row: OutboxEntry,
   protocol: MeshProtocol,
@@ -388,11 +444,32 @@ async function sendOneOutboxRow(
   updateRow: (id: number, patch: Partial<OutboxEntry>) => void,
   removeRow: (id: number) => void,
 ): Promise<void> {
+  if (isOutboxRowRevoked(row.id)) {
+    removeRow(row.id);
+    return;
+  }
+  if (
+    getRadioCapabilities(protocol).hasReticulumInterfaceConfig &&
+    isEmergencyOutboxPriority(row) &&
+    !isFiniteUint32NodeId(row.toNode)
+  ) {
+    await retireLocallyBlockedOutboxRow(row, updateRow);
+    return;
+  }
   await window.electronAPI.chat.outbox.updateStatus(row.id, 'sending');
   updateRow(row.id, { status: 'sending' });
+  if (isOutboxRowRevoked(row.id)) {
+    removeRow(row.id);
+    return;
+  }
   const signal = beginOutboxRowSend(row.id);
+  let locallyBlocked = false;
   try {
     await withOutboxDrainRowTimeout(async () => {
+      if (isOutboxRowRevoked(row.id)) {
+        removeRow(row.id);
+        return;
+      }
       const reticulumIdentityId = protocol === 'reticulum' ? resolveReticulumIdentityId() : null;
       const sendResult = await sendFn(
         row.payload,
@@ -408,8 +485,9 @@ async function sendOneOutboxRow(
         recordMeshcoreSend();
       }
       if (sendResult === null) {
-        // Explicit null = local block / soft skip (orphan Reticulum DM) — no ACK wait.
-        // undefined / other falsy values still go through the failure path below.
+        // Explicit null = permanent local block (e.g. orphan Reticulum DM with no peer key) —
+        // stop retrying so we never spawn duplicate `'blocked'` SQLite rows.
+        locallyBlocked = true;
       } else if (isEmergencyOutboxPriority(row)) {
         // Radio accept is not delivery: keep the row until the network acknowledges it.
         setOutboxRowAwaitingAck(row.id, true);
@@ -427,6 +505,10 @@ async function sendOneOutboxRow(
     });
     if (signal.aborted) {
       removeRow(row.id);
+      return;
+    }
+    if (locallyBlocked) {
+      await retireLocallyBlockedOutboxRow(row, updateRow);
       return;
     }
     await finalizeSuccessfulOutboxSend(row, removeRow, updateRow);
@@ -449,9 +531,9 @@ export type ChatOutboxSendFn = (
   channel: number,
   destination?: number,
   replyId?: number,
-) => Promise<string | undefined> | string | undefined;
+) => Promise<string | null | undefined> | string | null | undefined;
 
-type OutboxRowPatchFn = (id: number, patch: Partial<OutboxEntry>) => void;
+export type OutboxRowPatchFn = (id: number, patch: Partial<OutboxEntry>) => void;
 
 export interface DrainChatOutboxOnceOptions {
   protocol: MeshProtocol;
@@ -503,8 +585,9 @@ export function drainChatOutboxOnce({
 }: DrainChatOutboxOnceOptions): Promise<DrainChatOutboxOnceResult> {
   return withChatOutboxDrainLock(protocol, async () => {
     if (!isSendAvailable()) return { rows: [], attempted: 0 };
+    await retryPendingOutboxRemovals(protocol);
     const listed = await window.electronAPI.chat.outbox.list(protocol);
-    let current = await recoverStuckSendingRows(listed);
+    let current = (await recoverStuckSendingRows(listed)).filter((r) => !isOutboxRowRevoked(r.id));
     onRowsListed?.(current);
     const trackUpdate: OutboxRowPatchFn = (id, patch) => {
       current = current.map((r) => (r.id === id ? { ...r, ...patch } : r));
@@ -514,21 +597,51 @@ export function drainChatOutboxOnce({
       current = current.filter((r) => r.id !== id);
       removeRow?.(id);
     };
-    const now = Date.now();
     const identityNow = () =>
       getConnectedIdentityId ? getConnectedIdentityId() : connectedIdentityId;
-    const eligible = current
-      .filter(
+    const remaining = [...current].sort(compareDrainOrder);
+    let attempted = 0;
+    for (;;) {
+      if (!isSendAvailable()) break;
+      // Recompute the due time each pass so a row that becomes due while another row drains
+      // is still sent in this pass.
+      const now = Date.now();
+      const identity = identityNow();
+      const nextIndex = remaining.findIndex(
         (r) =>
           isEligibleForDrain(r, now) &&
-          outboxRowMatchesConnectedIdentity(r, identityNow()) &&
+          outboxRowMatchesConnectedIdentity(r, identity) &&
           (rowFilter == null || rowFilter(r)),
-      )
-      .sort(compareDrainOrder);
-    let attempted = 0;
-    for (const row of eligible) {
-      if (!isSendAvailable()) break;
-      if (!outboxRowMatchesConnectedIdentity(row, identityNow())) break;
+      );
+      if (nextIndex < 0) break;
+      let row = remaining[nextIndex];
+      if (row == null) break;
+      remaining.splice(nextIndex, 1);
+      if (isScheduledOutboxRow(row)) {
+        // A schedule edit can move this row while the drain holds an older snapshot. Re-read
+        // the persisted row (under the drain lock) before treating the snapshot as authorization.
+        const persisted = await window.electronAPI.chat.outbox.list(protocol);
+        const fresh = persisted.find((r) => r.id === row.id);
+        if (!fresh) {
+          trackRemove(row.id);
+          continue;
+        }
+        const freshNow = Date.now();
+        if (
+          isOutboxRowRevoked(fresh.id) ||
+          !isEligibleForDrain(fresh, freshNow) ||
+          !outboxRowMatchesConnectedIdentity(fresh, identityNow()) ||
+          (rowFilter != null && !rowFilter(fresh))
+        ) {
+          trackUpdate(row.id, fresh);
+          continue;
+        }
+        row = fresh;
+      }
+      if (isOutboxRowRevoked(row.id)) {
+        trackRemove(row.id);
+        continue;
+      }
       attempted += 1;
       // Upgrade path: do not TX legacy MeshCore multi-split rows queued before single-packet.
       if (isLegacySinglePacketMultipartOutboxRow(row)) {
@@ -565,6 +678,8 @@ export interface UseChatOutboxOptions {
    */
   identityId?: string | null;
   isSendAvailable: boolean;
+  /** Restrict which eligible rows are sent (e.g. hold channel rows until the live dump). */
+  rowFilter?: (row: OutboxEntry) => boolean;
   /** Test override for deterministic timeout coverage. */
   reticulumReceiptTimeoutMs?: number;
   sendFn: ChatOutboxSendFn;
@@ -580,6 +695,12 @@ export interface UseChatOutbox {
   queue: (entry: OutboxEntryInput) => Promise<OutboxEntry>;
   retry: (id: number) => void;
   cancel: (id: number) => void;
+  /** Remove a row and wait for persistence; rejects so callers can fail closed. */
+  discard: (id: number) => Promise<void>;
+  /** Synchronously revoke rows so a concurrent drain cannot send them before cleanup. */
+  revokeRows: (ids: readonly number[]) => void;
+  /** Publish staged scheduled rows once every chunk is persisted, under the drain lock. */
+  publishScheduled: (ids: readonly number[], scheduledAt: number) => Promise<void>;
   /**
    * Change a scheduled send's time and/or text (multi-part rows: time only). Resolves false when
    * the row is no longer scheduled, the time is invalid, or persistence failed (row unchanged).
@@ -592,22 +713,26 @@ export function useChatOutbox({
   protocol,
   identityId,
   isSendAvailable,
+  rowFilter,
   reticulumReceiptTimeoutMs = RETICULUM_RECEIPT_TIMEOUT_MS,
   sendFn,
 }: UseChatOutboxOptions): UseChatOutbox {
   const [rows, setRows] = useState<OutboxEntry[]>([]);
   const rowsRef = useRef<OutboxEntry[]>(rows);
   const drainingRef = useRef(false);
+  const drainAgainRef = useRef(false);
   const isSendAvailableRef = useRef(isSendAvailable);
   const identityIdRef = useRef(identityId);
   const sendFnRef = useRef(sendFn);
+  const rowFilterRef = useRef(rowFilter);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const drainOnceRef = useRef<() => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     isSendAvailableRef.current = isSendAvailable;
     identityIdRef.current = identityId;
     sendFnRef.current = sendFn;
-  }, [identityId, isSendAvailable, sendFn]);
+    rowFilterRef.current = rowFilter;
+  }, [identityId, isSendAvailable, rowFilter, sendFn]);
   useEffect(() => {
     rowsRef.current = rows;
   }, [rows]);
@@ -617,7 +742,12 @@ export function useChatOutbox({
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-    const at = earliestEmergencyRetryAt(snapshot);
+    const identity = identityIdRef.current;
+    const filter = rowFilterRef.current;
+    const at = earliestOutboxRetryAt(snapshot, Date.now(), (row) => {
+      if (!outboxRowMatchesConnectedIdentity(row, identity)) return false;
+      return filter == null || filter(row);
+    });
     if (at == null) return;
     retryTimerRef.current = setTimeout(() => {
       retryTimerRef.current = null;
@@ -637,6 +767,8 @@ export function useChatOutbox({
 
   // Load outbox rows on mount; reset any 'sending' rows left from a prior crash to 'queued'
   useEffect(() => {
+    // Retry failed revocations in parallel; a successful retry notifies rows-changed to reload.
+    void retryPendingOutboxRemovals(protocol);
     window.electronAPI.chat.outbox
       .list(protocol)
       .then(async (loaded) => {
@@ -681,7 +813,11 @@ export function useChatOutbox({
   }, []);
 
   const drainOnce = useCallback(async () => {
-    if (drainingRef.current || !isSendAvailable) return;
+    if (!isSendAvailable) return;
+    if (drainingRef.current) {
+      drainAgainRef.current = true;
+      return;
+    }
     drainingRef.current = true;
     try {
       const result = await drainChatOutboxOnce({
@@ -690,6 +826,7 @@ export function useChatOutbox({
           sendFnRef.current(text, channel, destination, replyId),
         isSendAvailable: () => isSendAvailableRef.current,
         getConnectedIdentityId: () => identityIdRef.current,
+        ...(rowFilterRef.current != null ? { rowFilter: rowFilterRef.current } : {}),
         reticulumReceiptTimeoutMs,
         onRowsListed: setRows,
         updateRow,
@@ -700,6 +837,10 @@ export function useChatOutbox({
       console.warn('mcL0734 [useChatOutbox] drainOnce failed', err);
     } finally {
       drainingRef.current = false;
+      if (drainAgainRef.current) {
+        drainAgainRef.current = false;
+        void drainOnceRef.current();
+      }
     }
   }, [
     protocol,
@@ -722,7 +863,7 @@ export function useChatOutbox({
     }
     // drainOnce intentionally omitted: only trigger on availability/protocol/identity change
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [identityId, isSendAvailable, protocol]);
+  }, [identityId, isSendAvailable, protocol, rowFilter]);
 
   // Allow runtimes to trigger drain on peer announce / path update
   useEffect(() => {
@@ -751,8 +892,56 @@ export function useChatOutbox({
     [drainOnce, isSendAvailable, updateRow, scheduleRetryTimer],
   );
 
+  const revokeRows = useCallback((ids: readonly number[]) => {
+    for (const id of ids) {
+      abortOutboxRowSend(id);
+      markOutboxRowRevoked(id);
+    }
+  }, []);
+
+  const publishScheduled = useCallback(
+    async (ids: readonly number[], scheduledAt: number): Promise<void> => {
+      if (ids.length === 0) return;
+      await withChatOutboxDrainLock(protocol, async () => {
+        const published: number[] = [];
+        try {
+          for (const id of ids) {
+            if (isOutboxRowRevoked(id)) {
+              throw new Error('scheduled row revoked before publish');
+            }
+            await window.electronAPI.chat.outbox.updateStatus(id, 'queued', undefined, scheduledAt);
+            published.push(id);
+          }
+        } catch (err: unknown) {
+          for (const id of published) {
+            await window.electronAPI.chat.outbox
+              .updateStatus(id, 'blocked', 'chatPanel.scheduleSendFailed', undefined)
+              .catch((revertErr: unknown) => {
+                console.debug('[useChatOutbox] revert staged scheduled row failed', id, revertErr);
+              });
+          }
+          throw err;
+        }
+        const publishedIds = new Set(ids);
+        const nextRows = rowsRef.current.map((r) =>
+          publishedIds.has(r.id)
+            ? { ...r, status: 'queued' as const, error: null, nextRetryAt: scheduledAt }
+            : r,
+        );
+        rowsRef.current = nextRows;
+        setRows(nextRows);
+        scheduleRetryTimer(nextRows);
+      });
+    },
+    [protocol, scheduleRetryTimer],
+  );
+
   const retry = useCallback(
     (id: number) => {
+      if (isOutboxRowRevoked(id)) {
+        void retryPendingOutboxRemovals(protocol);
+        return;
+      }
       // Reset status + attempt budget so an exhausted row can enter automatic drain again.
       void window.electronAPI.chat.outbox
         .updateStatus(id, 'queued', undefined, undefined, 0)
@@ -764,107 +953,149 @@ export function useChatOutbox({
           console.warn('mcL0735 [useChatOutbox] retry failed', err);
         });
     },
-    [drainOnce, updateRow],
+    [drainOnce, protocol, updateRow],
+  );
+
+  const discard = useCallback(
+    async (id: number): Promise<void> => {
+      // Stop an in-flight send / network-ACK wait first so the drain does not re-persist it.
+      abortOutboxRowSend(id);
+      // Revoke before taking the drain lock so a drain that already passed its fresh-row
+      // check still refuses to send this row.
+      markOutboxRowRevoked(id);
+      await withChatOutboxDrainLock(protocol, async () => {
+        try {
+          await window.electronAPI.chat.outbox.remove(id);
+          clearOutboxRowRevocation(id);
+          removeRow(id);
+        } catch (err: unknown) {
+          // Deletion failed: keep the row revoked and hand retry ownership to the module-level
+          // pending registry so it stays retryable after this composer/panel unmounts.
+          registerPendingOutboxRemoval(protocol, id);
+          try {
+            await window.electronAPI.chat.outbox.updateStatus(
+              id,
+              'blocked',
+              'chatPanel.scheduleSendFailed',
+              undefined,
+            );
+          } catch (persistErr: unknown) {
+            console.debug('[useChatOutbox] mark revoked row blocked failed', id, persistErr);
+          }
+          updateRow(id, {
+            status: 'blocked',
+            error: 'chatPanel.scheduleSendFailed',
+            nextRetryAt: null,
+          });
+          throw err;
+        }
+      });
+    },
+    [protocol, removeRow, updateRow],
   );
 
   const cancel = useCallback(
     (id: number) => {
-      // Stop an in-flight send / network-ACK wait first so the drain does not re-persist it.
-      abortOutboxRowSend(id);
-      void window.electronAPI.chat.outbox
-        .remove(id)
-        .then(() => {
-          removeRow(id);
-        })
-        .catch((err: unknown) => {
-          console.warn('mcL0736 [useChatOutbox] cancel failed', err);
-        });
+      void discard(id).catch((err: unknown) => {
+        console.warn('mcL0736 [useChatOutbox] cancel failed', err);
+      });
     },
-    [removeRow],
+    [discard],
   );
 
   const editScheduled = useCallback(
     async (id: number, patch: ScheduledSendPatch): Promise<boolean> => {
-      const current = rowsRef.current;
-      const row = current.find((r) => r.id === id);
-      if (row == null || !isScheduledOutboxRow(row)) return false;
-      const scheduledAt = patch.scheduledAt ?? row.nextRetryAt;
-      if (scheduledAt == null || validateScheduledAt(scheduledAt) !== 'ok') return false;
-      const payload = patch.payload?.trim();
-      const textChanged = payload != null && payload !== row.payload;
-      if (textChanged && (payload.length === 0 || row.groupId != null)) return false;
-      try {
-        if (textChanged) {
-          // Failure point: add-then-remove so a failed add never loses the message. If the old row
-          // cannot be removed we drop the new one, leaving the original untouched.
-          const added = await window.electronAPI.chat.outbox.add({
-            protocol: row.protocol,
-            viewKey: row.viewKey,
-            channel: row.channel,
-            toNode: row.toNode,
-            payload,
-            replyId: row.replyId,
-            status: 'queued',
-            error: null,
-            nextRetryAt: scheduledAt,
-            groupId: null,
-            groupIndex: null,
-            groupTotal: null,
-            // Keep a legacy null. Stamping the current identity would change which radio sends it.
-            identityId: row.identityId ?? null,
-          });
-          try {
-            abortOutboxRowSend(id);
-            await window.electronAPI.chat.outbox.remove(id);
-          } catch (removeErr: unknown) {
-            await window.electronAPI.chat.outbox.remove(added.id).catch((e: unknown) => {
-              console.warn('mcL0737 [useChatOutbox] rollback of edited scheduled row failed', e);
+      return withChatOutboxDrainLock(protocol, async () => {
+        try {
+          const current = await window.electronAPI.chat.outbox.list(protocol);
+          const row = current.find((r) => r.id === id);
+          if (row == null || !isScheduledOutboxRow(row)) return false;
+          const scheduledAt = patch.scheduledAt ?? row.nextRetryAt;
+          if (scheduledAt == null || validateScheduledAt(scheduledAt) !== 'ok') return false;
+          const payload = patch.payload?.trim();
+          const textChanged = payload != null && payload !== row.payload;
+          if (textChanged && (payload.length === 0 || row.groupId != null)) return false;
+          if (textChanged) {
+            // Failure point: add-then-remove so a failed add never loses the message. If the old row
+            // cannot be removed we drop the new one, leaving the original untouched.
+            const added = await window.electronAPI.chat.outbox.add({
+              protocol: row.protocol,
+              viewKey: row.viewKey,
+              channel: row.channel,
+              toNode: row.toNode,
+              payload,
+              replyId: row.replyId,
+              status: 'queued',
+              error: null,
+              nextRetryAt: scheduledAt,
+              groupId: null,
+              groupIndex: null,
+              groupTotal: null,
+              // Keep a legacy null. Stamping the current identity would change which radio sends it.
+              identityId: row.identityId ?? null,
             });
-            throw removeErr;
+            try {
+              abortOutboxRowSend(id);
+              await window.electronAPI.chat.outbox.remove(id);
+            } catch (removeErr: unknown) {
+              await window.electronAPI.chat.outbox.remove(added.id).catch((e: unknown) => {
+                console.warn('mcL0737 [useChatOutbox] rollback of edited scheduled row failed', e);
+              });
+              throw removeErr;
+            }
+            const next = [...current.filter((r) => r.id !== id), added];
+            setRows(next);
+            scheduleRetryTimer(next);
+            return true;
           }
-          const next = [...current.filter((r) => r.id !== id), added];
+          const targets = scheduledGroupRows(current, row).filter(isScheduledOutboxRow);
+          const done: number[] = [];
+          try {
+            for (const target of targets) {
+              await window.electronAPI.chat.outbox.updateStatus(
+                target.id,
+                'queued',
+                undefined,
+                scheduledAt,
+              );
+              done.push(target.id);
+            }
+          } catch (persistErr: unknown) {
+            // Partial multi-part failure: restore the rows already moved so the group stays aligned.
+            await Promise.all(
+              done.map((doneId) =>
+                window.electronAPI.chat.outbox
+                  .updateStatus(doneId, 'queued', undefined, row.nextRetryAt ?? undefined)
+                  .catch((e: unknown) => {
+                    console.warn('mcL0738 [useChatOutbox] reschedule rollback failed', doneId, e);
+                  }),
+              ),
+            );
+            throw persistErr;
+          }
+          const next = current.map((r) =>
+            done.includes(r.id) ? { ...r, nextRetryAt: scheduledAt } : r,
+          );
           setRows(next);
           scheduleRetryTimer(next);
           return true;
+        } catch (err: unknown) {
+          console.warn('mcL0739 [useChatOutbox] editScheduled failed', id, err);
+          return false;
         }
-        const targets = scheduledGroupRows(current, row).filter(isScheduledOutboxRow);
-        const done: number[] = [];
-        try {
-          for (const target of targets) {
-            await window.electronAPI.chat.outbox.updateStatus(
-              target.id,
-              'queued',
-              undefined,
-              scheduledAt,
-            );
-            done.push(target.id);
-          }
-        } catch (persistErr: unknown) {
-          // Partial multi-part failure: restore the rows already moved so the group stays aligned.
-          await Promise.all(
-            done.map((doneId) =>
-              window.electronAPI.chat.outbox
-                .updateStatus(doneId, 'queued', undefined, row.nextRetryAt ?? undefined)
-                .catch((e: unknown) => {
-                  console.warn('mcL0738 [useChatOutbox] reschedule rollback failed', doneId, e);
-                }),
-            ),
-          );
-          throw persistErr;
-        }
-        const next = current.map((r) =>
-          done.includes(r.id) ? { ...r, nextRetryAt: scheduledAt } : r,
-        );
-        setRows(next);
-        scheduleRetryTimer(next);
-        return true;
-      } catch (err: unknown) {
-        console.warn('mcL0739 [useChatOutbox] editScheduled failed', id, err);
-        return false;
-      }
+      });
     },
-    [scheduleRetryTimer],
+    [protocol, scheduleRetryTimer],
   );
-
-  return { rows, queue, retry, cancel, editScheduled, drainNow: drainOnce };
+  return {
+    rows,
+    queue,
+    retry,
+    cancel,
+    discard,
+    revokeRows,
+    publishScheduled,
+    editScheduled,
+    drainNow: drainOnce,
+  };
 }

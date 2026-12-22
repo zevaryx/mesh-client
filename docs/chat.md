@@ -24,7 +24,7 @@ Meshtastic and MeshCore can run at the same time as Reticulum. Chat shows the co
 
 ### Chips and the DM strip
 
-Channels appear as chips across the top, and direct messages in their own strip or picker. When the lists are long:
+Channels appear as chips across the top, and direct messages in their own strip or picker. While the radio is disconnected, Chat keeps the last connected radio’s channel chips so unread history stays openable. Those chips stay visible while a radio is connecting, until the new device publishes its channel list. Channel send stays off until that dump arrives, so a restored label cannot go out on a different radio’s slot. An incomplete MeshCore dump keeps those restored chips and adds any slots the dump actually reported. Channel send stays off until a complete dump arrives, except on pre-v3 firmware that cannot prove the table ended: after that radio’s SDK scan reports channels, Chat can send on the reported slots while omitted saved chips stay until a complete dump. If that last-radio list is not saved yet, Chat still shows the channels present in history, including any with unread messages. A successful MeshCore channel add or delete while the radio’s dump is still incomplete updates that saved list for the edited slot only. Channels that incomplete dump did report are added to the saved list, and channels it omitted stay until a complete dump arrives. MeshCom Serial, BLE, and NET Console channel send also waits for the listen-group settings dump. Messages stay visible on those history chips until a saved or live channel table can identify slots. When the lists are long:
 
 - Scroll controls show how many unread conversations sit above or below, and let you reveal one without selecting it or marking it read.
 - **All channels** and **All direct messages** open a searchable picker (**Find a channel**, **Find a conversation**) that also shows the unread count.
@@ -227,16 +227,19 @@ MeshCore MQTT-only caveat: a MeshCore connection that is MQTT-only has no radio 
 
 Hover or focus a message to reveal its action row (or turn on **Always show message actions** under **App → Appearance**). Which buttons appear depends on the protocol and the message.
 
-| Action                 | Where it applies                                                                                    |
-| ---------------------- | --------------------------------------------------------------------------------------------------- |
-| **Reply**              | Quotes the message and sends your text as a reply (requires the message's packet id on Meshtastic). |
-| **React**              | Emoji reaction (tapback) on all three protocols.                                                    |
-| **Copy message**       | Copies the text.                                                                                    |
-| **Star message**       | Adds to Starred.                                                                                    |
-| **Filter by sender**   | Filters the conversation to that sender.                                                            |
-| **Resend message**     | Retries a message that failed.                                                                      |
-| **Send signal report** | Replies with reception stats for messages heard over RF or Bluetooth; unavailable otherwise.        |
-| Translate              | Appears when offline translation is enabled in **App → Translation**.                               |
+| Action                 | Where it applies                                                                                                |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------- |
+| **Reply**              | Quotes the message and sends your text as a reply (requires the message's packet id on Meshtastic).             |
+| **React**              | Emoji reaction (tapback) on Meshtastic, MeshCore, and Reticulum (`hasTapbackReactions`; MeshCom is text-only).  |
+| **Copy message**       | Copies the text.                                                                                                |
+| **Star message**       | Adds to Starred.                                                                                                |
+| **Filter by sender**   | Filters the conversation to that sender.                                                                        |
+| **Resend message**     | Retries a message that failed.                                                                                  |
+| **Send signal report** | Replies with reception stats for messages heard over RF or Bluetooth; unavailable otherwise.                    |
+| **Show route on map**  | Opens the Map with the captured sender → relays → this radio path. Available for RF messages with route detail. |
+| Translate              | Appears when offline translation is enabled in **App → Translation**.                                           |
+
+**Show route on map** draws only positions that are known: a relay without a position breaks the line rather than connecting across it. When a path hash matches several contacts, every plausible relay is shown and the connecting segments are dashed; the drawer lets you step through the stops. The route comes from the current session's local packet captures, so restored history or an evicted capture shows the same “not available” explanation as the hop tooltip.
 
 Other bubble features: hop badges, link previews (HTTPS only), inline images, structured cards for signal reports, and weather posts. A toolbar toggle shows only weather posts in the selected channel, and its inline settings can hide them from the normal channel view, add a pattern, or mark a sender as a weather sender. Hidden weather posts do not add unread badges or play sounds. DMs are never filtered, and Reticulum (DM-only) has no weather view.
 
@@ -277,6 +280,30 @@ A message stored at a propagation node is waiting for the recipient to pick it u
 
 ---
 
+## Reach check (MeshCore)
+
+**Heard by** counts the repeaters your own radio hears forwarding your message. A reach check asks the wider network: it sends a short code to a community **Mesh Health Check** server's test channel, and the server counts how many of its MQTT observers heard it. Colorado Mesh calls its test channel `#cm-reach`; other communities run their own servers and channels.
+
+1. In **App > Reach check**, enter your community's health-check server address; ask your community for it (Colorado Mesh's is `https://rangecheck.meshcore.coloradomesh.org`). The field is blank until you fill it in, and a pasted page address is saved as its site address. You can also enter it the first time you run a check. Set the **code prefix** the server uses before the dash in its test codes (for example `MHC` or `CM`); separate several prefixes with commas. Chat labels a message as a Health Check code only when its prefix is listed, so add `CM` if your community switched.
+2. With a MeshCore companion radio connected, select **Reach check** in the Chat toolbar.
+3. If the server's test channel is not on your radio yet, mesh-client asks before adding it to the first free channel slot. A channel whose key comes from its name (a `#hashtag` channel) is added for you; for a channel with its own key, paste the 32-character key and mesh-client checks it against the server before adding it.
+4. Chat switches to the test channel and sends the code like a typed message, with that channel's saved flood scope.
+
+Under the sent code, a line reports **waiting for observers**, then how many observers heard it, how many repeaters carried it, and the farthest distance, with a **Full results** link to the server's own page and map. Codes expire after the time the server sets (about ten minutes by default); the line then says **finished**. Results are not kept after mesh-client restarts, but the server's page keeps them for days.
+
+When a check cannot run, a dialog says why:
+
+- **Browser check:** some servers (Cloudflare Turnstile) only give codes to a browser. mesh-client still prepares and opens the test channel, then offers to open the site so you can get a code there and send it yourself. There is no results line in that case.
+- **Same name, different key:** if your radio already has a channel with the test channel's name but another key, the server cannot read it, so mesh-client stops instead of sending. Fix or remove that channel first.
+- **Radio changed:** if the radio reconnects or its channel list changes while the check is starting, it stops without writing a channel or sending the code. Run it again.
+- **All channel slots in use**, **server not reachable**, **limiting new checks** (with a wait time) and **no test channel set up** stop the check with nothing sent.
+
+Leaving Chat or switching protocol while a check is starting ends it quietly, with nothing sent. If the radio fails to send the code, its bubble shows the failure and no results line appears.
+
+Only public `https://` servers are accepted. Reach check is MeshCore only, because the observers are MeshCore MQTT feeds.
+
+---
+
 ## Per-protocol differences
 
 | Area                    | Meshtastic                           | MeshCore                                                       | Reticulum                                         |
@@ -290,7 +317,7 @@ A message stored at a propagation node is waiting for the recipient to pick it u
 | Extra composer features | Share location                       | Share location; Giphy GIF with **MeshCore Open compatibility** | Attach file or photo, voice memo, paper messages  |
 | MQTT-only sending       | Allowed                              | Not sent (no RF path); queued and scheduled messages wait      | Not applicable                                    |
 
-Pin, archive, mute, star, search, the unified inbox, macros, and scheduled send are available on all three.
+Pin, archive, mute, star, search, the unified inbox, macros, and scheduled send are available on all registered protocols (Meshtastic, MeshCore, Reticulum, MeshCom).
 
 ---
 
@@ -308,3 +335,9 @@ Pin, archive, mute, star, search, the unified inbox, macros, and scheduled send 
 ## Word filter & formatting
 
 Chat can hide messages that match a user word list (Settings / Chat word filter). Emergency MECP lines are never hidden. Composer formatting toolbar inserts a small markdown subset; bubbles render it without allowing HTML.
+
+## Reaction and contact-card interoperability
+
+Incoming MeshCore reactions are decoded in every known format: MeshCore Open v3 (`r:hash:index`), old MeshCore Open v1, MeshCore One (emoji + hash line), and the official keyless tapback. Decoding needs no setting. The **Reaction format we send** dropdown (Radio → experimental) selects official companion, MeshCore Open, or MeshCore One; clients that do not understand the chosen format see the raw payload.
+
+MeshCore messages containing `<64-hex-public-key>:<type 1-4>:<name>` render as contact cards with an Add action. The tuple is removed from the displayed text only; the stored/copied message keeps it. The other protocols leave such text untouched.

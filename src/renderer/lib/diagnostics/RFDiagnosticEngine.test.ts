@@ -5,7 +5,9 @@ import {
   detectCuSpike,
   diagnoseConnectedNode,
   diagnoseOtherNode,
+  forgetCuSpikeCooldown,
   resetCuSpikeCooldown,
+  supportsNodeRfDiagnosticFindings,
 } from './RFDiagnosticEngine';
 
 function baseNode(overrides: Partial<MeshNode> = {}): MeshNode {
@@ -53,6 +55,15 @@ describe('detectCuSpike', () => {
     const f = detectCuSpike(50, { average: 10, sampleCount: 20, spanMs: 60 * 60 * 1000 }, 1);
     expect(f).not.toBeNull();
     expect(f!.condition).toBe('Channel Utilization Spike');
+  });
+
+  it('returns null for NaN or Infinity CU inputs', () => {
+    const valid = { average: 10, sampleCount: 20, spanMs: 60 * 60 * 1000 };
+    expect(detectCuSpike(Number.NaN, valid, 1)).toBeNull();
+    expect(detectCuSpike(Number.POSITIVE_INFINITY, valid, 1)).toBeNull();
+    expect(detectCuSpike(50, { ...valid, average: Number.NaN }, 1)).toBeNull();
+    expect(detectCuSpike(50, { ...valid, sampleCount: Number.NaN }, 1)).toBeNull();
+    expect(detectCuSpike(50, { ...valid, spanMs: Number.NaN }, 1)).toBeNull();
   });
 });
 
@@ -120,6 +131,24 @@ describe('diagnoseConnectedNode', () => {
   });
 });
 
+describe('supportsNodeRfDiagnosticFindings', () => {
+  it('requires MeshCom LocalStats for our node and CU for remotes', () => {
+    const overheard = baseNode({
+      channel_utilization: 0.1,
+      snr: 5,
+      rssi: -99,
+      num_packets_rx: undefined,
+      num_packets_rx_bad: undefined,
+      num_rx_dupe: undefined,
+    });
+    expect(supportsNodeRfDiagnosticFindings('meshcom', overheard, true)).toBe(false);
+    expect(supportsNodeRfDiagnosticFindings('meshcom', overheard, false)).toBe(true);
+    const withStats = baseNode({ num_packets_rx: 10, channel_utilization: 0.1 });
+    expect(supportsNodeRfDiagnosticFindings('meshcom', withStats, true)).toBe(true);
+    expect(supportsNodeRfDiagnosticFindings('meshtastic', overheard, true)).toBe(true);
+  });
+});
+
 describe('detectCuSpike cooldown', () => {
   beforeEach(() => {
     resetCuSpikeCooldown();
@@ -146,6 +175,18 @@ describe('detectCuSpike cooldown', () => {
     expect(first).not.toBeNull();
     const second = detectCuSpike(50, stats, undefined);
     expect(second).not.toBeNull();
+  });
+
+  it('forgetCuSpikeCooldown re-allows a spike for that node only', () => {
+    const stats = { average: 10, sampleCount: 20, spanMs: 60 * 60 * 1000 };
+    detectCuSpike(50, stats, 42);
+    expect(detectCuSpike(50, stats, 42)).toBeNull();
+
+    forgetCuSpikeCooldown(42);
+    expect(detectCuSpike(50, stats, 42)).not.toBeNull();
+    // A different node still gets its own fresh cooldown entry.
+    detectCuSpike(50, stats, 99);
+    expect(detectCuSpike(50, stats, 99)).toBeNull();
   });
 });
 
@@ -290,5 +331,41 @@ describe('diagnoseConnectedNode — MeshCore stats', () => {
     });
     const findings = diagnoseConnectedNode(node);
     expect(findings.some((f) => f.condition === 'High Companion TX Queue')).toBe(false);
+  });
+
+  it('does not false-fire Elevated Noise Floor on firmware default 0 sentinel or non-finite values', () => {
+    for (const noiseFloor of [0, 5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const node = baseNode({
+        meshcore_local_stats: {
+          batteryMilliVolts: 0,
+          uptimeSecs: 0,
+          queueLen: 0,
+          noiseFloor,
+          lastRssi: 0,
+          lastSnr: 0,
+          txAirSecs: 0,
+          rxAirSecs: 0,
+          recv: 0,
+          sent: 0,
+          nSentFlood: 0,
+          nSentDirect: 0,
+          nRecvFlood: 0,
+          nRecvDirect: 0,
+        },
+      });
+      const findings = diagnoseConnectedNode(node);
+      expect(findings.some((f) => f.condition === 'Elevated Noise Floor')).toBe(false);
+    }
+  });
+
+  it('ignores non-finite telemetry fields in diagnoseConnectedNode and diagnoseOtherNode', () => {
+    const node = baseNode({
+      channel_utilization: Number.NaN,
+      air_util_tx: Number.NaN,
+      snr: Number.NaN,
+      hops_away: 0,
+    });
+    expect(diagnoseConnectedNode(node)).toEqual([]);
+    expect(diagnoseOtherNode(node)).toBeNull();
   });
 });

@@ -6,6 +6,7 @@ import {
   BLE_SCAN_BUSY_MAX_WAIT_MS,
   BLE_SCAN_BUSY_RETRY_INTERVAL_MS,
   connectGattWithScanBusyRetry,
+  GattScanCancelledError,
   raceWithDeadline,
   reconnectBleWithScan,
   startGattScanningWithRetry,
@@ -113,6 +114,13 @@ describe('startGattScanningWithRetry', () => {
       'adapter_missing: scan refused: Bluetooth stack unresponsive (1 earlier call(s) still stuck)',
     );
     expect(window.electronAPI.startGattScanning).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws GattScanCancelledError when shouldAbort is true before a scan attempt', async () => {
+    await expect(
+      startGattScanningWithRetry('meshcom', { shouldAbort: () => true }),
+    ).rejects.toBeInstanceOf(GattScanCancelledError);
+    expect(window.electronAPI.startGattScanning).not.toHaveBeenCalled();
   });
 });
 
@@ -269,6 +277,19 @@ describe('reconnectBleWithScan', () => {
     expect(connect).toHaveBeenCalledTimes(1);
     expect(connect).toHaveBeenCalledWith('AA:BB:CC:DD:EE:FF');
     expect(window.electronAPI.startGattScanning).toHaveBeenCalled();
+  });
+
+  it('rejects promptly when the fallback scan completes without a matching device', async () => {
+    vi.useFakeTimers();
+    try {
+      const connect = vi.fn().mockRejectedValueOnce(new Error('not found — scan first'));
+      const pending = reconnectBleWithScan('meshcore', 'abc', connect);
+      const rejection = expect(pending).rejects.toThrow(/no matching BLE device/i);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('retries a long scan when connect fails after discovery-first with not-found', async () => {

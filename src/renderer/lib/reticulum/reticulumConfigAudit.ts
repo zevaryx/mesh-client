@@ -2,6 +2,9 @@ import type { DiagnosticRow } from '@/renderer/lib/types';
 import { rfRowId } from '@/renderer/lib/types';
 import type { ReticulumConfigValidateIssue } from '@/shared/reticulum-types';
 
+import { asAppTranslationKey } from '../i18nKeys';
+import type { Translate } from '../translateTypes';
+
 export type ReticulumConfigAuditSeverity = 'error' | 'warning' | 'info';
 
 export type ReticulumConfigRepairKind =
@@ -18,7 +21,7 @@ export type ReticulumConfigAuditIssue = Omit<ReticulumConfigValidateIssue, 'seve
   severity: ReticulumConfigAuditSeverity;
 };
 
-export interface ReticulumConfigAuditResponse {
+interface ReticulumConfigAuditResponse {
   issues?: ReticulumConfigAuditIssue[];
   ok?: boolean;
   error?: string;
@@ -49,12 +52,12 @@ export async function repairReticulumConfig(
   })) as ReticulumConfigRepairResponse;
 }
 
-export function auditI18nKey(kind: string): string {
+function auditI18nKey(kind: string): string {
   return `diagnosticsPanel.reticulum.audit.${kind}`;
 }
 
 export function translateReticulumAuditIssue(
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: Translate,
   issue: Pick<ReticulumConfigAuditIssue, 'kind' | 'interface_name' | 'message' | 'severity'>,
 ): { severityLabel: string; message: string } {
   const severityKey =
@@ -65,7 +68,7 @@ export function translateReticulumAuditIssue(
         : 'networkPanel.reticulumConfigValidate.severityWarning';
   return {
     severityLabel: t(severityKey),
-    message: t(auditI18nKey(issue.kind), {
+    message: t(asAppTranslationKey(auditI18nKey(issue.kind)), {
       name: issue.interface_name ?? '',
       message: issue.message,
     }),
@@ -73,7 +76,7 @@ export function translateReticulumAuditIssue(
 }
 
 /** Expected runtime state — not actionable; Connection tab shows a Runtime badge instead. */
-export const RETICULUM_AUDIT_KINDS_EXCLUDED_FROM_DIAGNOSTICS = new Set(['runtime_only_interface']);
+const RETICULUM_AUDIT_KINDS_EXCLUDED_FROM_DIAGNOSTICS = new Set(['runtime_only_interface']);
 
 export function auditIssuesToDiagnosticRows(
   issues: ReticulumConfigAuditIssue[],

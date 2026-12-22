@@ -9,6 +9,7 @@ mod error;
 mod events;
 mod fake;
 mod manager;
+pub mod pairing;
 mod profile;
 mod registry;
 pub mod windows_pairing;
@@ -19,6 +20,9 @@ mod btleplug_backend;
 mod isolated;
 #[cfg(feature = "gatt-ble")]
 mod lazy_backend;
+#[cfg(all(target_os = "linux", any(feature = "gatt-ble", feature = "gatt-bluez")))]
+#[cfg_attr(not(feature = "gatt-ble"), allow(dead_code))]
+pub(crate) mod linux_pairing;
 #[cfg(all(feature = "gatt-ble", target_os = "windows"))]
 mod windows_gatt_session;
 #[cfg(all(feature = "gatt-ble", target_os = "windows"))]

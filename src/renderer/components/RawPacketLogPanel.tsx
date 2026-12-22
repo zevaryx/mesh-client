@@ -8,6 +8,7 @@ import { ArrowDown, ArrowUp, Check, Play } from 'lucide-react-motion';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { DIAGNOSTICS_SNIFFER_DOCS_URL } from '../../shared/docsSite';
 import { formatLogTimeOfDay } from '../../shared/formatLogTimestamp';
 import { bytesToHex as toHex } from '../../shared/hexBytes';
 import type { NodeHashCandidate } from '../../shared/meshcoreNodeHash';
@@ -24,6 +25,7 @@ import {
 import {
   createChatScrollAdjustPredicate,
   createStableChatMeasureElement,
+  pruneVirtualizerItemSizeCache,
   VIRTUALIZER_SCROLL_END_THRESHOLD,
 } from '../lib/chatScrollUtils';
 import { formatRawPacketRelativeTime } from '../lib/formatRawPacketRelativeTime';
@@ -39,8 +41,9 @@ import {
   reticulumDestinationColumnText,
 } from '../lib/nodeLongNameOrHex';
 import {
+  buildRawPacketVirtualizerKeys,
+  type MeshcomRawPacketEntry,
   type MeshtasticRawPacketEntry,
-  rawPacketVirtualizerKey,
   type ReticulumRawPacketEntry,
 } from '../lib/rawPacketLogConstants';
 import {
@@ -48,13 +51,21 @@ import {
   type RawPacketSortColumn,
   type RawPacketSortDirection,
   type RawPacketSortState,
+  sortMeshcomPackets,
   sortMeshcorePackets,
   sortMeshtasticPackets,
   sortReticulumPackets,
 } from '../lib/rawPacketLogSort';
 import { registerReticulumDestinationHash, reticulumHashToNodeId } from '../lib/reticulum/destHash';
 import { formatReticulumWireEnumLabel } from '../lib/reticulum/reticulumRawPacketLog';
+import type { Translate } from '../lib/translateTypes';
+import { ListInsightsToggle } from './charts/ListInsightsToggle';
+import { ListWithInsights } from './charts/ListWithInsights';
+import { PacketLogInsights } from './charts/PacketLogInsights';
+import { MeshcoreDecodedDetails } from './MeshcoreDecodedDetails';
 import { RawPacketPathChain } from './RawPacketPathChain';
+import { TopTalkersCard } from './TopTalkersCard';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import { INPUT_BOX_SM_CLASS } from './ui/formClasses';
 
 const ROUTE_LABEL: Record<string, string> = {
@@ -87,7 +98,7 @@ function meshcoreRouteBarClass(route: string | null): string {
   return MESHCORE_ROUTE_BAR[route] ?? 'border-l-ink-600';
 }
 
-function meshcoreRouteBarTooltip(route: string | null, t: (key: string) => string): string {
+function meshcoreRouteBarTooltip(route: string | null, t: Translate): string {
   if (route === 'FLOOD' || route === 'TRANSPORT_FLOOD') {
     return t('rawPacketLog.routeBarFloodTooltip');
   }
@@ -109,6 +120,19 @@ function meshtasticPortBadgeClass(portLabel: string): string {
   return 'bg-ink-700 text-ink-200';
 }
 
+function meshcomKindBadgeClass(kind: MeshcomRawPacketEntry['kind']): string {
+  if (kind === 'msg') return 'bg-orange-900/50 text-orange-200';
+  if (kind === 'pos') return 'bg-green-900/50 text-green-300';
+  if (kind === 'tele') return 'bg-cyan-900/50 text-cyan-200';
+  if (kind === 'ack') return 'bg-purple-900/50 text-purple-200';
+  return 'bg-ink-700 text-ink-200';
+}
+
+function meshcomDigiPathLabel(origin: string, digis: readonly string[]): string {
+  const parts = [origin, ...digis].map((s) => s.trim()).filter((s) => s.length > 0);
+  return parts.length > 0 ? parts.join(' → ') : '';
+}
+
 function PacketTypeBadge({
   label,
   className,
@@ -128,10 +152,7 @@ function PacketTypeBadge({
   );
 }
 
-function meshcoreDeviceTypeTooltip(
-  hwModel: string | undefined,
-  t: (key: string) => string,
-): string {
+function meshcoreDeviceTypeTooltip(hwModel: string | undefined, t: Translate): string {
   if (hwModel === 'Repeater') return t('rawPacketLog.deviceTypeRepeaterTooltip');
   if (hwModel === 'Room') return t('rawPacketLog.deviceTypeRoomTooltip');
   if (hwModel === 'Sensor') return t('rawPacketLog.deviceTypeSensorTooltip');
@@ -483,6 +504,7 @@ function MeshcoreExpandedDetails({
           {p.advertLon != null ? p.advertLon.toFixed(5) : '?'}
         </p>
       )}
+      <MeshcoreDecodedDetails raw={p.raw} />
     </div>
   );
 }
@@ -627,7 +649,7 @@ function ReticulumRow({
   );
 }
 
-interface MeshcoreProps {
+export interface MeshcoreProps {
   variant: 'meshcore';
   packets: RxPacketEntry[];
   onClear: () => void;
@@ -641,7 +663,7 @@ interface MeshcoreProps {
   floodScopeHashtag?: string;
 }
 
-interface MeshtasticProps {
+export interface MeshtasticProps {
   variant: 'meshtastic';
   packets: MeshtasticRawPacketEntry[];
   onClear: () => void;
@@ -649,14 +671,22 @@ interface MeshtasticProps {
   onNodeClick?: (nodeId: number) => void;
 }
 
-interface ReticulumProps {
+export interface MeshcomProps {
+  variant: 'meshcom';
+  packets: MeshcomRawPacketEntry[];
+  onClear: () => void;
+  getNodeLabel: (nodeId: number) => string;
+  onNodeClick?: (nodeId: number) => void;
+}
+
+export interface ReticulumProps {
   variant: 'reticulum';
   packets: ReticulumRawPacketEntry[];
   onClear: () => void;
   getNodeLabel: (nodeId: number) => string;
 }
 
-type Props = MeshcoreProps | MeshtasticProps | ReticulumProps;
+export type Props = MeshcoreProps | MeshtasticProps | MeshcomProps | ReticulumProps;
 
 export default function RawPacketLogPanel(props: Props) {
   const { variant, packets, onClear, getNodeLabel } = props;
@@ -773,6 +803,16 @@ export default function RawPacketLogPanel(props: Props) {
     [t],
   );
 
+  const meshcomChipDefs = useMemo(
+    () =>
+      (['msg', 'pos', 'tele', 'ack'] as const).map((kind) => ({
+        id: kind,
+        label: t(`rawPacketLog.meshcomKind.${kind}`),
+        tooltip: t(`rawPacketLog.meshcomKindTooltip.${kind}`),
+      })),
+    [t],
+  );
+
   const reticulumChipDefs = useMemo(
     () => [
       {
@@ -794,7 +834,9 @@ export default function RawPacketLogPanel(props: Props) {
       ? meshcoreChipDefs
       : variant === 'reticulum'
         ? reticulumChipDefs
-        : meshtasticChipDefs;
+        : variant === 'meshcom'
+          ? meshcomChipDefs
+          : meshtasticChipDefs;
 
   const matchesMeshcoreChips = useCallback(
     (p: RxPacketEntry) => {
@@ -828,6 +870,14 @@ export default function RawPacketLogPanel(props: Props) {
     (p: ReticulumRawPacketEntry) => {
       if (activeChips.size === 0) return true;
       return activeChips.has(p.direction);
+    },
+    [activeChips],
+  );
+
+  const matchesMeshcomChips = useCallback(
+    (p: MeshcomRawPacketEntry) => {
+      if (activeChips.size === 0) return true;
+      return activeChips.has(p.kind);
     },
     [activeChips],
   );
@@ -888,6 +938,28 @@ export default function RawPacketLogPanel(props: Props) {
       }
       return sortReticulumPackets(rows, sort);
     }
+    if (variant === 'meshcom') {
+      const list =
+        isPaused && pausedPackets != null ? (pausedPackets as MeshcomRawPacketEntry[]) : packets;
+      let rows = list;
+      if (filter.trim()) {
+        rows = rows.filter((p) => {
+          const path = meshcomDigiPathLabel(p.originCallsign, p.digis);
+          return (
+            p.kind.toUpperCase().includes(q) ||
+            p.transport.toUpperCase().includes(q) ||
+            p.originCallsign.toUpperCase().includes(q) ||
+            path.toUpperCase().includes(q) ||
+            toHex(p.raw).includes(f) ||
+            (p.fromNodeId != null && getNodeLabel(p.fromNodeId).toUpperCase().includes(q))
+          );
+        });
+      }
+      if (activeChips.size > 0) {
+        rows = rows.filter((p) => matchesMeshcomChips(p));
+      }
+      return sortMeshcomPackets(rows, sort);
+    }
     const list =
       isPaused && pausedPackets != null ? (pausedPackets as MeshtasticRawPacketEntry[]) : packets;
     let rows = list;
@@ -914,17 +986,18 @@ export default function RawPacketLogPanel(props: Props) {
     getNodeLabel,
     activeChips,
     sort,
+    matchesMeshcomChips,
     matchesMeshcoreChips,
     matchesMeshtasticChips,
     matchesReticulumChips,
   ]);
 
+  const filteredRowKeys = useMemo(() => buildRawPacketVirtualizerKeys(filtered), [filtered]);
+
   const expandedIndex = useMemo(() => {
     if (!expandedRowKey) return -1;
-    return filtered.findIndex(
-      (row, index) => rawPacketVirtualizerKey(row.ts, row.raw, index) === expandedRowKey,
-    );
-  }, [filtered, expandedRowKey]);
+    return filteredRowKeys.indexOf(expandedRowKey);
+  }, [filteredRowKeys, expandedRowKey]);
 
   const getScrollElement = useCallback(() => scrollRef.current, []);
   const estimateSize = useCallback(
@@ -945,12 +1018,12 @@ export default function RawPacketLogPanel(props: Props) {
     anchorTo: 'end',
     followOnAppend: !isPaused,
     scrollEndThreshold: VIRTUALIZER_SCROLL_END_THRESHOLD,
-    getItemKey: (index) => {
-      const row = filtered[index];
-      if (!row) return `raw-slot-${index}`;
-      return rawPacketVirtualizerKey(row.ts, row.raw, index);
-    },
+    getItemKey: (index) => filteredRowKeys[index] ?? `raw-slot-${index}`,
   });
+
+  useEffect(() => {
+    pruneVirtualizerItemSizeCache(virtualizer, filteredRowKeys);
+  }, [virtualizer, filteredRowKeys]);
 
   const virtualizerRef = useRef(virtualizer);
   virtualizerRef.current = virtualizer;
@@ -1038,378 +1111,498 @@ export default function RawPacketLogPanel(props: Props) {
     onClear();
   }, [onClear]);
 
+  // Charts follow the visible table: paused snapshot + active filters, not the live unfiltered feed.
+  const insightPackets = useMemo(
+    () =>
+      filtered.map((p) => {
+        if (variant === 'meshcore') {
+          const row = p as RxPacketEntry;
+          return { t: row.ts, snr: row.snr, rssi: row.rssi, hops: row.hopCount };
+        }
+        const row = p as {
+          ts: number;
+          snr?: number;
+          rssi?: number;
+          hopsAway?: number;
+          hops?: number;
+        };
+        return {
+          t: row.ts,
+          snr: row.snr,
+          rssi: row.rssi,
+          hops: row.hopsAway ?? row.hops,
+        };
+      }),
+    [filtered, variant],
+  );
+
   return (
-    <div data-panel-anchor="Sniffer" className="flex h-full min-h-0 flex-col">
-      {variant === 'meshcore' ? (
-        <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
-          {t('rawPacketLog.transportLegendHint')}
-        </p>
-      ) : variant === 'reticulum' ? (
-        <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
-          {t('rawPacketLog.reticulum.legendHint')}
-        </p>
-      ) : (
-        <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
-          {t('rawPacketLog.meshtasticLegendHint')}
-        </p>
-      )}
-      <div className="border-ink-700 flex shrink-0 items-center gap-2 border-b px-3 py-2">
-        <input
-          type="search"
-          placeholder={t('rawPacketLog.filterPlaceholder')}
-          value={filter}
-          onChange={(e) => {
-            setFilter(e.target.value);
-            setExpandedRowKey(null);
-          }}
-          aria-label={t('rawPacketLog.filterPackets')}
-          className={`${INPUT_BOX_SM_CLASS} min-w-0 flex-1 font-mono`}
-        />
-        <span className="text-muted text-2xs shrink-0">{filtered.length}</span>
-        {isPaused && pendingWhilePaused > 0 ? (
-          <span className="text-2xs shrink-0 text-orange-300/90">
-            {t('rawPacketLog.pausedPending', { count: pendingWhilePaused })}
-          </span>
-        ) : null}
-        <button
-          type="button"
-          onClick={togglePause}
-          disabled={packets.length === 0}
-          aria-pressed={isPaused}
-          aria-label={isPaused ? t('rawPacketLog.resumeCapture') : t('rawPacketLog.pauseCapture')}
-          className={`shrink-0 rounded border px-2 py-1 text-xs ${
-            isPaused
-              ? 'border-orange-600/70 bg-orange-950/50 text-orange-200 hover:bg-orange-900/50'
-              : 'border-ink-600 bg-ink-800 text-ink-300 hover:bg-ink-700'
-          } disabled:opacity-40`}
-        >
-          {isPaused
-            ? pendingWhilePaused > 0
-              ? t('rawPacketLog.resumeCaptureWithCount', { count: pendingWhilePaused })
-              : t('rawPacketLog.resumeCapture')
-            : t('rawPacketLog.pauseCapture')}
-        </button>
-        <button
-          type="button"
-          onClick={handleClear}
-          disabled={packets.length === 0}
-          aria-label={t('rawPacketLog.clearPacketLog')}
-          className="border-ink-600 bg-ink-800 text-ink-300 hover:bg-ink-700 shrink-0 rounded border px-2 py-1 text-xs disabled:opacity-40"
-        >
-          {t('common.clear')}
-        </button>
-      </div>
-
-      <div className="border-ink-700/80 flex shrink-0 flex-wrap items-center gap-1.5 border-b px-3 py-1.5">
-        {chipDefs.map((chip) => (
-          <FilterChip
-            key={chip.id}
-            label={chip.label}
-            tooltip={chip.tooltip}
-            active={activeChips.has(chip.id)}
-            onToggle={() => {
-              toggleChip(chip.id);
-            }}
-          />
-        ))}
-      </div>
-
-      {packets.length > 0 && filtered.length > 0 ? (
-        <div className="text-muted text-2xs border-ink-700/80 flex shrink-0 items-center gap-2 border-b px-3 py-1 font-medium">
-          <span className="w-14 shrink-0" title={t('rawPacketLog.colActionsTooltip')} aria-hidden />
-          <SortableColumnHeader
-            label={t('rawPacketLog.colTime')}
-            column="time"
-            sort={sort}
-            onSort={handleSortColumn}
-            className="w-18 shrink-0 text-left"
-            tooltip={t('rawPacketLog.colTimeTooltip')}
-          />
+    <ListWithInsights
+      insights={<PacketLogInsights packets={insightPackets} />}
+      list={
+        <div data-panel-anchor="Sniffer" className="flex h-full min-h-0 flex-col">
           {variant === 'meshcore' ? (
-            <>
-              <SortableColumnHeader
-                label={t('rawPacketLog.colHb')}
-                column="hops"
-                sort={sort}
-                onSort={handleSortColumn}
-                className="w-8 shrink-0 text-center"
-                tooltip={t('rawPacketLog.colHbTooltip')}
-              />
-              <SortableColumnHeader
-                label={t('rawPacketLog.colType')}
-                column="type"
-                sort={sort}
-                onSort={handleSortColumn}
-                className="w-18 shrink-0"
-                tooltip={t('rawPacketLog.colTypeTooltip')}
-              />
-              <span className="min-w-[8rem] flex-1">
-                <ColumnHeaderLabel
-                  label={t('rawPacketLog.colPath')}
-                  tooltip={t('rawPacketLog.colPathTooltip')}
-                />
-              </span>
-              <span className={`${RAW_PACKET_NAME_COL} shrink-0`}>
-                <ColumnHeaderLabel
-                  label={t('rawPacketLog.colDetails')}
-                  tooltip={t('rawPacketLog.colDetailsTooltip')}
-                />
-              </span>
-            </>
-          ) : variant === 'meshtastic' ? (
-            <>
-              <span className={`${RAW_PACKET_NAME_COL} shrink-0`}>
-                <ColumnHeaderLabel
-                  label={t('rawPacketLog.colDetails')}
-                  tooltip={t('rawPacketLog.colDetailsTooltip')}
-                />
-              </span>
-              <SortableColumnHeader
-                label={t('rawPacketLog.colType')}
-                column="type"
-                sort={sort}
-                onSort={handleSortColumn}
-                className="w-25 shrink-0"
-                tooltip={t('rawPacketLog.colTypeTooltip')}
-              />
-              <SortableColumnHeader
-                label={t('rawPacketLog.colHb')}
-                column="hops"
-                sort={sort}
-                onSort={handleSortColumn}
-                className="w-8 shrink-0 text-center"
-                tooltip={t('rawPacketLog.colHbTooltip')}
-              />
-            </>
+            <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
+              {t('rawPacketLog.transportLegendHint')}
+            </p>
+          ) : variant === 'reticulum' ? (
+            <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
+              {t('rawPacketLog.reticulum.legendHint')}
+            </p>
+          ) : variant === 'meshcom' ? (
+            <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
+              {t('rawPacketLog.meshcomLegendHint')}
+            </p>
           ) : (
-            <>
-              <ColumnHeaderLabel
-                label={t('rawPacketLog.reticulum.direction')}
-                tooltip={t('rawPacketLog.colDirectionTooltip')}
-              />
-              <SortableColumnHeader
-                label={t('rawPacketLog.colType')}
-                column="type"
-                sort={sort}
-                onSort={handleSortColumn}
-                className="min-w-0 flex-1"
-                tooltip={t('rawPacketLog.colTypeTooltip')}
-              />
-            </>
+            <p className="text-muted text-2xs border-ink-700 shrink-0 border-b px-3 py-1.5 leading-snug">
+              {t('rawPacketLog.meshtasticLegendHint')}
+            </p>
           )}
-          <SortableColumnHeader
-            label={t('rawPacketLog.colSnr')}
-            column="snr"
-            sort={sort}
-            onSort={handleSortColumn}
-            className="w-22 shrink-0 text-right"
-            tooltip={t('rawPacketLog.colSnrTooltip')}
-          />
-        </div>
-      ) : null}
-
-      {packets.length === 0 ? (
-        <div className="text-muted flex flex-1 items-center justify-center text-xs">
-          {t('rawPacketLog.emptyWaiting')}
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="text-muted flex flex-1 items-center justify-center text-xs">
-          {t('rawPacketLog.noPacketsMatchFilter')}
-        </div>
-      ) : (
-        <div className="relative min-h-0 flex-1">
-          <div
-            ref={scrollRef}
-            onScroll={onScroll}
-            onPointerDown={unpinScroll}
-            onWheel={unpinScroll}
-            className="text-label text-ink-300 h-full overflow-auto overscroll-contain font-mono [overflow-anchor:none]"
-            role="log"
-            aria-live={isPaused ? 'off' : 'polite'}
-            aria-relevant="additions"
-          >
-            <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
-              {virtualizer.getVirtualItems().map((vi) => {
-                const row = filtered[vi.index];
-                const rowKey = row ? rawPacketVirtualizerKey(row.ts, row.raw, vi.index) : null;
-                const isExpanded = rowKey != null && rowKey === expandedRowKey;
-                const hexRaw =
-                  variant === 'meshcore'
-                    ? toHex((filtered as RxPacketEntry[])[vi.index].raw)
-                    : variant === 'reticulum'
-                      ? toHex((filtered as ReticulumRawPacketEntry[])[vi.index].raw)
-                      : toHex((filtered as MeshtasticRawPacketEntry[])[vi.index].raw);
-                const byteLen =
-                  variant === 'meshcore'
-                    ? (filtered as RxPacketEntry[])[vi.index].raw.length
-                    : variant === 'reticulum'
-                      ? (filtered as ReticulumRawPacketEntry[])[vi.index].raw.length
-                      : (filtered as MeshtasticRawPacketEntry[])[vi.index].raw.length;
-
-                const toggleExpand = () => {
-                  if (!isExpanded && rowKey) {
-                    isPinnedToBottomRef.current = false;
-                  }
-                  setExpandedRowKey(isExpanded || !rowKey ? null : rowKey);
-                };
-
-                const meshcoreRow =
-                  variant === 'meshcore' ? (filtered as RxPacketEntry[])[vi.index] : null;
-
-                return (
-                  <div
-                    key={vi.key}
-                    data-index={vi.index}
-                    ref={virtualizer.measureElement}
-                    className={`border-ink-800 absolute top-0 left-0 w-full border-b ${
-                      variant === 'meshcore'
-                        ? `border-l-2 ${meshcoreRouteBarClass(meshcoreRow?.routeTypeString ?? null)}`
-                        : ''
-                    }`}
-                    title={
-                      variant === 'meshcore'
-                        ? meshcoreRouteBarTooltip(meshcoreRow?.routeTypeString ?? null, t)
-                        : undefined
-                    }
-                    style={{ transform: `translateY(${vi.start}px)` }}
-                  >
-                    <div className="flex w-full items-start">
-                      <div className="flex w-14 shrink-0 items-center justify-end gap-0.5 py-1.5 pr-1">
-                        {variant === 'meshcore' &&
-                        onPing &&
-                        (filtered as RxPacketEntry[])[vi.index]?.fromNodeId != null ? (
-                          <button
-                            type="button"
-                            className="hover:bg-ink-700 rounded p-0.5 text-indigo-300/80 hover:text-indigo-200"
-                            aria-label={t('rawPacketLog.pingTraceNode', {
-                              name: meshcoreRawPacketSenderColumnText(
-                                (filtered as RxPacketEntry[])[vi.index].fromNodeId!,
-                                getNodeLabel,
-                              ),
-                            })}
-                            title={t('rawPacketLog.pingTraceNodeTooltip', {
-                              name: meshcoreRawPacketSenderColumnText(
-                                (filtered as RxPacketEntry[])[vi.index].fromNodeId!,
-                                getNodeLabel,
-                              ),
-                            })}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const nodeId = (filtered as RxPacketEntry[])[vi.index].fromNodeId;
-                              if (nodeId != null) void onPing(nodeId);
-                            }}
-                          >
-                            <Play aria-hidden className="h-3 w-3" size={12} />
-                          </button>
-                        ) : null}
-                        {onNodeClick &&
-                        (variant === 'meshcore' || variant === 'meshtastic') &&
-                        (filtered as RxPacketEntry[] | MeshtasticRawPacketEntry[])[vi.index]
-                          ?.fromNodeId != null ? (
-                          <button
-                            type="button"
-                            className="text-ink-400 hover:bg-ink-700 hover:text-ink-200 rounded p-0.5"
-                            aria-label={t('rawPacketLog.jumpToNode', {
-                              name: getNodeLabel(
-                                (filtered as RxPacketEntry[] | MeshtasticRawPacketEntry[])[vi.index]
-                                  .fromNodeId!,
-                              ),
-                            })}
-                            title={t('rawPacketLog.jumpToNodeTooltip', {
-                              name: getNodeLabel(
-                                (filtered as RxPacketEntry[] | MeshtasticRawPacketEntry[])[vi.index]
-                                  .fromNodeId!,
-                              ),
-                            })}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const nodeId = (
-                                filtered as RxPacketEntry[] | MeshtasticRawPacketEntry[]
-                              )[vi.index].fromNodeId;
-                              if (nodeId != null) onNodeClick(nodeId);
-                            }}
-                          >
-                            <ArrowUp aria-hidden className="h-3 w-3" size={12} />
-                          </button>
-                        ) : null}
-                      </div>
-                      {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- row expands hex on click; node name uses inner button + stopPropagation */}
-                      <div
-                        className="hover:bg-ink-800/60 flex min-w-0 flex-1 cursor-pointer items-start gap-2 px-2 py-1.5 text-left"
-                        onClick={toggleExpand}
-                      >
-                        {variant === 'meshcore' ? (
-                          <MeshcoreRow
-                            p={(filtered as RxPacketEntry[])[vi.index]}
-                            getNodeLabel={getNodeLabel}
-                            getNodeHwModel={getNodeHwModel}
-                            pubKeyByNodeId={pubKeyByNodeId}
-                            pathCandidates={pathCandidates}
-                            onNodeClick={onNodeClick}
-                          />
-                        ) : variant === 'reticulum' ? (
-                          <ReticulumRow
-                            p={(filtered as ReticulumRawPacketEntry[])[vi.index]}
-                            getNodeLabel={getNodeLabel}
-                          />
-                        ) : (
-                          <MeshtasticRow
-                            p={(filtered as MeshtasticRawPacketEntry[])[vi.index]}
-                            getNodeLabel={getNodeLabel}
-                            onNodeClick={onNodeClick}
-                          />
-                        )}
-                      </div>
-                      <span
-                        className="text-muted text-2xs shrink-0 px-3 py-1.5"
-                        title={t('rawPacketLog.byteLengthTooltip', { bytes: byteLen })}
-                      >
-                        {byteLen}B
-                      </span>
-                    </div>
-                    {isExpanded && (
-                      <div className="bg-ink-900/60 px-3 pb-2">
-                        {variant === 'meshcore' && (
-                          <MeshcoreExpandedDetails
-                            p={(filtered as RxPacketEntry[])[vi.index]}
-                            floodScopeHashtag={floodScopeHashtag}
-                          />
-                        )}
-                        {variant === 'meshtastic' && (
-                          <MeshtasticExpandedDetails
-                            p={(filtered as MeshtasticRawPacketEntry[])[vi.index]}
-                          />
-                        )}
-                        {variant === 'reticulum' && (
-                          <ReticulumExpandedDetails
-                            p={(filtered as ReticulumRawPacketEntry[])[vi.index]}
-                            getNodeLabel={getNodeLabel}
-                          />
-                        )}
-                        <p className="text-muted text-2xs mb-1">
-                          {t('rawPacketLog.rawHexLabel', { bytes: byteLen })}
-                        </p>
-                        <p className="text-2xs text-ink-400 break-all">{hexRaw}</p>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-          {showScrollButton && !isPaused ? (
+          {variant === 'reticulum' ? null : (
+            <TopTalkersCard
+              variant={variant}
+              packets={packets}
+              getNodeLabel={(key) => {
+                const numeric = Number(key);
+                return Number.isFinite(numeric) && String(numeric) === key
+                  ? getNodeLabel(numeric)
+                  : key;
+              }}
+            />
+          )}
+          <div className="border-ink-700 flex shrink-0 items-center gap-2 border-b px-3 py-2">
+            <input
+              type="search"
+              placeholder={t('rawPacketLog.filterPlaceholder')}
+              value={filter}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setExpandedRowKey(null);
+              }}
+              aria-label={t('rawPacketLog.filterPackets')}
+              className={`${INPUT_BOX_SM_CLASS} min-w-0 flex-1 font-mono`}
+            />
+            <span className="text-muted text-2xs shrink-0">{filtered.length}</span>
+            {isPaused && pendingWhilePaused > 0 ? (
+              <span className="text-2xs shrink-0 text-orange-300/90">
+                {t('rawPacketLog.pausedPending', { count: pendingWhilePaused })}
+              </span>
+            ) : null}
             <button
               type="button"
-              onClick={scrollToLatest}
-              className="bg-secondary-dark shadow-level-3 border-ink-600 text-ink-300 hover:bg-ink-600 absolute bottom-2 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all"
+              onClick={togglePause}
+              disabled={packets.length === 0}
+              aria-pressed={isPaused}
+              aria-label={
+                isPaused ? t('rawPacketLog.resumeCapture') : t('rawPacketLog.pauseCapture')
+              }
+              className={`shrink-0 rounded border px-2 py-1 text-xs ${
+                isPaused
+                  ? 'border-orange-600/70 bg-orange-950/50 text-orange-200 hover:bg-orange-900/50'
+                  : 'border-ink-600 bg-ink-800 text-ink-300 hover:bg-ink-700'
+              } disabled:opacity-40`}
             >
-              <ArrowDown aria-hidden className="h-3.5 w-3.5" size={14} />
-              {t('rawPacketLog.jumpToLatest')}
+              {isPaused
+                ? pendingWhilePaused > 0
+                  ? t('rawPacketLog.resumeCaptureWithCount', { count: pendingWhilePaused })
+                  : t('rawPacketLog.resumeCapture')
+                : t('rawPacketLog.pauseCapture')}
             </button>
+            <button
+              type="button"
+              onClick={handleClear}
+              disabled={packets.length === 0}
+              aria-label={t('rawPacketLog.clearPacketLog')}
+              className="border-ink-600 bg-ink-800 text-ink-300 hover:bg-ink-700 shrink-0 rounded border px-2 py-1 text-xs disabled:opacity-40"
+            >
+              {t('common.clear')}
+            </button>
+            <ListInsightsToggle />
+            <DocsSiteLink href={DIAGNOSTICS_SNIFFER_DOCS_URL} />
+          </div>
+
+          <div className="border-ink-700/80 flex shrink-0 flex-wrap items-center gap-1.5 border-b px-3 py-1.5">
+            {chipDefs.map((chip) => (
+              <FilterChip
+                key={chip.id}
+                label={chip.label}
+                tooltip={chip.tooltip}
+                active={activeChips.has(chip.id)}
+                onToggle={() => {
+                  toggleChip(chip.id);
+                }}
+              />
+            ))}
+          </div>
+
+          {packets.length > 0 && filtered.length > 0 ? (
+            <div className="text-muted text-2xs border-ink-700/80 flex shrink-0 items-center gap-2 border-b px-3 py-1 font-medium">
+              <span
+                className="w-14 shrink-0"
+                title={t('rawPacketLog.colActionsTooltip')}
+                aria-hidden
+              />
+              <SortableColumnHeader
+                label={t('rawPacketLog.colTime')}
+                column="time"
+                sort={sort}
+                onSort={handleSortColumn}
+                className="w-18 shrink-0 text-left"
+                tooltip={t('rawPacketLog.colTimeTooltip')}
+              />
+              {variant === 'meshcore' ? (
+                <>
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colHb')}
+                    column="hops"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-8 shrink-0 text-center"
+                    tooltip={t('rawPacketLog.colHbTooltip')}
+                  />
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colType')}
+                    column="type"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-18 shrink-0"
+                    tooltip={t('rawPacketLog.colTypeTooltip')}
+                  />
+                  <span className="min-w-[8rem] flex-1">
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.colPath')}
+                      tooltip={t('rawPacketLog.colPathTooltip')}
+                    />
+                  </span>
+                  <span className={`${RAW_PACKET_NAME_COL} shrink-0`}>
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.colDetails')}
+                      tooltip={t('rawPacketLog.colDetailsTooltip')}
+                    />
+                  </span>
+                </>
+              ) : variant === 'meshcom' ? (
+                <>
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colHb')}
+                    column="hops"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-8 shrink-0 text-center"
+                    tooltip={t('rawPacketLog.colHbTooltip')}
+                  />
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colType')}
+                    column="type"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-16 shrink-0"
+                    tooltip={t('rawPacketLog.colTypeTooltip')}
+                  />
+                  <span className="w-16 shrink-0">
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.meshcomTransportColumn')}
+                      tooltip={t('rawPacketLog.meshcomTransportColumnTooltip')}
+                    />
+                  </span>
+                  <span className="min-w-[6rem] flex-1">
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.colPath')}
+                      tooltip={t('rawPacketLog.meshcomPathColumnTooltip')}
+                    />
+                  </span>
+                  <span className={`${RAW_PACKET_NAME_COL} shrink-0`}>
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.colDetails')}
+                      tooltip={t('rawPacketLog.colDetailsTooltip')}
+                    />
+                  </span>
+                </>
+              ) : variant === 'meshtastic' ? (
+                <>
+                  <span className={`${RAW_PACKET_NAME_COL} shrink-0`}>
+                    <ColumnHeaderLabel
+                      label={t('rawPacketLog.colDetails')}
+                      tooltip={t('rawPacketLog.colDetailsTooltip')}
+                    />
+                  </span>
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colType')}
+                    column="type"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-25 shrink-0"
+                    tooltip={t('rawPacketLog.colTypeTooltip')}
+                  />
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colHb')}
+                    column="hops"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="w-8 shrink-0 text-center"
+                    tooltip={t('rawPacketLog.colHbTooltip')}
+                  />
+                </>
+              ) : (
+                <>
+                  <ColumnHeaderLabel
+                    label={t('rawPacketLog.reticulum.direction')}
+                    tooltip={t('rawPacketLog.colDirectionTooltip')}
+                  />
+                  <SortableColumnHeader
+                    label={t('rawPacketLog.colType')}
+                    column="type"
+                    sort={sort}
+                    onSort={handleSortColumn}
+                    className="min-w-0 flex-1"
+                    tooltip={t('rawPacketLog.colTypeTooltip')}
+                  />
+                </>
+              )}
+              <SortableColumnHeader
+                label={t('rawPacketLog.colSnr')}
+                column="snr"
+                sort={sort}
+                onSort={handleSortColumn}
+                className="w-22 shrink-0 text-right"
+                tooltip={t('rawPacketLog.colSnrTooltip')}
+              />
+            </div>
           ) : null}
+
+          {packets.length === 0 ? (
+            <div className="text-muted flex flex-1 items-center justify-center text-xs">
+              {t('rawPacketLog.emptyWaiting')}
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="text-muted flex flex-1 items-center justify-center text-xs">
+              {t('rawPacketLog.noPacketsMatchFilter')}
+            </div>
+          ) : (
+            <div className="relative min-h-0 flex-1">
+              <div
+                ref={scrollRef}
+                onScroll={onScroll}
+                onPointerDown={unpinScroll}
+                onWheel={unpinScroll}
+                className="text-label text-ink-300 h-full overflow-auto overscroll-contain font-mono [overflow-anchor:none]"
+                role="log"
+                aria-live={isPaused ? 'off' : 'polite'}
+                aria-relevant="additions"
+              >
+                <div
+                  className="relative w-full"
+                  style={{ height: `${virtualizer.getTotalSize()}px` }}
+                >
+                  {virtualizer.getVirtualItems().map((vi) => {
+                    const rowKey = filteredRowKeys[vi.index] ?? null;
+                    const isExpanded = rowKey != null && rowKey === expandedRowKey;
+                    const hexRaw =
+                      variant === 'meshcore'
+                        ? toHex((filtered as RxPacketEntry[])[vi.index].raw)
+                        : variant === 'reticulum'
+                          ? toHex((filtered as ReticulumRawPacketEntry[])[vi.index].raw)
+                          : variant === 'meshcom'
+                            ? toHex((filtered as MeshcomRawPacketEntry[])[vi.index].raw)
+                            : toHex((filtered as MeshtasticRawPacketEntry[])[vi.index].raw);
+                    const byteLen =
+                      variant === 'meshcore'
+                        ? (filtered as RxPacketEntry[])[vi.index].raw.length
+                        : variant === 'reticulum'
+                          ? (filtered as ReticulumRawPacketEntry[])[vi.index].raw.length
+                          : variant === 'meshcom'
+                            ? (filtered as MeshcomRawPacketEntry[])[vi.index].raw.length
+                            : (filtered as MeshtasticRawPacketEntry[])[vi.index].raw.length;
+
+                    const toggleExpand = () => {
+                      if (!isExpanded && rowKey) {
+                        isPinnedToBottomRef.current = false;
+                      }
+                      setExpandedRowKey(isExpanded || !rowKey ? null : rowKey);
+                    };
+
+                    const meshcoreRow =
+                      variant === 'meshcore' ? (filtered as RxPacketEntry[])[vi.index] : null;
+
+                    return (
+                      <div
+                        key={vi.key}
+                        data-index={vi.index}
+                        ref={virtualizer.measureElement}
+                        className={`border-ink-800 absolute top-0 left-0 w-full border-b ${
+                          variant === 'meshcore'
+                            ? `border-l-2 ${meshcoreRouteBarClass(meshcoreRow?.routeTypeString ?? null)}`
+                            : ''
+                        }`}
+                        title={
+                          variant === 'meshcore'
+                            ? meshcoreRouteBarTooltip(meshcoreRow?.routeTypeString ?? null, t)
+                            : undefined
+                        }
+                        style={{ transform: `translateY(${vi.start}px)` }}
+                      >
+                        <div className="flex w-full items-start">
+                          <div className="flex w-14 shrink-0 items-center justify-end gap-0.5 py-1.5 pr-1">
+                            {variant === 'meshcore' &&
+                            onPing &&
+                            (filtered as RxPacketEntry[])[vi.index]?.fromNodeId != null ? (
+                              <button
+                                type="button"
+                                className="hover:bg-ink-700 rounded p-0.5 text-indigo-300/80 hover:text-indigo-200"
+                                aria-label={t('rawPacketLog.pingTraceNode', {
+                                  name: meshcoreRawPacketSenderColumnText(
+                                    (filtered as RxPacketEntry[])[vi.index].fromNodeId!,
+                                    getNodeLabel,
+                                  ),
+                                })}
+                                title={t('rawPacketLog.pingTraceNodeTooltip', {
+                                  name: meshcoreRawPacketSenderColumnText(
+                                    (filtered as RxPacketEntry[])[vi.index].fromNodeId!,
+                                    getNodeLabel,
+                                  ),
+                                })}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nodeId = (filtered as RxPacketEntry[])[vi.index].fromNodeId;
+                                  if (nodeId != null) void onPing(nodeId);
+                                }}
+                              >
+                                <Play aria-hidden className="h-3 w-3" size={12} />
+                              </button>
+                            ) : null}
+                            {onNodeClick &&
+                            (variant === 'meshcore' ||
+                              variant === 'meshtastic' ||
+                              variant === 'meshcom') &&
+                            (
+                              filtered as
+                                | RxPacketEntry[]
+                                | MeshtasticRawPacketEntry[]
+                                | MeshcomRawPacketEntry[]
+                            )[vi.index]?.fromNodeId != null ? (
+                              <button
+                                type="button"
+                                className="text-ink-400 hover:bg-ink-700 hover:text-ink-200 rounded p-0.5"
+                                aria-label={t('rawPacketLog.jumpToNode', {
+                                  name: getNodeLabel(
+                                    (
+                                      filtered as
+                                        | RxPacketEntry[]
+                                        | MeshtasticRawPacketEntry[]
+                                        | MeshcomRawPacketEntry[]
+                                    )[vi.index].fromNodeId!,
+                                  ),
+                                })}
+                                title={t('rawPacketLog.jumpToNodeTooltip', {
+                                  name: getNodeLabel(
+                                    (
+                                      filtered as
+                                        | RxPacketEntry[]
+                                        | MeshtasticRawPacketEntry[]
+                                        | MeshcomRawPacketEntry[]
+                                    )[vi.index].fromNodeId!,
+                                  ),
+                                })}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nodeId = (
+                                    filtered as
+                                      | RxPacketEntry[]
+                                      | MeshtasticRawPacketEntry[]
+                                      | MeshcomRawPacketEntry[]
+                                  )[vi.index].fromNodeId;
+                                  if (nodeId != null) onNodeClick(nodeId);
+                                }}
+                              >
+                                <ArrowUp aria-hidden className="h-3 w-3" size={12} />
+                              </button>
+                            ) : null}
+                          </div>
+                          {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- row expands hex on click; node name uses inner button + stopPropagation */}
+                          <div
+                            className="hover:bg-ink-800/60 flex min-w-0 flex-1 cursor-pointer items-start gap-2 px-2 py-1.5 text-left"
+                            onClick={toggleExpand}
+                          >
+                            {variant === 'meshcore' ? (
+                              <MeshcoreRow
+                                p={(filtered as RxPacketEntry[])[vi.index]}
+                                getNodeLabel={getNodeLabel}
+                                getNodeHwModel={getNodeHwModel}
+                                pubKeyByNodeId={pubKeyByNodeId}
+                                pathCandidates={pathCandidates}
+                                onNodeClick={onNodeClick}
+                              />
+                            ) : variant === 'reticulum' ? (
+                              <ReticulumRow
+                                p={(filtered as ReticulumRawPacketEntry[])[vi.index]}
+                                getNodeLabel={getNodeLabel}
+                              />
+                            ) : variant === 'meshcom' ? (
+                              <MeshcomRow
+                                p={(filtered as MeshcomRawPacketEntry[])[vi.index]}
+                                getNodeLabel={getNodeLabel}
+                                onNodeClick={onNodeClick}
+                              />
+                            ) : (
+                              <MeshtasticRow
+                                p={(filtered as MeshtasticRawPacketEntry[])[vi.index]}
+                                getNodeLabel={getNodeLabel}
+                                onNodeClick={onNodeClick}
+                              />
+                            )}
+                          </div>
+                          <span
+                            className="text-muted text-2xs shrink-0 px-3 py-1.5"
+                            title={t('rawPacketLog.byteLengthTooltip', { bytes: byteLen })}
+                          >
+                            {byteLen}B
+                          </span>
+                        </div>
+                        {isExpanded && (
+                          <div className="bg-ink-900/60 px-3 pb-2">
+                            {variant === 'meshcore' && (
+                              <MeshcoreExpandedDetails
+                                p={(filtered as RxPacketEntry[])[vi.index]}
+                                floodScopeHashtag={floodScopeHashtag}
+                              />
+                            )}
+                            {variant === 'meshtastic' && (
+                              <MeshtasticExpandedDetails
+                                p={(filtered as MeshtasticRawPacketEntry[])[vi.index]}
+                              />
+                            )}
+                            {variant === 'reticulum' && (
+                              <ReticulumExpandedDetails
+                                p={(filtered as ReticulumRawPacketEntry[])[vi.index]}
+                                getNodeLabel={getNodeLabel}
+                              />
+                            )}
+                            <p className="text-muted text-2xs mb-1">
+                              {t('rawPacketLog.rawHexLabel', { bytes: byteLen })}
+                            </p>
+                            <p className="text-2xs text-ink-400 break-all">{hexRaw}</p>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              {showScrollButton && !isPaused ? (
+                <button
+                  type="button"
+                  onClick={scrollToLatest}
+                  className="bg-secondary-dark shadow-level-3 border-ink-600 text-ink-300 hover:bg-ink-600 absolute bottom-2 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all"
+                >
+                  <ArrowDown aria-hidden className="h-3.5 w-3.5" size={14} />
+                  {t('rawPacketLog.jumpToLatest')}
+                </button>
+              ) : null}
+            </div>
+          )}
         </div>
-      )}
-    </div>
+      }
+    />
   );
 }
 
@@ -1517,6 +1710,100 @@ function MeshcoreRow({
         title={t('rawPacketLog.snrRowTooltip', { snr: p.snr.toFixed(1), rssi: p.rssi })}
       >
         {p.snr.toFixed(1)} / {p.rssi}
+      </span>
+    </>
+  );
+}
+
+function MeshcomRow({
+  p,
+  getNodeLabel,
+  onNodeClick,
+}: {
+  p: MeshcomRawPacketEntry;
+  getNodeLabel: (nodeId: number) => string;
+  onNodeClick?: (nodeId: number) => void;
+}) {
+  const { t } = useTranslation();
+  const relativeTime = formatRawPacketRelativeTime(p.ts, t);
+  const absoluteTime = formatTs(p.ts);
+  const senderLabel =
+    p.fromNodeId != null ? getNodeLabel(p.fromNodeId) : p.originCallsign || t('common.emDash');
+  const pathLabel = meshcomDigiPathLabel(p.originCallsign, p.digis);
+  const kindLabel = t(`rawPacketLog.meshcomKind.${p.kind}`);
+  const transportLabel = t(`rawPacketLog.meshcomTransport.${p.transport}`);
+  const transportTooltip = p.viaServer
+    ? t('rawPacketLog.meshcomTransport.serverTooltip')
+    : t(`rawPacketLog.meshcomTransportTooltip.${p.transport}`);
+  const snrText =
+    p.snr != null && p.rssi != null
+      ? `${p.snr.toFixed(1)} / ${p.rssi}`
+      : p.snr != null
+        ? p.snr.toFixed(1)
+        : p.rssi != null
+          ? `${t('common.emDash')} / ${p.rssi}`
+          : t('common.emDash');
+  const name =
+    p.fromNodeId != null && onNodeClick ? (
+      <div className={RAW_PACKET_NAME_COL}>
+        <button
+          type="button"
+          className="block w-full min-w-0 truncate text-left text-cyan-200/90 underline-offset-2 hover:underline"
+          title={senderLabel}
+          aria-label={t('rawPacketLog.openNodeDetails', { name: senderLabel })}
+          onClick={(e) => {
+            e.stopPropagation();
+            onNodeClick(p.fromNodeId!);
+          }}
+        >
+          {senderLabel}
+        </button>
+      </div>
+    ) : (
+      <span className={`${RAW_PACKET_NAME_COL} truncate text-cyan-200/90`} title={senderLabel}>
+        {senderLabel}
+      </span>
+    );
+  return (
+    <>
+      <span
+        className="text-muted text-2xs w-18 shrink-0 tabular-nums"
+        title={t('rawPacketLog.timeRowTooltip', { relative: relativeTime, absolute: absoluteTime })}
+      >
+        {relativeTime}
+      </span>
+      <span
+        className="text-2xs text-ink-300 w-8 shrink-0 text-center tabular-nums"
+        title={t('rawPacketLog.hbRowTooltip', { count: p.hopsAway })}
+      >
+        {String(p.hopsAway)}
+      </span>
+      <PacketTypeBadge
+        label={kindLabel}
+        className={meshcomKindBadgeClass(p.kind)}
+        tooltip={t(`rawPacketLog.meshcomKindTooltip.${p.kind}`)}
+      />
+      <PacketTypeBadge
+        label={transportLabel}
+        className="bg-ink-700 text-ink-200 w-16 shrink-0"
+        tooltip={transportTooltip}
+      />
+      <span
+        className="text-muted text-2xs min-w-[6rem] flex-1 truncate"
+        title={pathLabel || t('rawPacketLog.meshcomPathEmpty')}
+      >
+        {pathLabel || t('common.emDash')}
+      </span>
+      {name}
+      <span
+        className="text-muted text-2xs w-22 shrink-0 text-right tabular-nums"
+        title={
+          p.snr != null && p.rssi != null
+            ? t('rawPacketLog.snrRowTooltip', { snr: p.snr.toFixed(1), rssi: p.rssi })
+            : t('rawPacketLog.colSnrTooltip')
+        }
+      >
+        {snrText}
       </span>
     </>
   );

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   isLiveTcpSession,
+  isLiveUdpSession,
   parseHttpProbeTarget,
   parseTcpProbeTarget,
   rttToSignalLevel,
@@ -58,13 +59,34 @@ describe('parseTcpProbeTarget', () => {
   });
 });
 
+describe('isLiveUdpSession', () => {
+  it.each([
+    ['meshcom', 'udp', true],
+    ['meshcom', 'tcp', false],
+    ['meshcom', 'http', false],
+    ['meshtastic', 'udp', false],
+    ['meshcore', 'udp', false],
+    ['reticulum', 'udp', false],
+    ['meshcom', null, false],
+  ] as const satisfies readonly (readonly [MeshProtocol, ConnectionType | null, boolean])[])(
+    '%s + %s → %s',
+    (protocol, connectionType, expected) => {
+      expect(isLiveUdpSession(protocol, connectionType)).toBe(expected);
+    },
+  );
+});
+
 describe('isLiveTcpSession', () => {
   it.each([
     ['meshtastic', 'tcp', true],
     ['meshcore', 'http', true],
+    ['meshcom', 'http', true],
+    ['meshcom', 'tcp', true],
+    ['meshcom', 'netconsole', true],
     ['meshtastic', 'http', false],
     ['meshcore', 'tcp', false],
     ['meshcore', 'ble', false],
+    ['meshcom', 'ble', false],
     ['reticulum', 'ble', false],
     ['reticulum', 'http', false],
     ['meshtastic', null, false],

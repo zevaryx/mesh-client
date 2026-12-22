@@ -1,6 +1,6 @@
 // @vitest-environment node
+import { strFromU8, unzipSync } from 'fflate';
 import fs from 'fs';
-import JSZip from 'jszip';
 import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,6 +31,13 @@ vi.mock('electron', () => ({
 vi.mock('./log-service', () => ({
   flushLogBeforeQuit,
   getLogPath,
+  isVerboseLoggingEnabled: () => false,
+  getConnectionDebugCaptureStatus: () => ({
+    active: false,
+    startedAtMs: null,
+    untilMs: null,
+    linesCaptured: 0,
+  }),
 }));
 
 vi.mock('./database', () => ({
@@ -41,6 +48,7 @@ import { app } from 'electron';
 
 import {
   buildSupportBundleZip,
+  countDebugInfoLogLines,
   defaultSupportBundleFilename,
   extractLxmfOutboundLogSlice,
   isSupportBundleMode,
@@ -69,6 +77,15 @@ afterAll(() => {
     fs.rmSync(defaultPathsRoot, { recursive: true, force: true });
   }
 });
+
+function openZip(buf: Uint8Array) {
+  const files = unzipSync(new Uint8Array(buf));
+  return {
+    names: Object.keys(files),
+    text: (name: string): string => strFromU8(files[name] ?? new Uint8Array()),
+    bytes: (name: string): Buffer => Buffer.from(files[name] ?? new Uint8Array()),
+  };
+}
 
 describe('validateDebugSnapshotJson', () => {
   it('accepts a JSON object', () => {
@@ -283,8 +300,7 @@ describe('buildSupportBundleZip', () => {
 
   async function zipEntryNames(zipPath: string): Promise<string[]> {
     const buf = await fs.promises.readFile(zipPath);
-    const zip = await JSZip.loadAsync(buf);
-    return Object.keys(zip.files).filter((name) => !zip.files[name]?.dir);
+    return openZip(buf).names;
   }
 
   it('github bundle includes snapshot and log but not db', async () => {
@@ -313,12 +329,10 @@ describe('buildSupportBundleZip', () => {
     expect(names).not.toContain('mecp-received.log.1');
     expect(exportDatabase).not.toHaveBeenCalled();
 
-    const zip = await JSZip.loadAsync(await fs.promises.readFile(dest));
-    const publicContents = await Promise.all(
-      names.map(async (name) => zip.file(name)?.async('string') ?? ''),
-    );
+    const zip = openZip(await fs.promises.readFile(dest));
+    const publicContents = names.map((name) => zip.text(name));
     expect(publicContents.join('\n')).not.toContain(mecpSentinel);
-    const githubReadme = await zip.file('README.txt')!.async('string');
+    const githubReadme = zip.text('README.txt');
     expect(githubReadme).not.toContain('mecp-received.log');
     expect(githubReadme).toMatch(/MeshCom/);
   });
@@ -344,12 +358,12 @@ describe('buildSupportBundleZip', () => {
     expect(exportDatabase).toHaveBeenCalledOnce();
 
     const buf = await fs.promises.readFile(dest);
-    const zip = await JSZip.loadAsync(buf);
-    const dbBytes = await zip.file('mesh-client.db')!.async('nodebuffer');
+    const zip = openZip(buf);
+    const dbBytes = zip.bytes('mesh-client.db');
     expect(dbBytes.toString('utf8')).toBe('sqlite-bytes');
-    expect(await zip.file('mecp-received.log')!.async('string')).toBe(mecpCurrent);
-    expect(await zip.file('mecp-received.log.1')!.async('string')).toBe(mecpRotated);
-    const readme = await zip.file('README.txt')!.async('string');
+    expect(zip.text('mecp-received.log')).toBe(mecpCurrent);
+    expect(zip.text('mecp-received.log.1')).toBe(mecpRotated);
+    const readme = zip.text('README.txt');
     expect(readme).toContain('PRIVATE USE ONLY');
     expect(readme).toContain('MECP audit logs may contain emergency message text');
   });
@@ -397,12 +411,10 @@ describe('buildSupportBundleZip', () => {
     expect(names).toContain('reticulum/lxmf-outbound.log');
 
     const buf = await fs.promises.readFile(dest);
-    const zip = await JSZip.loadAsync(buf);
-    const stack = JSON.parse(
-      await zip.file('reticulum/mesh_client_stack.json')!.async('string'),
-    ) as { note?: string };
+    const zip = openZip(buf);
+    const stack = JSON.parse(zip.text('reticulum/mesh_client_stack.json')) as { note?: string };
     expect(stack.note).toMatch(/not found or unreadable/);
-    const slice = await zip.file('reticulum/lxmf-outbound.log')!.async('string');
+    const slice = zip.text('reticulum/lxmf-outbound.log');
     expect(slice).toMatch(/No LXMF outbound \/ PN cascade lines matched/);
   });
 
@@ -413,8 +425,8 @@ describe('buildSupportBundleZip', () => {
     const names = await zipEntryNames(dest);
     expect(names).toContain('mesh-client.log.1');
     const buf = await fs.promises.readFile(dest);
-    const zip = await JSZip.loadAsync(buf);
-    const backup = await zip.file('mesh-client.log.1')!.async('string');
+    const zip = openZip(buf);
+    const backup = zip.text('mesh-client.log.1');
     expect(backup).toBe('rotated\n');
   });
 
@@ -442,10 +454,10 @@ describe('buildSupportBundleZip', () => {
     const dest = path.join(workDir, 'github-secrets.zip');
     await buildSupportBundleZip(dest, 'github', snapshot);
 
-    const zip = await JSZip.loadAsync(await fs.promises.readFile(dest));
-    const log = await zip.file('mesh-client.log')!.async('string');
-    const backup = await zip.file('mesh-client.log.1')!.async('string');
-    const snap = await zip.file('debug-snapshot.json')!.async('string');
+    const zip = openZip(await fs.promises.readFile(dest));
+    const log = zip.text('mesh-client.log');
+    const backup = zip.text('mesh-client.log.1');
+    const snap = zip.text('debug-snapshot.json');
     for (const text of [log, backup, snap]) {
       expect(text).not.toContain('hunter2');
       expect(text).not.toContain('123456');
@@ -463,35 +475,94 @@ describe('buildSupportBundleZip', () => {
     });
   });
 
+  it('scrubs MeshCom --passwd from support-bundle logs', async () => {
+    await fs.promises.writeFile(
+      logPath,
+      '[DEBUG] [useMeshcomDeviceCommands] sent --passwd node-secret\n' +
+        'mcL0699 [useMeshcomDeviceCommands] --passwd node-secret failed: ETIMEDOUT\n' +
+        'keep --volt on\n',
+      'utf8',
+    );
+    const dest = path.join(workDir, 'github-meshcom-passwd.zip');
+    await buildSupportBundleZip(dest, 'github', '{"ok":true}');
+
+    const zip = openZip(await fs.promises.readFile(dest));
+    const log = zip.text('mesh-client.log');
+    expect(log).not.toContain('node-secret');
+    expect(log).toBe(
+      '[DEBUG] [useMeshcomDeviceCommands] sent --passwd [redacted]\n' +
+        'mcL0699 [useMeshcomDeviceCommands] --passwd [redacted] failed: ETIMEDOUT\n' +
+        'keep --volt on\n',
+    );
+  });
+
   it('keeps the debug snapshot byte-for-byte when there is nothing to scrub', async () => {
     const snapshot = '{"ok":true}';
     const dest = path.join(workDir, 'github-clean.zip');
     await buildSupportBundleZip(dest, 'github', snapshot);
-    const zip = await JSZip.loadAsync(await fs.promises.readFile(dest));
-    expect(await zip.file('debug-snapshot.json')!.async('string')).toBe(snapshot);
+    const zip = openZip(await fs.promises.readFile(dest));
+    expect(zip.text('debug-snapshot.json')).toBe(snapshot);
   });
 
-  it('tail-caps oversized backup log to the final 10 MiB', async () => {
-    const tenMiB = 10 * 1024 * 1024;
-    const oversized = Buffer.alloc(tenMiB + 4096, 0x61);
-    // Distinct trailing marker so we can prove the zip holds the end of the file.
-    oversized.write('TAIL-MARKER-END', tenMiB + 4096 - 15);
+  it('tail-caps oversized backup log and drops the partial first line', async () => {
+    const twoMiB = 2 * 1024 * 1024;
+    // Start mid-line so a byte-window would otherwise keep a partial command for redaction.
+    const head = Buffer.from('PARTIAL-SECRET-PREFIX');
+    const completeTail = 'COMPLETE-LINE keep\nTAIL-MARKER-END\n';
+    const mid = Buffer.alloc(twoMiB + 2048 - head.length - 1 - completeTail.length, 0x61);
+    const oversized = Buffer.concat([head, mid, Buffer.from('\n' + completeTail)]);
     await fs.promises.writeFile(path.join(workDir, 'mesh-client.log.1'), oversized);
     const dest = path.join(workDir, 'github-backup-tail.zip');
     await buildSupportBundleZip(dest, 'github', '{"ok":true}');
     const buf = await fs.promises.readFile(dest);
-    const zip = await JSZip.loadAsync(buf);
-    const entry = await zip.file('mesh-client.log.1')!.async('nodebuffer');
-    expect(entry.byteLength).toBe(tenMiB);
-    expect(entry.subarray(entry.byteLength - 15).toString('utf8')).toBe('TAIL-MARKER-END');
+    const zip = openZip(buf);
+    const entry = zip.bytes('mesh-client.log.1');
+    expect(entry.byteLength).toBeLessThanOrEqual(twoMiB);
+    expect(entry.toString('utf8')).not.toContain('PARTIAL-SECRET-PREFIX');
+    expect(entry.toString('utf8')).toBe(completeTail);
+  });
+
+  it('preserves a truncated window that already begins on a line boundary', async () => {
+    const twoMiB = 2 * 1024 * 1024;
+    const prefix = Buffer.from('OLD-LINE\n');
+    const startLine = Buffer.from('BOUNDARY-START-LINE\n');
+    const rest = Buffer.alloc(twoMiB - startLine.length, 0x62);
+    rest.write('TAIL-OK\n', rest.length - 8);
+    const kept = Buffer.concat([startLine, rest]);
+    expect(kept.byteLength).toBe(twoMiB);
+    const oversized = Buffer.concat([prefix, kept]);
+    await fs.promises.writeFile(path.join(workDir, 'mesh-client.log.1'), oversized);
+    const dest = path.join(workDir, 'github-backup-boundary.zip');
+    await buildSupportBundleZip(dest, 'github', '{"ok":true}');
+    const zip = openZip(await fs.promises.readFile(dest));
+    const entry = zip.bytes('mesh-client.log.1');
+    expect(entry.equals(kept)).toBe(true);
+  });
+
+  it('returns no log tail when a truncated window has no newline', async () => {
+    const twoMiB = 2 * 1024 * 1024;
+    const oversized = Buffer.alloc(twoMiB + 4096, 0x61);
+    await fs.promises.writeFile(path.join(workDir, 'mesh-client.log.1'), oversized);
+    const dest = path.join(workDir, 'github-backup-tail-no-nl.zip');
+    await buildSupportBundleZip(dest, 'github', '{"ok":true}');
+    const zip = openZip(await fs.promises.readFile(dest));
+    const entry = zip.bytes('mesh-client.log.1');
+    expect(entry.byteLength).toBe(0);
+  });
+
+  it('re-compacts pretty-printed debug snapshots in the zip', async () => {
+    const dest = path.join(workDir, 'github-compact-snap.zip');
+    await buildSupportBundleZip(dest, 'github', '{\n  "ok": true\n}');
+    const zip = openZip(await fs.promises.readFile(dest));
+    expect(zip.text('debug-snapshot.json')).toBe('{"ok":true}');
   });
 
   it('manifest records github kind, buildChannel, and os release tag', async () => {
     const dest = path.join(workDir, 'manifest.zip');
     await buildSupportBundleZip(dest, 'github', '{"ok":true}');
     const buf = await fs.promises.readFile(dest);
-    const zip = await JSZip.loadAsync(buf);
-    const manifestRaw = await zip.file('manifest.json')!.async('string');
+    const zip = openZip(buf);
+    const manifestRaw = zip.text('manifest.json');
     const manifest = JSON.parse(manifestRaw) as {
       kind: string;
       appVersion: string;
@@ -513,7 +584,81 @@ describe('buildSupportBundleZip', () => {
       expect(manifest.osUpdateRevision).toBeUndefined();
     }
 
-    const readme = await zip.file('README.txt')!.async('string');
+    const readme = zip.text('README.txt');
     expect(readme).toContain('Build channel: local');
+  });
+
+  it('manifest records capture status, verbose logging, and debug/info lines in the log tail', async () => {
+    const logPath = path.join(workDir, 'capture.log');
+    await fs.promises.writeFile(
+      logPath,
+      [
+        '2026-12-06 11:00:00 [warn] [main] mcL0001 problem',
+        '2026-12-06 11:00:01 [debug] [Connection] stage=scanning',
+        '2026-12-06 11:00:02 [info] [GATT] connect',
+        '',
+      ].join('\n'),
+    );
+    getLogPath.mockReturnValue(logPath);
+    const dest = path.join(workDir, 'capture.zip');
+    await buildSupportBundleZip(dest, 'github', '{"ok":true}');
+    const zip = openZip(await fs.promises.readFile(dest));
+    const manifest = JSON.parse(zip.text('manifest.json')) as {
+      connectionDebugCapture: {
+        active: boolean;
+        startedAtMs: number | null;
+        linesCaptured: number;
+      };
+      verboseLogging: boolean;
+      logTailDebugInfoLines: number;
+    };
+    expect(manifest.connectionDebugCapture).toEqual({
+      active: false,
+      startedAtMs: null,
+      untilMs: null,
+      linesCaptured: 0,
+    });
+    expect(manifest.verboseLogging).toBe(false);
+    expect(manifest.logTailDebugInfoLines).toBe(2);
+  });
+
+  it('counts only debug and info lines', () => {
+    expect(
+      countDebugInfoLogLines(
+        Buffer.from('a [debug] x\nb [info] y\nc [warn] z\nd [error] w\n[debug]nospace\n'),
+      ),
+    ).toBe(2);
+  });
+
+  it('writes developer bundle with 0o600 permissions on POSIX and tail-caps oversized mecp-received.log (MAIN-14)', async () => {
+    const logPath = path.join(workDir, 'mesh-client.log');
+    await fs.promises.writeFile(logPath, '2026-12-06 11:00:00 [warn] [main] ok\n');
+    const mecpLogPath = path.join(workDir, 'mecp-received.log');
+    const line = '2026-12-06T11:00:00.000Z MECP/0/R01 test payload line\n';
+    const oversized = line.repeat(Math.ceil((2 * 1024 * 1024 + 50_000) / line.length));
+    await fs.promises.writeFile(mecpLogPath, oversized, 'utf8');
+    getLogPath.mockReturnValue(logPath);
+    exportDatabase.mockImplementation((tempDbPath: string) => {
+      fs.writeFileSync(tempDbPath, 'sqlite-bytes');
+    });
+
+    const dest = path.join(workDir, 'dev-bundle.zip');
+    await buildSupportBundleZip(dest, 'developer', '{"ok":true}');
+
+    if (process.platform !== 'win32') {
+      const st = await fs.promises.stat(dest);
+      expect(st.mode & 0o777).toBe(0o600);
+    }
+    const zip = openZip(await fs.promises.readFile(dest));
+    const mecpBytes = zip.bytes('mecp-received.log');
+    expect(mecpBytes.length).toBeGreaterThan(0);
+    expect(mecpBytes.length).toBeLessThanOrEqual(2 * 1024 * 1024);
+  });
+
+  it('supports long destination filenames via short temp basename without ENAMETOOLONG', async () => {
+    const dest = path.join(workDir, `${'b'.repeat(220)}.zip`);
+    await buildSupportBundleZip(dest, 'github', '{"ok":true}');
+    const zip = openZip(await fs.promises.readFile(dest));
+    expect(zip.text('debug-snapshot.json')).toBe('{"ok":true}');
   });
 });

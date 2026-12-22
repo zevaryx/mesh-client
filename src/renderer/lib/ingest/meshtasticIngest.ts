@@ -21,6 +21,7 @@ import {
   normalizeMeshtasticPacketId,
 } from '../meshtasticMessageDedup';
 import type { DomainEvent } from '../protocols/Protocol';
+import { MAX_SEEN_PACKET_IDS } from '../sessionMemoryCaps';
 import {
   chatMessageToMessageRecord,
   messageRecordsToChatMessages,
@@ -47,9 +48,19 @@ export interface MeshtasticIngestSession {
   isDuplicatePacket: (senderId: number, packetId: number) => boolean;
 }
 
+/**
+ * Entries are inserted once and never refreshed, so Map insertion order is timestamp order:
+ * stop at the first live entry (O(expired), not O(size) per packet) and hard-cap the size.
+ */
 function pruneSeenPackets(seen: Map<string, number>, now: number): void {
   for (const [key, ts] of seen) {
-    if (now - ts > SEEN_PACKET_TTL_MS) seen.delete(key);
+    if (now - ts <= SEEN_PACKET_TTL_MS) break;
+    seen.delete(key);
+  }
+  while (seen.size > MAX_SEEN_PACKET_IDS) {
+    const oldest = seen.keys().next();
+    if (oldest.done) break;
+    seen.delete(oldest.value);
   }
 }
 
@@ -112,7 +123,10 @@ function handleTextMessage(
       return;
     }
     persistDbWrite('meshtastic ingest echo message', () =>
-      window.electronAPI.db.saveMessage(withMeshtasticChannelIdentity(incoming)),
+      window.electronAPI.db.saveMessage({
+        ...withMeshtasticChannelIdentity(incoming),
+        identity_id: identityId,
+      }),
     );
     return;
   }
@@ -146,7 +160,7 @@ function handleTextMessage(
         }
       }
       void window.electronAPI.db
-        .updateMessageReceivedVia(packetId, incoming.rxHops)
+        .updateMessageReceivedVia(identityId, packetId, incoming.rxHops)
         .catch((e: unknown) => {
           console.debug(
             '[meshtasticIngest] updateMessageReceivedVia failed ' + errLikeToLogString(e),
@@ -173,7 +187,7 @@ function handleTextMessage(
         if (packetIdForDb != null && packetIdForDb !== 0) {
           isPacketSeen(seenPacketIds, incoming.sender_id, packetIdForDb);
           void window.electronAPI.db
-            .updateMessageReceivedVia(packetIdForDb, incoming.rxHops)
+            .updateMessageReceivedVia(identityId, packetIdForDb, incoming.rxHops)
             .catch((e: unknown) => {
               console.debug(
                 '[meshtasticIngest] cross-transport update failed ' + errLikeToLogString(e),
@@ -187,7 +201,10 @@ function handleTextMessage(
 
   relayMeshtasticChatToTak(identityId, incoming);
   persistDbWrite('meshtastic ingest message', () =>
-    window.electronAPI.db.saveMessage(withMeshtasticChannelIdentity(incoming)),
+    window.electronAPI.db.saveMessage({
+      ...withMeshtasticChannelIdentity(incoming),
+      identity_id: identityId,
+    }),
   );
 }
 

@@ -3,6 +3,7 @@ import {
   BellOff,
   ChevronLeft,
   Clock,
+  Link2,
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
@@ -11,7 +12,7 @@ import {
   Users,
   X,
 } from 'lucide-react-motion';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -19,11 +20,14 @@ import {
   useConversationLayoutMode,
 } from '@/renderer/components/chat/ConversationLayout';
 import { ConfirmModal } from '@/renderer/components/ConfirmModal';
+import { PromptModal } from '@/renderer/components/PromptModal';
 import { RrcChatView } from '@/renderer/components/rrc/RrcChatView';
 import { RrcHubBrowser } from '@/renderer/components/rrc/RrcHubBrowser';
 import { RrcNickList } from '@/renderer/components/rrc/RrcNickList';
 import { RrcRoomSidebar } from '@/renderer/components/rrc/RrcRoomSidebar';
 import { Button, IconButton } from '@/renderer/components/ui/Button';
+import { DocsSiteLink } from '@/renderer/components/ui/DocsSiteLink';
+import { NOTICE_CLASS } from '@/renderer/components/ui/formClasses';
 import { SegmentedControl } from '@/renderer/components/ui/SegmentedControl';
 import { StatusDot, type StatusDotTone } from '@/renderer/components/ui/StatusDot';
 import { useConversationSummary } from '@/renderer/hooks/useConversationSummary';
@@ -39,7 +43,10 @@ import {
 } from '@/renderer/lib/openRrcHubFromLink';
 import { reconcileRrcHubAfterDeadSend } from '@/renderer/lib/reconcileRrcSessionsFromSnapshot';
 import { isReticulumSidecarRunning } from '@/renderer/lib/reticulum/reticulumSidecarReads';
+import { normalizeRrcHubHash } from '@/renderer/lib/rrc/rrcHubHash';
+import { isOutdatedRrcHub } from '@/renderer/lib/rrc/rrcOutdatedHub';
 import { rrcSendBounded, type RrcSendResult } from '@/renderer/lib/rrc/rrcSendBounded';
+import { filterBlockedRrcMessages } from '@/renderer/lib/rrcBlocklist';
 import {
   isRrcDmRoom,
   parseRrcDmRoomKey,
@@ -90,9 +97,11 @@ import {
   parseRrcSlashInput,
   resolveRrcMsgTarget,
   RRC_HELP_I18N_KEYS,
+  type RrcSlashResult,
 } from '@/renderer/lib/rrcSlashCommands';
 import { RRC_WHO_REPLY_TIMEOUT_MS } from '@/renderer/lib/timeConstants';
 import { useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
+import { useBlockStore, useReticulumBlocklistIdentityId } from '@/renderer/stores/blockStore';
 import { useRrcHubStore } from '@/renderer/stores/rrcHubStore';
 import {
   MAX_RRC_HUB_SESSIONS,
@@ -102,10 +111,12 @@ import {
   selectRrcFocusedHubNicks,
   useRrcSessionStore,
 } from '@/renderer/stores/rrcSessionStore';
+import { RETICULUM_RRC_DOCS_URL } from '@/shared/docsSite';
 import type { RrcChatMessage, RrcHubInfo, RrcRoomMember } from '@/shared/rrc-types';
 import { touch } from '@/shared/touch';
 
 import { useConversationMutes } from '../hooks/useConversationMutes';
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { isRrcRoomMuted, rrcMuteViewKey } from '../lib/rrcMention';
 import { CatchUpButton } from './chat/CatchUpButton';
 import { ChatSummaryCard } from './chat/ChatSummaryCard';
@@ -161,18 +172,40 @@ class RrcMsgNotSentError extends Error {
   override readonly name = 'RrcMsgNotSentError';
 }
 
+/** Session mutations owned by the main window when RRC is in a pop-out. */
+export interface RrcPanelRemoteSession {
+  connectHub: (hash: string) => void;
+  disconnectHub: () => void;
+  joinRoom: (name: string, key?: string) => void;
+  partRoom: (name?: string) => void;
+  selectRoom: (name: string, opts?: { join?: boolean }) => void;
+  refreshHubs: () => void;
+  listRooms: () => void;
+  requestWho: (room: string) => void;
+  setNickname: (nickname: string) => void;
+}
+
 export interface RrcPanelProps {
   isActive: boolean;
   /** Keep RRC per-message copy visible (same App Appearance setting as Chat). */
   alwaysShowMessageActions?: boolean;
   /** Open a Chat DM for an LXMF destination hash posted in a room. */
   onOpenDm?: (destinationHash: string) => void;
+  /** Pop-out control rendered beside the docs link. */
+  windowActions?: React.ReactNode;
+  /**
+   * When set (satellite pop-out), hub/room session changes are commanded back to
+   * the main window instead of mutating the sidecar from this renderer alone.
+   */
+  remoteSession?: RrcPanelRemoteSession;
 }
 
-export default function RrcPanel({
+function RrcPanel({
   isActive,
   alwaysShowMessageActions = false,
   onOpenDm,
+  windowActions,
+  remoteSession,
 }: RrcPanelProps) {
   const { t } = useTranslation();
   const hubs = useRrcHubStore((s) => s.hubs);
@@ -237,6 +270,8 @@ export default function RrcPanel({
   const [hubSearch, setHubSearch] = useState('');
   const [roomSearch, setRoomSearch] = useState('');
   const [manualHash, setManualHash] = useState('');
+  const [manualHashModalOpen, setManualHashModalOpen] = useState(false);
+  const manualHashPromptGenRef = useRef(0);
   const [joinRoomName, setJoinRoomName] = useState('lobby');
   const [joinRoomKey, setJoinRoomKey] = useState('');
   const [recentRoomsEpoch, setRecentRoomsEpoch] = useState(0);
@@ -317,7 +352,7 @@ export default function RrcPanel({
         const running = await isReticulumSidecarRunning();
         if (!cancelled) {
           setSidecarRunning(running);
-          if (running) await refreshFromSidecar();
+          if (running && !remoteSession) await refreshFromSidecar();
         }
       } catch (e) {
         console.debug('[RrcPanel] sidecar status ' + errLikeToLogString(e));
@@ -325,7 +360,7 @@ export default function RrcPanel({
     })();
     const unsub = window.electronAPI.reticulum.onStatus((s) => {
       setSidecarRunning(s.running);
-      if (s.running) {
+      if (s.running && !remoteSession) {
         void refreshFromSidecar().catch((e: unknown) => {
           console.debug('[RrcPanel] refresh on status ' + errLikeToLogString(e));
         });
@@ -335,7 +370,7 @@ export default function RrcPanel({
       cancelled = true;
       unsub();
     };
-  }, [refreshFromSidecar]);
+  }, [refreshFromSidecar, remoteSession]);
 
   // The selected room only counts as seen while its conversation is on screen: the compact layout
   // shows the room list instead, and a message arriving then must still raise an unread.
@@ -510,12 +545,12 @@ export default function RrcPanel({
 
   // rrcd JOINED member lists are optional (off by default) — request `/who` once per join.
   useEffect(() => {
-    if (status !== 'active' || !hubDestHash) return;
+    if (remoteSession || status !== 'active' || !hubDestHash) return;
     for (const key of rooms.keys()) {
       if (!key || key.startsWith('[') || isRrcDmRoom(key)) continue;
       requestRoomWho(key, false);
     }
-  }, [status, hubDestHash, rooms, requestRoomWho]);
+  }, [status, hubDestHash, remoteSession, rooms, requestRoomWho]);
 
   const hubList = useMemo(() => {
     const all = [...hubs.values()].filter((h) => hubMatchesSearch(h, hubSearch));
@@ -540,8 +575,16 @@ export default function RrcPanel({
     return { connected, favourites, discovered };
   }, [hubs, hubSearch, sessionsByHub]);
 
+  // Subscribed before `roomList` (it reads the set during render). A block swaps the Set.
+  const reticulumBlockedHashes = useBlockStore((s) => s.byProtocol.reticulum?.hashes);
+
   const roomList = useMemo(() => {
-    const list = [...rooms.values()];
+    // Open-DM rows for blocked RRC identities are hidden; the rooms stay in the store, so an
+    // unblock brings them back.
+    const list = [...rooms.values()].filter((r) => {
+      const peer = parseRrcDmRoomKey(r.name);
+      return !(peer && reticulumBlockedHashes?.has(peer));
+    });
     const keys = new Set(list.map((r) => rrcRoomMatchKey(r.name)));
     const ensureSynthetic = (name: string) => {
       if (keys.has(rrcRoomMatchKey(name))) return;
@@ -557,7 +600,7 @@ export default function RrcPanel({
     // Per-peer DMs live in `rooms` via openDm; only ensure hub stream synthetically.
     ensureSynthetic(RRC_HUB_STREAM_ROOM);
     return list;
-  }, [rooms, unreadByRoom, activeRoom]);
+  }, [rooms, unreadByRoom, activeRoom, reticulumBlockedHashes]);
 
   const dmRoomLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -590,7 +633,13 @@ export default function RrcPanel({
     [recentRooms, joinedKeys, listedRooms],
   );
 
-  const activeMessages = useRrcSessionStore(selectRrcActiveRoomMessages);
+  const storedActiveMessages = useRrcSessionStore(selectRrcActiveRoomMessages);
+  const reticulumBlockIdentityId = useReticulumBlocklistIdentityId();
+  // Lines from blocked RRC identities are hidden here, so the chat view, AI and reactions agree.
+  const activeMessages = useMemo(
+    () => filterBlockedRrcMessages(storedActiveMessages, localIdentityHash, reticulumBlockedHashes),
+    [storedActiveMessages, localIdentityHash, reticulumBlockedHashes],
+  );
   /** All transcripts for this hub — the fallback source for hash-only nicklist rows. */
   const hubMessages = useRrcSessionStore((s) => s.messages);
   const cachedHubNicks = useRrcSessionStore(selectRrcFocusedHubNicks);
@@ -695,27 +744,33 @@ export default function RrcPanel({
   const displayError = lastError ? formatRrcErrorMessage(lastError, t) : null;
 
   const handleConnect = useCallback(
-    async (hash: string, opts?: { focus?: boolean }) => {
+    async (hash: string, opts?: { focus?: boolean }): Promise<string | null> => {
       const target = hash.trim().toLowerCase();
-      if (!target) return;
+      if (!target) return t('rrc.invalidHubHash');
+      if (remoteSession) {
+        remoteSession.connectHub(target);
+        return null;
+      }
       const wantFocus = opts?.focus !== false;
       const session = useRrcSessionStore.getState();
       const existing = session.sessionsByHub.get(target);
       const targetNickLimit = existing?.limits.max_nick_bytes;
       const nickLim = computeRrcByteLimitStatus(nickname, targetNickLimit);
       if (nickLim?.phase === 'overMax') {
-        setError(t('rrc.nickLimit.overMax', { limit: nickLim.limit }), target);
-        return;
+        const message = t('rrc.nickLimit.overMax', { limit: nickLim.limit });
+        setError(message, target);
+        return message;
       }
       // Already tracked and connecting/active — just bring it into focus, never re-connect.
       if (existing && isRrcHubLinked(existing.status)) {
         if (wantFocus) setFocusedHub(target);
-        return;
+        return null;
       }
       if (!existing && session.sessionsByHub.size >= MAX_RRC_HUB_SESSIONS) {
         // Surface on whichever hub is currently focused — do not create a phantom session slot.
-        setError(t('rrc.maxHubsConnected'));
-        return;
+        const message = t('rrc.maxHubsConnected');
+        setError(message);
+        return message;
       }
       // Auto-connect batch should not steal focus; still focus when nothing is selected.
       if (wantFocus || !session.focusedHubHash) {
@@ -736,41 +791,50 @@ export default function RrcPanel({
         if (!res.ok) {
           const err = res.error ?? t('rrc.connectFailed');
           // Superseded by Cancel or a newer hub selection — not a user-facing failure.
-          if (/cancelled/i.test(err)) return;
-          setError(formatRrcErrorMessage(err, t), target);
+          if (/cancelled/i.test(err)) return err;
+          const message = formatRrcErrorMessage(err, t);
+          setError(message, target);
           // Sidecar may not emit disconnect for HTTP-level reject; clear optimistic connecting.
           const cur = useRrcSessionStore.getState().sessionsByHub.get(target);
           if (cur?.status === 'connecting' || cur?.status === 'awaiting_welcome') {
             useRrcSessionStore.getState().clearHubSession(target);
           }
+          return message;
         }
+        return null;
       } catch (e) {
         console.debug('[renderer/components/RrcPanel] catch:', e);
         const msg = errLikeToLogString(e);
-        if (/cancelled/i.test(msg)) return;
+        if (/cancelled/i.test(msg)) return msg;
 
-        setError(formatRrcErrorMessage(msg, t), target);
+        const message = formatRrcErrorMessage(msg, t);
+        setError(message, target);
         const cur = useRrcSessionStore.getState().sessionsByHub.get(target);
         if (cur?.status === 'connecting' || cur?.status === 'awaiting_welcome') {
           useRrcSessionStore.getState().clearHubSession(target);
         }
+        return message;
       }
     },
-    [nickname, setDisconnectIntent, setError, setFocusedHub, t],
+    [nickname, remoteSession, setDisconnectIntent, setError, setFocusedHub, t],
   );
 
   // Batch-connect hubs marked for auto-join when the Reticulum stack is up.
   // Shared with App-level useRrcStartupAutoConnect so cold start works without this panel.
   useEffect(() => {
-    if (!sidecarRunning) return;
+    if (!sidecarRunning || remoteSession) return;
     touch(hubAutoJoinEpoch);
     void runRrcHubAutoConnectBatch(nickname);
     // Do not depend on sessionsByHub — clearHubSession after Disconnect must not re-fire auto-join.
-  }, [sidecarRunning, hubAutoJoinEpoch, nickname]);
+  }, [sidecarRunning, hubAutoJoinEpoch, nickname, remoteSession]);
 
   const handleDisconnect = useCallback(async () => {
     const target = hubDestHash;
     if (!target) return;
+    if (remoteSession) {
+      remoteSession.disconnectHub();
+      return;
+    }
     setDisconnectIntent(true, target);
     try {
       const res = await window.electronAPI.reticulum.rrc.disconnect({ dest_hash: target });
@@ -786,21 +850,41 @@ export default function RrcPanel({
       setDisconnectIntent(false, target);
       setError(formatRrcErrorMessage(errLikeToLogString(e), t), target);
     }
-  }, [clearHubSession, hubDestHash, setDisconnectIntent, setError, t]);
+  }, [clearHubSession, hubDestHash, remoteSession, setDisconnectIntent, setError, t]);
+
+  const connectManualHash = useCallback(
+    async (rawHash: string): Promise<string | null> => {
+      const clean = normalizeRrcHubHash(rawHash);
+      if (!clean) {
+        const message = t('rrc.invalidHubHash');
+        setError(message);
+        return message;
+      }
+      const hub = await upsertManual(clean);
+      if (!hub) {
+        const message = t('rrc.connectFailed');
+        setError(message);
+        return message;
+      }
+      const outcomeError = await handleConnect(hub.destination_hash);
+      if (outcomeError) return outcomeError;
+      setManualHash('');
+      return null;
+    },
+    [upsertManual, handleConnect, setError, t],
+  );
 
   const handleManualConnect = useCallback(async () => {
-    const hub = await upsertManual(manualHash);
-    if (!hub) {
-      setError(t('rrc.invalidHubHash'));
-      return;
-    }
-    setManualHash('');
-    await handleConnect(hub.destination_hash);
-  }, [manualHash, upsertManual, handleConnect, setError, t]);
+    await connectManualHash(manualHash);
+  }, [connectManualHash, manualHash]);
 
   const joinRoom = useCallback(
     async (roomRaw: string, key?: string) => {
       if (!hubDestHash) return;
+      if (remoteSession) {
+        remoteSession.joinRoom(roomRaw, key);
+        return;
+      }
       const roomLim = computeRrcByteLimitStatus(roomRaw, limits.max_room_name_bytes);
       if (roomLim?.phase === 'overMax') {
         setError(t('rrc.roomNameLimit.overMax', { limit: roomLim.limit }));
@@ -844,11 +928,21 @@ export default function RrcPanel({
         setActionBusy(false);
       }
     },
-    [hubDestHash, limits.max_room_name_bytes, listedRooms, rooms, setActiveRoom, setError, t],
+    [
+      hubDestHash,
+      limits.max_room_name_bytes,
+      listedRooms,
+      remoteSession,
+      rooms,
+      setActiveRoom,
+      setError,
+      t,
+    ],
   );
 
   // Micron / deep-link rrc:// — upsert hub, connect/focus; room join waits until linked.
   useEffect(() => {
+    if (remoteSession) return;
     const openFromLink = async (detail: OpenRrcHubDetail) => {
       const hub = await upsertManual(detail.hubHash, detail.destName ?? undefined);
       const hash = hub?.destination_hash ?? detail.hubHash;
@@ -871,7 +965,7 @@ export default function RrcPanel({
     return () => {
       window.removeEventListener(OPEN_RRC_HUB_EVENT, onOpen);
     };
-  }, [handleConnect, upsertManual]);
+  }, [handleConnect, remoteSession, upsertManual]);
 
   useEffect(() => {
     if (!hubDestHash || status !== 'active') return;
@@ -884,6 +978,10 @@ export default function RrcPanel({
   const handlePart = useCallback(
     async (room?: string) => {
       if (!hubDestHash) return;
+      if (remoteSession) {
+        remoteSession.partRoom(room);
+        return;
+      }
       const raw = (room ?? activeRoom)?.trim();
       if (!raw || raw.startsWith('[')) return;
       // Client-local leave for per-peer DMs (no hub PART).
@@ -919,7 +1017,17 @@ export default function RrcPanel({
         setActionBusy(false);
       }
     },
-    [activeRoom, closeDm, hubDestHash, listedRooms, markPartIntent, rooms, setError, t],
+    [
+      activeRoom,
+      closeDm,
+      hubDestHash,
+      listedRooms,
+      markPartIntent,
+      remoteSession,
+      rooms,
+      setError,
+      t,
+    ],
   );
 
   const appendSystemLines = useCallback(
@@ -960,266 +1068,280 @@ export default function RrcPanel({
 
   const handleSend = useCallback(
     async (text: string) => {
-      try {
-        const parsed = parseRrcSlashInput(text);
-        if (!parsed) return;
-
-        if (parsed.kind === 'local') {
-          if (parsed.command === 'help') {
-            appendSystemLines(RRC_HELP_I18N_KEYS.map((k) => t(k)));
-            return;
-          }
-          if (parsed.command === 'usage') {
-            useRrcSessionStore.getState().setError(t(parsed.messageKey));
-            return;
-          }
-          if (parsed.command === 'nick') {
-            const nickLim = computeRrcByteLimitStatus(parsed.nickname, limits.max_nick_bytes);
-            if (nickLim?.phase === 'overMax') {
-              throw new RrcComposerPreflightError(
-                t('rrc.nickLimit.overMax', { limit: nickLim.limit }),
-              );
-            }
-            setNickname(parsed.nickname);
-            try {
-              localStorage.setItem(NICK_KEY, parsed.nickname);
-            } catch (e: unknown) {
-              console.debug('[renderer/components/RrcPanel] catch:', e);
-            }
-            if (status === 'active' && hubDestHash) {
-              const nickRes = await window.electronAPI.reticulum.rrc.setNickname({
-                nickname: parsed.nickname,
-                hub_dest_hash: hubDestHash,
-              });
-              if (!nickRes.ok) {
-                setRrcSendError(nickRes.error ?? t('rrc.sendFailed'));
-                return;
-              }
-              // Push K_NICK to the hub so /who and member lists pick up the new nick.
-              void sendHubCommand('/who').catch((e: unknown) => {
-                console.debug('[RrcPanel] nick /who ' + errLikeToLogString(e));
-              });
-            }
-            // Update local nicklist entry for self immediately.
-            const selfHash = useRrcSessionStore.getState().localIdentityHash;
-            if (selfHash && activeRoom && !activeRoom.startsWith('[') && !isRrcDmRoom(activeRoom)) {
-              const members = activeRoomInfo?.members ?? [];
-              const next = members.map((m) =>
-                m.identity_hash.toLowerCase() === selfHash
-                  ? { ...m, nickname: parsed.nickname }
-                  : m,
-              );
-              if (!next.some((m) => m.identity_hash.toLowerCase() === selfHash)) {
-                next.push({ identity_hash: selfHash, nickname: parsed.nickname });
-              }
-              useRrcSessionStore.getState().mergeRoomMembers(activeRoom, next, 'replace');
-            }
-            appendSystemLines([t('rrc.slash.nickChanged', { name: parsed.nickname })]);
-            return;
-          }
-          if (parsed.command === 'join') {
-            const roomLim = computeRrcByteLimitStatus(parsed.room, limits.max_room_name_bytes);
-            if (roomLim?.phase === 'overMax') {
-              throw new RrcComposerPreflightError(
-                t('rrc.roomNameLimit.overMax', { limit: roomLim.limit }),
-              );
-            }
-            await joinRoom(parsed.room, parsed.key);
-            return;
-          }
-          if (parsed.command === 'part') {
-            await handlePart(parsed.room);
-            return;
-          }
-          if (parsed.command === 'me') {
-            if (status !== 'active' || !hubDestHash) {
-              useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
-              return;
-            }
-            if (!activeRoom || activeRoom.startsWith('[') || isRrcDmRoom(activeRoom)) {
-              useRrcSessionStore.getState().setError(t('rrc.joinRoomPrompt'));
-              return;
-            }
-            const bodyLim = computeRrcByteLimitStatus(
-              parsed.action,
-              resolveRrcMsgBodyLimit(limits.max_msg_body_bytes),
-            );
-            if (bodyLim?.phase === 'overMax') {
-              throw new RrcComposerPreflightError(
-                t('rrc.byteLimit.overMax', { limit: bodyLim.limit }),
-              );
-            }
-            const res = await rrcSendBounded({
-              hub_dest_hash: hubDestHash,
-              room: activeRoom,
-              body: parsed.action,
-              type: 'action',
-            });
-            if (!res.ok) {
-              setRrcSendError(res.error ?? t('rrc.sendFailed'));
-              return;
-            }
-            return;
-          }
-          if (parsed.command === 'msg') {
-            // Every exit that does not send throws, so the user can fix the target or retry.
-            if (status !== 'active' || !hubDestHash) {
-              throw new RrcMsgNotSentError(t('rrc.sendFailed'));
-            }
-            if (!capabilities.direct_notice) {
-              throw new RrcMsgNotSentError(t('rrc.directNoticeUnsupported'));
-            }
-            const members = activeRoomInfo?.members ?? [];
-            const allMembers = [...members, ...[...rooms.values()].flatMap((r) => r.members ?? [])];
-            const resolved = resolveRrcMsgTarget(parsed.target, allMembers);
-            if (resolved?.identity_hash.length !== 32) {
-              throw new RrcMsgNotSentError(t('rrc.slash.msgTargetNotFound'));
-            }
-            const bodyLim = computeRrcByteLimitStatus(
-              parsed.text,
-              resolveRrcMsgBodyLimit(limits.max_msg_body_bytes),
-            );
-            if (bodyLim?.phase === 'overMax') {
-              throw new RrcComposerPreflightError(
-                t('rrc.byteLimit.overMax', { limit: bodyLim.limit }),
-              );
-            }
-            let res: RrcSendResult;
-            try {
-              res = await rrcSendBounded({
-                hub_dest_hash: hubDestHash,
-                body: parsed.text,
-                type: 'notice',
-                dst_hash: resolved.identity_hash,
-              });
-            } catch (e) {
-              console.warn('mcL0615 [RrcPanel] /msg send ' + errLikeToLogString(e));
-              throw new RrcMsgNotSentError(formatRrcErrorMessage(errLikeToLogString(e), t));
-            }
-            if (!res.ok) {
-              const error = res.error ?? t('rrc.sendFailed');
-              // Sidecar already rejected the send: demote Connected before the next click.
-              if (isRrcDeadSessionSendError(error)) void reconcileRrcHubAfterDeadSend(hubDestHash);
-              throw new RrcMsgNotSentError(formatRrcErrorMessage(error, t));
-            }
-            const dmRoom = rrcDmRoomKey(resolved.identity_hash);
-            openDm(
-              {
-                identity_hash: resolved.identity_hash,
-                nickname: resolved.nickname ?? null,
-              },
-              hubDestHash,
-              { focus: true },
-            );
-            addMessage({
-              id: res.id ?? `whisper-out-${Date.now()}`,
-              room: dmRoom,
-              kind: 'msg',
-              body: parsed.text,
-              nickname: nickname || null,
-              sender_hash: localIdentityHash,
-              timestamp: Date.now(),
-              dst_hash: resolved.identity_hash,
-            });
-            return;
-          }
-          if (parsed.command === 'clear') {
-            clearActiveRoomMessages();
-            return;
-          }
-          if (parsed.command === 'quit') {
-            await handleDisconnect();
-            return;
-          }
+      type SlashInput = RrcSlashResult;
+      const runSlashHelp = (): void => {
+        appendSystemLines(RRC_HELP_I18N_KEYS.map((k) => t(k)));
+        return;
+      };
+      const runSlashUsage = (messageKey: string): void => {
+        useRrcSessionStore.getState().setError(t(asAppTranslationKey(messageKey)));
+        return;
+      };
+      const runSlashNick = async (nickname: string): Promise<void> => {
+        if (remoteSession) {
+          remoteSession.setNickname(nickname);
+          return;
         }
-
-        if (parsed.kind === 'hub') {
-          if (status !== 'active' || !hubDestHash) {
-            useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
-            return;
+        const { rrcApplyNicknameChange } = await import('@/renderer/lib/rrc/rrcApplyNickname');
+        const applied = await rrcApplyNicknameChange(nickname);
+        if (!applied.ok) {
+          if (applied.kind === 'overMax') {
+            throw new RrcComposerPreflightError(
+              t('rrc.nickLimit.overMax', { limit: applied.limit }),
+            );
           }
-          const expanded = expandRrcHubSlashBody(parsed.body, activeRoom);
-          const isWho = /^\s*\/(?:who|names)(?:\s|$)/i.test(expanded);
-          const whoForceRoom = isWho
-            ? resolveRrcWhoTranscriptForceRoom(
-                expanded.replace(/^\s*\/names\b/i, '/who'),
-                activeRoom,
-                rooms.keys(),
-              )
-            : null;
+          setRrcSendError(
+            applied.message.startsWith('rrc.')
+              ? t(asAppTranslationKey(applied.message))
+              : applied.message,
+          );
+          return;
+        }
+        appendSystemLines([t('rrc.slash.nickChanged', { name: nickname })]);
+        return;
+      };
+      const runSlashJoin = async (room: string, key?: string): Promise<void> => {
+        const roomLim = computeRrcByteLimitStatus(room, limits.max_room_name_bytes);
+        if (roomLim?.phase === 'overMax') {
+          throw new RrcComposerPreflightError(
+            t('rrc.roomNameLimit.overMax', { limit: roomLim.limit }),
+          );
+        }
+        await joinRoom(room, key);
+        return;
+      };
+      const runSlashPart = async (room?: string): Promise<void> => {
+        await handlePart(room);
+        return;
+      };
+      const runSlashMe = async (action: string): Promise<void> => {
+        if (status !== 'active' || !hubDestHash) {
+          useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
+          return;
+        }
+        if (!activeRoom || activeRoom.startsWith('[') || isRrcDmRoom(activeRoom)) {
+          useRrcSessionStore.getState().setError(t('rrc.joinRoomPrompt'));
+          return;
+        }
+        const bodyLim = computeRrcByteLimitStatus(
+          action,
+          resolveRrcMsgBodyLimit(limits.max_msg_body_bytes),
+        );
+        if (bodyLim?.phase === 'overMax') {
+          throw new RrcComposerPreflightError(t('rrc.byteLimit.overMax', { limit: bodyLim.limit }));
+        }
+        const res = await rrcSendBounded({
+          hub_dest_hash: hubDestHash,
+          room: activeRoom,
+          body: action,
+          type: 'action',
+        });
+        if (!res.ok) {
+          setRrcSendError(res.error ?? t('rrc.sendFailed'));
+          return;
+        }
+        return;
+      };
+      const runSlashMsg = async (target: string, text: string): Promise<void> => {
+        // Every exit that does not send throws, so the user can fix the target or retry.
+        if (status !== 'active' || !hubDestHash) {
+          throw new RrcMsgNotSentError(t('rrc.sendFailed'));
+        }
+        if (!capabilities.direct_notice) {
+          throw new RrcMsgNotSentError(t('rrc.directNoticeUnsupported'));
+        }
+        const members = activeRoomInfo?.members ?? [];
+        const allMembers = [...members, ...[...rooms.values()].flatMap((r) => r.members ?? [])];
+        const resolved = resolveRrcMsgTarget(target, allMembers);
+        if (resolved?.identity_hash.length !== 32) {
+          throw new RrcMsgNotSentError(t('rrc.slash.msgTargetNotFound'));
+        }
+        const bodyLim = computeRrcByteLimitStatus(
+          text,
+          resolveRrcMsgBodyLimit(limits.max_msg_body_bytes),
+        );
+        if (bodyLim?.phase === 'overMax') {
+          throw new RrcComposerPreflightError(t('rrc.byteLimit.overMax', { limit: bodyLim.limit }));
+        }
+        let res: RrcSendResult;
+        try {
+          res = await rrcSendBounded({
+            hub_dest_hash: hubDestHash,
+            body: text,
+            type: 'notice',
+            dst_hash: resolved.identity_hash,
+          });
+        } catch (e) {
+          console.warn('mcL0615 [RrcPanel] /msg send ' + errLikeToLogString(e));
+          throw new RrcMsgNotSentError(formatRrcErrorMessage(errLikeToLogString(e), t));
+        }
+        if (!res.ok) {
+          const error = res.error ?? t('rrc.sendFailed');
+          // Sidecar already rejected the send: demote Connected before the next click.
+          if (isRrcDeadSessionSendError(error)) void reconcileRrcHubAfterDeadSend(hubDestHash);
+          throw new RrcMsgNotSentError(formatRrcErrorMessage(error, t));
+        }
+        const dmRoom = rrcDmRoomKey(resolved.identity_hash);
+        openDm(
+          {
+            identity_hash: resolved.identity_hash,
+            nickname: resolved.nickname ?? null,
+          },
+          hubDestHash,
+          { focus: true },
+        );
+        addMessage({
+          id: res.id ?? `whisper-out-${Date.now()}`,
+          room: dmRoom,
+          kind: 'msg',
+          body: text,
+          nickname: nickname || null,
+          sender_hash: localIdentityHash,
+          timestamp: Date.now(),
+          dst_hash: resolved.identity_hash,
+        });
+        return;
+      };
+      const runSlashClear = (): void => {
+        clearActiveRoomMessages();
+        return;
+      };
+      const runSlashQuit = async (): Promise<void> => {
+        await handleDisconnect();
+        return;
+      };
+      const runLocalSlash = async (
+        parsed: Extract<SlashInput, { kind: 'local' }>,
+      ): Promise<void> => {
+        if (parsed.command === 'help') {
+          runSlashHelp();
+          return;
+        }
+        if (parsed.command === 'usage') {
+          runSlashUsage(parsed.messageKey);
+          return;
+        }
+        if (parsed.command === 'nick') {
+          await runSlashNick(parsed.nickname);
+          return;
+        }
+        if (parsed.command === 'join') {
+          await runSlashJoin(parsed.room, parsed.key);
+          return;
+        }
+        if (parsed.command === 'part') {
+          await runSlashPart(parsed.room);
+          return;
+        }
+        if (parsed.command === 'me') {
+          await runSlashMe(parsed.action);
+          return;
+        }
+        if (parsed.command === 'msg') {
+          await runSlashMsg(parsed.target, parsed.text);
+          return;
+        }
+        if (parsed.command === 'clear') {
+          runSlashClear();
+          return;
+        }
+        if (parsed.command === 'quit') {
+          await runSlashQuit();
+          return;
+        }
+      };
+      const runHubSlash = async (parsed: Extract<SlashInput, { kind: 'hub' }>): Promise<void> => {
+        if (status !== 'active' || !hubDestHash) {
+          useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
+          return;
+        }
+        const expanded = expandRrcHubSlashBody(parsed.body, activeRoom);
+        const isWho = /^\s*\/(?:who|names)(?:\s|$)/i.test(expanded);
+        const whoForceRoom = isWho
+          ? resolveRrcWhoTranscriptForceRoom(
+              expanded.replace(/^\s*\/names\b/i, '/who'),
+              activeRoom,
+              rooms.keys(),
+            )
+          : null;
+        if (whoForceRoom) {
+          const store = useRrcSessionStore.getState();
+          store.reserveWhoTranscriptForce(whoForceRoom, hubDestHash);
+          store.markWhoReplyPending(whoForceRoom, hubDestHash);
+        }
+        const commandRoom =
+          (isWho ? whoForceRoom : null) ??
+          (activeRoom && !activeRoom.startsWith('[') && !isRrcDmRoom(activeRoom)
+            ? activeRoom
+            : undefined);
+        let res: RrcSendResult;
+        try {
+          res = await rrcSendBounded({
+            hub_dest_hash: hubDestHash,
+            room: commandRoom,
+            body: expanded,
+            type: 'msg',
+          });
+        } catch (e) {
           if (whoForceRoom) {
             const store = useRrcSessionStore.getState();
-            store.reserveWhoTranscriptForce(whoForceRoom, hubDestHash);
-            store.markWhoReplyPending(whoForceRoom, hubDestHash);
+            store.releaseWhoTranscriptForce(whoForceRoom, hubDestHash);
+            store.clearWhoReplyPending(whoForceRoom, hubDestHash);
           }
-          const commandRoom =
-            (isWho ? whoForceRoom : null) ??
-            (activeRoom && !activeRoom.startsWith('[') && !isRrcDmRoom(activeRoom)
-              ? activeRoom
-              : undefined);
-          let res: RrcSendResult;
-          try {
-            res = await rrcSendBounded({
-              hub_dest_hash: hubDestHash,
-              room: commandRoom,
-              body: expanded,
-              type: 'msg',
-            });
-          } catch (e) {
-            if (whoForceRoom) {
-              const store = useRrcSessionStore.getState();
-              store.releaseWhoTranscriptForce(whoForceRoom, hubDestHash);
-              store.clearWhoReplyPending(whoForceRoom, hubDestHash);
-            }
-            throw e;
+          throw e;
+        }
+        if (!res.ok) {
+          if (whoForceRoom) {
+            const store = useRrcSessionStore.getState();
+            store.releaseWhoTranscriptForce(whoForceRoom, hubDestHash);
+            store.clearWhoReplyPending(whoForceRoom, hubDestHash);
           }
-          if (!res.ok) {
-            if (whoForceRoom) {
-              const store = useRrcSessionStore.getState();
-              store.releaseWhoTranscriptForce(whoForceRoom, hubDestHash);
-              store.clearWhoReplyPending(whoForceRoom, hubDestHash);
-            }
-            setRrcSendError(res.error ?? t('rrc.sendFailed'));
-            return;
-          }
-          if (whoForceRoom) scheduleWhoReplyWatchdog(whoForceRoom);
-          appendSystemLines([t('rrc.slash.commandSent', { cmd: expanded })]);
+          setRrcSendError(res.error ?? t('rrc.sendFailed'));
           return;
         }
-
-        const activeDmHash = activeRoom ? parseRrcDmRoomKey(activeRoom) : null;
-        if (activeRoom && activeDmHash) {
-          if (status !== 'active' || !hubDestHash) {
-            useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
-            return;
-          }
-          if (!capabilities.direct_notice) {
-            useRrcSessionStore.getState().setError(t('rrc.directNoticeUnsupported'));
-            return;
-          }
-          const res = await rrcSendBounded({
-            hub_dest_hash: hubDestHash,
-            body: parsed.body,
-            type: 'notice',
-            dst_hash: activeDmHash,
-          });
-          if (!res.ok) {
-            setRrcSendError(res.error ?? t('rrc.sendFailed'));
-            return;
-          }
-          addMessage({
-            // The wire id lets the peer's reactions find this line; the hub sends no echo.
-            id: res.id ?? `whisper-out-${Date.now()}`,
-            room: activeRoom,
-            kind: 'msg',
-            body: parsed.body,
-            nickname: nickname || null,
-            sender_hash: localIdentityHash,
-            timestamp: Date.now(),
-            dst_hash: activeDmHash,
-          });
+        if (whoForceRoom) scheduleWhoReplyWatchdog(whoForceRoom);
+        appendSystemLines([t('rrc.slash.commandSent', { cmd: expanded })]);
+        return;
+      };
+      const sendActiveDm = async (
+        parsed: Extract<SlashInput, { kind: 'chat' }>,
+        activeDmHash: string | null,
+      ): Promise<void> => {
+        if (!activeRoom || !activeDmHash) return;
+        if (status !== 'active' || !hubDestHash) {
+          useRrcSessionStore.getState().setError(t('rrc.sendFailed'));
           return;
         }
+        if (!capabilities.direct_notice) {
+          useRrcSessionStore.getState().setError(t('rrc.directNoticeUnsupported'));
+          return;
+        }
+        const res = await rrcSendBounded({
+          hub_dest_hash: hubDestHash,
+          body: parsed.body,
+          type: 'notice',
+          dst_hash: activeDmHash,
+        });
+        if (!res.ok) {
+          setRrcSendError(res.error ?? t('rrc.sendFailed'));
+          return;
+        }
+        addMessage({
+          // The wire id lets the peer's reactions find this line; the hub sends no echo.
+          id: res.id ?? `whisper-out-${Date.now()}`,
+          room: activeRoom,
+          kind: 'msg',
+          body: parsed.body,
+          nickname: nickname || null,
+          sender_hash: localIdentityHash,
+          timestamp: Date.now(),
+          dst_hash: activeDmHash,
+        });
+        return;
+      };
+      const sendRoomMessage = async (
+        parsed: Extract<SlashInput, { kind: 'chat' }>,
+      ): Promise<void> => {
         if (!activeRoom || activeRoom.startsWith('[')) {
           useRrcSessionStore.getState().setError(t('rrc.joinRoomPrompt'));
           return;
@@ -1238,6 +1360,26 @@ export default function RrcPanel({
           setRrcSendError(res.error ?? t('rrc.sendFailed'));
           return;
         }
+      };
+      try {
+        const parsed = parseRrcSlashInput(text);
+        if (!parsed) return;
+
+        if (parsed.kind === 'local') {
+          await runLocalSlash(parsed);
+          return;
+        }
+        if (parsed.kind === 'hub') {
+          await runHubSlash(parsed);
+          return;
+        }
+
+        const activeDmHash = activeRoom ? parseRrcDmRoomKey(activeRoom) : null;
+        if (activeRoom && activeDmHash) {
+          await sendActiveDm(parsed, activeDmHash);
+          return;
+        }
+        await sendRoomMessage(parsed);
       } catch (e) {
         // Keep the draft: ChatComposer only clears after onInterceptSend resolves.
         if (e instanceof RrcComposerPreflightError || e instanceof RrcMsgNotSentError) throw e;
@@ -1257,15 +1399,13 @@ export default function RrcPanel({
       hubDestHash,
       joinRoom,
       limits.max_msg_body_bytes,
-      limits.max_nick_bytes,
       limits.max_room_name_bytes,
       localIdentityHash,
       nickname,
       openDm,
+      remoteSession,
       rooms,
       scheduleWhoReplyWatchdog,
-      sendHubCommand,
-      setNickname,
       setRrcSendError,
       status,
       t,
@@ -1353,7 +1493,7 @@ export default function RrcPanel({
 
   const bannerText = moderationBanner
     ? moderationBanner.startsWith('rrc.')
-      ? t(moderationBanner)
+      ? t(asAppTranslationKey(moderationBanner))
       : moderationBanner
     : null;
 
@@ -1431,42 +1571,66 @@ export default function RrcPanel({
 
   const listColumn = (
     <>
-      <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-1.5 border-b pr-2 pl-3">
-        <SegmentedControl
-          aria-label={t('rrc.listViewAria')}
-          value={effectiveListView}
-          onChange={chooseListView}
-          options={[
-            { value: 'rooms', label: t('rrc.rooms'), disabled: !connected },
-            { value: 'hubs', label: t('rrc.hubsShort') },
-          ]}
-        />
-        <span className="flex-1" />
-        {effectiveListView === 'hubs' ? (
-          <IconButton
-            size="sm"
-            aria-label={t('rrc.refreshHubs')}
-            disabled={!sidecarRunning}
-            onClick={() => void refreshFromSidecar()}
-            icon={<RefreshCw aria-hidden className="h-3.5 w-3.5" size={14} />}
+      <div className="border-ink-800 flex shrink-0 flex-col gap-1 border-b px-3 py-1.5">
+        <div className="flex min-h-8 flex-wrap items-center gap-1.5 gap-y-1">
+          <SegmentedControl
+            aria-label={t('rrc.listViewAria')}
+            value={effectiveListView}
+            onChange={chooseListView}
+            options={[
+              { value: 'rooms', label: t('rrc.rooms'), disabled: !connected },
+              { value: 'hubs', label: t('rrc.hubsShort') },
+            ]}
           />
-        ) : (
-          <IconButton
-            size="sm"
-            aria-label={t('rrc.refreshRoomList')}
-            disabled={actionBusy}
-            onClick={() => void sendHubCommand('/list')}
-            icon={<RefreshCw aria-hidden className="h-3.5 w-3.5" size={14} />}
-          />
-        )}
-        {!layoutMode.compact && (
-          <IconButton
-            size="sm"
-            aria-label={t('rrc.hideList')}
-            onClick={toggleListOpen}
-            icon={<PanelLeftClose aria-hidden className="h-4 w-4" size={16} />}
-          />
-        )}
+          <span className="flex-1" />
+          {windowActions}
+          {!remoteSession ? (
+            <IconButton
+              size="sm"
+              aria-label={t('rrc.connectByHash')}
+              title={t('rrc.connectByHash')}
+              disabled={!sidecarRunning}
+              onClick={() => {
+                manualHashPromptGenRef.current += 1;
+                setManualHashModalOpen(true);
+              }}
+              icon={<Link2 aria-hidden className="h-3.5 w-3.5" size={14} />}
+            />
+          ) : null}
+          {effectiveListView === 'hubs' ? (
+            <IconButton
+              size="sm"
+              aria-label={t('rrc.refreshHubs')}
+              disabled={!sidecarRunning}
+              onClick={() => {
+                if (remoteSession) remoteSession.refreshHubs();
+                else void refreshFromSidecar();
+              }}
+              icon={<RefreshCw aria-hidden className="h-3.5 w-3.5" size={14} />}
+            />
+          ) : (
+            <IconButton
+              size="sm"
+              aria-label={t('rrc.refreshRoomList')}
+              disabled={actionBusy}
+              onClick={() => {
+                if (remoteSession) remoteSession.listRooms();
+                else void sendHubCommand('/list');
+              }}
+              icon={<RefreshCw aria-hidden className="h-3.5 w-3.5" size={14} />}
+            />
+          )}
+          {!layoutMode.compact && (
+            <IconButton
+              size="sm"
+              aria-label={t('rrc.hideList')}
+              title={t('rrc.hideList')}
+              onClick={toggleListOpen}
+              icon={<PanelLeftClose aria-hidden className="h-4 w-4" size={16} />}
+            />
+          )}
+        </div>
+        <DocsSiteLink href={RETICULUM_RRC_DOCS_URL} />
       </div>
       {effectiveListView === 'hubs' ? (
         <RrcHubBrowser
@@ -1487,6 +1651,7 @@ export default function RrcPanel({
           favourites={hubList.favourites}
           discovered={hubList.discovered}
           hubDestHash={hubDestHash}
+          selectedHub={hubDestHash ? hubs.get(hubDestHash.toLowerCase()) : undefined}
           unreadForHub={unreadForHub}
           statusForHub={(hash) => {
             const key = hash.trim().toLowerCase();
@@ -1537,6 +1702,10 @@ export default function RrcPanel({
           unreadByRoom={unreadByRoom}
           onSelectRoom={(name, opts) => {
             setCompactPane('conversation');
+            if (remoteSession) {
+              remoteSession.selectRoom(name, opts);
+              return;
+            }
             if (opts?.join) {
               void joinRoom(name);
               return;
@@ -1579,7 +1748,6 @@ export default function RrcPanel({
   const conversation = (
     <>
       <header className="border-ink-800 flex min-h-14 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2">
-        <CatchUpButton summary={summary} />
         {layoutMode.compact ? (
           <span className="relative inline-flex">
             <IconButton
@@ -1620,73 +1788,88 @@ export default function RrcPanel({
             {capabilities.direct_notice ? <span>{t('rrc.capDirectNotice')}</span> : null}
           </p>
         </div>
-        {connected && (
-          <div className="ml-auto flex shrink-0 items-center gap-0.5">
-            <IconButton
-              aria-label={t('rrc.toggleTimestamps')}
-              aria-pressed={showTimestamps}
-              active={showTimestamps ? 'brand' : false}
-              onClick={() => {
-                setShowTimestamps(!showTimestamps);
-              }}
-              icon={<Clock aria-hidden className="h-4 w-4" size={16} />}
-            />
-            <IconButton
-              aria-label={isMuted ? t('rrc.unmuteRoom') : t('rrc.muteRoom')}
-              aria-pressed={isMuted}
-              active={isMuted ? 'warn' : false}
-              disabled={!muteKey}
-              onClick={toggleMute}
-              icon={
-                isMuted ? (
-                  <BellOff aria-hidden className="h-4 w-4" size={16} />
-                ) : (
-                  <Bell aria-hidden className="h-4 w-4" size={16} />
-                )
-              }
-            />
-            {activeRoom && (
-              <IconButton
-                aria-label={t('rrc.clearHistory')}
-                disabled={actionBusy}
-                onClick={() => {
-                  setConfirmClearHistory(true);
-                }}
-                icon={<Trash2 aria-hidden className="h-4 w-4" size={16} />}
-              />
-            )}
-            {activeRoom && (!activeRoom.startsWith('[') || isRrcDmRoom(activeRoom)) && (
-              <IconButton
-                aria-label={t('rrc.leaveRoom')}
-                disabled={actionBusy}
-                onClick={() => void handlePart()}
-                icon={<LogOut aria-hidden className="h-4 w-4" size={16} />}
-              />
-            )}
-            {showNicklist && (
-              <IconButton
-                aria-label={t('rrc.members')}
-                aria-pressed={membersOpen}
-                active={membersOpen ? 'brand' : false}
-                onClick={() => {
-                  setMembersOpen(!membersOpen);
-                }}
-                icon={<Users aria-hidden className="h-4 w-4" size={16} />}
-              />
+        <div className="ms-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
+          {windowActions}
+          <div
+            role="group"
+            aria-label={t('rrc.toolbarLabel')}
+            className="border-secondary-dark bg-deep-black flex max-w-full shrink-0 flex-wrap items-center justify-end gap-0.5 rounded-lg border p-0.5"
+          >
+            <CatchUpButton summary={summary} />
+            {connected && (
+              <>
+                <IconButton
+                  aria-label={t('rrc.toggleTimestamps')}
+                  aria-pressed={showTimestamps}
+                  active={showTimestamps ? 'brand' : false}
+                  onClick={() => {
+                    setShowTimestamps(!showTimestamps);
+                  }}
+                  icon={<Clock aria-hidden className="h-4 w-4" size={16} />}
+                />
+                <IconButton
+                  aria-label={isMuted ? t('rrc.unmuteRoom') : t('rrc.muteRoom')}
+                  aria-pressed={isMuted}
+                  active={isMuted ? 'warn' : false}
+                  disabled={!muteKey}
+                  onClick={toggleMute}
+                  icon={
+                    isMuted ? (
+                      <BellOff aria-hidden className="h-4 w-4" size={16} />
+                    ) : (
+                      <Bell aria-hidden className="h-4 w-4" size={16} />
+                    )
+                  }
+                />
+                {activeRoom && (
+                  <IconButton
+                    aria-label={t('rrc.clearHistory')}
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setConfirmClearHistory(true);
+                    }}
+                    icon={<Trash2 aria-hidden className="h-4 w-4" size={16} />}
+                  />
+                )}
+                {activeRoom && (!activeRoom.startsWith('[') || isRrcDmRoom(activeRoom)) && (
+                  <IconButton
+                    aria-label={t('rrc.leaveRoom')}
+                    disabled={actionBusy}
+                    onClick={() => void handlePart()}
+                    icon={<LogOut aria-hidden className="h-4 w-4" size={16} />}
+                  />
+                )}
+                {showNicklist && (
+                  <IconButton
+                    aria-label={t('rrc.members')}
+                    aria-pressed={membersOpen}
+                    active={membersOpen ? 'brand' : false}
+                    onClick={() => {
+                      setMembersOpen(!membersOpen);
+                    }}
+                    icon={<Users aria-hidden className="h-4 w-4" size={16} />}
+                  />
+                )}
+              </>
             )}
           </div>
-        )}
-        {canCancelSession && (
-          <Button
-            size="sm"
-            aria-label={cancelSessionLabel ? t('rrc.cancelConnect') : t('rrc.disconnect')}
-            disabled={actionBusy}
-            onClick={() => void handleDisconnect()}
-          >
-            {cancelSessionLabel ? t('rrc.cancelConnect') : t('rrc.disconnect')}
-          </Button>
-        )}
+          {canCancelSession && (
+            <Button
+              size="sm"
+              aria-label={cancelSessionLabel ? t('rrc.cancelConnect') : t('rrc.disconnect')}
+              disabled={actionBusy}
+              onClick={() => void handleDisconnect()}
+            >
+              {cancelSessionLabel ? t('rrc.cancelConnect') : t('rrc.disconnect')}
+            </Button>
+          )}
+        </div>
       </header>
+      {hubDestHash && isOutdatedRrcHub(hubs.get(hubDestHash.toLowerCase())) ? (
+        <div className={`${NOTICE_CLASS.warn} rounded-none border-x-0 border-t-0`} role="status">
+          {t('rrc.outdatedHubWarning')}
+        </div>
+      ) : null}
       {bannerText && (
         <div className="bg-sidebar-active-bg/60 border-ink-800 text-ink-200 flex items-start gap-2 border-b px-3 py-1.5 text-xs">
           <span className="min-w-0 flex-1">{bannerText}</span>
@@ -1727,7 +1910,6 @@ export default function RrcPanel({
           messages={activeMessages}
           showTimestamps={showTimestamps}
           canSend={status === 'active'}
-          isMuted={isMuted}
           maxMsgBodyBytes={limits.max_msg_body_bytes}
           nickname={nickname}
           members={chatCompleteMembers}
@@ -1761,6 +1943,7 @@ export default function RrcPanel({
         mode={layoutMode}
         list={listColumn}
         listLabel={t('rrc.listColumnAria')}
+        listWidth="wide"
         listOpen={listOpen}
         compactPane={compactPane}
         conversation={conversation}
@@ -1772,12 +1955,15 @@ export default function RrcPanel({
               onRefreshWho={() => {
                 const room = activeRoom;
                 if (!room || room.startsWith('[') || isRrcDmRoom(room)) return;
-                requestRoomWho(room, true);
+                if (remoteSession) remoteSession.requestWho(room);
+                else requestRoomWho(room, true);
               }}
               onNickClick={(member: RrcRoomMember) => {
                 const label = member.nickname || member.identity_hash.slice(0, 8);
                 setComposeSeed({ text: `/msg ${label} `, token: Date.now() });
               }}
+              localIdentityHash={localIdentityHash}
+              blockIdentityId={reticulumBlockIdentityId}
               onClose={() => {
                 setMembersOpen(false);
               }}
@@ -1806,6 +1992,34 @@ export default function RrcPanel({
           }}
         />
       )}
+      {manualHashModalOpen && (
+        <PromptModal
+          title={t('rrc.connectByHashTitle')}
+          label={t('rrc.manualHashPlaceholder')}
+          hint={t('rrc.connectByHashHint')}
+          defaultValue={manualHash}
+          placeholder={t('rrc.manualHashPlaceholder')}
+          confirmLabel={t('rrc.connectManual')}
+          validate={(value) => {
+            return normalizeRrcHubHash(value) ? null : t('rrc.invalidHubHash');
+          }}
+          onSubmit={async (value) => {
+            const promptGeneration = manualHashPromptGenRef.current;
+            const submissionError = await connectManualHash(value);
+            if (manualHashPromptGenRef.current !== promptGeneration) return null;
+            if (submissionError) return submissionError;
+            setManualHashModalOpen(false);
+            setCompactPane('conversation');
+            return null;
+          }}
+          onCancel={() => {
+            manualHashPromptGenRef.current += 1;
+            setManualHashModalOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
+
+export default memo(RrcPanel);

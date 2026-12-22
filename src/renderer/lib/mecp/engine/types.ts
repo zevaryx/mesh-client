@@ -1,5 +1,5 @@
 // Adapted from https://github.com/mecp-org/mecp-app (GPLv3). Freetext conventions
-// follow MECP 1.4.1 from https://github.com/mecp-org/MECP. Do not edit without attribution.
+// follow MECP 1.5.0 from https://github.com/mecp-org/MECP. Do not edit without attribution.
 
 /**
  * MECP Engine — Type Definitions
@@ -9,7 +9,7 @@
  */
 
 /** Canonical protocol version clients claim adherence to. */
-export const MECP_PROTOCOL_VERSION = '1.4.1';
+export const MECP_PROTOCOL_VERSION = '1.5.0';
 
 /** Severity levels: 0=MAYDAY, 1=URGENT, 2=SAFETY, 3=ROUTINE */
 export type Severity = 0 | 1 | 2 | 3;
@@ -47,6 +47,8 @@ export interface ParsedMessage {
     timestamp: string | null;
     /** Sender callsign from ~CALLSIGN pattern */
     callsign: string | null;
+    /** Private Use (§U) app designator when a U## code is present */
+    appDesignator: string | null;
   };
   /** Parse warnings (e.g., invalid severity, unknown codes) */
   warnings: string[];
@@ -64,27 +66,6 @@ export interface EncodeResult {
   overLimit: boolean;
   /** Warnings (e.g., message too long) */
   warnings: string[];
-}
-
-/** Validation result for a raw MECP string */
-export interface ValidationResult {
-  /** Whether the string is valid MECP */
-  valid: boolean;
-  /** Array of validation errors */
-  errors: string[];
-  /** Array of validation warnings */
-  warnings: string[];
-}
-
-/**
- * Upstream severity label pair. Stripped language packs do not include
- * `severities`; the app uses i18n keys (`mecp.severity.*`) instead.
- */
-export interface SeverityDef {
-  /** Localized label */
-  local: string;
-  /** Combined label (e.g., "URGENT / NALIEHAVÉ") */
-  label: string;
 }
 
 /** Category definition within a language file */

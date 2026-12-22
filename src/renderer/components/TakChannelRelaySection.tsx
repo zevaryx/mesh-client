@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import { TAK_GEOCHAT_ROOM_MAX_LEN } from '@/shared/tak-types';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import type { IdentityId } from '../lib/types';
 import { type TakChannelInfo, useTakChannelStore } from '../stores/takChannelStore';
 import { type TakChannelMode, useTakRelayPrefsStore } from '../stores/takRelayPrefsStore';
@@ -95,7 +96,7 @@ function AtakNameField({ id, saved, automatic, onSave, ariaLabel, label }: NameF
   );
 }
 
-interface Props {
+export interface Props {
   /** The radio whose channels can feed TAK; channel slots are device-specific. */
   identityId: IdentityId | null;
   /** Offer the `!MT1` tracker-fix checkbox (protocol capability `hasTakTrackerChannels`). */
@@ -176,7 +177,7 @@ export default function TakChannelRelaySection({
           >
             {(Object.keys(MODE_LABEL_KEYS) as TakChannelMode[]).map((m) => (
               <option key={m} value={m}>
-                {t(MODE_LABEL_KEYS[m])}
+                {t(asAppTranslationKey(MODE_LABEL_KEYS[m]))}
               </option>
             ))}
           </select>
@@ -274,7 +275,7 @@ export default function TakChannelRelaySection({
   );
 }
 
-interface DirectMessagesProps {
+export interface DirectMessagesProps {
   identityId: IdentityId | null;
   /** Settings search anchor for the switch. */
   anchorId: string;
@@ -311,7 +312,7 @@ export function TakDirectMessagesToggle({ identityId, anchorId }: DirectMessages
   );
 }
 
-interface DirectMessagesSectionProps {
+export interface DirectMessagesSectionProps {
   identityId: IdentityId | null;
   title: string;
   description: string;

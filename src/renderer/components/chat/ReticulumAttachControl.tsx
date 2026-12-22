@@ -12,6 +12,7 @@ import {
   sendReticulumAttachments,
   type SendReticulumAttachmentsFailure,
 } from '@/renderer/lib/reticulum/sendReticulumAttachments';
+import { RETICULUM_NO_PROPAGATION_TOAST_DURATION_MS } from '@/renderer/lib/timeConstants';
 import type { IdentityId } from '@/renderer/lib/types';
 import { useReticulumAttachmentSendStore } from '@/renderer/stores/reticulumAttachmentSendStore';
 import {
@@ -19,6 +20,7 @@ import {
   RETICULUM_ATTACHMENT_MAX_TOTAL_BYTES,
 } from '@/shared/reticulum-attachment-types';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
 import { HelpTooltip } from '../HelpTooltip';
 import { useToast } from '../Toast';
 import { Menu } from '../ui/Menu';
@@ -60,6 +62,8 @@ export interface ReticulumAttachControlProps {
   /** Active LXMF DM peer node id. */
   destination: number;
   disabled?: boolean;
+  /** Reticulum: jump to Device → Network → Propagation nodes on no_propagation_node. */
+  onOpenPropagationSettings?: () => void;
 }
 
 /**
@@ -70,6 +74,7 @@ export function ReticulumAttachControl({
   identityId,
   destination,
   disabled = false,
+  onOpenPropagationSettings,
 }: Readonly<ReticulumAttachControlProps>) {
   const { t } = useTranslation();
   const { addToast } = useToast();
@@ -86,15 +91,22 @@ export function ReticulumAttachControl({
   const toastFailure = useCallback(
     (reason: AttachmentFailure) => {
       const key = FAILURE_KEYS[reason];
-      addToast(
-        t(key, {
-          limitKib: Math.round(RETICULUM_ATTACHMENT_MAX_TOTAL_BYTES / 1024),
-          count: RETICULUM_ATTACHMENT_MAX_FILES,
-        }),
-        reason === 'too_large_for_propagation' ? 'info' : 'error',
-      );
+      const message = t(asAppTranslationKey(key), {
+        limitKib: Math.round(RETICULUM_ATTACHMENT_MAX_TOTAL_BYTES / 1024),
+        count: RETICULUM_ATTACHMENT_MAX_FILES,
+      });
+      if (reason === 'no_propagation_node' && onOpenPropagationSettings) {
+        addToast(message, 'error', RETICULUM_NO_PROPAGATION_TOAST_DURATION_MS, {
+          action: {
+            label: t('reticulumPropagation.notice.openSettings'),
+            onClick: onOpenPropagationSettings,
+          },
+        });
+        return;
+      }
+      addToast(message, reason === 'too_large_for_propagation' ? 'info' : 'error');
     },
-    [addToast, t],
+    [addToast, onOpenPropagationSettings, t],
   );
 
   const handlePicked = useCallback(

@@ -1,4 +1,6 @@
 import type { MeshDevice } from '@meshtastic/core';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { setMeshtasticConfigSlice, useDeviceStore } from '../../stores/deviceStore';
@@ -75,7 +77,7 @@ function makeDeps(opts?: { isBleReconnectAttemptActive?: () => boolean }) {
     lastSfHeartbeatPeriodRef: { current: 0 },
     lastSfHeartbeatServerRef: { current: null },
     localLoraConfigTimerRef: { current: undefined },
-    meshtasticIdentityIdRef: { current: 'id-1' },
+    meshtasticIdentityIdRef: { current: 'id-1' as string | null },
     meshtasticIngestSessionRef,
     meshtasticIngressDetachRef: { current: null },
     mqttStatusRef: { current: 'disconnected' as const },
@@ -459,6 +461,10 @@ describe('meshtasticRuntimeWireEffects region presets lifecycle', () => {
 
   it('stores regionPresets in the identity slice and clears it on DeviceDisconnected', () => {
     const { deps } = makeDeps();
+    // Production cleanupSubscriptions nulls the shared identity ref while cleaning up.
+    deps.cleanupSubscriptions.mockImplementation(() => {
+      deps.meshtasticIdentityIdRef.current = null;
+    });
     const subscribers = new Map<string, Set<(value: unknown) => void>>();
     const device = {
       events: new Proxy({} as MeshDevice['events'], {
@@ -491,5 +497,20 @@ describe('meshtasticRuntimeWireEffects region presets lifecycle', () => {
     emit('onDeviceStatus', DEVICE_DISCONNECTED);
     expect(regionSlice()).toBeUndefined();
     expect(useDeviceStore.getState().devices['id-1'].meshtasticConfigSlices.lora).toBeUndefined();
+  });
+});
+
+describe('meshtasticRuntimeWireEffects onMyNodeInfo', () => {
+  it('does not clear reconnect progress before the RF reconnect runner succeeds', () => {
+    const source = readFileSync(join(__dirname, 'meshtasticRuntimeWireEffects.ts'), 'utf-8');
+    const start = source.indexOf('device.events.onMyNodeInfo.subscribe');
+    expect(start).toBeGreaterThan(-1);
+    const afterHandler = source.indexOf('unsubscribesRef.current.push(unsub2)', start);
+    expect(afterHandler).toBeGreaterThan(start);
+    const body = source.slice(start, afterHandler);
+    expect(body).toContain(
+      "setConnection(identityId, { myNodeNum: info.myNodeNum, status: 'configured' })",
+    );
+    expect(body).not.toContain("setReconnectProgress('meshtastic', null)");
   });
 });

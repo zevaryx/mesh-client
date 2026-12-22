@@ -16,6 +16,7 @@ import {
 } from '@/renderer/lib/reticulum/destHash';
 import { resolveReticulumChatLxmfDestination } from '@/renderer/lib/reticulum/resolveReticulumChatLxmfDest';
 import { reticulumAnnounceAspectLabel } from '@/renderer/lib/reticulum/reticulumAnnounceAspectLabel';
+import { notifyReticulumDestinationVerificationChanged } from '@/renderer/lib/reticulum/reticulumDestinationVerificationEvents';
 import {
   isDefaultReticulumProfileIcon,
   resolveReticulumProfileIconName,
@@ -37,6 +38,7 @@ import {
 import type { TeamLinkCandidate } from '@/renderer/lib/teamRoster/durableKey';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { useBlockStore } from '@/renderer/stores/blockStore';
+import { useFriendsStore } from '@/renderer/stores/friendsStore';
 import { useReticulumIdentityActivityStore } from '@/renderer/stores/reticulumIdentityActivityStore';
 import {
   refreshReticulumPeersFromSidecar,
@@ -80,6 +82,20 @@ export default function ReticulumPeerDetailModal({
 
   const identityId =
     getIdentityIdForProtocol('reticulum') ?? getOfflineIdentityIdForProtocol('reticulum');
+  // Friends key on the LXMF delivery node id (Friends rows open DMs), not the raw path aspect.
+  // Resolve per render: the resolver reads identity activity, which loads asynchronously after
+  // the modal opens (a peerHash-only memo would keep the first, pre-activity answer).
+  const friendIdentityId = getIdentityIdForProtocol('reticulum');
+  const friendDestination = resolveReticulumChatLxmfDestination(peerHash);
+  // Friends are keyed by chat node id, but must not require an already-heard `lxmf.delivery`
+  // aspect: peers discovered via Nomad/telephony/other aspects can be shortlisted now and the
+  // LXMF hash resolves lazily when it is heard.
+  const friendNodeId = reticulumHashToNodeId(peerHash);
+  const isFriend = useFriendsStore((s) =>
+    friendIdentityId != null && friendNodeId != null
+      ? s.isFriend(friendIdentityId, friendNodeId)
+      : false,
+  );
   const isBlocked = useBlockStore((s) => s.isBlocked(peerHash, 'reticulum'));
   const blockContact = useBlockStore((s) => s.block);
   const unblockContact = useBlockStore((s) => s.unblock);
@@ -429,30 +445,29 @@ export default function ReticulumPeerDetailModal({
   };
 
   const saveAsContact = useCallback(async () => {
-    if (!peer) return;
+    if (!peer) {
+      addToast(t('peerDetailModal.saveContactFailed'), 'error');
+      return;
+    }
     setBusy(true);
     try {
       const key = canonicalizeReticulumDestinationHash(peerHash);
       if (!key) {
         console.warn('mcL0571 [ReticulumPeerDetailModal] save contact invalid hash');
+        addToast(t('peerDetailModal.saveContactFailed'), 'error');
         return;
       }
       const label = resolveReticulumPeerLabel(peer, peer.display_name);
-      await window.electronAPI.db.upsertReticulumDestination({
-        destination_hash: key,
-        display_name: label,
-        last_heard: Math.floor(Date.now() / 1000),
-        is_contact: true,
-        favorited: Boolean(peer.favorited),
-      });
+      await useReticulumPeerStore.getState().saveContact(key, { display_name: label });
       registerReticulumDestinationHash(reticulumHashToNodeId(key), key);
       await refreshReticulumPeersFromSidecar();
     } catch (e) {
       console.warn('mcL0572 [ReticulumPeerDetailModal] save contact ' + errLikeToLogString(e));
+      addToast(t('peerDetailModal.saveContactFailed'), 'error');
     } finally {
       setBusy(false);
     }
-  }, [peer, peerHash]);
+  }, [addToast, peer, peerHash, t]);
 
   const handleRemoveContact = useCallback(async () => {
     setBusy(true);
@@ -531,7 +546,16 @@ export default function ReticulumPeerDetailModal({
                 className={peer?.favorited ? 'text-yellow-400' : 'text-muted'}
                 aria-label={t('peerListPanel.toggleFavorite')}
                 onClick={() => {
-                  void toggleFavorite(peerHash, !peer?.favorited);
+                  void (async () => {
+                    try {
+                      await toggleFavorite(peerHash, !peer?.favorited);
+                    } catch (e) {
+                      console.warn(
+                        'mcL1659 [ReticulumPeerDetailModal] toggle favorite ' +
+                          errLikeToLogString(e),
+                      );
+                    }
+                  })();
                 }}
               >
                 <Star className="h-5 w-5" fill={peer?.favorited ? 'currentColor' : 'none'} />
@@ -628,13 +652,17 @@ export default function ReticulumPeerDetailModal({
                   void (async () => {
                     setBusy(true);
                     try {
-                      await window.electronAPI.db.setReticulumDestinationVerified({
+                      const result = await window.electronAPI.db.setReticulumDestinationVerified({
                         destination_hash: peerHash,
                         verified: true,
                         identity_hash: liveIdentityHash,
                       });
+                      if (result.changes === 0) {
+                        throw new Error('verification was not persisted');
+                      }
                       setVerified(true);
                       setVerifiedIdentityHash(liveIdentityHash);
+                      notifyReticulumDestinationVerificationChanged();
                     } catch (err) {
                       console.error(
                         'mcL0574 [ReticulumPeerDetailModal] verify failed: ' +
@@ -656,12 +684,16 @@ export default function ReticulumPeerDetailModal({
                   void (async () => {
                     setBusy(true);
                     try {
-                      await window.electronAPI.db.setReticulumDestinationVerified({
+                      const result = await window.electronAPI.db.setReticulumDestinationVerified({
                         destination_hash: peerHash,
                         verified: false,
                       });
+                      if (result.changes === 0) {
+                        throw new Error('verification was not persisted');
+                      }
                       setVerified(false);
                       setVerifiedIdentityHash(null);
+                      notifyReticulumDestinationVerificationChanged();
                     } catch (err) {
                       console.error(
                         'mcL0575 [ReticulumPeerDetailModal] revoke verify failed: ' +
@@ -846,6 +878,31 @@ export default function ReticulumPeerDetailModal({
             {t('peerDetailModal.removeContact')}
           </button>
         )}
+        {friendIdentityId != null && friendNodeId > 0 ? (
+          <button
+            type="button"
+            disabled={busy}
+            className="border-ink-500 text-ink-200 hover:bg-ink-800 rounded border px-3 py-1.5 text-sm disabled:opacity-40"
+            aria-label={
+              isFriend
+                ? t('friends.removeAria', { name: displayLabel })
+                : t('friends.addAria', { name: displayLabel })
+            }
+            onClick={() => {
+              if (friendIdentityId == null || friendNodeId <= 0) return;
+              if (isFriend) {
+                useFriendsStore.getState().removeFriend(friendIdentityId, friendNodeId);
+                return;
+              }
+              if (friendDestination.status === 'ok') {
+                registerReticulumDestinationHash(friendNodeId, friendDestination.hash);
+              }
+              useFriendsStore.getState().addFriend(friendIdentityId, friendNodeId);
+            }}
+          >
+            {isFriend ? t('friends.removeFromFriends') : t('friends.add')}
+          </button>
+        ) : null}
         <button
           type="button"
           disabled={busy}

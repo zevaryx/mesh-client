@@ -21,14 +21,17 @@ import {
   MESHCORE_CHANNEL_NAME_MAX_LEN,
   meshcoreDeriveChannelKeyHexFromName,
 } from '@/renderer/lib/meshcoreUtils';
+import { requestOpenSetting } from '@/renderer/lib/openSettingRequest';
+import { offerMeshcoreChannelQr } from '@/renderer/lib/qrChannelHandoff';
 import { bytesToHex, hexToBytesExactOrThrow } from '@/shared/hexBytes';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import ScanQrDisclosure from './ScanQrDisclosure';
 import { useToast } from './Toast';
 import { INPUT_BOX_CLASS, NOTICE_CLASS } from './ui/formClasses';
 import { Switch } from './ui/Switch';
 
-interface Props {
+export interface Props {
   channels: readonly { index: number; name: string; secret?: Uint8Array }[];
   disabled: boolean;
   onSetChannel: (index: number, name: string, secret: Uint8Array) => Promise<void>;
@@ -292,18 +295,34 @@ export default function MeshcoreChatChannelManager({
                   onDecoded={async (text) => {
                     const decoded = classifyMeshcoreQr(text);
                     if (decoded.kind === 'meshcoreChannelAdd') {
-                      setPrivateChannel(true);
-                      setName(decoded.name);
-                      setKeyHex(decoded.secretHex);
-                      setFeedback({
-                        message: t('qrIngest.meshcoreChannelPrefill'),
-                        type: 'success',
+                      requestOpenSetting({ slot: 'Radio', id: 'radio.channels.meshcoreScan' });
+                      const outcome = await offerMeshcoreChannelQr({
+                        name: decoded.name,
+                        secretHex: decoded.secretHex,
+                        ...(decoded.regionScope !== undefined
+                          ? { regionScope: decoded.regionScope }
+                          : {}),
                       });
+                      if (outcome === 'alreadyPending') {
+                        addToast(t('qrIngest.meshcoreChannelAlreadyPending'), 'info');
+                        return;
+                      }
+                      if (outcome === 'rejected') {
+                        addToast(t('qrIngest.meshcoreChannelImportFailed'), 'error');
+                        return;
+                      }
+                      if (outcome === 'deferred') {
+                        addToast(t('qrIngest.meshcoreChannelPending'), 'info');
+                      }
+                      closeDialog();
                       return;
                     }
                     if (decoded.kind === 'meshcoreContactAdd' && onImportContactFromQr) {
                       const result = await onImportContactFromQr(text);
-                      addToast(t(result.toastKey), result.ok ? 'success' : 'error');
+                      addToast(
+                        t(asAppTranslationKey(result.toastKey)),
+                        result.ok ? 'success' : 'error',
+                      );
                       return;
                     }
                     addToast(t('qrIngest.unknownLink'), 'error');

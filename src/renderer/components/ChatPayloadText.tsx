@@ -11,6 +11,7 @@ import {
   RncpControlChip,
   SignalReportChip,
 } from '@/renderer/components/chat/ChatStructuredPayloads';
+import { ContactTupleCard } from '@/renderer/components/chat/ContactTupleCard';
 import { buildStaticTileUrl, parseLocationMessage } from '@/renderer/lib/chatLocationUtils';
 import { parseChatMarkdown, renderChatMarkdownNodes } from '@/renderer/lib/chatMarkdown';
 import { isSafeChatUrl, parseChatMentionSegments } from '@/renderer/lib/chatMentionSegments';
@@ -27,8 +28,14 @@ import {
   meshcoreGiphyPageUrl,
   parseMeshcoreGifId,
 } from '@/renderer/lib/meshcoreGifWire';
+import { stripSarnegTag } from '@/renderer/lib/sarneg/codec';
 import { parseSignalReport } from '@/renderer/lib/signalReportParse';
 import { isLikelyDirectImageUrl } from '@/shared/chatDirectImageUrl';
+import {
+  findContactTuples,
+  type MeshcoreContactTuple,
+  stripContactTuples,
+} from '@/shared/meshcoreContactTuple';
 import { classifyRncpControlBody, stripRncpSentinels } from '@/shared/rncpRequestEnable';
 
 function highlightCaseInsensitive(text: string, query: string): ReactNode {
@@ -81,11 +88,14 @@ function fetchLinkPreviewDeduped(url: string): Promise<LinkPreviewData | null> {
   }
   const pending = window.electronAPI.chat.linkPreview.fetch(url);
   linkPreviewFetchByUrl.set(url, pending);
-  void pending.finally(() => {
+  const cleanup = () => {
     if (linkPreviewFetchByUrl.get(url) === pending) {
       linkPreviewFetchByUrl.delete(url);
     }
-  });
+  };
+  // Handle both outcomes on the derived promise so failures do not become unhandled
+  // rejections; the caller still observes rejection via the returned `pending` promise.
+  void pending.then(cleanup, cleanup);
   return pending;
 }
 
@@ -293,6 +303,12 @@ export interface ChatPayloadTextProps {
   rncpControlEnabled?: boolean;
   /** Sender is a detected bot; hides its `[1a2b] ` request token even on unrecognized replies. */
   senderIsBot?: boolean;
+  /** Reach-check code prefixes (App → Reach check); defaults to the saved setting. */
+  healthCheckPrefixes?: readonly string[];
+  /** MeshCore only: render `<key:type:name>` contact tuples as cards. */
+  contactTuplesEnabled?: boolean;
+  /** Called when the user presses Add on a contact card. */
+  onAddContactCard?: (tuple: MeshcoreContactTuple) => Promise<boolean> | boolean;
 }
 
 /**
@@ -306,27 +322,50 @@ export function ChatPayloadText({
   onContentResize,
   rncpControlEnabled = false,
   senderIsBot = false,
+  healthCheckPrefixes,
+  contactTuplesEnabled = false,
+  onAddContactCard,
 }: ChatPayloadTextProps) {
   const { t } = useTranslation();
-  const gifId = parseMeshcoreGifId(text);
+  const allContactTuples = contactTuplesEnabled
+    ? findContactTuples(text, Number.MAX_SAFE_INTEGER)
+    : [];
+  const contactTuples = allContactTuples.slice(0, 4);
+  const hasContactTupleOverflow = allContactTuples.length > contactTuples.length;
+  const contentText = contactTuples.length > 0 ? stripContactTuples(text) : text;
+  const contactCards =
+    contactTuples.length > 0 && onAddContactCard ? (
+      <div className="mt-1 space-y-1">
+        {contactTuples.map((tuple) => (
+          <ContactTupleCard
+            key={`${tuple.publicKeyHex}-${tuple.type}`}
+            tuple={tuple}
+            onAdd={onAddContactCard}
+          />
+        ))}
+      </div>
+    ) : null;
+  const gifId = hasContactTupleOverflow ? null : parseMeshcoreGifId(contentText);
   if (gifId) {
     return (
       <div>
         <MeshcoreGifEmbed gifId={gifId} query={query} onContentResize={onContentResize} />
+        {contactCards}
       </div>
     );
   }
-  const rncpKind = rncpControlEnabled ? classifyRncpControlBody(text) : null;
+  const rncpKind = rncpControlEnabled ? classifyRncpControlBody(contentText) : null;
   if (!rncpKind) {
-    const droneReport = parseDroneReport(text);
+    const droneReport = hasContactTupleOverflow ? null : parseDroneReport(contentText);
     if (droneReport) {
       return (
         <div>
           <DroneReportCard report={droneReport} onContentResize={onContentResize} />
+          {contactCards}
         </div>
       );
     }
-    const location = parseLocationMessage(text);
+    const location = hasContactTupleOverflow ? null : parseLocationMessage(contentText);
     if (location) {
       return (
         <div>
@@ -337,20 +376,36 @@ export function ChatPayloadText({
             query={query}
             onContentResize={onContentResize}
           />
+          {contactCards}
         </div>
       );
     }
   }
-  const signalReport = rncpKind ? null : (parseSignalReport(text) ?? parseHopReport(text));
+  const signalReport = rncpKind
+    ? null
+    : (parseSignalReport(contentText) ?? parseHopReport(contentText));
   const botSignalReport = signalReport && !isHumanSignalSource(signalReport.source);
-  const firmwareBotReply = rncpKind ? null : parseFirmwareBotReply(text);
-  const healthCheckCode = rncpKind ? null : parseHealthCheckCode(text);
-  let displayText = rncpKind ? stripRncpSentinels(text) : text;
+  const firmwareBotReply = rncpKind ? null : parseFirmwareBotReply(contentText);
+  const healthCheckCode = rncpKind ? null : parseHealthCheckCode(contentText, healthCheckPrefixes);
+  let displayText = rncpKind ? stripRncpSentinels(contentText) : contentText;
   if (!rncpKind && (senderIsBot || botSignalReport || firmwareBotReply)) {
     displayText = stripFirmwareBotRequestToken(displayText).body;
   }
   const segments = parseChatMentionSegments(displayText);
-  const urlSegments = segments.filter((seg) => seg.kind === 'url');
+  const sarnegTagged = stripSarnegTag(contentText).tagged;
+  const previewUrls = sarnegTagged
+    ? []
+    : Array.from(
+        new Set(
+          segments
+            .filter(
+              (seg): seg is Extract<typeof seg, { kind: 'url' | 'mdlink' }> =>
+                seg.kind === 'url' || seg.kind === 'mdlink',
+            )
+            .map((seg) => seg.url)
+            .filter((url) => isSafeChatUrl(url)),
+        ),
+      );
 
   return (
     <div>
@@ -368,6 +423,27 @@ export function ChatPayloadText({
                 @{highlightCaseInsensitive(seg.label, query)}
               </span>
             ) : null
+          ) : seg.kind === 'mdlink' ? (
+            isSafeChatUrl(seg.url) ? (
+              <a
+                key={`ml-${i}`}
+                href={seg.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-bright-green underline hover:brightness-110"
+                title={seg.url}
+              >
+                {renderChatMarkdownNodes(
+                  parseChatMarkdown(seg.label),
+                  `ml-${i}`,
+                  query.trim() ? (chunk) => highlightCaseInsensitive(chunk, query) : undefined,
+                )}
+              </a>
+            ) : (
+              <span key={`ml-${i}`} className="break-all whitespace-pre-wrap">
+                {highlightCaseInsensitive(`[${seg.label}](${seg.url})`, query)}
+              </span>
+            )
           ) : seg.kind === 'url' ? (
             isSafeChatUrl(seg.url) ? (
               <a
@@ -390,19 +466,20 @@ export function ChatPayloadText({
               {renderChatMarkdownNodes(
                 parseChatMarkdown(seg.text),
                 `t-${i}`,
-                query.trim() ? (text) => highlightCaseInsensitive(text, query) : undefined,
+                query.trim() ? (chunk) => highlightCaseInsensitive(chunk, query) : undefined,
               )}
             </span>
           ),
         )}
       </div>
+      {contactCards}
       {signalReport && <SignalReportChip report={signalReport} />}
       {firmwareBotReply && <FirmwareBotReplyCard reply={firmwareBotReply} />}
       {healthCheckCode && <HealthCheckCodeChip code={healthCheckCode} />}
-      {urlSegments.length > 0 && (
+      {previewUrls.length > 0 && (
         <div className="space-y-2">
-          {urlSegments.map((seg) => (
-            <HttpsLinkPreview key={seg.url} url={seg.url} onContentResize={onContentResize} />
+          {previewUrls.map((url) => (
+            <HttpsLinkPreview key={url} url={url} onContentResize={onContentResize} />
           ))}
         </div>
       )}

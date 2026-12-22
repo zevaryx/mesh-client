@@ -85,6 +85,7 @@ export function decodeMeshtasticTextPacket(raw: unknown): DomainEvent[] {
         rxSnr: p.rxSnr,
         rxRssi: p.rxRssi,
         ...(hopCount != null ? { hopCount } : {}),
+        ...(p.viaMqtt === true ? { viaMqtt: true } : {}),
         replyTo: rawReplyId ? String(rawReplyId) : undefined,
         tapback: data.emoji != null ? data.emoji !== 0 : undefined,
       },

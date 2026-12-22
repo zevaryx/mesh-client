@@ -61,13 +61,17 @@ describe('i18n-auto-translate-write-subprocess', () => {
 
     // Deny create in the locale dir so mkdtemp beside outPath fails before replace.
     chmodSync(localeDir, 0o555);
+    // Root ignores the mode bits, so as root (containers) run the writer as an unprivileged user.
+    const isRoot = process.getuid?.() === 0;
+    if (isRoot) chmodSync(localesRoot, 0o755);
 
     const res = spawnSync(process.execPath, [SCRIPT, localesRoot, outPath], {
       input: '{\n  "ok": false\n}\n',
       encoding: 'utf8',
+      ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
     });
     expect(res.status).not.toBe(0);
-    expect(res.stderr.length).toBeGreaterThan(0);
+    expect(res.stderr).toContain('mesh-i18n-write-');
 
     chmodSync(localeDir, 0o755);
     expect(readFileSync(outPath, 'utf8')).toBe(existing);

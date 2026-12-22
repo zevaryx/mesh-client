@@ -2,7 +2,11 @@
  * MeshCom chat destination → channel index (ALL / GRC group / DM).
  */
 
-import { callsignToNodeId, normalizeMeshcomCallsign } from './meshcomCallsign';
+import {
+  callsignToNodeId,
+  MESHCOM_EXTUDP_DST_MAX_LEN,
+  normalizeMeshcomCallsign,
+} from './meshcomCallsign';
 
 export interface MeshcomDestResolved {
   /** Wire destination: `*`, decimal group id, or callsign. */
@@ -41,6 +45,32 @@ export function resolveMeshcomDestination(dest: string | undefined | null): Mesh
     return { wireDest: '*', channelIndex: 0, toNodeId: 0 };
   }
   return { wireDest: call, channelIndex: -1, toNodeId: callsignToNodeId(call) };
+}
+
+/**
+ * True when an inbound wire destination should create a chat row for this node.
+ * Matches Heltec display/BLE gating (not the raw ExtUDP/KISS flood):
+ * ALL (`*`), booked GRC ids (empty listen list ⇒ all GRCs), or DM to our operator callsign.
+ */
+export function meshcomDestinationIsForNode(
+  dest: string | undefined | null,
+  opts: {
+    operatorCallsign: string;
+    listenGroupIds: readonly number[];
+  },
+): boolean {
+  const resolved = resolveMeshcomDestination(dest);
+  if (resolved.channelIndex === 0) return true;
+  if (resolved.channelIndex > 0) {
+    if (opts.listenGroupIds.length === 0) return true;
+    return opts.listenGroupIds.includes(resolved.channelIndex);
+  }
+  const local = normalizeMeshcomCallsign(opts.operatorCallsign);
+  if (!local) return false;
+  // Truncate to the 9-character EXTUDP dst, then normalize again the way the
+  // decoder does, so a cut SSID (`OE1ABCDE-`) becomes `OE1ABCDE`.
+  const wireLocal = normalizeMeshcomCallsign(local.slice(0, MESHCOM_EXTUDP_DST_MAX_LEN));
+  return resolved.wireDest === local || (wireLocal !== '' && resolved.wireDest === wireLocal);
 }
 
 /**

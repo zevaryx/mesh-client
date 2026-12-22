@@ -2,25 +2,31 @@
  * Shared MeshCore / Meshtastic / MeshCom TCP socket bridge.
  *
  * Separate `createTcpBridge` instances keep independent sockets so stacks can
- * stay connected. The only intentional protocol fork is `writeMissing`:
- * MeshCore/MeshCom reject a missing socket; Meshtastic resolves `'no-socket'`.
+ * stay connected. Production bridges resolve `'no-socket'` for an expected missing-socket
+ * write race; preload maps that sentinel to the renderer's rejection so Electron does not log
+ * a handler error.
+ *
+ * Production ships this as sibling `tcp-bridge.js` so subnet-mismatch warn and the
+ * socket machinery stay out of measured index.js.
  */
 
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import net from 'net';
+import WebSocket from 'ws';
 
 import { formatHostForSocket } from '../../shared/connectHost';
+import { normalizeCompanionWsUrl } from '../../shared/wsEndpoint';
 import {
   clearLiveSessionMeter,
   noteLiveSessionData,
   noteLiveSessionWrite,
   resetLiveSessionMeter,
 } from '../live-session-meter';
+import { clearSubnetMismatchLatch, maybeWarnSubnetMismatch } from '../localSubnetWarn';
 import { logDeviceConnection, sanitizeLogMessage } from '../log-service';
 import type { MeshtasticLinkInfo, MeshtasticLinkTarget } from '../meshtastic-backend/linkTarget';
 import { meshtasticTcpWriteErrorIsNoSocket } from '../meshtasticTcpWriteResult';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { assertIpcSender } from '../validate-ipc-sender';
 
 export type TcpBridgeProtocol = 'meshcore' | 'meshtastic' | 'meshcom';
 export type TcpBridgeWriteMissing = 'reject' | 'no-socket';
@@ -77,6 +83,8 @@ export interface TcpBridgeDeps {
   getMainWindow: () => RendererPushTarget | null;
   validateHost: (host: unknown) => asserts host is string;
   tap?: TcpBridgeTap;
+  /** Main-owned sender guard (includes session:clearData fence) — do not import validate-ipc-sender here. */
+  assertIpcSender: (event: IpcMainInvokeEvent, channel: string) => void;
 }
 
 export interface TcpBridgeHandlers {
@@ -99,11 +107,15 @@ export interface TcpBridgeRegisterDeps {
   meshtasticTap?: TcpBridgeTap | undefined;
   /** Headless shared viewing (`ipc/linkSharing.ts`); MeshCore has no ingest tap of its own. */
   meshcoreTap?: TcpBridgeTap;
+  /** Hands the caller {@link connectTcpFromMain} (desktop loads this module as a sibling bundle). */
+  onConnectFromMain?: ((connect: typeof connectTcpFromMain) => void) | undefined;
+  assertIpcSender: (event: IpcMainInvokeEvent, channel: string) => void;
 }
 
 export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
   const { protocol, writeMissing, getMainWindow, tap } = deps;
   const validateHost: (host: unknown) => asserts host is string = deps.validateHost;
+  const assertIpcSender = deps.assertIpcSender;
   let activeSocket: net.Socket | null = null;
 
   const connectChannel = `${protocol}:tcp-connect`;
@@ -160,6 +172,8 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
         tap?.onClose();
       }
       const socketHost = formatHostForSocket(host);
+      // Warn (non-blocking) when the radio IP is outside every local prefix — e.g. Wi-Fi roam.
+      maybeWarnSubnetMismatch({ protocol, host: socketHost, getMainWindow });
       const socket = new net.Socket();
       // MeshCore Open / official companion TCP clients use TCP_NODELAY; Node defaults can
       // Nagle-batch small companion RPCs and OpenHop peers often FIN mid-init.
@@ -178,6 +192,7 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
       }, TCP_BRIDGE_CONNECT_TIMEOUT_MS);
       socket.connect(p, socketHost, () => {
         clearTimeout(connectTimeout);
+        clearSubnetMismatchLatch(protocol);
         console.debug('[IPC]', connectChannel, 'connected to', sanitizeLogMessage(socketHost), p);
         logDeviceConnection(
           `transport=tcp stack=${protocol} host=${sanitizeLogMessage(socketHost)} port=${p}`,
@@ -366,6 +381,195 @@ export function createTcpBridge(deps: TcpBridgeDeps): TcpBridgeHandlers {
   return { connect, write, disconnect, destroyForQuit };
 }
 
+const MESHCORE_WS_CONNECT_TIMEOUT_MS = 20_000;
+
+interface MeshcoreWsBridgeHandlers {
+  connect: (event: IpcMainInvokeEvent, rawUrl: string) => Promise<void>;
+  write: (
+    event: IpcMainInvokeEvent,
+    bytes: number[],
+  ) => Promise<'no-socket' | undefined> | 'no-socket';
+  disconnect: (event: IpcMainInvokeEvent) => void;
+  destroyForQuit: (logLabel: string) => void;
+}
+
+/** Plain ws:// LAN companion bridge (main process owns the socket; CSP has no scheme-wide ws:). */
+function createMeshcoreWsBridge(deps: {
+  getMainWindow: () => RendererPushTarget | null;
+  assertIpcSender: (event: IpcMainInvokeEvent, channel: string) => void;
+}): MeshcoreWsBridgeHandlers {
+  let activeWs: WebSocket | null = null;
+  let rejectPendingConnect: ((err: Error) => void) | null = null;
+
+  const teardownSocket = (
+    socket: WebSocket,
+    reason: string,
+    mode: 'close' | 'terminate',
+    logLabel: string,
+  ): void => {
+    const rejectPending = rejectPendingConnect;
+    rejectPendingConnect = null;
+    rejectPending?.(new Error(reason));
+    clearLiveSessionMeter('meshcore');
+    try {
+      socket.removeAllListeners();
+      socket.on('error', () => {});
+      if (mode === 'close' && socket.readyState === WebSocket.OPEN) {
+        socket.close();
+      } else {
+        socket.terminate();
+      }
+    } catch (err: unknown) {
+      console.debug(logLabel, sanitizeLogMessage(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const connect = (event: IpcMainInvokeEvent, rawUrl: string): Promise<void> => {
+    deps.assertIpcSender(event, 'meshcore:ws-connect');
+    return new Promise<void>((resolve, reject) => {
+      const url = normalizeCompanionWsUrl(rawUrl, { defaultPort: '8765', requireRootPath: true });
+      if (!url) {
+        reject(new Error('meshcore:ws-connect: invalid companion WebSocket URL'));
+        return;
+      }
+      if (activeWs) {
+        const prev = activeWs;
+        activeWs = null;
+        teardownSocket(
+          prev,
+          'meshcore:ws-connect: superseded by a newer connection',
+          'terminate',
+          '[IPC] meshcore:ws-connect replace failed:',
+        );
+      }
+      const socket = new WebSocket(url, {
+        handshakeTimeout: MESHCORE_WS_CONNECT_TIMEOUT_MS,
+        maxPayload: TCP_BRIDGE_DATA_MAX_BYTES,
+      });
+      activeWs = socket;
+      let settled = false;
+      const finishReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (rejectPendingConnect === finishReject) rejectPendingConnect = null;
+        if (activeWs === socket) {
+          activeWs = null;
+          clearLiveSessionMeter('meshcore');
+        }
+        reject(err);
+      };
+      rejectPendingConnect = finishReject;
+      socket.on('open', () => {
+        if (settled) return;
+        settled = true;
+        if (rejectPendingConnect === finishReject) rejectPendingConnect = null;
+        const parsed = new URL(url);
+        console.debug('[IPC] meshcore:ws-connect connected');
+        logDeviceConnection(
+          `transport=ws stack=meshcore host=${sanitizeLogMessage(parsed.hostname)} port=${parsed.port || '8765'}`,
+          'meshcore',
+        );
+        resetLiveSessionMeter('meshcore');
+        resolve();
+      });
+      socket.on('message', (data: unknown) => {
+        let buf: Buffer;
+        if (Buffer.isBuffer(data)) buf = data;
+        else if (Array.isArray(data))
+          buf = Buffer.concat(data.map((part) => Buffer.from(part as Uint8Array)));
+        else if (data instanceof ArrayBuffer) buf = Buffer.from(data);
+        else if (ArrayBuffer.isView(data))
+          buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        else buf = Buffer.from(String(data), 'utf8');
+        if (buf.length > TCP_BRIDGE_DATA_MAX_BYTES) {
+          console.debug('[IPC] meshcore:ws message oversized; dropping socket');
+          try {
+            socket.terminate();
+          } catch (e: unknown) {
+            console.debug(
+              '[IPC] meshcore:ws terminate after oversize failed:',
+              sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+            );
+          }
+          return;
+        }
+        if (activeWs === socket) {
+          noteLiveSessionData('meshcore');
+          deps.getMainWindow()?.webContents.send('meshcore:ws-data', new Uint8Array(buf));
+        }
+      });
+      socket.on('close', () => {
+        if (!settled) finishReject(new Error('meshcore:ws-connect: closed before open'));
+        if (activeWs === socket) {
+          activeWs = null;
+          clearLiveSessionMeter('meshcore');
+          deps.getMainWindow()?.webContents.send('meshcore:ws-disconnected');
+        }
+      });
+      socket.on('error', (err: Error) => {
+        console.debug('[IPC] meshcore:ws-connect error:', sanitizeLogMessage(err.message));
+        finishReject(err);
+      });
+    });
+  };
+
+  const write = (
+    event: IpcMainInvokeEvent,
+    bytes: number[],
+  ): Promise<'no-socket' | undefined> | 'no-socket' => {
+    deps.assertIpcSender(event, 'meshcore:ws-write');
+    if (!Array.isArray(bytes) || bytes.length > TCP_BRIDGE_WRITE_MAX_BYTES) {
+      return Promise.reject(new Error('meshcore:ws-write: invalid or oversized payload'));
+    }
+    if (!bytes.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+      return Promise.reject(new Error('meshcore:ws-write: byte values must be integers 0-255'));
+    }
+    const socket = activeWs;
+    if (socket?.readyState !== WebSocket.OPEN) {
+      console.debug('[IPC] meshcore:ws-write: no active socket');
+      return 'no-socket';
+    }
+    return new Promise<'no-socket' | undefined>((resolve, reject) => {
+      socket.send(new Uint8Array(bytes), (err) => {
+        if (err) {
+          console.debug('[IPC] meshcore:ws-write error:', sanitizeLogMessage(err.message));
+          reject(err);
+        } else {
+          if (activeWs === socket) noteLiveSessionWrite('meshcore');
+          resolve(undefined);
+        }
+      });
+    });
+  };
+
+  const disconnect = (event: IpcMainInvokeEvent): void => {
+    deps.assertIpcSender(event, 'meshcore:ws-disconnect');
+    const socket = activeWs;
+    if (!socket) return;
+    activeWs = null;
+    teardownSocket(
+      socket,
+      'meshcore:ws-connect: disconnected before open',
+      'close',
+      '[IPC] meshcore:ws-disconnect failed:',
+    );
+  };
+
+  const destroyForQuit = (logLabel: string): void => {
+    const socket = activeWs;
+    if (!socket) return;
+    activeWs = null;
+    teardownSocket(
+      socket,
+      'meshcore:ws-connect: closed for quit',
+      'terminate',
+      `[main] ${logLabel}:`,
+    );
+  };
+
+  return { connect, write, disconnect, destroyForQuit };
+}
+
 const registeredBridges: TcpBridgeHandlers[] = [];
 const registeredByProtocol: Partial<Record<TcpBridgeProtocol, TcpBridgeHandlers>> = {};
 
@@ -384,15 +588,17 @@ export function connectTcpFromMain(
 export function connectMeshtasticTcpFromMain(host: string, port: number): Promise<void> {
   return connectTcpFromMain('meshtastic', host, port);
 }
+const registeredWsBridges: MeshcoreWsBridgeHandlers[] = [];
 
 /** Register both protocol bridges. Channel name literals keep check:ipc-contract aligned. */
 export function registerTcpBridgeIpcHandlers(deps: TcpBridgeRegisterDeps): void {
   const meshcore = createTcpBridge({
     protocol: 'meshcore',
-    writeMissing: 'reject',
+    writeMissing: 'no-socket',
     getMainWindow: deps.getMainWindow,
     validateHost: deps.validateHost,
     tap: deps.meshcoreTap,
+    assertIpcSender: deps.assertIpcSender,
   });
   ipcMain.handle('meshcore:tcp-connect', meshcore.connect);
   ipcMain.handle('meshcore:tcp-write', meshcore.write);
@@ -404,6 +610,7 @@ export function registerTcpBridgeIpcHandlers(deps: TcpBridgeRegisterDeps): void 
     getMainWindow: deps.getMainWindow,
     validateHost: deps.validateHost,
     tap: deps.meshtasticTap,
+    assertIpcSender: deps.assertIpcSender,
   });
   ipcMain.handle('meshtastic:tcp-connect', meshtastic.connect);
   ipcMain.handle('meshtastic:tcp-write', meshtastic.write);
@@ -411,9 +618,10 @@ export function registerTcpBridgeIpcHandlers(deps: TcpBridgeRegisterDeps): void 
 
   const meshcom = createTcpBridge({
     protocol: 'meshcom',
-    writeMissing: 'reject',
+    writeMissing: 'no-socket',
     getMainWindow: deps.getMainWindow,
     validateHost: deps.validateHost,
+    assertIpcSender: deps.assertIpcSender,
   });
   ipcMain.handle('meshcom:tcp-connect', meshcom.connect);
   ipcMain.handle('meshcom:tcp-write', meshcom.write);
@@ -423,11 +631,24 @@ export function registerTcpBridgeIpcHandlers(deps: TcpBridgeRegisterDeps): void 
   registeredByProtocol.meshcore = meshcore;
   registeredByProtocol.meshtastic = meshtastic;
   registeredByProtocol.meshcom = meshcom;
+  deps.onConnectFromMain?.(connectTcpFromMain);
+
+  const wsBridge = createMeshcoreWsBridge({
+    getMainWindow: deps.getMainWindow,
+    assertIpcSender: deps.assertIpcSender,
+  });
+  ipcMain.handle('meshcore:ws-connect', wsBridge.connect);
+  ipcMain.handle('meshcore:ws-write', wsBridge.write);
+  ipcMain.handle('meshcore:ws-disconnect', wsBridge.disconnect);
+  registeredWsBridges.push(wsBridge);
 }
 
 /** Destroy both protocol sockets on quit / will-quit. */
 export function destroyRegisteredTcpBridgeSockets(logLabel: string): void {
   for (const bridge of registeredBridges) {
+    bridge.destroyForQuit(logLabel);
+  }
+  for (const bridge of registeredWsBridges) {
     bridge.destroyForQuit(logLabel);
   }
 }

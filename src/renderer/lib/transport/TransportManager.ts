@@ -6,8 +6,10 @@ import { toMeshtasticChannelNumber } from '@/renderer/lib/meshtastic/meshtasticC
 import { humanizeMeshtasticSdkQueueRejectionError } from '@/renderer/lib/meshtastic/meshtasticSdkRoutingErrorLog';
 import {
   loadMeshtasticMqttManualChannelPsks,
+  meshtasticOwnMqttPublishPlan,
   resolveMeshtasticMqttPublishFieldsForChannel,
 } from '@/renderer/lib/meshtasticMqttPublish';
+import { isMeshtasticMqttUplinkAvailable } from '@/renderer/stores/meshtasticMqttFeedStatusStore';
 import { MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } from '@/shared/reactionEmoji';
 
 import type { StatusUpdateEvent } from './types';
@@ -59,8 +61,26 @@ export class TransportManager {
       deviceRef.current ? undefined : { preferManualOverRadio: true },
     );
     const mqttReady =
-      from > 0 && mqttStatusRef.current === 'connected' && Boolean(mqttFields.channelName);
-    const shouldMqtt = mqttReady && (Boolean(chCfg?.uplinkEnabled) || !deviceRef.current);
+      from > 0 &&
+      isMeshtasticMqttUplinkAvailable(
+        mqttStatusRef.current,
+        deviceRef.current != null,
+        destination,
+      ) &&
+      Boolean(mqttFields.channelName);
+    const mqttPlan = meshtasticOwnMqttPublishPlan({
+      uplinkEnabled: Boolean(chCfg?.uplinkEnabled),
+      destination,
+    });
+    const shouldMqtt = mqttReady && mqttPlan.publish;
+    if (!shouldMqtt && !deviceRef.current) {
+      onStatusUpdateRef.current({
+        tempId,
+        transport: 'mqtt',
+        status: 'failed',
+        error: 'Not connected',
+      });
+    }
     // ── MQTT transport (path 1) ──────────────────────────────────────────────
     if (shouldMqtt) {
       window.electronAPI.mqtt
@@ -72,6 +92,7 @@ export class TransportManager {
           channelName: mqttFields.channelName,
           pskBase64: mqttFields.pskBase64,
           publishJsonMirror: mqttFields.publishJsonMirror,
+          primaryOnly: mqttPlan.primaryOnly,
           ...(tapback ? { emoji: MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } : {}),
           ...(replyId != null ? { replyId } : {}),
         })

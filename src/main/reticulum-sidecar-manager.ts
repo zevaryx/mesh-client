@@ -17,6 +17,10 @@ import {
   RETICULUM_PROXY_MAX_RESPONSE_BYTES,
   RETICULUM_WS_MAX_MESSAGE_BYTES,
 } from '../shared/reticulumProxyLimits';
+import {
+  isReticulumStartAbortError,
+  reticulumStartAbortError,
+} from '../shared/reticulumStartAbort';
 import { MS_PER_SECOND } from '../shared/timeConstants';
 import { fetchErrorDetail } from './gatt-sidecar-proxy';
 import { sanitizeLogMessage } from './log-service';
@@ -60,7 +64,13 @@ const SIDECAR_CAPABILITY_SESSION_ID_BYTES = 16;
 const PATH_CAPABILITY_MINT_PATH = '/api/v1/internal/path-capabilities';
 
 export type ReticulumPathCapabilityOperation =
-  'rncp_send' | 'rncp_fetch' | 'rncp_listener' | 'nomad_content_source';
+  | 'rncp_send'
+  | 'rncp_fetch'
+  | 'rncp_listener'
+  | 'nomad_content_source'
+  | 'rngit_clone'
+  | 'rngit_release_download'
+  | 'rngit_host_content_source';
 
 /** Generate the per-process bearer credential delivered through the child's private stdin. */
 export function createReticulumSidecarAuthToken(): string {
@@ -113,12 +123,16 @@ export function sidecarChildEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+function isSidecarExitDiagnostic(message: string | undefined): message is string {
+  return message != null && /^(exit |signal |spawn )/.test(message);
+}
+
 /** Prefer a prior child-exit reason over a bare undici "fetch failed" health-poll message. */
 export function preferSidecarExitErrorOverFetch(
   exitLastError: string | undefined,
   pollError: unknown,
 ): string {
-  if (exitLastError && /^(exit |signal )/.test(exitLastError)) {
+  if (isSidecarExitDiagnostic(exitLastError)) {
     return exitLastError;
   }
   const pollMsg = pollError instanceof Error ? pollError.message : String(pollError);
@@ -210,6 +224,10 @@ async function pollSidecarHealth(
   opts?: {
     isAlive?: () => boolean;
     getExitError?: () => string | undefined;
+    /** Child exit and stdio drain finished — no further diagnostic is coming. */
+    isExitFinalized?: () => boolean;
+    /** Tagged abort to surface when the exit was requested (Stop/quit), not a crash. */
+    exitAbort?: () => Error;
   },
 ): Promise<ReticulumStatusResponse> {
   const url = `http://127.0.0.1:${port}/api/v1/status`;
@@ -218,16 +236,18 @@ async function pollSidecarHealth(
 
   while (Date.now() < deadline) {
     const exitError = opts?.getExitError?.();
-    if (exitError && /^(exit |signal )/.test(exitError)) {
+    if (isSidecarExitDiagnostic(exitError)) {
       throw new Error(exitError);
     }
     if (opts?.isAlive && !opts.isAlive()) {
-      // Exit seen but drain may still be finalizing the child-local diagnostic — wait.
-      if (!exitError) {
-        await new Promise((r) => setTimeout(r, HEALTH_POLL_INTERVAL_MS));
-        continue;
+      // Requested stop: the child is gone and its output is drained, so there is no crash
+      // diagnostic to wait for. End the poll now instead of burning the health deadline.
+      if (opts.isExitFinalized?.()) {
+        throw opts.exitAbort?.() ?? new Error('sidecar exited during start');
       }
-      throw new Error(exitError);
+      // Exit seen but drain may still be finalizing the child-local diagnostic — wait.
+      await new Promise((r) => setTimeout(r, HEALTH_POLL_INTERVAL_MS));
+      continue;
     }
     try {
       const res = await fetch(url, {
@@ -289,8 +309,18 @@ export class ReticulumSidecarManager extends EventEmitter {
    * Bumped on stop so late completions cannot revive an aborted start.
    */
   private startAttemptGeneration = 0;
+  /** Monotonic per-spawn generation fencing delayed exit/close/stdio callbacks from prior children. */
+  private childGeneration = 0;
+  /** Sticky latch set by stop({ forQuit: true }) so watchdog restarts never resurrect a quitting process. */
+  private quitting = false;
   /** Latched by stop({ forQuit: true }) so an in-flight graceful stop escalates to quit speed. */
   private quitFastRequested = false;
+  /**
+   * Set when this child's death was requested (Stop/quit). Its exit is expected, so the
+   * SIGTERM must not be reported as a crash with the recent sidecar output attached.
+   * Reset for every new spawn.
+   */
+  private exitRequested = false;
   /** Aborts an in-flight prepare-stop fetch when quit escalates a graceful stop. */
   private stopPrepareAbort: AbortController | null = null;
   /** Shortens the SIGTERM grace of an in-flight stop when quit escalates it. */
@@ -586,6 +616,9 @@ export class ReticulumSidecarManager extends EventEmitter {
       }
       return status;
     }
+    if (this.quitting) {
+      throw reticulumStartAbortError('quit', 'stop requested for quit');
+    }
     this.startAbortRequested = false;
     this.quitFastRequested = false;
     this.startPromise = this.startOnce(opts, bleOnly).finally(() => {
@@ -597,7 +630,11 @@ export class ReticulumSidecarManager extends EventEmitter {
   /** Abort in-flight start at await checkpoints (cargo / pre-spawn). */
   private throwIfStartAborted(generation = this.startAttemptGeneration): void {
     if (!this.startAbortRequested && generation === this.startAttemptGeneration) return;
-    throw new Error('RETICULUM_SIDECAR_START_ABORTED: stop requested during start');
+    // A quit aborts an in-flight start too; tag it so shutdown stays quiet at the IPC layer.
+    if (this.quitting || this.quitFastRequested) {
+      throw reticulumStartAbortError('quit', 'stop requested for quit');
+    }
+    throw reticulumStartAbortError('stop', 'stop requested during start');
   }
 
   private async startOnce(
@@ -715,11 +752,15 @@ export class ReticulumSidecarManager extends EventEmitter {
       `${JSON.stringify({ auth_token: authToken, capability_issuer_token: capabilityIssuerToken, capability_session_id: capabilitySessionId })}\n`,
     );
     this.proc = proc;
+    const childGen = ++this.childGeneration;
+    const isCurrentChild = (): boolean => childGen === this.childGeneration;
     this.bleOnly = bleOnly;
     this.tcpReadErrorDedupe.reset();
     this.recentSidecarOutput = [];
+    this.exitRequested = false;
     // Child-local exit diagnostic — do not read this._status.lastError (prior spawn poison).
     let childExitError: string | undefined;
+    let spawnError: string | undefined;
     let pendingExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
     let stdoutEnded = proc.stdout == null;
     let stderrEnded = proc.stderr == null;
@@ -731,6 +772,7 @@ export class ReticulumSidecarManager extends EventEmitter {
     // tracing-subscriber fmt() writes stderr (no with_writer). validate-config JSON
     // owns stdout, so both pipes share this line filter and the TCP read-error dedupe.
     const processOutputLine = (line: string): void => {
+      if (!isCurrentChild()) return;
       const text = normalizeReticulumSidecarOutputLine(line);
       if (!text) return;
       this.pushSidecarOutputLine(text);
@@ -767,11 +809,17 @@ export class ReticulumSidecarManager extends EventEmitter {
     const finalizeChildExit = (): void => {
       if (exitFinalized || !pendingExit || !stdoutEnded || !stderrEnded) return;
       exitFinalized = true;
+      if (!isCurrentChild()) return;
       const { code, signal } = pendingExit;
-      const lastError = this.formatExitLastError(code, signal);
+      // Stop/quit kills the child on purpose: do not report the SIGTERM as a crash or attach
+      // the recent output ring (which holds unrelated delivery warnings from minutes earlier).
+      const expectedExit = this.exitRequested || this.quitting;
+      const lastError = expectedExit
+        ? undefined
+        : (spawnError ?? this.formatExitLastError(code, signal));
       childExitError = lastError;
       const abnormal = lastError != null;
-      const exitSummary = `exited code=${code ?? 'null'} signal=${signal ?? 'null'}`;
+      const exitSummary = spawnError ?? `exited code=${code ?? 'null'} signal=${signal ?? 'null'}`;
       if (abnormal) {
         const tail = this.formatRecentSidecarOutput();
         console.warn(
@@ -779,7 +827,11 @@ export class ReticulumSidecarManager extends EventEmitter {
           tail ? `${exitSummary}; last output: ${tail}` : exitSummary,
         );
       } else {
-        console.debug(`[ReticulumSidecar] ${exitSummary}`);
+        console.debug(
+          expectedExit
+            ? `[ReticulumSidecar] ${exitSummary} (stop requested)`
+            : `[ReticulumSidecar] ${exitSummary}`,
+        );
       }
       this._status = {
         running: false,
@@ -793,12 +845,14 @@ export class ReticulumSidecarManager extends EventEmitter {
       if (!stream) return;
       let buffer = '';
       stream.on('data', (chunk: Buffer) => {
+        if (!isCurrentChild()) return;
         buffer += chunk.toString('utf8');
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
         for (const line of lines) processOutputLine(line);
       });
       stream.on('end', () => {
+        if (!isCurrentChild()) return;
         if (buffer) processOutputLine(buffer);
         buffer = '';
         if (which === 'stdout') stdoutEnded = true;
@@ -808,14 +862,15 @@ export class ReticulumSidecarManager extends EventEmitter {
     };
     bindOutputLines(proc.stdout, 'stdout');
     bindOutputLines(proc.stderr, 'stderr');
-    proc.on('exit', (code, signal) => {
-      // Prompt detection: drop proc immediately so isAlive() fails; diagnostic waits for drain.
-      pendingExit = { code, signal };
+    const detachChild = (): void => {
+      if (!isCurrentChild()) return;
       this.teardownWs();
       // The watchdog no-ops once proc is null, but leaving it armed leaks its interval
       // across the next spawn.
       this.stopWatchdog();
-      this.proc = null;
+      if (this.proc === proc) {
+        this.proc = null;
+      }
       this.authToken = null;
       this.capabilityIssuerToken = null;
       this.capabilitySessionId = null;
@@ -828,11 +883,32 @@ export class ReticulumSidecarManager extends EventEmitter {
         pid: null,
         lastError: undefined,
       };
+    };
+    proc.on('exit', (code, signal) => {
+      // Prompt detection: drop proc immediately so isAlive() fails; diagnostic waits for drain.
+      pendingExit = { code, signal };
+      if (!isCurrentChild()) return;
+      detachChild();
+      this.emit('status', this.getStatus());
+      finalizeChildExit();
+    });
+    // Spawn/exec failures (EACCES, ENOEXEC, wrong arch, EMFILE) arrive as an async 'error'
+    // with no 'exit'. Record the sanitized OS error as this child's exit diagnostic and
+    // settle immediately instead of waiting out the health poll and stop grace timers.
+    proc.on('error', (err: Error) => {
+      if (!isCurrentChild()) return;
+      const message = sanitizeLogMessage(err instanceof Error ? err.message : String(err));
+      spawnError = `spawn error: ${message}`;
+      pendingExit = { code: null, signal: null };
+      stdoutEnded = true;
+      stderrEnded = true;
+      detachChild();
       this.emit('status', this.getStatus());
       finalizeChildExit();
     });
     // Node emits close after stdio ends — finalize if end handlers already flushed.
     proc.on('close', () => {
+      if (!isCurrentChild()) return;
       stdoutEnded = true;
       stderrEnded = true;
       finalizeChildExit();
@@ -842,11 +918,21 @@ export class ReticulumSidecarManager extends EventEmitter {
       await pollSidecarHealth(port, authToken, {
         isAlive: () => this.proc === proc,
         getExitError: () => childExitError,
+        isExitFinalized: () => exitFinalized,
+        exitAbort: () =>
+          reticulumStartAbortError(
+            this.quitting || this.quitFastRequested ? 'quit' : 'stop',
+            'stop requested during start',
+          ),
       });
     } catch (err) {
       const msg = preferSidecarExitErrorOverFetch(childExitError, err);
       await this.stopProc();
-      this._status = { running: false, port: 0, pid: null, lastError: msg };
+      // Keep tagged stops (quit/Cancel) on their own path: no crash text in status and no
+      // fake failure at the IPC layer.
+      const aborted = isReticulumStartAbortError(err);
+      this._status = { running: false, port: 0, pid: null, lastError: aborted ? undefined : msg };
+      if (aborted) throw err;
       throw new Error(msg);
     }
 
@@ -856,7 +942,7 @@ export class ReticulumSidecarManager extends EventEmitter {
     // watchdog for a process that is already gone.
     this.throwIfStartAborted(generation);
     if (this.proc !== proc) {
-      throw new Error('RETICULUM_SIDECAR_START_ABORTED: process replaced during start');
+      throw reticulumStartAbortError('replaced', 'process replaced during start');
     }
 
     this._status = {
@@ -905,7 +991,7 @@ export class ReticulumSidecarManager extends EventEmitter {
       const body = text ? (JSON.parse(text) as { ok?: boolean; error?: string }) : {};
       this.throwIfStartAborted(generation);
       if (this.proc !== proc) {
-        throw new Error('RETICULUM_SIDECAR_START_ABORTED: process replaced during start');
+        throw reticulumStartAbortError('replaced', 'process replaced during start');
       }
       if (!res.ok || body.ok !== true) {
         throw new Error(body.error || `Reticulum stack start failed: ${res.status}`);
@@ -917,6 +1003,17 @@ export class ReticulumSidecarManager extends EventEmitter {
         this.connectWs(port);
       }
       this.emit('status', this.getStatus());
+    } catch (err) {
+      // A Stop/quit aborts the pending stack-start POST; the fetch rejects with an
+      // AbortError before the next checkpoint, so surface the tagged abort instead of a
+      // fetch failure that would look like a real startup error at the IPC layer.
+      if (this.quitting || this.quitFastRequested || this.startAbortRequested) {
+        throw reticulumStartAbortError(
+          this.quitting || this.quitFastRequested ? 'quit' : 'stop',
+          'stop requested during start',
+        );
+      }
+      throw err;
     } finally {
       if (this.startLiveAbort === abort) this.startLiveAbort = null;
     }
@@ -939,9 +1036,20 @@ export class ReticulumSidecarManager extends EventEmitter {
       },
       restartFn: async () => {
         // Hung-only: process still alive but HTTP dead. Renderer owns exit/crash reconnect.
-        // Use stop() so stopPromise stays set and concurrent start() awaits the guard.
+        // Fence against concurrent quit, external stop(), or a replacement spawn.
+        if (this.quitting || this.quitFastRequested) return;
         const bleOnly = this.bleOnly;
+        const restartChildGen = this.childGeneration;
+        const expectedStopGen = this.startAttemptGeneration + 1;
         await this.stop();
+        if (
+          this.quitting ||
+          this.quitFastRequested ||
+          this.startAttemptGeneration !== expectedStopGen ||
+          this.childGeneration !== restartChildGen
+        ) {
+          return;
+        }
         await this.startProcess({}, bleOnly);
       },
       getAuthorizationHeader: () => `Bearer ${this.requireAuthToken()}`,
@@ -960,6 +1068,7 @@ export class ReticulumSidecarManager extends EventEmitter {
    */
   async stop(opts: { forQuit?: boolean } = {}): Promise<void> {
     if (opts.forQuit) {
+      this.quitting = true;
       this.quitFastRequested = true;
     }
     // Abort in-flight start at checkpoints (cargo) so Cancel does not wait on build.
@@ -1014,6 +1123,8 @@ export class ReticulumSidecarManager extends EventEmitter {
       this.finalizeStopped();
       return;
     }
+    // From here the child dies because we asked it to; its SIGTERM/SIGKILL exit is expected.
+    this.exitRequested = true;
 
     await new Promise<void>((resolve) => {
       const forceKill = (): void => {
@@ -1037,6 +1148,10 @@ export class ReticulumSidecarManager extends EventEmitter {
       };
 
       proc.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      proc.once('error', () => {
         clearTimeout(killTimer);
         resolve();
       });
@@ -1145,11 +1260,17 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (!status.running || status.port <= 0) {
       throw new Error('Reticulum sidecar is not running');
     }
-    const normalized = assertReticulumProxyPath(apiPath, opts);
+    const normalized = assertReticulumProxyPath(apiPath, { ...opts, method: 'POST' });
     assertProxyBodySize(body);
     const pathOnly = normalized.split('?')[0] ?? normalized;
     // RRC connect includes path discovery + Link handshake + WELCOME wait.
-    const postTimeoutMs = pathOnly === '/api/v1/rrc/connect' ? 60_000 : 30_000;
+    // rngit node queries/legacy requests can wait for path discovery + a Link/Resource.
+    const postTimeoutMs =
+      pathOnly === '/api/v1/rrc/connect'
+        ? 60_000
+        : pathOnly.startsWith('/api/v1/rngit/')
+          ? 135_000
+          : 30_000;
     const res = await fetch(`http://127.0.0.1:${status.port}${normalized}`, {
       method: 'POST',
       headers: this.authHeaders({ 'Content-Type': 'application/json' }),
@@ -1190,7 +1311,10 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (!status.running || status.port <= 0 || !proc) {
       throw new Error('Reticulum sidecar is not running');
     }
-    const normalized = assertReticulumProxyPath(apiPath, { allowDedicatedRoutes: true });
+    const normalized = assertReticulumProxyPath(apiPath, {
+      allowDedicatedRoutes: true,
+      method,
+    });
     assertProxyBodySize(body);
     const authToken = this.requireAuthToken();
     const capabilityIssuerToken = this.requireCapabilityIssuerToken();
@@ -1268,7 +1392,7 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (!status.running || status.port <= 0) {
       throw new Error('Reticulum sidecar is not running');
     }
-    const normalized = assertReticulumProxyPath(apiPath, opts);
+    const normalized = assertReticulumProxyPath(apiPath, { ...opts, method: 'PUT' });
     assertProxyBodySize(body);
     const res = await fetch(`http://127.0.0.1:${status.port}${normalized}`, {
       method: 'PUT',
@@ -1288,7 +1412,7 @@ export class ReticulumSidecarManager extends EventEmitter {
     if (!status.running || status.port <= 0) {
       throw new Error('Reticulum sidecar is not running');
     }
-    const normalized = assertReticulumProxyPath(apiPath, opts);
+    const normalized = assertReticulumProxyPath(apiPath, { ...opts, method: 'DELETE' });
     const res = await fetch(`http://127.0.0.1:${status.port}${normalized}`, {
       method: 'DELETE',
       headers: this.authHeaders(),

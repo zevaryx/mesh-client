@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -53,6 +57,16 @@ describe('wait-for-dev', () => {
     expect(sleep).toHaveBeenCalled();
     expect(statSync).toHaveBeenCalled();
   });
+
+  it('rejects a bundle written before this dev run', () => {
+    const statSync = vi.fn(() => ({
+      isFile: () => true,
+      size: 100,
+      mtimeMs: 1_000,
+    }));
+    expect(areElectronBundlesReady({ main: '/tmp/main/index.js' }, statSync, 2_000)).toBe(false);
+    expect(areElectronBundlesReady({ main: '/tmp/main/index.js' }, statSync, 1_000)).toBe(true);
+  });
 });
 
 it('requires the translation worker before launching Electron', () => {
@@ -80,6 +94,18 @@ it('requires the follow-up prompt chunk before launching Electron', () => {
   expect(
     areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
       if (file.endsWith('ai-follow-up-prompt.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the summarize prompt-prepare chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.summarizePromptPrepare).toContain(
+    'ai-summarize-prompt-prepare.js',
+  );
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('ai-summarize-prompt-prepare.js')) throw new Error('not built');
       return { isFile: () => true, size: 1 };
     }),
   ).toBe(false);
@@ -128,7 +154,13 @@ it('requires the team roster chunk before launching Electron', () => {
 it('requires the MeshCom db + UDP bridge chunks before launching Electron', () => {
   expect(DEV_ELECTRON_BUNDLE_PATHS.meshcomDb).toContain('meshcom-db-handlers.js');
   expect(DEV_ELECTRON_BUNDLE_PATHS.meshcomDbFallback).toContain('meshcom-db-handlers-fallback.js');
+  expect(DEV_ELECTRON_BUNDLE_PATHS.reticulumDb).toContain('reticulum-db-handlers.js');
+  expect(DEV_ELECTRON_BUNDLE_PATHS.reticulumDbFallback).toContain(
+    'reticulum-db-handlers-fallback.js',
+  );
   expect(DEV_ELECTRON_BUNDLE_PATHS.udpBridge).toContain('udp-bridge.js');
+  expect(DEV_ELECTRON_BUNDLE_PATHS.tcpBridge).toContain('tcp-bridge.js');
+  expect(DEV_ELECTRON_BUNDLE_PATHS.tcpBridgeLoader).toContain('loadTcpBridge.js');
   expect(
     areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
       if (file.endsWith('meshcom-db-handlers.js')) throw new Error('not built');
@@ -138,6 +170,12 @@ it('requires the MeshCom db + UDP bridge chunks before launching Electron', () =
   expect(
     areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
       if (file.endsWith('udp-bridge.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('tcp-bridge.js')) throw new Error('not built');
       return { isFile: () => true, size: 1 };
     }),
   ).toBe(false);
@@ -174,6 +212,73 @@ it('requires the environment telemetry fallback chunk before launching Electron'
   expect(
     areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
       if (file.endsWith('environment-telemetry-handlers-fallback.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the reach check chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.reachCheck).toContain('reach-check-handlers.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('reach-check-handlers.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the updater and manifest verifier sibling chunks before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.updater).toContain('updater.js');
+  expect(DEV_ELECTRON_BUNDLE_PATHS.updateManifest).toContain('update-manifest.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('updater.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('update-manifest.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the regional map (beacon) chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.beacon).toContain('beacon-handlers.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('beacon-handlers.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the panel pop-out chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.satellitePanel).toContain('satellite-panel-handlers.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('satellite-panel-handlers.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the heap snapshot chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.heapSnapshot).toContain('heap-snapshot-handlers.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('heap-snapshot-handlers.js')) throw new Error('not built');
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the app-data cleanup chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.appDataCleanup).toContain('app-data-cleanup-handlers.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('app-data-cleanup-handlers.js')) throw new Error('not built');
       return { isFile: () => true, size: 1 };
     }),
   ).toBe(false);
@@ -236,6 +341,65 @@ it('requires the nodes upsert chunk before launching Electron', () => {
   expect(
     areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
       if (file.endsWith('node-upsert.js')) {
+        throw new Error('not built');
+      }
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the MQTT node-update coalesce chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.mqttNodeUpdateCoalesce).toContain(
+    'mqtt-node-update-coalesce.js',
+  );
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('mqtt-node-update-coalesce.js')) {
+        throw new Error('not built');
+      }
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('waits for every sibling bundle main/index.ts loads beside itself', () => {
+  const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const sources = [
+    fs.readFileSync(path.join(repoRoot, 'src/main/index.ts'), 'utf8'),
+    fs.readFileSync(path.join(repoRoot, 'src/main/translation/loadTranslationManifest.ts'), 'utf8'),
+    fs.readFileSync(path.join(repoRoot, 'src/main/loadMqttNodeUpdateCoalesce.ts'), 'utf8'),
+  ];
+  const loaded = [
+    ...new Set(
+      sources.flatMap((source) =>
+        [...source.matchAll(/path\.join\(__dirname, '([A-Za-z0-9._-]+\.js)'\)/g)].map((m) => m[1]),
+      ),
+    ),
+  ];
+  expect(loaded).toContain('loadMeshcomUdpBridge.js');
+  expect(loaded).toContain('translation-manifest.js');
+  expect(loaded).toContain('wardrive-handlers.js');
+  const waited = new Set(Object.values(DEV_ELECTRON_BUNDLE_PATHS).map((p) => path.basename(p)));
+  expect(loaded.filter((name) => !waited.has(name))).toEqual([]);
+});
+
+it('requires the MeshCore MQTT pool chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.meshcoreMqttPool).toContain('meshcore-mqtt-pool.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('meshcore-mqtt-pool.js')) {
+        throw new Error('not built');
+      }
+      return { isFile: () => true, size: 1 };
+    }),
+  ).toBe(false);
+});
+
+it('requires the Meshtastic MQTT feed pool chunk before launching Electron', () => {
+  expect(DEV_ELECTRON_BUNDLE_PATHS.meshtasticFeedPool).toContain('meshtastic-mqtt-feed-pool.js');
+  expect(
+    areElectronBundlesReady(DEV_ELECTRON_BUNDLE_PATHS, (file) => {
+      if (file.endsWith('meshtastic-mqtt-feed-pool.js')) {
         throw new Error('not built');
       }
       return { isFile: () => true, size: 1 };

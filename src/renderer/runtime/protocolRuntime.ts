@@ -1,13 +1,6 @@
 import type { ReticulumSidecarEvent } from '../../shared/reticulum-types';
 import type { OurPosition } from '../lib/gpsSource';
-import type {
-  ChatMessage,
-  DeviceState,
-  IdentityId,
-  MeshNode,
-  MeshWaypoint,
-  NeighborInfoRecord,
-} from '../lib/types';
+import type { ChatMessage, DeviceState, IdentityId, MeshNode, MeshWaypoint } from '../lib/types';
 import type { MessageTransport } from '../stores/messageStore';
 
 /** Device queue depth from radio/SDK when available. */
@@ -44,6 +37,16 @@ export interface ProtocolRuntime {
   selfNodeId: string | number | null;
   mqttStatus: string | null;
   mqttConnectionLoss: string | null | boolean;
+  /**
+   * Reticulum: enabled local/remote interface alerts need Device ZapOff attention.
+   * Other protocols leave this undefined/false.
+   */
+  localInterfaceNeedsAttention?: boolean;
+  /**
+   * Reticulum: a sidecar issue or shared-instance conflict banner is showing on Connection, so
+   * Device ZapOff attention applies. Other protocols leave this undefined/false.
+   */
+  sidecarIssueNeedsAttention?: boolean;
   messages: ChatMessage[];
   nodes: Map<number, MeshNode>;
   deviceOwner: ProtocolRuntimeDeviceOwner | null;
@@ -143,5 +146,3 @@ export interface ProtocolRuntime {
     failedChannelIndices?: number[];
   } | null;
 }
-
-export type { NeighborInfoRecord };

@@ -10,10 +10,9 @@ import type { Severity } from './engine';
 import { CODE_REGEX, encode, getByteLength, isBeaconAck, MAX_MESSAGE_BYTES } from './engine';
 import type { EmergencyIncident } from './incidentTypes';
 
-export const MECP_ACK_CODE = 'R01';
-export const MECP_BEACON_CODE = 'B01';
-export const MECP_BEACON_ACK_CODE = 'B02';
-export const MECP_BEACON_CANCEL_CODE = 'B03';
+const MECP_ACK_CODE = 'R01';
+const MECP_BEACON_ACK_CODE = 'B02';
+const MECP_BEACON_CANCEL_CODE = 'B03';
 
 const ACK_MARKER_CODES: ReadonlySet<string> = new Set([
   MECP_ACK_CODE,
@@ -21,7 +20,7 @@ const ACK_MARKER_CODES: ReadonlySet<string> = new Set([
   MECP_BEACON_CANCEL_CODE,
 ]);
 
-/** MECP 1.4.1 callsign: `~([A-Z0-9]+(?:/[A-Z0-9]+)*)`, max 12 characters. */
+/** MECP 1.5.0 callsign: `~([A-Z0-9]+(?:/[A-Z0-9]+)*)`, max 12 characters. */
 const CALLSIGN_MAX_LEN = 12;
 const CALLSIGN_SEGMENT_RE = /^[A-Za-z0-9]+$/;
 
@@ -112,8 +111,22 @@ export function composeGeneralAck(
   );
 }
 
-export function composeBeaconAck(severity: Severity, opts?: { freetext?: string }): string {
-  return composeWithinLimit(severity, [MECP_BEACON_ACK_CODE], [], opts?.freetext ?? '', '');
+const DRILL_MARKER_CODES: ReadonlySet<string> = new Set(['D01', 'D02']);
+
+export function composeBeaconAck(
+  severity: Severity,
+  opts?: { freetext?: string; drillCodes?: readonly string[] },
+): string {
+  const drillMarkers = [
+    ...new Set((opts?.drillCodes ?? []).filter((c) => DRILL_MARKER_CODES.has(c))),
+  ];
+  return composeWithinLimit(
+    severity,
+    [MECP_BEACON_ACK_CODE, ...drillMarkers],
+    [],
+    opts?.freetext ?? '',
+    '',
+  );
 }
 
 export function composeBeaconCancel(severity: Severity, opts?: { freetext?: string }): string {

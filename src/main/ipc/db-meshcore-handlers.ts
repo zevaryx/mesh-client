@@ -14,35 +14,44 @@ import {
   maxQueryableChatReceiptMs,
   SQL_CHAT_RECEIPT_ORDER_MS,
 } from '../../shared/chatReceiptDbOrder';
-import { chatReceivedAtForDb } from '../../shared/chatReceivedAt';
 import { clampQueryLimit } from '../../shared/clampQueryLimit';
 import {
   sanitizeMeshcoreAdvLatLonForDb,
   sanitizeMeshcoreLastAdvertForDb,
 } from '../../shared/meshcoreContactSanitize';
 import { MESHCORE_CONTACTS_BATCH_MAX } from '../../shared/meshcoreContactsBatchLimit';
-import { meshcoreMessageChannelIndex } from '../../shared/meshcoreMessageChannel';
+import { isMeshProtocol } from '../../shared/meshProtocol';
 import { effectiveMessageTimestampMs } from '../../shared/messageTimestampSkew';
-import { sanitizeUnicodeReactionScalar } from '../../shared/reactionEmoji';
 import { clearChannelMessagesByKey } from '../channelIdentityDb';
 import {
   addContactToGroup,
+  clearAllProfilesChatHistoryOn,
+  clearMeshcoreRepeatersOn,
   clearMeshcoreRoomsOn,
+  countMeshcoreContactsOnRadioOn,
   createContactGroup,
   deleteAllMeshcorePathHistory,
   deleteContactGroup,
   deleteMeshcoreContactOn,
   deleteMeshcoreContactsByAge,
   deleteMeshcoreContactsNeverAdvertised,
+  deleteMeshcoreContactsWithoutPubkeyOn,
   deleteMeshcorePathHistoryForNode,
+  deleteUnresolvedMeshcoreRoomMessageOn,
+  forgetMeshcoreContactAdvertOn,
   getAllMeshcoreHopHistoryRows,
   getAllMeshcorePathHistory,
   getContactGroupMembers,
   getContactGroups,
+  getDatabase,
+  getMeshcoreContactByIdOn,
   getMeshcoreHopHistory,
   getMeshcorePathHistory,
   getMeshcoreTraceHistory,
+  markAllMeshcoreContactsOffRadioOn,
+  markMeshcoreContactOffRadioOn,
   type MeshcoreContactUpsertParams,
+  offloadAllMeshcoreContactsOn,
   pruneMeshcoreContactsByCount,
   pruneMeshcoreMessagesByCountOn,
   pruneMeshcorePathHistory,
@@ -53,10 +62,23 @@ import {
   saveMeshcoreTraceHistory,
   searchMeshcoreMessages,
   updateContactGroup,
+  updateMeshcoreContactAdvertOn,
+  updateMeshcoreContactFavoritedOn,
+  updateMeshcoreContactLastRfOn,
+  updateMeshcoreContactNicknameOn,
+  updateMeshcoreContactRfTransportOn,
+  updateMeshcoreContactTypeOn,
+  updateMeshcoreMessageStatusByKeyOn,
+  updateMeshcoreMessageStatusOn,
   upsertMeshcorePathHistory,
   wasDatabaseCreatedThisLaunch,
 } from '../database';
 import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from '../db-ipc-lifecycle';
+import {
+  clearMeshcoreDmMessages,
+  parseClearDmOwnNodeIds,
+  parseClearDmPeerNodeId,
+} from '../dmMessageClear';
 import { listMeshcoreDmPeersFromDb } from '../listDmPeers';
 import { sanitizeLogMessage } from '../log-service';
 import { meshcoreContactInputToUpsertParams } from '../meshcoreContactInput';
@@ -64,9 +86,12 @@ import {
   clearMeshcoreMessagesByChannel,
   MESHCORE_MESSAGE_CHANNEL_SQL,
   persistMeshcoreMessage,
+  persistMeshcoreMessagesBatch,
 } from '../meshcoreMessageChannel';
+import { mtMcIdentityMatchSql, offlineIdentityIdForMtMcProtocol } from '../mtMcIdentityDb';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 import {
+  buildMeshcoreMessageRowParams,
   MAX_GROUP_NAME,
   MAX_NODE_STRING,
   MAX_PAYLOAD_LENGTH,
@@ -77,30 +102,89 @@ import {
   validateSaveMeshcoreContact,
   validateSaveMeshcoreMessage,
 } from './db-ipc-validation';
+import { resolvePersistedMtMcIdentityId } from './mt-mc-identity-db-handlers';
 
 /** Min node ID for MeshCore chat stub nodes (derived from meshcoreUtils). */
 const MESHCORE_CHAT_STUB_ID_MIN = 0xa0000000 >>> 0;
 /** Max node ID for MeshCore chat stub nodes (derived from meshcoreUtils). */
 const MESHCORE_CHAT_STUB_ID_MAX = 0xafffffff >>> 0;
 
+/** Upper bound for one `db:saveMeshcoreMessages` batch. */
+const MAX_SAVE_MESHCORE_MESSAGES_BATCH = 200;
+
+/** Production ships `identity-hydration.js` beside index.js (out of measured budget). */
+export async function registerIdentityHydrationIpc(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('../identityHydrationSnapshot')
+        : await import(pathToFileURL(path.join(__dirname, 'identity-hydration.js')).href)
+    ) as {
+      registerIdentityHydrationIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        getDbForIpc: typeof getDbForIpc;
+        finishDbIpcHandler: typeof finishDbIpcHandler;
+        wasDatabaseCreatedThisLaunch: typeof wasDatabaseCreatedThisLaunch;
+      }) => void;
+    };
+    mod.registerIdentityHydrationIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      getDbForIpc,
+      finishDbIpcHandler,
+      wasDatabaseCreatedThisLaunch,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL0131 [main] identity hydration IPC register failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+function saveMeshcoreMessagesBatchIpc(
+  messages: unknown,
+  channel: 'db:saveMeshcoreMessages' | 'db:saveMeshcoreMessagesSync',
+): { ok: boolean; changes: number } {
+  if (!Array.isArray(messages)) {
+    throw new Error(`${channel}: messages must be an array`);
+  }
+  if (messages.length > MAX_SAVE_MESHCORE_MESSAGES_BATCH) {
+    throw new Error(`${channel}: array exceeds ${MAX_SAVE_MESHCORE_MESSAGES_BATCH} rows`);
+  }
+  const db = getDbForIpc(channel);
+  // A missing database is a failed save. A finished INSERT OR IGNORE is ok with changes 0.
+  if (!db) return { ok: false, changes: 0 };
+  const rowParams: Parameters<typeof persistMeshcoreMessagesBatch>[1] = [];
+  for (const message of messages) {
+    validateSaveMeshcoreMessage(message);
+    rowParams.push(buildMeshcoreMessageRowParams(message));
+  }
+  const saved = persistMeshcoreMessagesBatch(db, rowParams);
+  return { ok: true, changes: saved.changes };
+}
+
 /** Register the MeshCore `db:*` handlers. Channel name literals keep check:ipc-contract aligned. */
 /**
- * Registers the MeshCore `db:*` handlers. The identity-hydration handlers (`db:getMessages` and
- * friends) load from a sibling bundle, so they register asynchronously: the returned promise
- * settles once they are in place (it never rejects; a load failure is logged).
+ * Registers the MeshCore `db:*` handlers. `db:getMessages` and the other identity-hydration
+ * channels come from {@link registerIdentityHydrationIpc}.
  */
-export function registerMeshcoreDbIpcHandlers(): Promise<void> {
-  ipcMain.handle('db:listMeshcoreDmPeers', (event, ownNodeId: unknown, limit?: unknown) => {
-    try {
-      assertIpcSender(event, 'db:listMeshcoreDmPeers');
-      if (typeof ownNodeId !== 'number' || !Number.isFinite(ownNodeId)) return [];
-      const db = getDbForIpc('db:listMeshcoreDmPeers');
-      if (!db) return [];
-      return listMeshcoreDmPeersFromDb(db, ownNodeId, limit);
-    } catch (err) {
-      return finishDbIpcReadHandler('db:listMeshcoreDmPeers', err, []);
-    }
-  });
+export function registerMeshcoreDbIpcHandlers(): void {
+  ipcMain.handle(
+    'db:listMeshcoreDmPeers',
+    (event, ownNodeId: unknown, limit?: unknown, identityId?: unknown) => {
+      try {
+        assertIpcSender(event, 'db:listMeshcoreDmPeers');
+        if (typeof ownNodeId !== 'number' || !Number.isFinite(ownNodeId)) return [];
+        const db = getDbForIpc('db:listMeshcoreDmPeers');
+        if (!db) return [];
+        return listMeshcoreDmPeersFromDb(db, ownNodeId, limit, identityId);
+      } catch (err) {
+        return finishDbIpcReadHandler('db:listMeshcoreDmPeers', err, []);
+      }
+    },
+  );
 
   ipcMain.handle('db:pruneMeshcoreMessagesByCount', (event, maxCount: number) => {
     if (!validateIpcSender(event))
@@ -177,60 +261,82 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
   });
 
   // ─── IPC: MeshCore database operations ──────────────────────────────
-  ipcMain.handle('db:getMeshcoreMessages', (event, channelIdx?: number, limit = 200) => {
-    try {
-      assertIpcSender(event, 'db:getMeshcoreMessages');
-      const safeLimit = clampQueryLimit(limit, { default: 200, max: 10000 });
-      const db = getDbForIpc('db:getMeshcoreMessages');
-      if (!db) return [];
-      const maxReceipt = maxQueryableChatReceiptMs();
-      const order = `ORDER BY ${SQL_CHAT_RECEIPT_ORDER_MS} DESC, id DESC LIMIT @limit`;
-      if (channelIdx != null) {
-        const ch = typeof channelIdx === 'number' ? Math.trunc(channelIdx) : 0;
+  ipcMain.handle(
+    'db:getMeshcoreMessages',
+    (event, identityId: unknown, channelIdx?: number, limit = 200) => {
+      try {
+        assertIpcSender(event, 'db:getMeshcoreMessages');
+        const safeLimit = clampQueryLimit(limit, { default: 200, max: 10000 });
+        const db = getDbForIpc('db:getMeshcoreMessages');
+        if (!db) return [];
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:getMeshcoreMessages');
+        const offlineIdentityId = offlineIdentityIdForMtMcProtocol('meshcore');
+        const identityMatch = mtMcIdentityMatchSql();
+        const maxReceipt = maxQueryableChatReceiptMs();
+        const order = `ORDER BY ${SQL_CHAT_RECEIPT_ORDER_MS} DESC, id DESC LIMIT @limit`;
+        if (channelIdx != null) {
+          const ch = typeof channelIdx === 'number' ? Math.trunc(channelIdx) : 0;
+          const rows = db
+            .prepareOnce(
+              `SELECT * FROM meshcore_messages WHERE ${identityMatch} AND ${MESHCORE_MESSAGE_CHANNEL_SQL} = @channel ${order}`,
+            )
+            .all<Record<string, unknown>>({
+              identity_id: identity,
+              offline_identity_id: offlineIdentityId,
+              channel: ch,
+              limit: safeLimit,
+              max_receipt: maxReceipt,
+            });
+          rows.reverse();
+          return rows.map((row) => ({
+            ...row,
+            timestamp: effectiveMessageTimestampMs(Number(row.timestamp)),
+          }));
+        }
         const rows = db
-          .prepareOnce(
-            `SELECT * FROM meshcore_messages WHERE ${MESHCORE_MESSAGE_CHANNEL_SQL} = @channel ${order}`,
-          )
-          .all({ channel: ch, limit: safeLimit, max_receipt: maxReceipt }) as Record<
-          string,
-          unknown
-        >[];
+          .prepareOnce(`SELECT * FROM meshcore_messages WHERE ${identityMatch} ${order}`)
+          .all<Record<string, unknown>>({
+            identity_id: identity,
+            offline_identity_id: offlineIdentityId,
+            limit: safeLimit,
+            max_receipt: maxReceipt,
+          });
         rows.reverse();
         return rows.map((row) => ({
           ...row,
           timestamp: effectiveMessageTimestampMs(Number(row.timestamp)),
         }));
+      } catch (err) {
+        finishDbIpcHandler('db:getMeshcoreMessages', err);
       }
-      const rows = db
-        .prepareOnce(`SELECT * FROM meshcore_messages ${order}`)
-        .all({ limit: safeLimit, max_receipt: maxReceipt }) as Record<string, unknown>[];
-      rows.reverse();
-      return rows.map((row) => ({
-        ...row,
-        timestamp: effectiveMessageTimestampMs(Number(row.timestamp)),
-      }));
-    } catch (err) {
-      finishDbIpcHandler('db:getMeshcoreMessages', err);
-    }
-  });
+    },
+  );
 
-  ipcMain.handle('db:searchMeshcoreMessages', (event, query: string, limit?: number) => {
-    try {
-      assertIpcSender(event, 'db:searchMeshcoreMessages');
-      if (!getDbForIpc('db:searchMeshcoreMessages')) return [];
-      if (typeof query !== 'string' || query.length > 500) return [];
-      return searchMeshcoreMessages(query, Math.min(limit ?? 50, 200));
-    } catch (err) {
-      finishDbIpcHandler('db:searchMeshcoreMessages', err);
-    }
-  });
+  ipcMain.handle(
+    'db:searchMeshcoreMessages',
+    (event, identityId: unknown, query: string, limit?: number) => {
+      try {
+        assertIpcSender(event, 'db:searchMeshcoreMessages');
+        if (!getDbForIpc('db:searchMeshcoreMessages')) return [];
+        if (typeof query !== 'string' || query.length > 500) return [];
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:searchMeshcoreMessages');
+        return searchMeshcoreMessages(identity, query, Math.min(limit ?? 50, 200));
+      } catch (err) {
+        finishDbIpcHandler('db:searchMeshcoreMessages', err);
+      }
+    },
+  );
 
-  ipcMain.handle('db:getMeshcoreContacts', (event) => {
+  ipcMain.handle('db:getMeshcoreContacts', (event, identityId: unknown) => {
     try {
       assertIpcSender(event, 'db:getMeshcoreContacts');
       const db = getDbForIpc('db:getMeshcoreContacts');
       if (!db) return [];
-      return db.prepareOnce('SELECT * FROM meshcore_contacts').all();
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:getMeshcoreContacts');
+      return db.prepareOnce(`SELECT * FROM meshcore_contacts WHERE ${mtMcIdentityMatchSql()}`).all({
+        identity_id: identity,
+        offline_identity_id: offlineIdentityIdForMtMcProtocol('meshcore'),
+      });
     } catch (err) {
       finishDbIpcHandler('db:getMeshcoreContacts', err);
     }
@@ -240,76 +346,112 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     if (!validateIpcSender(event)) throw new Error('db:saveMeshcoreMessage: unauthorized sender');
     try {
       validateSaveMeshcoreMessage(message);
-      const m = message as Record<string, unknown>;
-      const replyId = m.reply_id != null ? Number(m.reply_id) : null;
-      if (replyId != null && (!Number.isFinite(replyId) || replyId < 0)) {
-        throw new Error('db:saveMeshcoreMessage: reply_id must be a non-negative finite number');
-      }
+      const rowParams = buildMeshcoreMessageRowParams(message);
       const db = getDbForIpc('db:saveMeshcoreMessage');
       if (!db) return { changes: 0 };
-      const validReceivedVia = ['rf', 'mqtt', 'both'] as const;
-      const receivedViaRaw = m.received_via;
-      const received_via =
-        typeof receivedViaRaw === 'string' &&
-        (validReceivedVia as readonly string[]).includes(receivedViaRaw)
-          ? receivedViaRaw
-          : null;
-      const rxFp =
-        typeof m.rx_packet_fingerprint === 'string' ? m.rx_packet_fingerprint.toUpperCase() : null;
-      const replyPreviewText =
-        typeof m.reply_preview_text === 'string' ? m.reply_preview_text.slice(0, 50) : null;
-      const replyPreviewSender =
-        typeof m.reply_preview_sender === 'string' ? m.reply_preview_sender.slice(0, 64) : null;
-      const rowParams = {
-        sender_id: m.sender_id != null ? Number(m.sender_id) >>> 0 : null,
-        sender_name: typeof m.sender_name === 'string' ? m.sender_name : null,
-        payload: m.payload as string,
-        channel_idx: meshcoreMessageChannelIndex(
-          m.channel_idx != null ? Math.trunc(Number(m.channel_idx)) : 0,
-          m.to_node != null ? Number(m.to_node) >>> 0 : null,
-          m.room_server_id != null ? Number(m.room_server_id) : null,
-        ),
-        local_order: m.local_order != null ? Number(m.local_order) : null,
-        timestamp: effectiveMessageTimestampMs(Number(m.timestamp)),
-        status: typeof m.status === 'string' ? m.status : 'acked',
-        packet_id: m.packet_id != null ? Number(m.packet_id) : null,
-        emoji: m.emoji != null ? (sanitizeUnicodeReactionScalar(m.emoji) ?? null) : null,
-        reply_id: replyId,
-        to_node: m.to_node != null ? Number(m.to_node) >>> 0 : null,
-        received_via,
-        rx_packet_fingerprint: rxFp,
-        reply_preview_text: replyPreviewText,
-        reply_preview_sender: replyPreviewSender,
-        rx_hops:
-          m.rx_hops != null && Number.isFinite(Number(m.rx_hops))
-            ? Math.trunc(Number(m.rx_hops))
-            : null,
-        rx_path_hash_bytes: m.rx_path_hash_bytes == null ? null : Number(m.rx_path_hash_bytes),
-        room_server_id:
-          m.room_server_id != null && Number.isFinite(Number(m.room_server_id))
-            ? Math.trunc(Number(m.room_server_id))
-            : null,
-        radio_node_id: (() => {
-          if (m.radio_node_id == null) return null;
-          const radio = Number(m.radio_node_id) >>> 0;
-          return radio > 0 ? radio : null;
-        })(),
-        channel_key: isChannelIdentityKey(m.channel_key) ? m.channel_key : null,
-        received_at: chatReceivedAtForDb(m.received_at),
-      };
-
       return persistMeshcoreMessage(db, rowParams);
     } catch (err) {
       finishDbIpcHandler('db:saveMeshcoreMessage', err);
     }
   });
 
+  ipcMain.handle('db:saveMeshcoreMessages', (event, messages) => {
+    if (!validateIpcSender(event)) throw new Error('db:saveMeshcoreMessages: unauthorized sender');
+    try {
+      return saveMeshcoreMessagesBatchIpc(messages, 'db:saveMeshcoreMessages');
+    } catch (err) {
+      finishDbIpcHandler('db:saveMeshcoreMessages', err);
+    }
+  });
+
+  /** Sync drain for renderer pagehide/beforeunload — one slice per call (≤200 rows). */
+  ipcMain.on('db:saveMeshcoreMessagesSync', (event, messages) => {
+    if (!validateIpcSender(event)) {
+      event.returnValue = { ok: false, changes: 0 };
+      return;
+    }
+    try {
+      const saved = saveMeshcoreMessagesBatchIpc(messages, 'db:saveMeshcoreMessagesSync');
+      event.returnValue = { ok: saved.ok, changes: saved.changes };
+    } catch (err) {
+      console.warn(
+        'mcL1569 [db:saveMeshcoreMessagesSync] ' +
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
+      event.returnValue = { ok: false, changes: 0 };
+    }
+  });
+
+  ipcMain.handle(
+    'db:deleteUnresolvedMeshcoreRoomMessage',
+    (event, identityId: unknown, key: unknown) => {
+      if (!validateIpcSender(event)) {
+        throw new Error('db:deleteUnresolvedMeshcoreRoomMessage: unauthorized sender');
+      }
+      try {
+        const db = getDbForIpc('db:deleteUnresolvedMeshcoreRoomMessage');
+        if (!db) return { changes: 0 };
+        if (key == null || typeof key !== 'object') {
+          throw new Error('db:deleteUnresolvedMeshcoreRoomMessage: invalid key');
+        }
+        const rec = key as Record<string, unknown>;
+        const roomServerId = rec.roomServerId;
+        const timestamp = rec.timestamp;
+        const payload = rec.payload;
+        if (
+          typeof roomServerId !== 'number' ||
+          !Number.isInteger(roomServerId) ||
+          roomServerId <= 0
+        ) {
+          throw new Error('db:deleteUnresolvedMeshcoreRoomMessage: invalid roomServerId');
+        }
+        if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) {
+          throw new Error('db:deleteUnresolvedMeshcoreRoomMessage: invalid timestamp');
+        }
+        if (typeof payload !== 'string' || payload.length > MAX_PAYLOAD_LENGTH) {
+          throw new Error('db:deleteUnresolvedMeshcoreRoomMessage: invalid payload');
+        }
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:deleteUnresolvedMeshcoreRoomMessage',
+        );
+        return deleteUnresolvedMeshcoreRoomMessageOn(db, identity, {
+          roomServerId,
+          timestamp,
+          payload,
+        });
+      } catch (err) {
+        finishDbIpcHandler('db:deleteUnresolvedMeshcoreRoomMessage', err);
+      }
+    },
+  );
+
   ipcMain.handle('db:saveMeshcoreContact', (event, contact) => {
     if (!validateIpcSender(event)) throw new Error('db:saveMeshcoreContact: unauthorized sender');
     try {
       if (!getDbForIpc('db:saveMeshcoreContact')) return { changes: 0 };
       validateSaveMeshcoreContact(contact);
-      return saveMeshcoreContactsBatch([meshcoreContactInputToUpsertParams(contact)]);
+      // The renderer names the mesh profile: a contact without one would land in Home.
+      const identity = resolvePersistedMtMcIdentityId(
+        contact.identity_id,
+        'db:saveMeshcoreContact',
+      );
+      if (contact.create_only === true) {
+        const existing = getMeshcoreContactByIdOn(getDatabase(), identity, contact.node_id);
+        const incomingKey = contact.public_key.toLowerCase();
+        if (
+          existing?.public_key &&
+          /^[0-9a-f]{64}$/i.test(existing.public_key) &&
+          existing.public_key.toLowerCase() !== incomingKey
+        ) {
+          throw new Error('db:saveMeshcoreContact: folded node id already has a different key');
+        }
+      }
+      return saveMeshcoreContactsBatch(
+        [meshcoreContactInputToUpsertParams(contact)],
+        undefined,
+        identity,
+      );
     } catch (err) {
       finishDbIpcHandler('db:saveMeshcoreContact', err);
     }
@@ -317,7 +459,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:saveMeshcoreContactsBatch',
-    (event, contacts: unknown, radioSnapshotBefore: unknown) => {
+    (event, contacts: unknown, radioSnapshotBefore: unknown, identityId: unknown) => {
       if (!validateIpcSender(event))
         throw new Error('db:saveMeshcoreContactsBatch: unauthorized sender');
       try {
@@ -325,6 +467,8 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         if (!Array.isArray(contacts)) {
           throw new Error('db:saveMeshcoreContactsBatch: contacts must be an array');
         }
+        // The batch's mesh profile: rows default to it and the snapshot reset touches only it.
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:saveMeshcoreContactsBatch');
         if (
           radioSnapshotBefore !== undefined &&
           (typeof radioSnapshotBefore !== 'string' ||
@@ -340,7 +484,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
             rows.push(meshcoreContactInputToUpsertParams(contact));
           }
         }
-        return saveMeshcoreContactsBatch(rows, radioSnapshotBefore);
+        return saveMeshcoreContactsBatch(rows, radioSnapshotBefore, identity);
       } catch (err) {
         finishDbIpcHandler('db:saveMeshcoreContactsBatch', err);
       }
@@ -349,12 +493,22 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:updateMeshcoreContactRfTransport',
-    (event, nodeId: number, transportScope: unknown, transportReturn: unknown) => {
+    (
+      event,
+      identityId: unknown,
+      nodeId: number,
+      transportScope: unknown,
+      transportReturn: unknown,
+    ) => {
       if (!validateIpcSender(event))
         throw new Error('db:updateMeshcoreContactRfTransport: unauthorized sender');
       try {
         const db = getDbForIpc('db:updateMeshcoreContactRfTransport');
         if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreContactRfTransport',
+        );
         const id = safeNonNegativeInt(nodeId);
         const ts =
           transportScope != null &&
@@ -368,9 +522,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
           Number.isFinite(transportReturn)
             ? Math.trunc(transportReturn) & 0xffff
             : null;
-        db.prepareOnce(
-          'UPDATE meshcore_contacts SET last_rf_transport_scope = ?, last_rf_transport_return = ? WHERE node_id = ?',
-        ).run(ts, tr, id);
+        updateMeshcoreContactRfTransportOn(db, identity, id, ts, tr);
       } catch (err) {
         finishDbIpcHandler('db:updateMeshcoreContactRfTransport', err);
       }
@@ -379,19 +531,20 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:updateMeshcoreContactNickname',
-    (event, nodeId: number, nickname: string | null) => {
+    (event, identityId: unknown, nodeId: number, nickname: string | null) => {
       if (!validateIpcSender(event))
         throw new Error('db:updateMeshcoreContactNickname: unauthorized sender');
       try {
         const db = getDbForIpc('db:updateMeshcoreContactNickname');
         if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreContactNickname',
+        );
         const id = safeNonNegativeInt(nodeId);
         if (nickname != null && (typeof nickname !== 'string' || nickname.length > MAX_NODE_STRING))
           throw new Error('db:updateMeshcoreContactNickname: invalid nickname');
-        db.prepareOnce('UPDATE meshcore_contacts SET nickname = ? WHERE node_id = ?').run(
-          nickname ?? null,
-          id,
-        );
+        updateMeshcoreContactNicknameOn(db, identity, id, nickname ?? null);
       } catch (err) {
         finishDbIpcHandler('db:updateMeshcoreContactNickname', err);
       }
@@ -400,10 +553,20 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:updateMeshcoreContactFavorited',
-    (event, nodeId: number, favorited: boolean, publicKeyHex?: string | null) => {
+    (
+      event,
+      identityId: unknown,
+      nodeId: number,
+      favorited: boolean,
+      publicKeyHex?: string | null,
+    ) => {
       if (!validateIpcSender(event))
         throw new Error('db:updateMeshcoreContactFavorited: unauthorized sender');
       try {
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreContactFavorited',
+        );
         const id = safeNonNegativeInt(nodeId);
         if (typeof favorited !== 'boolean') {
           throw new Error('db:updateMeshcoreContactFavorited: favorited must be a boolean');
@@ -418,22 +581,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         }
         const db = getDbForIpc('db:updateMeshcoreContactFavorited');
         if (!db) return null;
-        const run = db
-          .prepareOnce('UPDATE meshcore_contacts SET favorited = ? WHERE node_id = ?')
-          .run(favorited ? 1 : 0, id);
-        if (run.changes > 0) return run;
-        const hex = publicKeyHex?.replace(/\s/g, '') ?? '';
-        if (!hex) {
-          throw new Error(
-            'db:updateMeshcoreContactFavorited: contact not in database; public_key required to create row',
-          );
-        }
-        db.prepareOnce(
-          `INSERT INTO meshcore_contacts (node_id, public_key, favorited)
-         VALUES (?, ?, ?)
-         ON CONFLICT(node_id) DO UPDATE SET favorited = excluded.favorited`,
-        ).run(id, hex, favorited ? 1 : 0);
-        return { changes: 1 };
+        return updateMeshcoreContactFavoritedOn(db, identity, id, favorited, publicKeyHex);
       } catch (err) {
         finishDbIpcHandler('db:updateMeshcoreContactFavorited', err);
       }
@@ -469,29 +617,36 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     },
   );
 
-  ipcMain.handle('db:updateMeshcoreMessageStatus', (event, packetId: number, status: string) => {
-    if (!validateIpcSender(event))
-      throw new Error('db:updateMeshcoreMessageStatus: unauthorized sender');
-    try {
-      const db = getDbForIpc('db:updateMeshcoreMessageStatus');
-      if (!db) return { changes: 0 };
-      const pid = packetId;
-      if (!Number.isFinite(pid))
-        throw new Error('db:updateMeshcoreMessageStatus: invalid packetId');
-      if (typeof status !== 'string' || status.length > MAX_STATUS_STRING)
-        throw new Error('db:updateMeshcoreMessageStatus: invalid status');
-      return db
-        .prepareOnce('UPDATE meshcore_messages SET status = ? WHERE packet_id = ?')
-        .run(status, pid);
-    } catch (err) {
-      finishDbIpcHandler('db:updateMeshcoreMessageStatus', err);
-    }
-  });
+  ipcMain.handle(
+    'db:updateMeshcoreMessageStatus',
+    (event, identityId: unknown, packetId: number, status: string) => {
+      if (!validateIpcSender(event))
+        throw new Error('db:updateMeshcoreMessageStatus: unauthorized sender');
+      try {
+        const db = getDbForIpc('db:updateMeshcoreMessageStatus');
+        if (!db) return { changes: 0 };
+        // Two profiles can hold the same packet id; only the sending profile's copy changes.
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreMessageStatus',
+        );
+        const pid = packetId;
+        if (!Number.isFinite(pid))
+          throw new Error('db:updateMeshcoreMessageStatus: invalid packetId');
+        if (typeof status !== 'string' || status.length > MAX_STATUS_STRING)
+          throw new Error('db:updateMeshcoreMessageStatus: invalid status');
+        return updateMeshcoreMessageStatusOn(db, identity, pid, status);
+      } catch (err) {
+        finishDbIpcHandler('db:updateMeshcoreMessageStatus', err);
+      }
+    },
+  );
 
   ipcMain.handle(
     'db:updateMeshcoreMessageStatusByKey',
     (
       event,
+      identityId: unknown,
       senderId: number,
       timestamp: number,
       channelIdx: number,
@@ -503,6 +658,10 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
       try {
         const db = getDbForIpc('db:updateMeshcoreMessageStatusByKey');
         if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreMessageStatusByKey',
+        );
         const sid = senderId;
         const ts = timestamp;
         const ch = Math.trunc(channelIdx);
@@ -518,38 +677,43 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
           throw new Error('db:updateMeshcoreMessageStatusByKey: payload too long');
         if (typeof status !== 'string' || status.length > MAX_STATUS_STRING)
           throw new Error('db:updateMeshcoreMessageStatusByKey: invalid status');
-        return db
-          .prepareOnce(
-            `UPDATE meshcore_messages SET status = ?
-           WHERE sender_id = ? AND timestamp = ? AND channel_idx = ? AND payload = ?`,
-          )
-          .run(status, sid, ts, ch, payload);
+        return updateMeshcoreMessageStatusByKeyOn(
+          db,
+          identity,
+          { senderId: sid, timestamp: ts, channelIdx: ch, payload },
+          status,
+        );
       } catch (err) {
         finishDbIpcHandler('db:updateMeshcoreMessageStatusByKey', err);
       }
     },
   );
 
-  ipcMain.handle('db:deleteMeshcoreContact', (event, nodeId: number) => {
+  ipcMain.handle('db:deleteMeshcoreContact', (event, identityId: unknown, nodeId: number) => {
     if (!validateIpcSender(event)) throw new Error('db:deleteMeshcoreContact: unauthorized sender');
     try {
       const db = getDbForIpc('db:deleteMeshcoreContact');
       if (!db) return { changes: 0 };
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:deleteMeshcoreContact');
       const id = safeNonNegativeInt(nodeId);
-      return deleteMeshcoreContactOn(db, id);
+      return deleteMeshcoreContactOn(db, identity, id);
     } catch (err) {
       finishDbIpcHandler('db:deleteMeshcoreContact', err);
     }
   });
 
-  ipcMain.handle('db:clearMeshcoreMessages', (event) => {
+  ipcMain.handle('db:clearMeshcoreMessages', (event, identityId: unknown) => {
     if (!validateIpcSender(event)) {
       throw new Error('IPC sender validation failed');
     }
     try {
       const db = getDbForIpc('db:clearMeshcoreMessages');
       if (!db) return { changes: 0 };
-      return db.prepareOnce('DELETE FROM meshcore_messages').run();
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshcoreMessages');
+      return db.prepareOnce(`DELETE FROM meshcore_messages WHERE ${mtMcIdentityMatchSql()}`).run({
+        identity_id: identity,
+        offline_identity_id: offlineIdentityIdForMtMcProtocol('meshcore'),
+      });
     } catch (err) {
       finishDbIpcHandler('db:clearMeshcoreMessages', err);
     }
@@ -572,7 +736,13 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:clearMeshcoreMessagesByChannel',
-    (event, channelIdx: number, radioNodeId: number, channelKey?: unknown) => {
+    (
+      event,
+      channelIdx: number,
+      radioNodeId: number,
+      channelKey?: unknown,
+      identityId?: unknown,
+    ) => {
       if (!validateIpcSender(event)) {
         throw new Error('IPC sender validation failed');
       }
@@ -581,10 +751,14 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         if (!db) return { changes: 0 };
         const ch = safeMeshcoreChannelIndex(channelIdx);
         const radio = safeMeshcoreRadioNodeId(radioNodeId);
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:clearMeshcoreMessagesByChannel',
+        );
         const result =
           ch >= 0 && isChannelIdentityKey(channelKey)
-            ? clearChannelMessagesByKey(db, 'meshcore', ch, radio, channelKey)
-            : clearMeshcoreMessagesByChannel(db, ch, radio);
+            ? clearChannelMessagesByKey(db, 'meshcore', identity, ch, radio, channelKey)
+            : clearMeshcoreMessagesByChannel(db, identity, ch, radio);
         console.debug(
           `[IPC] db:clearMeshcoreMessagesByChannel: deleted ${result.changes} messages from channel_idx ${ch} radio_node_id ${radio}`,
         );
@@ -595,164 +769,195 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     },
   );
 
-  ipcMain.handle('db:clearMeshcoreContacts', (event) => {
+  ipcMain.handle(
+    'db:clearMeshcoreDmMessages',
+    (event, identityId: unknown, peerNodeId: unknown, ownNodeIds?: unknown) => {
+      try {
+        assertIpcSender(event, 'db:clearMeshcoreDmMessages');
+        const db = getDbForIpc('db:clearMeshcoreDmMessages');
+        if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshcoreDmMessages');
+        const peer = parseClearDmPeerNodeId(peerNodeId, 'db:clearMeshcoreDmMessages');
+        const own = parseClearDmOwnNodeIds(ownNodeIds);
+        const result = clearMeshcoreDmMessages(db, identity, peer, own);
+        console.debug(
+          `[IPC] db:clearMeshcoreDmMessages: deleted ${result.changes} messages for peer ${peer}`,
+        );
+        return result;
+      } catch (err) {
+        finishDbIpcHandler('db:clearMeshcoreDmMessages', err);
+      }
+    },
+  );
+
+  ipcMain.handle('db:clearMeshcoreContacts', (event, identityId: unknown) => {
     if (!validateIpcSender(event)) {
       throw new Error('IPC sender validation failed');
     }
     try {
       const db = getDbForIpc('db:clearMeshcoreContacts');
       if (!db) return { changes: 0 };
-      return db.prepareOnce('DELETE FROM meshcore_contacts').run();
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshcoreContacts');
+      return db.prepareOnce(`DELETE FROM meshcore_contacts WHERE ${mtMcIdentityMatchSql()}`).run({
+        identity_id: identity,
+        offline_identity_id: offlineIdentityIdForMtMcProtocol('meshcore'),
+      });
     } catch (err) {
       finishDbIpcHandler('db:clearMeshcoreContacts', err);
     }
   });
 
+  // Clear All Local Data: every mesh profile's chat history for one protocol.
+  ipcMain.handle('db:clearAllProfilesChatHistory', (event, protocol: unknown) => {
+    if (!validateIpcSender(event)) {
+      throw new Error('db:clearAllProfilesChatHistory: unauthorized sender');
+    }
+    try {
+      if (typeof protocol !== 'string' || !isMeshProtocol(protocol)) {
+        throw new Error('db:clearAllProfilesChatHistory: invalid protocol');
+      }
+      const db = getDbForIpc('db:clearAllProfilesChatHistory');
+      if (!db) return { changes: 0 };
+      return clearAllProfilesChatHistoryOn(db, protocol);
+    } catch (err) {
+      finishDbIpcHandler('db:clearAllProfilesChatHistory', err);
+    }
+  });
+
   // Deletes only non-favorited Repeater-type contacts (contact_type = 2), leaving Chat and Room
   // contacts intact.
-  ipcMain.handle('db:clearMeshcoreRepeaters', (event) => {
+  ipcMain.handle('db:clearMeshcoreRepeaters', (event, identityId: unknown) => {
     if (!validateIpcSender(event)) {
       throw new Error('IPC sender validation failed');
     }
     try {
       const db = getDbForIpc('db:clearMeshcoreRepeaters');
       if (!db) return { changes: 0 };
-      return db
-        .prepareOnce(
-          'DELETE FROM meshcore_contacts WHERE contact_type = 2 AND COALESCE(favorited, 0) = 0',
-        )
-        .run();
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshcoreRepeaters');
+      return clearMeshcoreRepeatersOn(db, identity);
     } catch (err) {
       finishDbIpcHandler('db:clearMeshcoreRepeaters', err);
     }
   });
 
   // Deletes only non-favorited Room-type contacts (contact_type = 3), leaving Chat and Repeater contacts intact.
-  ipcMain.handle('db:clearMeshcoreRooms', (event) => {
+  ipcMain.handle('db:clearMeshcoreRooms', (event, identityId: unknown) => {
     if (!validateIpcSender(event)) {
       throw new Error('IPC sender validation failed');
     }
     try {
       const db = getDbForIpc('db:clearMeshcoreRooms');
       if (!db) return { changes: 0 };
-      return clearMeshcoreRoomsOn(db);
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshcoreRooms');
+      return clearMeshcoreRoomsOn(db, identity);
     } catch (err) {
       finishDbIpcHandler('db:clearMeshcoreRooms', err);
     }
   });
 
-  // Marks all contacts as not on radio (on_radio = 0).
-  ipcMain.handle('db:markAllMeshcoreContactsOffRadio', (event) => {
+  // Marks one mesh profile's contacts as not on radio (on_radio = 0).
+  ipcMain.handle('db:markAllMeshcoreContactsOffRadio', (event, identityId: unknown) => {
     if (!validateIpcSender(event))
       throw new Error('db:markAllMeshcoreContactsOffRadio: unauthorized sender');
     try {
       const db = getDbForIpc('db:markAllMeshcoreContactsOffRadio');
       if (!db) return { changes: 0 };
-      return db.prepareOnce('UPDATE meshcore_contacts SET on_radio = 0').run();
+      const identity = resolvePersistedMtMcIdentityId(
+        identityId,
+        'db:markAllMeshcoreContactsOffRadio',
+      );
+      return markAllMeshcoreContactsOffRadioOn(db, identity);
     } catch (err) {
       finishDbIpcHandler('db:markAllMeshcoreContactsOffRadio', err);
     }
   });
 
   // Returns count of contacts currently marked as on_radio = 1.
-  ipcMain.handle('db:getMeshcoreContactCount', (event) => {
+  // Contacts on the radio for one mesh profile (other profiles' rows are other radios' tables).
+  ipcMain.handle('db:getMeshcoreContactCount', (event, identityId: unknown) => {
     try {
       assertIpcSender(event, 'db:getMeshcoreContactCount');
       const db = getDbForIpc('db:getMeshcoreContactCount');
       if (!db) return 0;
-      const result = db
-        .prepareOnce('SELECT COUNT(*) as cnt FROM meshcore_contacts WHERE on_radio = 1')
-        .get() as { cnt: number };
-      return result.cnt;
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:getMeshcoreContactCount');
+      return countMeshcoreContactsOnRadioOn(db, identity);
     } catch (err) {
       finishDbIpcHandler('db:getMeshcoreContactCount', err);
     }
   });
 
-  // Deletes contacts without pubkey, excluding chat stub nodes. Returns { deleted, excludedStubCount }.
-  ipcMain.handle('db:deleteMeshcoreContactsWithoutPubkey', (event) => {
+  // Deletes one profile's contacts without pubkey, excluding chat stub nodes.
+  // Returns { deleted, excludedStubCount }.
+  ipcMain.handle('db:deleteMeshcoreContactsWithoutPubkey', (event, identityId: unknown) => {
     if (!validateIpcSender(event))
       throw new Error('db:deleteMeshcoreContactsWithoutPubkey: unauthorized sender');
     try {
       const db = getDbForIpc('db:deleteMeshcoreContactsWithoutPubkey');
       if (!db) return { changes: 0 };
-      // Count stubs that would be excluded (for reporting)
-      const stubCountResult = db
-        .prepareOnce(
-          `SELECT COUNT(*) as cnt FROM meshcore_contacts
-         WHERE (public_key IS NULL OR public_key = '')
-         AND node_id >= ? AND node_id <= ?`,
-        )
-        .get(MESHCORE_CHAT_STUB_ID_MIN, MESHCORE_CHAT_STUB_ID_MAX) as { cnt: number };
-      const excludedStubCount = stubCountResult.cnt;
-      // Delete non-stub contacts without pubkey
-      const result = db
-        .prepareOnce(
-          `DELETE FROM meshcore_contacts
-         WHERE (public_key IS NULL OR public_key = '')
-         AND NOT (node_id >= ? AND node_id <= ?)`,
-        )
-        .run(MESHCORE_CHAT_STUB_ID_MIN, MESHCORE_CHAT_STUB_ID_MAX);
-      return { deleted: result.changes, excludedStubCount };
+      const identity = resolvePersistedMtMcIdentityId(
+        identityId,
+        'db:deleteMeshcoreContactsWithoutPubkey',
+      );
+      return deleteMeshcoreContactsWithoutPubkeyOn(
+        db,
+        identity,
+        MESHCORE_CHAT_STUB_ID_MIN,
+        MESHCORE_CHAT_STUB_ID_MAX,
+      );
     } catch (err) {
       finishDbIpcHandler('db:deleteMeshcoreContactsWithoutPubkey', err);
     }
   });
 
-  // Offloads all contacts with pubkey from radio (sets on_radio = 0). Returns count offloaded.
-  ipcMain.handle('db:offloadAllMeshcoreContacts', (event) => {
+  // Offloads one profile's contacts with pubkey from radio (sets on_radio = 0). Returns count offloaded.
+  ipcMain.handle('db:offloadAllMeshcoreContacts', (event, identityId: unknown) => {
     if (!validateIpcSender(event))
       throw new Error('db:offloadAllMeshcoreContacts: unauthorized sender');
     try {
       const db = getDbForIpc('db:offloadAllMeshcoreContacts');
       if (!db) return { changes: 0 };
-      const result = db
-        .prepareOnce(
-          `UPDATE meshcore_contacts SET on_radio = 0
-         WHERE on_radio = 1 AND public_key IS NOT NULL AND public_key != ''`,
-        )
-        .run();
-      return result.changes;
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:offloadAllMeshcoreContacts');
+      return offloadAllMeshcoreContactsOn(db, identity);
     } catch (err) {
       finishDbIpcHandler('db:offloadAllMeshcoreContacts', err);
     }
   });
 
-  // Mark a single contact off-radio by public_key (CONTACT_DELETED push). Returns { changes }.
-  ipcMain.handle('db:markMeshcoreContactOffRadio', (event, publicKeyHex: unknown) => {
-    if (!validateIpcSender(event))
-      throw new Error('db:markMeshcoreContactOffRadio: unauthorized sender');
-    try {
-      if (typeof publicKeyHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(publicKeyHex)) {
-        throw new Error('db:markMeshcoreContactOffRadio: public_key must be 64 hex chars');
+  // Mark one profile's contact off-radio by public_key (CONTACT_DELETED push). Returns { changes }.
+  ipcMain.handle(
+    'db:markMeshcoreContactOffRadio',
+    (event, identityId: unknown, publicKeyHex: unknown) => {
+      if (!validateIpcSender(event))
+        throw new Error('db:markMeshcoreContactOffRadio: unauthorized sender');
+      try {
+        if (typeof publicKeyHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(publicKeyHex)) {
+          throw new Error('db:markMeshcoreContactOffRadio: public_key must be 64 hex chars');
+        }
+        const db = getDbForIpc('db:markMeshcoreContactOffRadio');
+        if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:markMeshcoreContactOffRadio',
+        );
+        return markMeshcoreContactOffRadioOn(db, identity, publicKeyHex.toLowerCase());
+      } catch (err) {
+        return finishDbIpcReadHandler('db:markMeshcoreContactOffRadio', err, { changes: 0 });
       }
-      const db = getDbForIpc('db:markMeshcoreContactOffRadio');
-      if (!db) return { changes: 0 };
-      const key = publicKeyHex.toLowerCase();
-      const result = db
-        .prepareOnce(
-          `UPDATE meshcore_contacts SET on_radio = 0
-         WHERE lower(public_key) = ? AND on_radio = 1`,
-        )
-        .run(key);
-      return { changes: result.changes };
-    } catch (err) {
-      return finishDbIpcReadHandler('db:markMeshcoreContactOffRadio', err, { changes: 0 });
-    }
-  });
+    },
+  );
 
   // Get a single contact by node_id (returns on_radio status).
-  ipcMain.handle('db:getMeshcoreContactById', (event, nodeId: number) => {
+  ipcMain.handle('db:getMeshcoreContactById', (event, identityId: unknown, nodeId: number) => {
     try {
       assertIpcSender(event, 'db:getMeshcoreContactById');
       const db = getDbForIpc('db:getMeshcoreContactById');
       if (!db) return null;
-      const id = safeNonNegativeInt(nodeId);
-      return db
-        .prepareOnce(
-          'SELECT node_id, public_key, on_radio FROM meshcore_contacts WHERE node_id = ?',
-        )
-        .get(id);
+      // null asks for any profile's row (public-key lookups); otherwise one profile's row.
+      const identity =
+        identityId === null
+          ? null
+          : resolvePersistedMtMcIdentityId(identityId, 'db:getMeshcoreContactById');
+      return getMeshcoreContactByIdOn(db, identity, safeNonNegativeInt(nodeId)) ?? null;
     } catch (err) {
       finishDbIpcHandler('db:getMeshcoreContactById', err);
     }
@@ -841,6 +1046,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     'db:updateMeshcoreContactAdvert',
     (
       event,
+      identityId: unknown,
       nodeId: number,
       lastAdvert: number | null,
       advLat: number | null,
@@ -850,41 +1056,26 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
       if (!validateIpcSender(event))
         throw new Error('db:updateMeshcoreContactAdvert: unauthorized sender');
       try {
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreContactAdvert',
+        );
         const safeNodeId = safeNonNegativeInt(nodeId);
         if (advName != null && (typeof advName !== 'string' || advName.length > MAX_NODE_STRING)) {
           throw new Error('db:updateMeshcoreContactAdvert: invalid adv_name');
         }
         const db = getDbForIpc('db:updateMeshcoreContactAdvert');
         if (!db) return { changes: 0 };
-        const safeLastAdvert = sanitizeMeshcoreLastAdvertForDb(lastAdvert);
         const coords = sanitizeMeshcoreAdvLatLonForDb(advLat, advLon);
-        // Monotonic: a rebooted repeater with a reset RTC must not drag last_advert backwards.
-        const lastAdvertSql =
-          'last_advert = CASE WHEN ? IS NOT NULL AND ? > COALESCE(last_advert, 0) THEN ? ELSE last_advert END';
-        if (advName !== undefined) {
-          db.prepareOnce(
-            `UPDATE meshcore_contacts SET ${lastAdvertSql}, adv_lat = ?, adv_lon = ?, adv_name = ? WHERE node_id = ?`,
-          ).run(
-            safeLastAdvert,
-            safeLastAdvert,
-            safeLastAdvert,
-            coords.adv_lat,
-            coords.adv_lon,
-            advName ?? null,
-            safeNodeId,
-          );
-        } else {
-          db.prepareOnce(
-            `UPDATE meshcore_contacts SET ${lastAdvertSql}, adv_lat = ?, adv_lon = ? WHERE node_id = ?`,
-          ).run(
-            safeLastAdvert,
-            safeLastAdvert,
-            safeLastAdvert,
-            coords.adv_lat,
-            coords.adv_lon,
-            safeNodeId,
-          );
-        }
+        updateMeshcoreContactAdvertOn(
+          db,
+          identity,
+          safeNodeId,
+          sanitizeMeshcoreLastAdvertForDb(lastAdvert),
+          coords.adv_lat,
+          coords.adv_lon,
+          advName === undefined ? undefined : (advName ?? null),
+        );
       } catch (err) {
         console.error(
           'mcL0133 [IPC] db:updateMeshcoreContactAdvert error:',
@@ -897,17 +1088,22 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
 
   ipcMain.handle(
     'db:forgetMeshcoreContactAdvert',
-    (event, nodeId: number, opts?: { clearPosition?: boolean }) => {
+    (event, identityId: unknown, nodeId: number, opts?: { clearPosition?: boolean }) => {
       if (!validateIpcSender(event))
         throw new Error('db:forgetMeshcoreContactAdvert: unauthorized sender');
       try {
         const db = getDbForIpc('db:forgetMeshcoreContactAdvert');
         if (!db) return { changes: 0 };
-        const sql =
-          opts?.clearPosition === true
-            ? 'UPDATE meshcore_contacts SET last_advert = NULL, adv_lat = NULL, adv_lon = NULL WHERE node_id = ?'
-            : 'UPDATE meshcore_contacts SET last_advert = NULL WHERE node_id = ?';
-        return db.prepareOnce(sql).run(safeNonNegativeInt(nodeId));
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:forgetMeshcoreContactAdvert',
+        );
+        return forgetMeshcoreContactAdvertOn(
+          db,
+          identity,
+          safeNonNegativeInt(nodeId),
+          opts?.clearPosition === true,
+        );
       } catch (err) {
         console.error(
           'mcL0134 [IPC] db:forgetMeshcoreContactAdvert error:',
@@ -918,31 +1114,36 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     },
   );
 
-  ipcMain.handle('db:updateMeshcoreContactType', (event, nodeId: number, contactType: number) => {
-    if (!validateIpcSender(event))
-      throw new Error('db:updateMeshcoreContactType: unauthorized sender');
-    try {
-      const db = getDbForIpc('db:updateMeshcoreContactType');
-      if (!db) return { changes: 0 };
-      const safeNodeId = safeNonNegativeInt(nodeId);
-      const safeType = safeNonNegativeInt(contactType);
-      db.prepareOnce('UPDATE meshcore_contacts SET contact_type = ? WHERE node_id = ?').run(
-        safeType,
-        safeNodeId,
-      );
-    } catch (err) {
-      console.error(
-        'mcL0135 [IPC] db:updateMeshcoreContactType error:',
-        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
-      );
-      throw err;
-    }
-  });
+  ipcMain.handle(
+    'db:updateMeshcoreContactType',
+    (event, identityId: unknown, nodeId: number, contactType: number) => {
+      if (!validateIpcSender(event))
+        throw new Error('db:updateMeshcoreContactType: unauthorized sender');
+      try {
+        const db = getDbForIpc('db:updateMeshcoreContactType');
+        if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:updateMeshcoreContactType');
+        updateMeshcoreContactTypeOn(
+          db,
+          identity,
+          safeNonNegativeInt(nodeId),
+          safeNonNegativeInt(contactType),
+        );
+      } catch (err) {
+        console.error(
+          'mcL0135 [IPC] db:updateMeshcoreContactType error:',
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+        );
+        throw err;
+      }
+    },
+  );
 
   ipcMain.handle(
     'db:updateMeshcoreContactLastRf',
     (
       event,
+      identityId: unknown,
       nodeId: number,
       lastSnr: number,
       lastRssi: number,
@@ -954,6 +1155,10 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
       try {
         const db = getDbForIpc('db:updateMeshcoreContactLastRf');
         if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:updateMeshcoreContactLastRf',
+        );
         const safeNodeId = safeNonNegativeInt(nodeId);
         if (typeof lastSnr !== 'number' || !Number.isFinite(lastSnr)) {
           throw new Error('db:updateMeshcoreContactLastRf: lastSnr must be a finite number');
@@ -961,24 +1166,14 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         if (typeof lastRssi !== 'number' || !Number.isFinite(lastRssi)) {
           throw new Error('db:updateMeshcoreContactLastRf: lastRssi must be a finite number');
         }
-        const safeTimestamp = sanitizeMeshcoreLastAdvertForDb(timestamp ?? null);
-        db.prepareOnce(
-          'UPDATE meshcore_contacts SET ' +
-            'last_snr = ?, ' +
-            'last_rssi = ?, ' +
-            'hops_away = CASE WHEN ? IS NOT NULL AND (hops_away IS NULL OR ? < hops_away) THEN ? ELSE hops_away END, ' +
-            'last_advert = CASE WHEN ? IS NOT NULL AND ? > COALESCE(last_advert, 0) THEN ? ELSE last_advert END ' +
-            'WHERE node_id = ?',
-        ).run(
+        updateMeshcoreContactLastRfOn(
+          db,
+          identity,
+          safeNodeId,
           lastSnr,
           lastRssi,
           hops ?? null,
-          hops ?? null,
-          hops ?? null,
-          safeTimestamp,
-          safeTimestamp,
-          safeTimestamp,
-          safeNodeId,
+          sanitizeMeshcoreLastAdvertForDb(timestamp ?? null),
         );
       } catch (err) {
         console.error(
@@ -1170,6 +1365,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
     'db:getMeshcoreMessagesForHydration',
     async (
       event,
+      identityId: unknown,
       limits?: {
         globalLimit?: number;
         perChannelLimit?: number;
@@ -1180,6 +1376,10 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         assertIpcSender(event, 'db:getMeshcoreMessagesForHydration');
         const db = getDbForIpc('db:getMeshcoreMessagesForHydration');
         if (!db) return [];
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:getMeshcoreMessagesForHydration',
+        );
         const mod: unknown = process.env.VITEST
           ? await import('../meshcoreHydrationSelect')
           : await import(pathToFileURL(path.join(__dirname, 'identity-hydration.js')).href);
@@ -1196,6 +1396,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
         const { selectMeshcoreMessagesForHydration } = mod as {
           selectMeshcoreMessagesForHydration: (
             database: NonNullable<ReturnType<typeof getDbForIpc>>,
+            identityId: string,
             loadLimits?: {
               globalLimit?: number;
               perChannelLimit?: number;
@@ -1204,7 +1405,7 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
           ) => Record<string, unknown>[];
         };
         // Defaults match src/shared/meshcoreMessageHydration.ts (500 / 100 / 200).
-        const rows = selectMeshcoreMessagesForHydration(db, {
+        const rows = selectMeshcoreMessagesForHydration(db, identity, {
           globalLimit: clampQueryLimit(limits?.globalLimit, { default: 500, max: 10000 }),
           perChannelLimit: clampQueryLimit(limits?.perChannelLimit, { default: 100, max: 10000 }),
           roomLimit: clampQueryLimit(limits?.roomLimit, { default: 200, max: 10000 }),
@@ -1218,33 +1419,4 @@ export function registerMeshcoreDbIpcHandlers(): Promise<void> {
       }
     },
   );
-
-  /** Production ships `identity-hydration.js` beside index.js (out of measured budget). */
-  return (async () => {
-    const mod = (
-      process.env.VITEST
-        ? await import('../identityHydrationSnapshot')
-        : await import(pathToFileURL(path.join(__dirname, 'identity-hydration.js')).href)
-    ) as {
-      registerIdentityHydrationIpcHandlers: (deps: {
-        ipcMain: typeof ipcMain;
-        assertIpcSender: typeof assertIpcSender;
-        getDbForIpc: typeof getDbForIpc;
-        finishDbIpcHandler: typeof finishDbIpcHandler;
-        wasDatabaseCreatedThisLaunch: typeof wasDatabaseCreatedThisLaunch;
-      }) => void;
-    };
-    mod.registerIdentityHydrationIpcHandlers({
-      ipcMain,
-      assertIpcSender,
-      getDbForIpc,
-      finishDbIpcHandler,
-      wasDatabaseCreatedThisLaunch,
-    });
-  })().catch((err: unknown) => {
-    console.error(
-      'mcL0131 [main] identity hydration IPC register failed:',
-      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
-    );
-  });
 }

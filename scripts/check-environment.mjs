@@ -14,6 +14,12 @@ import { resolveDockerSocket } from './run-act.mjs';
 import { formatPnpmPrepareHint, parseEngineFloor } from './check-package-manager.mjs';
 import { pnpmExecutable } from './ci-verify-pnpm.mjs';
 import { resolvePnpmExeFromCmdShim } from './ci-prefer-windows-pnpm-exe.mjs';
+import {
+  ENGINE_PACK_ID,
+  installedPackIds,
+  packIdsForLocales,
+  resolvePackDir,
+} from './lib/bergamot-runtime.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -40,7 +46,7 @@ export function parseVersion(output) {
 
 /**
  * @param {string} found
- * @param {string} requiredExpr e.g. ">=22.15.0"
+ * @param {string} requiredExpr e.g. ">=22.19.0"
  */
 export function versionGte(found, requiredExpr) {
   const min = parseVersion(requiredExpr.replace(/^>=\s*/, ''));
@@ -92,10 +98,24 @@ function commandOk(command, args) {
   return res.status === 0;
 }
 
+/**
+ * Platform-aware PATH probe (which on Unix; where.exe on Windows).
+ *
+ * @param {string} binary
+ * @param {NodeJS.Platform} [platform]
+ * @returns {boolean}
+ */
+export function commandOnPath(binary, platform = process.platform) {
+  if (platform === 'win32') {
+    return Boolean(commandOutput('where.exe', [binary]));
+  }
+  return Boolean(commandOutput('which', [binary]));
+}
+
 function readEngines() {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   return {
-    node: pkg.engines?.node ?? '>=22.15.0',
+    node: pkg.engines?.node ?? '>=22.19.0',
     pnpm: pkg.engines?.pnpm ?? '>=12.0.0',
     packageManager: typeof pkg.packageManager === 'string' ? pkg.packageManager : undefined,
   };
@@ -473,6 +493,55 @@ export function evaluateRustClippyCheck(input) {
   };
 }
 
+/**
+ * Pure evaluator for the optional Bergamot pack cache used by `i18n:auto-translate`
+ * (unit-tested). Optional on purpose: the pre-commit auto-translate downloads whatever is
+ * missing on first use, and contributors who never touch locale files do not need the packs.
+ *
+ * @param {{ packDir: string, expectedIds: string[], installedIds: string[] }} input
+ * @returns {CheckResult}
+ */
+export function evaluateTranslationPacksCheck(input) {
+  const have = new Set(input.installedIds);
+  const missing = input.expectedIds.filter((id) => !have.has(id));
+  if (missing.length === 0) {
+    return {
+      status: 'pass',
+      severity: 'optional',
+      label: 'Translation packs (i18n:auto-translate)',
+      detail: `${input.expectedIds.length} present in ${input.packDir}`,
+    };
+  }
+  return {
+    status: 'warn',
+    severity: 'optional',
+    label: 'Translation packs missing (optional)',
+    detail: `${missing.length} of ${input.expectedIds.length} not in ${input.packDir}`,
+    hint: 'pnpm run setup:translation-packs (~400 MB, one-time). Skipping is fine: pre-commit i18n:auto-translate downloads what it needs',
+  };
+}
+
+function checkTranslationPacks() {
+  let packDir;
+  try {
+    packDir = resolvePackDir();
+  } catch (err) {
+    return {
+      status: 'warn',
+      severity: 'optional',
+      label: 'Translation packs directory invalid (optional)',
+      detail: err instanceof Error ? err.message : String(err),
+      hint: 'Fix or unset MESH_TRANSLATION_PACK_DIR',
+    };
+  }
+  const expectedIds = [ENGINE_PACK_ID, ...packIdsForLocales(null)];
+  return evaluateTranslationPacksCheck({
+    packDir,
+    expectedIds,
+    installedIds: installedPackIds(packDir, expectedIds),
+  });
+}
+
 function checkRustClippy() {
   const cargoOut = commandOutput('cargo', ['--version']);
   if (!cargoOut) return null;
@@ -505,32 +574,40 @@ function checkCargoLlvmCov() {
   };
 }
 
-function checkActionlint() {
-  const binName = process.platform === 'win32' ? 'actionlint.exe' : 'actionlint';
-  const localPath = join(repoRoot, '.githooks', 'bin', binName);
-  if (existsSync(localPath)) {
+/**
+ * Pure evaluator for optional actionlint readiness. actionlint is provided by the
+ * `github-actionlint` devDependency (`node_modules/.bin/github-actionlint`).
+ *
+ * @param {{ binPath: string | null }} input
+ * @returns {CheckResult}
+ */
+export function evaluateActionlintCheck(input) {
+  if (input.binPath) {
     return {
       status: 'pass',
       severity: 'optional',
       label: 'actionlint',
-      detail: localPath,
-    };
-  }
-  const out = commandOutput('actionlint', ['--version']);
-  if (out) {
-    return {
-      status: 'pass',
-      severity: 'optional',
-      label: 'actionlint',
-      detail: out.split('\n')[0],
+      detail: input.binPath,
     };
   }
   return {
     status: 'warn',
     severity: 'optional',
     label: 'actionlint not found (optional)',
-    hint: 'Run: pnpm run setup:actionlint — needed for pre-commit workflow linting',
+    hint: 'Run: pnpm install — github-actionlint is a devDependency used for pre-commit workflow linting',
   };
+}
+
+function checkActionlint() {
+  const binNames =
+    process.platform === 'win32'
+      ? ['github-actionlint.cmd', 'github-actionlint.CMD', 'github-actionlint']
+      : ['github-actionlint'];
+  const binPath =
+    binNames
+      .map((name) => join(repoRoot, 'node_modules', '.bin', name))
+      .find((candidate) => existsSync(candidate)) ?? null;
+  return evaluateActionlintCheck({ binPath });
 }
 
 /**
@@ -862,6 +939,142 @@ function checkLinuxDialout() {
   };
 }
 
+/** @type {RegExp} */
+export const CODEGRAPH_OLDER_ENGINE_RE =
+  /older CodeGraph engine|Index was built by|re-index to pick up|reindex recommended/i;
+
+/**
+ * Optional project CLI readiness (ast-grep / codegraph via pnpm exec).
+ *
+ * @param {{
+ *   tool: 'ast-grep' | 'codegraph',
+ *   nodeModulesPresent: boolean,
+ *   versionOutput: string | null,
+ * }} input
+ * @returns {CheckResult | null}
+ */
+export function evaluateProjectCodeIntelCliCheck(input) {
+  if (!input.nodeModulesPresent) {
+    return null;
+  }
+  if (!input.versionOutput) {
+    return {
+      status: 'warn',
+      severity: 'optional',
+      label: `${input.tool} not found (optional)`,
+      hint: 'pnpm install — project CLIs are lockfile-pinned (@ast-grep/cli / @colbymchenry/codegraph)',
+    };
+  }
+  return {
+    status: 'pass',
+    severity: 'optional',
+    label: input.tool,
+    detail: input.versionOutput.split('\n')[0],
+  };
+}
+
+/**
+ * Optional Graphify CLI readiness.
+ *
+ * @param {{ graphifyOk: boolean, graphifyMcpOk: boolean }} input
+ * @returns {CheckResult}
+ */
+export function evaluateGraphifyCheck(input) {
+  if (input.graphifyOk && input.graphifyMcpOk) {
+    return {
+      status: 'pass',
+      severity: 'optional',
+      label: 'graphify',
+      detail: 'graphify + graphify-mcp on PATH',
+    };
+  }
+  return {
+    status: 'warn',
+    severity: 'optional',
+    label: 'graphify not found (optional)',
+    hint: 'uv tool install "graphifyy[mcp]" (manual; prepare never network-installs it). Never: graphify install --platform …',
+  };
+}
+
+/**
+ * Optional older-engine index hint when a local .codegraph/ exists.
+ *
+ * @param {{
+ *   indexPresent: boolean,
+ *   statusOutput: string | null,
+ * }} input
+ * @returns {CheckResult | null}
+ */
+export function evaluateCodegraphIndexCheck(input) {
+  if (!input.indexPresent) {
+    return null;
+  }
+  const out = input.statusOutput || '';
+  if (CODEGRAPH_OLDER_ENGINE_RE.test(out)) {
+    return {
+      status: 'warn',
+      severity: 'optional',
+      label: 'codegraph index engine (optional)',
+      detail: 'index may be older than CLI',
+      hint: 'pnpm graph:index when convenient (pull hooks only run codegraph sync)',
+    };
+  }
+  return {
+    status: 'pass',
+    severity: 'optional',
+    label: 'codegraph index',
+    detail: '.codegraph/ present',
+  };
+}
+
+/**
+ * @returns {CheckResult[]}
+ */
+function checkCodeIntelOptional() {
+  const nodeModulesPresent = existsSync(join(repoRoot, 'node_modules'));
+  /** @type {CheckResult[]} */
+  const results = [];
+
+  const astGrep = evaluateProjectCodeIntelCliCheck({
+    tool: 'ast-grep',
+    nodeModulesPresent,
+    versionOutput: nodeModulesPresent
+      ? commandOutput(pnpmExecutable(), ['exec', 'ast-grep', '--version'])
+      : null,
+  });
+  if (astGrep) results.push(astGrep);
+
+  const codegraph = evaluateProjectCodeIntelCliCheck({
+    tool: 'codegraph',
+    nodeModulesPresent,
+    versionOutput: nodeModulesPresent
+      ? commandOutput(pnpmExecutable(), ['exec', 'codegraph', '--version'])
+      : null,
+  });
+  if (codegraph) results.push(codegraph);
+
+  results.push(
+    evaluateGraphifyCheck({
+      graphifyOk: commandOk('graphify', ['--help']),
+      graphifyMcpOk: commandOnPath('graphify-mcp'),
+    }),
+  );
+
+  const indexPresent = existsSync(join(repoRoot, '.codegraph'));
+  const indexCheck = evaluateCodegraphIndexCheck({
+    indexPresent,
+    statusOutput:
+      indexPresent && nodeModulesPresent
+        ? commandOutput(pnpmExecutable(), ['exec', 'codegraph', 'status'])
+        : indexPresent
+          ? commandOutput('codegraph', ['status'])
+          : null,
+  });
+  if (indexCheck) results.push(indexCheck);
+
+  return results;
+}
+
 /**
  * @param {string[]} argv
  * @returns {{ skipNodeModules: boolean }}
@@ -889,6 +1102,7 @@ export function runChecks(options = {}) {
     checkPip(),
     checkRust(),
     checkRustClippy(),
+    checkTranslationPacks(),
     checkCargoLlvmCov(),
     checkActionlint(),
     checkYamllint(),
@@ -897,6 +1111,7 @@ export function runChecks(options = {}) {
     checkAct(),
     ...checkPlaywright(),
     checkLinuxDialout(),
+    ...checkCodeIntelOptional(),
   ].filter(Boolean);
 
   return checks;

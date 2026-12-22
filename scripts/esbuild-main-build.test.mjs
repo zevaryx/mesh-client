@@ -14,7 +14,8 @@ import { buildMainProcess, parseEsbuildMainBuildArgs } from './esbuild-main-buil
  * Terrain LOS elevation (Open-Meteo sample + SRTM HGT offline DEM IPC) adds ~6 KiB
  * (HGT offset reader + clearance/bulge math follow-ups).
  * Catch up summary / follow-up prompt text ships as sibling `ai-summary-prompt.js` and
- * `ai-follow-up-prompt.js`; the offline model catalog as `ai-local-models.js`; OS AI / MLX
+ * `ai-follow-up-prompt.js`; summarize prompt dispatch (incl. log Analyze with AI) as
+ * `ai-summarize-prompt-prepare.js`; the offline model catalog as `ai-local-models.js`; OS AI / MLX
  * Metal ensure+spawn as `ai-native-runtime.js`; combined identity hydration SQL as
  * `identity-hydration.js` (not in index.js). Thin install-path checks stay in index.js for
  * sync status. Keep HF catalog / prompt / native runtime / identity hydration in siblings.
@@ -28,6 +29,11 @@ import { buildMainProcess, parseEsbuildMainBuildArgs } from './esbuild-main-buil
  * `scheduled-broadcasts-interval-rebuild.js` (not in index.js).
  * Environment telemetry IPC/SQL ships as sibling `environment-telemetry-handlers.js`
  * (not in index.js).
+ * MeshCore reach check IPC and its HTTPS client ship as sibling `reach-check-handlers.js`
+ * (not in index.js).
+ * Regional map (Beacon/CoreScope) client and its IPC ship as sibling `beacon-handlers.js`
+ * (not in index.js): 11,991 B off index.js (838,334 to 826,343 on the reach check branch),
+ * after the reach check branch merged with main measured 838,886 B, 230 B over 819 KiB.
  * MQTT publishWaypoint arg validation (2.8 geofence fields) ships as sibling
  * `mqtt-publish-waypoint-validation.js` (not in index.js).
  * Windows notification SoundPlayer (#1487) ships as sibling
@@ -40,9 +46,11 @@ import { buildMainProcess, parseEsbuildMainBuildArgs } from './esbuild-main-buil
  * tipped the minified main past 811 KiB (~+14 B); budget +1 KiB.
  * MeshCore `rx_path_hash_bytes` message column (schema + persist SQL) tipped the minified
  * main past 812 KiB (~+29 B after coerce inlining); budget +1 KiB.
+ * Reticulum SQLite IPC ships as sibling `reticulum-db-handlers.js` (and fallback stubs).
  * MeshCom (CM) fourth protocol: SQLite IPC ships as sibling `meshcom-db-handlers.js` and
  * EXTUDP as `udp-bridge.js` (not in index.js). Remaining schema/TAK/BLE glue still tipped
  * the minified main past 815 KiB; budget +3 KiB.
+ * TCP bridges (+ local subnet mismatch warn) ship as sibling `tcp-bridge.js` (not in index.js).
  * MeshCom durable `chatLastRead:meshcom` (+ migration) tipped the minified main past 816 KiB
  * (~+31 B after collapsing reset rows via Object.values); budget +1 KiB.
  * MeshCom BLE host-Signal scan-RSSI seed (proxy map + connect emit + scan timeout IPC)
@@ -53,6 +61,11 @@ import { buildMainProcess, parseEsbuildMainBuildArgs } from './esbuild-main-buil
  * Shared `pathUnderRoot` containment helpers stay in index.js (sibling chunk costs more);
  * keep that module compact so the budget remains 819 KiB — do not raise without an
  * explicit developer ask (see AGENTS.md Bundle CI).
+ * MeshCore MQTT multi-broker pool (chat + publish-only analyzer feeds) ships as sibling
+ * `meshcore-mqtt-pool.js`; index.js keeps the thin `loadMeshcoreMqttPool` loader and event wiring.
+ * Signed update manifest verification (crypto, fetch, validation) ships as sibling
+ * `update-manifest.js`; updater state/IPC handlers ship as sibling `updater.js` with
+ * DB/IPC-sender singletons injected; index.js keeps only thin loaders.
  */
 const MAIN_BUNDLE_SIZE_BUDGET_BYTES = 819 * 1024;
 
@@ -73,7 +86,7 @@ export function formatMainBundleOverBudgetMessage(size) {
     '   (existing pattern: ai-summary-prompt.js, identity-hydration.js, tray-unread-dot.js,',
     '   scheduled-broadcasts-interval-rebuild.js, team-roster-handlers.js,',
     '   environment-telemetry-handlers.js, notification-sound-play-wav.js, node-upsert.js,',
-    '   translation-manifest.js, meshcom-db-handlers.js, udp-bridge.js) so it is NOT counted',
+    '   translation-manifest.js, meshcom-db-handlers.js, reticulum-db-handlers.js, udp-bridge.js, tcp-bridge.js) so it is NOT counted',
     '   in the measured dist-electron/main/index.js budget.',
     '2. Prefer marking large deps as external in scripts/esbuild-main-externals.mjs when safe',
     '   (same pattern as undici/ws).',
@@ -178,13 +191,19 @@ describe('esbuild-main-build', () => {
     async () => {
       tempDir = mkdtempSync(path.join(os.tmpdir(), 'mesh-main-bundle-'));
       const outfile = path.join(tempDir, 'index.js');
-      await buildMainProcess({ minify: true, outfile });
+      const indexMetaPath = path.join(tempDir, 'index.meta.json');
+      await buildMainProcess({ minify: true, outfile, metafilePath: indexMetaPath });
       const summaryPromptBytes = fs.readFileSync(path.join(tempDir, 'ai-summary-prompt.js'));
       expect(summaryPromptBytes.length).toBeGreaterThan(1_000);
       expect(summaryPromptBytes.toString('utf8')).toContain('buildAiSummaryPrompt');
       const followUpPromptBytes = fs.readFileSync(path.join(tempDir, 'ai-follow-up-prompt.js'));
       expect(followUpPromptBytes.length).toBeGreaterThan(1_000);
       expect(followUpPromptBytes.toString('utf8')).toContain('buildAiFollowUpPrompt');
+      const summarizePrepareBytes = fs.readFileSync(
+        path.join(tempDir, 'ai-summarize-prompt-prepare.js'),
+      );
+      expect(summarizePrepareBytes.length).toBeGreaterThan(500);
+      expect(summarizePrepareBytes.toString('utf8')).toContain('prepareSummarizePrompt');
       const localModelsBytes = fs.readFileSync(path.join(tempDir, 'ai-local-models.js'));
       expect(localModelsBytes.length).toBeGreaterThan(1_000);
       expect(localModelsBytes.toString('utf8')).toContain('AI_LOCAL_MODELS');
@@ -204,6 +223,19 @@ describe('esbuild-main-build', () => {
       expect(teamRosterFallbackBytes.toString('utf8')).toContain(
         'registerTeamRosterIpcFallbackHandlers',
       );
+      const wardriveBytes = fs.readFileSync(path.join(tempDir, 'wardrive-handlers.js'));
+      expect(wardriveBytes.length).toBeGreaterThan(500);
+      expect(wardriveBytes.toString('utf8')).toContain('registerWardriveHandlers');
+      // electron must stay external — bundling the npm launcher breaks wardrive IPC load.
+      expect(wardriveBytes.toString('utf8')).not.toContain('Downloading Electron');
+      expect(wardriveBytes.toString('utf8')).not.toContain('install.js');
+      const wardriveFallbackBytes = fs.readFileSync(
+        path.join(tempDir, 'wardrive-handlers-fallback.js'),
+      );
+      expect(wardriveFallbackBytes.length).toBeGreaterThan(200);
+      expect(wardriveFallbackBytes.toString('utf8')).toContain(
+        'registerWardriveIpcFallbackHandlers',
+      );
       const environmentTelemetryBytes = fs.readFileSync(
         path.join(tempDir, 'environment-telemetry-handlers.js'),
       );
@@ -218,6 +250,42 @@ describe('esbuild-main-build', () => {
       expect(environmentTelemetryFallbackBytes.toString('utf8')).toContain(
         'registerEnvironmentTelemetryIpcFallbackHandlers',
       );
+      const reachCheckBytes = fs.readFileSync(path.join(tempDir, 'reach-check-handlers.js'));
+      expect(reachCheckBytes.length).toBeGreaterThan(500);
+      expect(reachCheckBytes.toString('utf8')).toContain('registerReachCheckIpcHandlers');
+      const connectionPreflightBytes = fs.readFileSync(
+        path.join(tempDir, 'connection-preflight-handlers.js'),
+      );
+      expect(connectionPreflightBytes.length).toBeGreaterThan(500);
+      expect(connectionPreflightBytes.toString('utf8')).toContain(
+        'registerConnectionPreflightIpcHandlers',
+      );
+      const tcpBridgeBytes = fs.readFileSync(path.join(tempDir, 'tcp-bridge.js'));
+      expect(tcpBridgeBytes.length).toBeGreaterThan(500);
+      expect(tcpBridgeBytes.toString('utf8')).toContain('registerTcpBridgeIpcHandlers');
+      const tcpBridgeLoaderBytes = fs.readFileSync(path.join(tempDir, 'loadTcpBridge.js'));
+      expect(tcpBridgeLoaderBytes.length).toBeGreaterThan(200);
+      expect(tcpBridgeLoaderBytes.toString('utf8')).toContain('loadTcpBridge');
+      const heapSnapshotBytes = fs.readFileSync(path.join(tempDir, 'heap-snapshot-handlers.js'));
+      expect(heapSnapshotBytes.length).toBeGreaterThan(500);
+      expect(heapSnapshotBytes.toString('utf8')).toContain('registerHeapSnapshotIpcHandlers');
+      const appDataCleanupBytes = fs.readFileSync(
+        path.join(tempDir, 'app-data-cleanup-handlers.js'),
+      );
+      expect(appDataCleanupBytes.length).toBeGreaterThan(500);
+      expect(appDataCleanupBytes.toString('utf8')).toContain('registerAppDataCleanupIpcHandlers');
+      const satellitePanelBytes = fs.readFileSync(
+        path.join(tempDir, 'satellite-panel-handlers.js'),
+      );
+      expect(satellitePanelBytes.length).toBeGreaterThan(500);
+      expect(satellitePanelBytes.toString('utf8')).toContain('registerSatellitePanelHandlers');
+      expect(satellitePanelBytes.toString('utf8')).not.toContain('Downloading Electron');
+      const beaconBytes = fs.readFileSync(path.join(tempDir, 'beacon-handlers.js'));
+      expect(beaconBytes.length).toBeGreaterThan(500);
+      expect(beaconBytes.toString('utf8')).toContain('registerBeaconIpcHandlers');
+      expect(beaconBytes.toString('utf8')).toContain('[main/beacon-feed]');
+      // ws stays external, as in index.js: the packaged app loads node_modules/ws.
+      expect(beaconBytes.toString('utf8')).not.toContain('permessage-deflate');
       const trayUnreadDotBytes = fs.readFileSync(path.join(tempDir, 'tray-unread-dot.js'));
       expect(trayUnreadDotBytes.length).toBeGreaterThan(200);
       expect(trayUnreadDotBytes.toString('utf8')).toContain('paintTrayUnreadDot');
@@ -258,6 +326,11 @@ describe('esbuild-main-build', () => {
       expect(nodeUpsertBytes.toString('utf8')).not.toContain('path.txt');
       expect(nodeUpsertBytes.toString('utf8')).not.toContain('Downloading Electron');
       expect(nodeUpsertBytes.toString('utf8')).not.toContain('install.js');
+      const mqttNodeCoalesceBytes = fs.readFileSync(
+        path.join(tempDir, 'mqtt-node-update-coalesce.js'),
+      );
+      expect(mqttNodeCoalesceBytes.length).toBeGreaterThan(200);
+      expect(mqttNodeCoalesceBytes.toString('utf8')).toContain('isMqttLastHeardOnlyCoalescable');
       const meshcomDbBytes = fs.readFileSync(path.join(tempDir, 'meshcom-db-handlers.js'));
       expect(meshcomDbBytes.length).toBeGreaterThan(500);
       expect(meshcomDbBytes.toString('utf8')).toContain('registerMeshcomDbIpcHandlers');
@@ -268,9 +341,42 @@ describe('esbuild-main-build', () => {
       expect(meshcomDbFallbackBytes.toString('utf8')).toContain(
         'registerMeshcomDbIpcFallbackHandlers',
       );
+      const reticulumDbBytes = fs.readFileSync(path.join(tempDir, 'reticulum-db-handlers.js'));
+      expect(reticulumDbBytes.length).toBeGreaterThan(500);
+      expect(reticulumDbBytes.toString('utf8')).toContain('registerReticulumDbIpcHandlers');
+      const reticulumDbFallbackBytes = fs.readFileSync(
+        path.join(tempDir, 'reticulum-db-handlers-fallback.js'),
+      );
+      expect(reticulumDbFallbackBytes.length).toBeGreaterThan(200);
+      expect(reticulumDbFallbackBytes.toString('utf8')).toContain(
+        'registerReticulumDbIpcFallbackHandlers',
+      );
       const udpBridgeBytes = fs.readFileSync(path.join(tempDir, 'udp-bridge.js'));
       expect(udpBridgeBytes.length).toBeGreaterThan(200);
       expect(udpBridgeBytes.toString('utf8')).toContain('registerUdpBridgeIpcHandlers');
+      const meshcoreMqttPoolBytes = fs.readFileSync(path.join(tempDir, 'meshcore-mqtt-pool.js'));
+      expect(meshcoreMqttPoolBytes.length).toBeGreaterThan(500);
+      expect(meshcoreMqttPoolBytes.toString('utf8')).toContain('MeshcoreMqttPool');
+      expect(meshcoreMqttPoolBytes.toString('utf8')).toContain('publishPacketPayload');
+      const meshtasticFeedPoolBytes = fs.readFileSync(
+        path.join(tempDir, 'meshtastic-mqtt-feed-pool.js'),
+      );
+      expect(meshtasticFeedPoolBytes.length).toBeGreaterThan(200);
+      expect(meshtasticFeedPoolBytes.toString('utf8')).toContain('MeshtasticFeedPool');
+      // Adapter (+ MeshCom MQTT) contributes bytes to the sibling metafile, not index.js.
+      const poolMeta = JSON.parse(
+        fs.readFileSync(path.join(tempDir, 'meshcore-mqtt-pool.meta.json'), 'utf8'),
+      );
+      const indexMeta = JSON.parse(fs.readFileSync(indexMetaPath, 'utf8'));
+      const adapterInPool = Object.entries(poolMeta.inputs).find(([inputPath]) =>
+        inputPath.replace(/\\/g, '/').includes('src/main/meshcore-mqtt-adapter'),
+      );
+      expect(adapterInPool?.[1]?.bytes).toBeGreaterThan(0);
+      expect(
+        Object.keys(indexMeta.inputs).some((inputPath) =>
+          inputPath.replace(/\\/g, '/').includes('src/main/meshcore-mqtt-adapter'),
+        ),
+      ).toBe(false);
       const indexSource = fs.readFileSync(outfile, 'utf8');
       expect(indexSource).not.toContain('waypoint.geofenceRadius invalid');
       expect(mqttWaypointValidationBytes.toString('utf8')).toContain(
@@ -279,6 +385,9 @@ describe('esbuild-main-build', () => {
       // Windows SoundPlayer path lives in the sibling chunk, not measured index.js.
       expect(indexSource).not.toContain('MESH_NOTIF_WAV');
       expect(indexSource).not.toContain('mesh-notif-sound-');
+      // Regional map (Beacon/CoreScope) client and its IPC live in the sibling chunk, not measured index.js.
+      expect(indexSource).not.toContain('[main/beacon-feed]');
+      expect(indexSource).not.toContain('beacon:connect');
       // Team roster DDL lives in the sibling chunk, not measured index.js.
       expect(indexSource).not.toContain('CREATE TABLE IF NOT EXISTS team_members');
       expect(teamRosterBytes.toString('utf8')).toContain('CREATE TABLE IF NOT EXISTS team_members');
@@ -295,6 +404,9 @@ describe('esbuild-main-build', () => {
       expect(nodeUpsertBytes.toString('utf8')).toContain(
         "nodes.source = 'mqtt' AND excluded.source = 'rf'",
       );
+      // Reticulum SQLite IPC lives in the sibling chunk, not measured index.js.
+      expect(indexSource).not.toContain('db:markStaleReticulumOutbound');
+      expect(reticulumDbBytes.toString('utf8')).toContain('db:markStaleReticulumOutbound');
       // Mozilla translation CDN pins live in the sibling chunk, not measured index.js.
       const translationManifestBytes = fs.readFileSync(
         path.join(tempDir, 'translation-manifest.js'),

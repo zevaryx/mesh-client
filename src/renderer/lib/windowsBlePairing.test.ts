@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import type { TFunction } from 'i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { Translate } from './translateTypes';
 import {
   getWindowsBlePairState,
   isWindowsPinRejected,
@@ -20,6 +20,7 @@ describe('windowsBlePairing', () => {
       gattPairState: vi.fn(),
       gattPair: vi.fn(),
       gattUnpair: vi.fn(),
+      getPlatform: vi.fn(() => 'win32'),
     };
   });
 
@@ -60,8 +61,30 @@ describe('windowsBlePairing', () => {
     await expect(getWindowsBlePairState('ef:4f:4f:1c:23:73')).resolves.toBe('blocked');
   });
 
+  it.each([
+    ['connect_timeout', 'linux pair-state timed out'],
+    ['adapter_missing', 'no Bluetooth adapter'],
+    ['internal', 'BlueZ D-Bus unavailable: connection refused'],
+  ])('never blocks connect on Linux when pair state fails with %s', async (code, error) => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
+    vi.mocked(window.electronAPI.gattPairState).mockResolvedValueOnce({ ok: false, code, error });
+    await expect(getWindowsBlePairState('ef:4f:4f:1c:23:73')).resolves.toBe('unknown');
+  });
+
+  it('uses Linux-neutral copy for a rejected PIN on Linux', () => {
+    const t = ((key: string, opts?: { msg?: string }) =>
+      opts?.msg ? `${key}|${opts.msg}` : key) as unknown as Translate;
+    const err = new WindowsBlePairingError('authentication_failed', 'BlueZ rejected the PIN');
+    expect(windowsPairingFailureMessage(err, t, 'linux')).toBe(
+      'connectionPanel.error.pinPairingFailed|connectionPanel.errors.ble.pairing_required',
+    );
+    expect(windowsPairingFailureMessage(err, t, 'win32')).toBe(
+      'connectionPanel.error.windowsPinRejected',
+    );
+  });
+
   it('maps Gatt pairing codes to locale keys and leaves sidecar English out', () => {
-    const t = ((key: string) => key) as TFunction;
+    const t = ((key: string) => key) as unknown as Translate;
     const sidecarEnglish = 'Windows pairing failed (status=NotReadyToPair)';
     expect(
       windowsPairingFailureMessage(

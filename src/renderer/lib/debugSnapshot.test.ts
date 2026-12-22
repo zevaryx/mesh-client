@@ -20,6 +20,7 @@ import {
   analyzeDebugSnapshot,
   buildDebugSnapshot,
   buildDebugSnapshotAsync,
+  capRendererMemoryDurableSamples,
   copyDebugSnapshotToClipboard,
   DEBUG_SNAPSHOT_ID_LEGEND,
   type DebugReticulumSnapshot,
@@ -730,6 +731,16 @@ describe('analyzeDebugSnapshot', () => {
     expect(snap.warnings.some((w) => w.code === 'connectedNoPrimaryMessages')).toBe(true);
   });
 
+  it('does not flag sidecarNotRunning when the sync snapshot did not sample sidecar status', () => {
+    const snap = makeSyntheticSnapshot();
+    snap.reticulum.sidecarStatusKnown = false;
+    snap.reticulum.bucket.hydrationSlotMessageCount = 3;
+    snap.reticulum.bucket.liveSession = true;
+    snap.reticulum.bucket.sessionState = 'live';
+
+    expect(analyzeDebugSnapshot(snap).some((w) => w.code === 'sidecarNotRunning')).toBe(false);
+  });
+
   it('flags sidecarNotRunning when identity is configured but sidecar is down', () => {
     const snap = makeSyntheticSnapshot({
       reticulum: makeReticulumSnapshot({
@@ -840,6 +851,36 @@ describe('buildDebugSnapshotAsync', () => {
       rss: 100,
       heapUsed: 50,
     });
+  });
+});
+
+describe('capRendererMemoryDurableSamples', () => {
+  it('caps durable memory sample rows without rewriting the full population count', () => {
+    const durable = {
+      count: 100,
+      firstAt: 1,
+      lastAt: 100,
+      minBytes: 10,
+      maxBytes: 90,
+      spanMs: 99,
+      samples: Array.from({ length: 40 }, (_, i) => ({
+        capturedAt: i + 1,
+        bytes: i,
+        source: 'user-agent' as const,
+        appVersion: null,
+        sessionId: null,
+        jsHeapBytes: null,
+        totalJsHeapBytes: null,
+        domNodes: null,
+        gauges: null,
+      })),
+    };
+    const capped = capRendererMemoryDurableSamples(durable);
+    expect(capped?.count).toBe(100);
+    expect(capped?.firstAt).toBe(1);
+    expect(capped?.lastAt).toBe(100);
+    expect(capped?.samples).toHaveLength(24);
+    expect(capped?.samples[0]?.capturedAt).toBe(17);
   });
 });
 

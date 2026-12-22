@@ -119,7 +119,7 @@ function makeHarness(overrides?: {
           showSyncBanner?: boolean;
           force?: boolean;
           incrementalOnly?: boolean;
-        }) => Promise<void>)
+        }) => Promise<'ok' | 'transport-dead' | 'skipped'>)
       | null
     >(null),
     pubKeyMapRef: ref(new Map<number, Uint8Array>()),
@@ -129,7 +129,7 @@ function makeHarness(overrides?: {
       ingestResponse,
       handleResponse: (text: string, senderId?: number) =>
         ingestResponse(text, senderId).kind === 'resolved',
-      clear: vi.fn(),
+      cancelPending: vi.fn(),
       parseResponseToken: (text: string) => {
         const match = /^([0-9A-Fa-f]{2})\|(.*)$/s.exec(text);
         return match
@@ -319,7 +319,32 @@ describe('attachMeshcoreConnSideEffects', () => {
     dispatch({ type: 'meshcore_dm_ack', payload: { ackCode: 0x80 } });
 
     expect(h.pendingAcks.size).toBe(0);
-    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(0x80, 'acked');
+    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(
+      ID,
+      0x80,
+      'acked',
+    );
+    clearTimeout(timeoutId);
+  });
+
+  it('persists an ACK to the profile the DM was saved under', () => {
+    const h = makeHarness();
+    detach = attachMeshcoreConnSideEffects(h.conn, h.ctx);
+    const timeoutId = setTimeout(() => {}, 60_000);
+    h.pendingAcks.set(0x80, {
+      timeoutId,
+      mapKeys: [0x80],
+      canonicalPacketIdU32: 0x80,
+      dbIdentityId: 'mp:travel:mc',
+    });
+
+    dispatch({ type: 'meshcore_dm_ack', payload: { ackCode: 0x80 } });
+
+    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(
+      'mp:travel:mc',
+      0x80,
+      'acked',
+    );
     clearTimeout(timeoutId);
   });
 
@@ -345,7 +370,11 @@ describe('attachMeshcoreConnSideEffects', () => {
     dispatch({ type: 'meshcore_dm_ack', payload: { ackCode: 0x80 } });
 
     expect(h.ctx.setMessages).toHaveBeenCalled();
-    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(0x80, 'acked');
+    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(
+      ID,
+      0x80,
+      'acked',
+    );
   });
 
   it('marks a NACK ack code as failed', () => {
@@ -354,7 +383,11 @@ describe('attachMeshcoreConnSideEffects', () => {
 
     dispatch({ type: 'meshcore_dm_ack', payload: { ackCode: 0x81 } });
 
-    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(0x81, 'failed');
+    expect(window.electronAPI.db.updateMeshcoreMessageStatus).toHaveBeenCalledWith(
+      ID,
+      0x81,
+      'failed',
+    );
   });
 
   it('keeps accepting events for identity captured at attach when resolveIdentityId later returns null', () => {
@@ -520,6 +553,68 @@ describe('attachMeshcoreConnSideEffects', () => {
 
     expect(h.conn.getWaitingMessages).not.toHaveBeenCalled();
     expect(h.syncNextMessage).toHaveBeenCalled();
+  });
+
+  it('TCP silent drain sets waitingMessagesCount when syncNextMessage hits a dead bridge', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.ctx.meshcoreConnectTypeRef.current = 'tcp';
+    h.syncNextMessage.mockRejectedValueOnce(new Error('meshcore:tcp-write: no active socket'));
+    detach = attachMeshcoreConnSideEffects(h.conn, h.ctx);
+
+    const drainPromise = h.ctx.processWaitingMessagesRef.current?.({ showSyncBanner: false });
+    await vi.runAllTimersAsync();
+    const result = await drainPromise;
+
+    expect(result).toBe('transport-dead');
+    expect(h.ctx.setWaitingMessagesCount).toHaveBeenCalledWith(expect.any(Function));
+    const updater = vi.mocked(h.ctx.setWaitingMessagesCount).mock.calls.at(-1)?.[0] as (
+      n: number,
+    ) => number;
+    expect(updater(0)).toBe(1);
+    expect(updater(7)).toBe(7);
+  });
+
+  it('persists buffered waiting messages under the bound identity after detach', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.ctx.meshcoreIdentityIdRef.current = 'meshcore:alice';
+    h.ctx.myNodeNumRef.current = 42;
+    vi.mocked(window.electronAPI.db.saveMeshcoreMessage).mockClear();
+    h.syncNextMessage
+      .mockResolvedValueOnce({
+        channelMessage: {
+          channelIdx: 0,
+          text: 'AlicePeer: buffered',
+          senderTimestamp: 1_700_000_100,
+        },
+      })
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises -- vitest mock returns a Promise
+      .mockImplementation(() => {
+        // Second syncNextMessage: detach mid-drain so flush must be skipped.
+        detach?.();
+        detach = null;
+        h.ctx.meshcoreIdentityIdRef.current = 'meshcore:bob';
+        h.ctx.myNodeNumRef.current = 99;
+        return Promise.reject(new Error('meshcore:tcp-write: no active socket'));
+      });
+    h.ctx.meshcoreConnectTypeRef.current = 'tcp';
+    detach = attachMeshcoreConnSideEffects(h.conn, h.ctx);
+
+    const drainPromise = h.ctx.processWaitingMessagesRef.current?.({
+      showSyncBanner: false,
+      incrementalOnly: true,
+    });
+    await vi.runAllTimersAsync();
+    await drainPromise;
+
+    expect(h.ctx.addMessagesBatch).not.toHaveBeenCalled();
+    const stored = Object.values(useMessageStore.getState().messages['meshcore:alice'] ?? {});
+    expect(stored.some((m) => m.payload.includes('buffered'))).toBe(true);
+    expect(useMessageStore.getState().messages['meshcore:bob']).toBeUndefined();
+    expect(window.electronAPI.db.saveMeshcoreMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ identity_id: 'meshcore:alice', radio_node_id: 42 }),
+    );
   });
 
   it('skips silent bulk after consecutive timeouts and drains incrementally', async () => {

@@ -55,6 +55,8 @@ import {
   interpolationPlaceholderIssues,
   localeStringQualityIssues,
   protectedBrandIssues,
+  FORBIDDEN_HOP_TOKENS,
+  VERBATIM_KEY_NAMES,
   nodeListPanelConnectionCrossKeyIssues,
   reticulumDefaultHubsCrossKeyIssues,
   roomsSavedPasswordsCrossKeyIssues,
@@ -181,6 +183,8 @@ function collectFiles(dir) {
 
 // Match t('some.key') / i18n.t('some.key') — only static string literals.
 const T_STATIC_RE = /\b(?:t|i18n\.t)\(\s*['"]([^'"]+)['"]\s*[),]/g;
+const T_STATIC_WRAPPED_RE =
+  /\b(?:t|i18n\.t)\(\s*asAppTranslationKey\(\s*['"]([^'"]+)['"]\s*\)\s*[),]/g;
 
 // Hardcoded English in aria-label/title/placeholder/label JSX attributes — these must always go through t().
 // Plain-string form: aria-label="Some text" (excludes aria-label="" and empty/whitespace-only).
@@ -198,6 +202,8 @@ const OWN_LINE_JSX_ENGLISH_RE =
 
 // Match t(`prefix.${expr}`) or i18n.t(`prefix.${expr}`) — dynamic keys with registered prefixes.
 const T_TEMPLATE_RE = /\b(?:t|i18n\.t)\(\s*`([^`]*)\$\{[^}]+\}([^`]*)`\s*[),]/g;
+const T_TEMPLATE_WRAPPED_RE =
+  /\b(?:t|i18n\.t)\(\s*asAppTranslationKey\(\s*`([^`]*)\$\{[^}]+\}([^`]*)`\s*\)\s*[),]/g;
 
 const en = flatten(readJson(EN_FILE));
 const enKeys = new Set(Object.keys(en));
@@ -299,7 +305,7 @@ for (const file of files) {
   const lines = src.split('\n');
   lines.forEach((line, idx) => {
     if (line.includes('// i18n-ok')) return;
-    for (const m of line.matchAll(T_STATIC_RE)) {
+    for (const m of [...line.matchAll(T_STATIC_RE), ...line.matchAll(T_STATIC_WRAPPED_RE)]) {
       const key = m[1];
       if (!keyExists(key)) {
         console.error(
@@ -308,7 +314,7 @@ for (const file of files) {
         errors++;
       }
     }
-    for (const m of line.matchAll(T_TEMPLATE_RE)) {
+    for (const m of [...line.matchAll(T_TEMPLATE_RE), ...line.matchAll(T_TEMPLATE_WRAPPED_RE)]) {
       const prefix = extractTemplatePrefix(m[1], m[2]);
       if (!prefix) {
         console.error(
@@ -465,57 +471,6 @@ for (const dir of localeDirs) {
   }
 }
 
-// These are protocol terms / acronyms intentionally displayed in English across all locales.
-// Checked by leaf key name so nesting differences don't matter.
-const VERBATIM_KEY_NAMES = new Set([
-  'floodAdvertButton', // "Flood Advert" — mesh routing protocol term, not a water-flood advertisement
-  'floodAdvertSection', // same
-  'buttonFloodAdvert', // same
-  'sendButtonDm', // "DM" — direct-message abbreviation, used verbatim internationally
-  'pinPlaceholder', // numeric pairing-code input placeholder — "PIN" the acronym, not a sewing/hair pin
-  'channelPsksPlaceholder', // MQTT ChannelName@index= syntax sample — must match English exactly
-]);
-
-// "Hops" in mesh routing keeps tripping auto-translators into the brewing
-// ingredient. If any of these tokens appear in a locale value, fail with a
-// pointer to use the routing term instead. Substring match (no \b) because
-// non-ASCII letters don't participate in JS regex word boundaries.
-const FORBIDDEN_HOP_TOKENS = [
-  // de
-  'Hopfen',
-  'hopfen',
-  // es / pt-BR
-  'Lúpulo',
-  'lúpulo',
-  // fr
-  'Houblon',
-  'houblon',
-  // it (include plural, MT sometimes emits "luppoli" instead of singular)
-  'Luppolo',
-  'luppolo',
-  'Luppoli',
-  'luppoli',
-  // tr (include the commonly mistyped two-word spacing "Şerbetçi otu")
-  'Şerbetçiotu',
-  'Şerbetçi otu',
-  'şerbetçiotu',
-  'şerbetçi otu',
-  // ru / uk / pl / cs (include declined forms that stem-only checks miss)
-  'Хмель',
-  'хмель',
-  'хмелю', // dative/locative of both ru хмель and uk хміль
-  'Хміль',
-  'хміль',
-  'Chmiel',
-  'chmiel',
-  // cs (Czech beer-hop plant "chmel", distinct from Polish "Chmiel" — substring
-  // match also catches declined forms: chmele, chmelu, chmelů, chmeli, chmelem)
-  'Chmel',
-  'chmel',
-  // zh: 酒花 = beer hops; 链路数目 (number of links) is the correct routing term.
-  '酒花',
-];
-
 // ── 4. Locale string quality: no CAT/XML artifacts; {{name}} sets match English;
 //      no leading/trailing whitespace or BOM that English lacks; brand names preserved.
 for (const dir of localeDirs) {
@@ -653,6 +608,15 @@ for (const dir of localeDirs) {
     console.error(`Locale quality in "${dir}" (nodeListPanel connection tooltips): ${issue}.`);
     errors++;
   }
+}
+
+const generatedResources = spawnSync(
+  process.execPath,
+  [join(__dirname, 'generate-i18n-resources.mjs'), '--check'],
+  { stdio: 'inherit' },
+);
+if (generatedResources.status !== 0) {
+  errors++;
 }
 
 if (errors > 0) {

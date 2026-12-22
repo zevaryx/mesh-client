@@ -1,8 +1,8 @@
 /**
- * Shared "max hops" filter control for PeerGraphPanel (Meshtastic/MeshCore)
+ * Shared "max hops" filter control for PeerGraphPanel (Meshtastic/MeshCore/MeshCom)
  * and ReticulumTopologyPanel. Labels are passed in rather than assumed from a translation namespace
- * since the two panels use different i18n key prefixes (`peerGraph.*` vs `reticulumTopology.*`) and
- * intentionally different defaults (see each panel's own `useState` initializer).
+ * since the two panels use different i18n key prefixes (`peerGraph.*` vs `reticulumTopology.*`).
+ * Both panels persist the selected value per protocol (defaulting to 2 hops on first visit).
  * Show all (`maxHops == null`) includes every peer; numeric Max hops hides peers above that count.
  */
 import { topologyHopFilterOptions } from '@/renderer/lib/topologyGraphLimits';
@@ -10,7 +10,7 @@ import { topologyHopFilterOptions } from '@/renderer/lib/topologyGraphLimits';
 import { SELECT_BOX_SM_CLASS } from './ui/formClasses';
 
 /** Default Meshtastic-shaped presets when callers omit hopOptions. */
-export const TOPOLOGY_HOP_FILTER_OPTIONS = topologyHopFilterOptions(7);
+const TOPOLOGY_HOP_FILTER_OPTIONS = topologyHopFilterOptions(7);
 
 export interface TopologyHopFilterControlsProps {
   maxHops: number | null;

@@ -46,7 +46,7 @@ reduce prompt injection risk; they do not guarantee model obedience.
 | ------------------ | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Apple Intelligence | macOS 26+             | Eligible hardware, Apple Intelligence enabled, staged universal Foundation Models helper                             |
 | Windows Phi Silica | Windows 11 24H2+      | Copilot+ hardware, ready model, Microsoft LAF token/attestation and supported package identity with `systemAIModels` |
-| Downloaded (GGUF)  | macOS, Windows, Linux | Explicit verified GGUF download and selection; bundled wllama 3.8.1 CPU WASM worker                                  |
+| Downloaded (GGUF)  | macOS, Windows, Linux | Explicit verified GGUF download and selection; bundled wllama 4 CPU WASM worker                                      |
 | Downloaded (MLX)   | macOS Apple Silicon   | Explicit verified MLX pack download; staged arm64 `mesh-ai-mlx` helper (mlx-swift-lm); Metal Catch up                |
 | Local server       | All                   | Ollama, LM Studio, llama.cpp, vLLM, LocalAI or compatible endpoint                                                   |
 | Remote provider    | All                   | OpenAI-compatible, Anthropic, Gemini or Ollama wire format, HTTPS and acknowledgment                                 |
@@ -97,6 +97,30 @@ Context retention (renderer session only):
 Follow-ups are single-pass, share the renderer FIFO / rate limit / cancel / timeout path, and clear
 on regenerate, dismiss, disable, or config change. Bundled WASM still reloads the model per
 generation (show the loading phase). Answers never overwrite Catch up summary text.
+
+## Log Analyze with AI
+
+The Log panel’s rule-based Analyze modal can offer **Analyze with AI** when Catch up AI is
+opted in and ready **and** the heuristic analyzer produced at least one finding. Empty packed
+findings (`sender: 'empty'`) are rejected in main as `noFindings` without a docs fetch or
+inference, so troubleshooting pages alone cannot invent issues. That path uses the same
+`ai:summarize` IPC with `surface: 'log'` (single-pass; no follow-ups or multi-pass). Main
+allowlist-fetches troubleshooting markdown from
+`raw.githubusercontent.com/Colorado-Mesh/mesh-client/main/docs/` (same pages as the published
+MkDocs site) — the active protocol page **plus** any preferred help-topic pages (so MeshCore
+MQTT findings ground on shared `troubleshooting.md`, not only `troubleshooting-meshcore.md`) —
+selects heading sections under the engine prompt budget — **help-topic anchors from mapped
+findings first** (and stops there when a preferred section matched; no fuzzy fill from
+unrelated RF/contact docs) — and builds the prompt via sibling
+`ai-summarize-prompt-prepare.js` (`src/main/ai/summarizePromptPrepare.ts`, using
+`src/shared/aiLogAnalysisPrompt.ts`). Mapped topics come from `<!-- help-topics: … -->` markers
+(see [Help-topic markers](../troubleshooting.md#help-topic-markers-maintainers)). Log surface
+uses `AI_LOG_ANALYSIS_OUTPUT_TOKENS` (512) so triage is not clipped at the compact Catch up
+~1k-character client cap. The UI also lists **Known solution** deep links for mapped finding
+categories under the AI result. A docs fetch failure, or an offline state detected by the main
+process after a request starts, produces `docsUnavailable`. Separately, the Log panel disables
+the AI action when the renderer is already offline or there are no findings. The built-in
+analyzer remains available either way. See [Log analysis](../log-analysis.md).
 
 ## Data and runtime boundaries
 
@@ -208,8 +232,8 @@ Retained workers route fatal errors to the current pass and finish disposal befo
 releases them. The Windows helper clears its active job before publishing a terminal event.
 Downloaded-model settings explain that large conversations can take a few minutes. The prompt
 asks for concrete updates, callsigns, times/places and stated answers, compresses greetings/banter,
-and keeps unresolved questions open. Bundled sampling supplies llama.cpp's `repeat_penalty` and
-`repeat_last_n` wire names (the pinned wllama types still use older names). Callback streaming
+and keeps unresolved questions open. Bundled sampling supplies wllama's `penalty_repeat` and
+`penalty_last_n` fields. Callback streaming
 rejects sustained repeated phrases or sentences and releases the runtime through the same failure
 path. Rejected text is cleared, with a larger-model/shorter-range retry suggestion. Copy is enabled
 only for completed, non-error output. These controls do not establish factual accuracy.
@@ -239,6 +263,14 @@ Older catalog ids (Llama 3.2 1B, Qwen3 1.7B, Qwen 0.5B, SmolLM2) are removed. A 
 selection of a removed or off-platform model becomes not-ready; the app never silently selects or
 downloads a replacement. Choose explicitly from the catalog. Model cards show factual metadata
 (name, parameter count, bytes, license, runtime) plus the soft recommendation line when set.
+
+Wllama 4.1 load tuning is plumbed through optional `AiLocalModel.wllamaLoadOptions` manifest entries
+(`moeCpu`, `moeCacheMib`, `moeDisk`, `nCtxCheckpoints`, `checkpointMinStep`). Main normalizes them
+(rejecting non-finite/out-of-range values; `moeCacheMib` limited to 0–4095 MiB and `moeDisk` emitted
+only with a positive cache), sends them on `AiLocalJob.wllamaLoadOptions`, and the renderer worker
+maps them to wllama `loadModel` snake_case fields (`moe_cpu`, `moe_cache_mib`, `moe_disk`,
+`n_ctx_checkpoints`, `checkpoint_min_step`). Existing catalog packs set none of these. No large MoE
+catalog entry ships; adding one requires an explicit product decision and verified pack assets.
 
 RRC unread UI works with AI disabled. Room selection snapshots an observable opening boundary
 without marking the transcript read. The first incoming prose/whisper row carries a measured

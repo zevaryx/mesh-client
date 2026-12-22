@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
 import { useBlockStore } from '@/renderer/stores/blockStore';
 import type { MessageRecord } from '@/renderer/stores/messageStore';
+import {
+  RETICULUM_MESSAGE_ID_MAX_CHARS,
+  RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS,
+} from '@/shared/reticulumMessageSaveLimits';
 
 import {
   ingestReticulumLxmfPayload,
@@ -11,6 +16,7 @@ import {
   persistReticulumHistoryFromPayload,
   persistReticulumOutboundRecord,
   reticulumContactDisplayNameFromPayload,
+  type ReticulumLxmfPayload,
 } from './reticulumIngest';
 
 const upsertMessage = vi.fn();
@@ -38,7 +44,14 @@ vi.mock('@/renderer/stores/reticulumPeerStore', () => ({
     reticulumDestinationHash: contact.destination_hash,
   }),
   useReticulumPeerStore: {
-    getState: () => ({ restoreDismissedContact, getPeer, stampHistoryPeer }),
+    getState: () => ({
+      restoreDismissedContact,
+      getPeer,
+      stampHistoryPeer,
+      contacts: new Map(),
+      history: new Map(),
+      peers: new Map(),
+    }),
   },
 }));
 
@@ -54,6 +67,11 @@ vi.mock('@/renderer/stores/nodeStore', () => ({
 const relayDirectMessageToTak = vi.fn();
 vi.mock('@/renderer/lib/tak/takDirectMessages', () => ({
   relayDirectMessageToTak: (...args: unknown[]) => relayDirectMessageToTak(...args),
+}));
+
+const queueReticulumInboundAck = vi.fn();
+vi.mock('@/renderer/lib/reticulum/reticulumInboundAck', () => ({
+  queueReticulumInboundAck: (...args: unknown[]) => queueReticulumInboundAck(...args),
 }));
 
 beforeEach(() => {
@@ -445,6 +463,43 @@ describe('reticulumIngest blocked senders', () => {
     });
     expect(ingested).toBe(true);
   });
+
+  it('leaves no peer icon, DB row, or history stamp for a blocked sender', () => {
+    const payload: ReticulumLxmfPayload = {
+      sender_hash: 'deadbeef1234567890deadbeef12345678',
+      text: 'hello',
+      direction: 'inbound',
+      timestamp: 1_700_000_000,
+      icon_appearance: {
+        icon_name: 'rocket',
+        foreground_rgb: [1, 2, 3],
+        background_rgb: [4, 5, 6],
+      },
+    };
+    const ingested = ingestReticulumLxmfPayloadWithSideEffects('id-1', payload);
+    expect(ingested).toBe(false);
+    expect(upsertReticulumDestination).not.toHaveBeenCalled();
+    expect(saveReticulumMessage).not.toHaveBeenCalled();
+    expect(stampHistoryPeer).not.toHaveBeenCalled();
+  });
+
+  it('still persists the icon for a non-blocked sender with the same payload', () => {
+    const payload: ReticulumLxmfPayload = {
+      sender_hash: 'allowedhash1234567890allowedhash12',
+      text: 'hello',
+      direction: 'inbound',
+      timestamp: 1_700_000_000,
+      icon_appearance: {
+        icon_name: 'rocket',
+        foreground_rgb: [1, 2, 3],
+        background_rgb: [4, 5, 6],
+      },
+    };
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', payload);
+    expect(upsertReticulumDestination).toHaveBeenCalledWith(
+      expect.objectContaining({ destination_hash: 'allowedhash1234567890allowedhash12' }),
+    );
+  });
 });
 
 describe('reticulumIngest reactions', () => {
@@ -647,5 +702,123 @@ describe('reticulumIngest TAK relay', () => {
       reaction_target: 'bb'.repeat(16),
     });
     expect(relayDirectMessageToTak).not.toHaveBeenCalled();
+  });
+});
+
+describe('reticulumIngest inbound confirmation to the sidecar', () => {
+  const blockedSender = 'deadbeef1234567890deadbeef12345678';
+  const messageHash = 'ab'.repeat(32);
+
+  function inbound(overrides: Partial<ReticulumLxmfPayload> = {}): ReticulumLxmfPayload {
+    return {
+      sender_hash: 'senderhash1234567890senderhash1234',
+      sender_name: 'Alice',
+      text: 'from the local inbox',
+      direction: 'inbound',
+      timestamp: 1_700_000_000_000,
+      message_hash: messageHash,
+      delivery_method: 'propagated',
+      ...overrides,
+    };
+  }
+
+  /** Let the fire-and-forget save settle. */
+  async function settled(): Promise<void> {
+    await vi.waitFor(() => {
+      expect(saveReticulumMessage).toHaveBeenCalled();
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  beforeEach(() => {
+    queueReticulumInboundAck.mockReset();
+    upsertMessage.mockClear();
+    messagesState = {};
+    useBlockStore.setState({
+      byProtocol: {
+        reticulum: {
+          identityId: 'id-1',
+          hashes: new Set([blockedSender]),
+          entries: [],
+          loaded: true,
+        },
+      },
+    });
+  });
+
+  it('confirms an inbound message once it is stored', async () => {
+    saveReticulumMessage.mockResolvedValue({ changes: 1 });
+    expect(ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound())).toBe(true);
+    await vi.waitFor(() => {
+      expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+    });
+  });
+
+  it('does not confirm a message the database did not store', async () => {
+    saveReticulumMessage.mockResolvedValue({ changes: 0 });
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound());
+    await settled();
+    expect(queueReticulumInboundAck).not.toHaveBeenCalled();
+  });
+
+  it('does not confirm a message whose save failed', async () => {
+    saveReticulumMessage.mockRejectedValue(new Error('db:saveReticulumMessage: closed'));
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound());
+    await settled();
+    expect(queueReticulumInboundAck).not.toHaveBeenCalled();
+  });
+
+  it('confirms a blocked sender, whose message the app drops on purpose', () => {
+    expect(
+      ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ sender_hash: blockedSender })),
+    ).toBe(false);
+    expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+  });
+
+  it('confirms an inbound message with no text to store', () => {
+    expect(ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ text: '' }))).toBe(false);
+    expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+  });
+
+  it('confirms at once, without a save, text longer than the database stores', () => {
+    const warn = mockConsoleWarn();
+    const text = 'x'.repeat(RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS + 1);
+    expect(ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ text }))).toBe(true);
+    expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+    expect(saveReticulumMessage).not.toHaveBeenCalled();
+    expect(warn.spy).toHaveBeenCalledTimes(1);
+    const line = String(warn.spy.mock.calls[0]?.[0]);
+    expect(line).toContain('mcL1612');
+    expect(line.length).toBeLessThan(200);
+    warn.restore();
+  });
+
+  it('confirms at once, without a save, a sender id longer than the database stores', () => {
+    const warn = mockConsoleWarn();
+    const sender = 's'.repeat(RETICULUM_MESSAGE_ID_MAX_CHARS + 1);
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ sender_hash: sender }));
+    expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+    expect(saveReticulumMessage).not.toHaveBeenCalled();
+    expect(String(warn.spy.mock.calls[0]?.[0])).toContain('mcL1612');
+    warn.restore();
+  });
+
+  it('saves text exactly at the limit and confirms it only once stored', async () => {
+    saveReticulumMessage.mockResolvedValue({ changes: 1 });
+    const text = 'x'.repeat(RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS);
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ text }));
+    expect(queueReticulumInboundAck).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(queueReticulumInboundAck).toHaveBeenCalledWith(messageHash);
+    });
+    expect(saveReticulumMessage).toHaveBeenCalledWith(expect.objectContaining({ payload: text }));
+  });
+
+  it('never confirms our own outbound messages', async () => {
+    saveReticulumMessage.mockResolvedValue({ changes: 1 });
+    ingestReticulumLxmfPayloadWithSideEffects('id-1', inbound({ direction: 'outbound' }));
+    await settled();
+    expect(queueReticulumInboundAck).not.toHaveBeenCalled();
   });
 });

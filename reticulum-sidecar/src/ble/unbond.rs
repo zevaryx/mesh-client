@@ -11,7 +11,8 @@ pub enum BleBondError {
     #[error("BLE unbond is not supported on this platform build")]
     #[allow(dead_code)] // used on non linux/macos/windows cfgs
     Unsupported,
-    /// Constructed on macOS (`blueutil`) and Linux (`bluetoothctl`) when the helper is absent.
+    /// Constructed on macOS (`blueutil`), on Linux stub builds (`bluetoothctl`), and on Linux
+    /// `gatt-ble` builds when BlueZ is not reachable over D-Bus.
     #[error("BLE unbond tool missing: {0}")]
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     ToolMissing(String),
@@ -110,16 +111,35 @@ pub async fn unbond_device_named(
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Linux with `gatt-ble`: drop the bond over BlueZ D-Bus (works in Flatpak, no `bluetoothctl`).
+#[cfg(all(target_os = "linux", feature = "gatt-ble"))]
 async fn unbond_linux(id: &str) -> Result<(), BleBondError> {
-    // Prefer bluetoothctl over bluer so stub Linux CI builds do not need libdbus-1-dev.
+    crate::gatt::linux_pairing::unbond_address(id)
+        .await
+        .map_err(|e| {
+            if e.message.contains("BlueZ D-Bus unavailable") {
+                BleBondError::ToolMissing(format!(
+                    "{} — Forget the device in system Bluetooth settings",
+                    e.message
+                ))
+            } else {
+                BleBondError::Failed(e.to_string())
+            }
+        })?;
+    tracing::warn!(%id, "ble: BlueZ remove device ok (LTK desync recovery)");
+    Ok(())
+}
+
+/// Linux stub builds (no `gatt-ble`, no `libdbus-1-dev`): shell out to `bluetoothctl`.
+#[cfg(all(target_os = "linux", not(feature = "gatt-ble")))]
+async fn unbond_linux(id: &str) -> Result<(), BleBondError> {
     let id_owned = id.to_string();
     tokio::task::spawn_blocking(move || run_bluetoothctl_remove(&id_owned))
         .await
         .map_err(|e| BleBondError::Failed(format!("bluetoothctl join: {e}")))?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "gatt-ble")))]
 fn run_bluetoothctl_remove(id: &str) -> Result<(), BleBondError> {
     use std::process::Command;
 
@@ -222,7 +242,9 @@ fn run_blueutil_json(bin: &str, args: &[&str]) -> Result<serde_json::Value, BleB
                     .into(),
             ));
         }
-        Err(e) => return Err(BleBondError::Failed(format!("{bin}: {e}"))),
+        Err(e) => {
+            return Err(BleBondError::Failed(format!("{bin}: {e}")));
+        }
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -312,7 +334,9 @@ fn resolve_blueutil_unpair_candidates(
     };
 
     if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(name.to_string());
+        // Address before name: `blueutil --unpair <name>` returns
+        // "Device not found by name" on current macOS even when `--paired` lists it.
+        // `deviceWithAddressString` still resolves the same radio.
         if let Some(match_dev) = paired.iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
             if let Some(dashed) = normalize_bt_address_dashed(&match_dev.address) {
                 push_unique(dashed);
@@ -321,6 +345,7 @@ fn resolve_blueutil_unpair_candidates(
                 push_unique(match_dev.address.clone());
             }
         }
+        push_unique(name.to_string());
     }
 
     if looks_like_bt_address(id) {
@@ -367,7 +392,7 @@ fn run_blueutil_unpair(id: &str, display_name: Option<&str>) -> Result<(), BleBo
             last_err = BleBondError::Failed(format!(
                 "{bin}: no blueutil-resolvable id (CoreBluetooth UUID requires display name; got id={id}, name={display_name:?})"
             ));
-            continue;
+            return Err(last_err);
         }
 
         for candidate in &candidates {
@@ -421,6 +446,10 @@ fn run_blueutil_unpair(id: &str, display_name: Option<&str>) -> Result<(), BleBo
             );
             return Ok(());
         }
+        // This blueutil exists. A later missing path (for example
+        // /usr/local/bin/blueutil on Apple Silicon) must not replace a real
+        // unpair failure with "blueutil not found".
+        return Err(last_err);
     }
     Err(last_err)
 }
@@ -507,8 +536,8 @@ mod tests {
             Some("RNode 41F4"),
             &paired,
         );
-        assert_eq!(c.first().map(String::as_str), Some("RNode 41F4"));
-        assert!(c.iter().any(|x| x == "f0-9e-9e-77-98-d5"));
+        assert_eq!(c.first().map(String::as_str), Some("f0-9e-9e-77-98-d5"));
+        assert!(c.iter().any(|x| x == "RNode 41F4"));
         assert!(!c.iter().any(|x| x.contains("eccf2847")));
     }
 

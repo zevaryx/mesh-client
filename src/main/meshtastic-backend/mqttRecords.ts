@@ -163,7 +163,7 @@ export function createMeshtasticMqttBackground(deps: MeshtasticMqttBackgroundDep
         deps.persist(record);
       } catch (err) {
         console.warn(
-          'mcL1550 [meshtastic-backend] persist MQTT %s failed',
+          'mcL9043 [meshtastic-backend] persist MQTT %s failed',
           record.kind,
           sanitizeLogMessage(errorMessageText(err)),
         );

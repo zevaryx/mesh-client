@@ -31,12 +31,8 @@ const projectRoot = path.resolve(__dirname, '..');
  * Externals for the server bundle. Unlike the Electron main bundle (which keeps
  * {@link MAIN_ESBUILD_EXTERNALS} out for size), the headless server is self-contained so the
  * Docker runtime image needs Node and the built files only — no node_modules.
- *
- * The one exception is `x11`: an optional dependency `dbus-next` requires only to find a
- * *session* bus through X11. BlueZ pairing uses the system bus, so that path never runs; the
- * `require` stays unresolved in the bundle and would throw only if it did.
  */
-export const HEADLESS_SERVER_EXTERNALS = ['x11'];
+export const HEADLESS_SERVER_EXTERNALS = [];
 
 /** Packages that must never reach the headless bundle (no Electron at runtime). */
 export const HEADLESS_FORBIDDEN_PACKAGES = MAIN_ESBUILD_EXTERNALS.filter((pkg) =>

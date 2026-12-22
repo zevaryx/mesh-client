@@ -10,6 +10,8 @@ import type { RxPacketEntry } from '@/renderer/lib/meshcore/meshcoreHookTypes';
 import type { MeshtasticRawPacketEntry } from '@/renderer/lib/rawPacketLogConstants';
 import type { MeshNode } from '@/renderer/lib/types';
 import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
+import { useCustomMapSourcesStore } from '@/renderer/stores/customMapSourcesStore';
+import { useMapLayerStore } from '@/renderer/stores/mapLayerStore';
 import { MS_PER_MINUTE, MS_PER_SECOND } from '@/shared/timeConstants';
 
 import type * as TrafficCanvasModule from './LiveTrafficCanvas';
@@ -176,6 +178,8 @@ beforeEach(() => {
   beaconFeed.regions = [];
   beaconFeed.connect.mockResolvedValue(true);
   beaconFeed.disconnect.mockResolvedValue(undefined);
+  useMapLayerStore.setState({ basemapId: 'osm', layersPanelOpen: false });
+  useCustomMapSourcesStore.setState({ sources: null, loadError: false });
   Object.defineProperty(document, 'hidden', { configurable: true, value: false });
 });
 afterEach(async () => {
@@ -426,8 +430,10 @@ describe('LiveTrafficPanel', () => {
       expect(latestCanvas().events).toHaveLength(0);
       expect(screen.getByText('liveTraffic.waiting')).toBeInTheDocument();
       expect(screen.getByText('liveTraffic.waitingHint')).toBeInTheDocument();
-      expect(vi.getTimerCount()).toBe(0);
       unmount();
+      act(() => {
+        vi.runOnlyPendingTimers();
+      });
       expect(vi.getTimerCount()).toBe(0);
     },
   );
@@ -585,6 +591,12 @@ describe('LiveTrafficPanel', () => {
     expect(map.fitBounds).toHaveBeenCalledTimes(initialFits);
     await act(() => vi.advanceTimersByTime(MS_PER_MINUTE + 5 * MS_PER_SECOND));
     expect(latestCanvas().events).toHaveLength(0);
+    // The icons are motion SVG elements and can leave one animation frame requested, which
+    // jsdom runs from a 60 Hz interval. Let it run: a refresh interval the panel kept alive
+    // would still be counted afterwards.
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -1070,6 +1082,47 @@ describe('LiveTrafficPanel', () => {
     expect(marker).toHaveBeenCalledTimes(renderedMarkers);
   });
 
+  it('shows the Replay scrubber without opening Filters', async () => {
+    const { container } = await renderPanel(
+      <LiveTrafficPanel nodes={nodes} myNodeNum={1} meshcorePackets={[]} />,
+    );
+    const scrubber = screen.getByRole('slider', { name: 'liveTraffic.scrubAria' });
+    expect(scrubber).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'liveTraffic.packetType' })).toBeNull();
+    hydrateAxeThemeColors(container);
+    expect(await axe(scrubber)).toHaveNoViolations();
+  });
+
+  it('shows a packets/min rate chip next to observation count', async () => {
+    await renderPanel(
+      <LiveTrafficPanel
+        nodes={nodes}
+        myNodeNum={1}
+        meshtasticPackets={[packet(Date.now()), packet(Date.now() - 1_000, 3)]}
+      />,
+    );
+    expect(screen.getByLabelText(/liveTraffic\.rateChipAria/)).toBeInTheDocument();
+  });
+
+  it('watches a hop location from the inspector', async () => {
+    const { useWatchedNodesStore } = await import('@/renderer/stores/watchedNodesStore');
+    useWatchedNodesStore.setState({ watchedNodeIds: new Set() });
+    await renderPanel(
+      <LiveTrafficPanel
+        nodes={nodes}
+        myNodeNum={1}
+        meshtasticPackets={[packet(Date.now(), 2)]}
+        onNodeClick={vi.fn()}
+      />,
+    );
+    fireEvent.click(packetRows()[0]);
+    const watchButtons = await screen.findAllByRole('button', {
+      name: /liveTraffic\.watchNodeAria/,
+    });
+    fireEvent.click(watchButtons[0]);
+    expect(useWatchedNodesStore.getState().watchedNodeIds.size).toBeGreaterThan(0);
+  });
+
   it('has labelled controls and an accessible live packet inspector', async () => {
     const { container } = await renderPanel(
       <LiveTrafficPanel
@@ -1079,9 +1132,70 @@ describe('LiveTrafficPanel', () => {
       />,
     );
     fireEvent.click(packetRows()[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'mapPanel.layerControlsAria' }));
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it.each(['meshcore', 'meshtastic', 'meshcom'] as const)(
+    'uses the shared top-right Layers basemap control and store on %s',
+    async (protocol) => {
+      vi.mocked(window.electronAPI.offlineMaps.custom.list).mockResolvedValue([
+        {
+          id: 'xyz-0123456789ab',
+          kind: 'xyz',
+          name: 'Backcountry',
+          attribution: 'Example',
+          addedAt: 1,
+        },
+      ]);
+      const packetProps =
+        protocol === 'meshcore'
+          ? { meshcorePackets: [] }
+          : protocol === 'meshtastic'
+            ? { meshtasticPackets: [] }
+            : { meshcomPackets: [] };
+
+      await renderPanel(<LiveTrafficPanel nodes={nodes} myNodeNum={1} {...packetProps} />);
+
+      // Filters bar no longer carries a separate map-style selector.
+      fireEvent.click(screen.getByRole('button', { name: 'liveTraffic.filters' }));
+      expect(screen.queryByRole('combobox', { name: 'mapPanel.basemapSelectAria' })).toBeNull();
+
+      // Top-right Layers button matches Overview/Reticulum and loads custom sources on open.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'mapPanel.layerControlsAria' }));
+        await Promise.resolve();
+      });
+      const select = screen.getByRole('combobox', { name: 'mapPanel.basemapSelectAria' });
+      expect(select).toHaveValue('osm');
+      expect(
+        within(select)
+          .getAllByRole('option')
+          .map((option) => option.getAttribute('value')),
+      ).toEqual([
+        'dark',
+        'osm',
+        'opentopo',
+        'hot',
+        'cyclosm',
+        'oepnv',
+        'usgs-topo',
+        'xyz-0123456789ab',
+      ]);
+
+      // Changing basemap here persists to the shared store.
+      fireEvent.change(select, { target: { value: 'dark' } });
+      expect(useMapLayerStore.getState().basemapId).toBe('dark');
+      expect(window.electronAPI.appSettings.set).toHaveBeenCalledWith('mapBasemapId', 'dark');
+
+      // Changing basemap from Overview/another view immediately reflects in this mounted panel.
+      act(() => {
+        useMapLayerStore.getState().setBasemapId('opentopo');
+      });
+      expect(select).toHaveValue('opentopo');
+    },
+  );
 });
 
 describe('LiveTrafficPanel moving between windows', () => {
@@ -1115,8 +1229,27 @@ describe('LiveTrafficPanel moving between windows', () => {
     expect(onViewChange).toHaveBeenLastCalledWith(
       expect.objectContaining({ basemapId: 'osm', trafficSource: 'beacon', feed: handedOver.feed }),
     );
-    fireEvent.click(screen.getByRole('button', { name: 'liveTraffic.filters' }));
-    expect(screen.getByRole('combobox', { name: 'liveTraffic.basemap' })).toHaveValue('osm');
+    fireEvent.click(screen.getByRole('button', { name: 'mapPanel.layerControlsAria' }));
+    expect(screen.getByRole('combobox', { name: 'mapPanel.basemapSelectAria' })).toHaveValue('osm');
+  });
+
+  it('applies a non-default handed-over basemap into the shared map layer store', async () => {
+    const onViewChange = vi.fn();
+    await renderPanel(
+      <LiveTrafficPanel
+        nodes={nodes}
+        myNodeNum={1}
+        meshcorePackets={[]}
+        initialView={{ ...handedOver, basemapId: 'dark' }}
+        onViewChange={onViewChange}
+      />,
+    );
+    expect(useMapLayerStore.getState().basemapId).toBe('dark');
+    expect(onViewChange).toHaveBeenLastCalledWith(expect.objectContaining({ basemapId: 'dark' }));
+    fireEvent.click(screen.getByRole('button', { name: 'mapPanel.layerControlsAria' }));
+    expect(screen.getByRole('combobox', { name: 'mapPanel.basemapSelectAria' })).toHaveValue(
+      'dark',
+    );
   });
 
   it('starts Meshtastic on its own radio whatever source it was handed', async () => {

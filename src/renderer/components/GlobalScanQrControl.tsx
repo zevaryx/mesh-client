@@ -9,6 +9,9 @@ import { offerMeshcoreChannelQr, offerMeshtasticChannelQr } from '@/renderer/lib
 import { handleReticulumQrIngest } from '@/renderer/lib/reticulum/handleReticulumQrIngest';
 import { showReticulumQrIngestToast } from '@/renderer/lib/reticulum/showReticulumQrIngestToast';
 import { routeScannedQr } from '@/renderer/lib/scanQrRoute';
+import { isSarnegLicensedBlockedNow, useSarnegStore } from '@/renderer/stores/sarnegStore';
+
+import { asAppTranslationKey } from '../lib/i18nKeys';
 
 export interface GlobalScanQrControlProps {
   /** MeshCore contact import (DB + store). Omit when protocol lacks contact QR. */
@@ -42,7 +45,7 @@ export default function GlobalScanQrControl({
               return;
             }
             const result = await importMeshcoreContactFromQr(action.text);
-            addToast(t(result.toastKey), result.ok ? 'success' : 'error');
+            addToast(t(asAppTranslationKey(result.toastKey)), result.ok ? 'success' : 'error');
             if (result.ok) onHandled?.();
             return;
           }
@@ -90,6 +93,35 @@ export default function GlobalScanQrControl({
             if (showReticulumQrIngestToast(outcome, { t, addToast })) {
               if (outcome.handled && outcome.toast.variant === 'success') onHandled?.();
             }
+            return;
+          }
+          if (action.kind === 'sarnegShare') {
+            if (isSarnegLicensedBlockedNow()) {
+              addToast(t('sarneg.licensedDisabled'), 'info');
+              return;
+            }
+            const store = useSarnegStore.getState();
+            if (!store.hydrated) {
+              await store.hydrate();
+            }
+            let result = await useSarnegStore.getState().importShare(action.text);
+            if (!result.ok && result.needsConfirm) {
+              if (!window.confirm(t('sarneg.share.replaceConfirm'))) return;
+              result = await useSarnegStore.getState().importShare(action.text, {
+                replaceConfirmed: true,
+              });
+            }
+            if (!result.ok) {
+              addToast(t('sarneg.share.importFailed'), 'error');
+              return;
+            }
+            requestOpenSetting({ slot: 'App', id: 'app.sarneg.word' });
+            if (!result.persistent) {
+              addToast(t('sarneg.share.importSessionOnly'), 'warning');
+            } else {
+              addToast(t('sarneg.share.importOk'), 'success');
+            }
+            onHandled?.();
             return;
           }
           addToast(t('qrIngest.unknownLink'), 'error');

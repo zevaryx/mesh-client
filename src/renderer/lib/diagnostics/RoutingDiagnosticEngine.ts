@@ -1,9 +1,21 @@
+import { KM_PER_MILE, kmToMiles } from '@/shared/distanceUnits';
 import { MS_PER_MINUTE } from '@/shared/timeConstants';
 
 import { haversineDistanceKm } from '../nodeStatus';
 import type { ProtocolCapabilities } from '../radio/BaseRadioProvider';
 import type { HopHistoryPoint, MeshNode, NodeAnomaly } from '../types';
 import { hopCountMeaningfulForNodeDiagnostics } from './hopCountMeaningfulForNodeDiagnostics';
+
+/** MeshCore pseudo-portnums fed from on-air flood packets (not Meshtastic app ports). */
+export const MESHCORE_NOISY_PORTS = {
+  DISCOVERY_FLOOD: 1001,
+  ROOM_ADVERT: 1002,
+  FLOOD_REQUEST: 1003,
+} as const;
+
+/** Flood-request spam thresholds: healthy path discovery is sparse, 24/7 spam is far above. */
+const MESHCORE_FLOOD_REQUEST_WARN_PER_HOUR = 6;
+const MESHCORE_FLOOD_REQUEST_ERROR_PER_HOUR = 20;
 
 export const NOISY_PORTNUMS = {
   POSITION_APP: 3,
@@ -20,6 +32,8 @@ export interface NoiseStats {
   nodeId: number;
   /** Portnum -> count in window */
   counts: Record<number, number>;
+  /** Ports whose count is a lower bound because the retained sample buffer hit its cap. */
+  saturatedPorts?: number[];
   windowMs: number;
 }
 
@@ -108,11 +122,11 @@ export function detectBadRoute(
       node.latitude,
       node.longitude,
     );
-    const distMiles = distKm * 0.621371;
-    const distanceOffsetMiles = distanceOffsetKm * 0.621371;
+    const distMiles = kmToMiles(distKm);
     const maxHopsCloseIn = hopsThreshold + 2; // standard 4, city 5, canyon 6
+    // Former 5 mi close-in threshold, expressed in km (unit-independent).
     if (
-      distMiles < 5 * distanceMultiplier + distanceOffsetMiles &&
+      distKm < 5 * distanceMultiplier * KM_PER_MILE + distanceOffsetKm &&
       (node.hops_away ?? 0) > maxHopsCloseIn
     ) {
       return {
@@ -122,7 +136,12 @@ export function detectBadRoute(
         description: `Only ${distMiles.toFixed(1)} mi away but taking ${node.hops_away ?? '?'} hops — possible suboptimal route`,
         descriptionI18n: {
           key: 'diagnosticsPanel.routingDesc.badRouteSuboptimalMi',
-          params: { distanceMi: distMiles.toFixed(1), hops: node.hops_away ?? '?' },
+          keyKm: 'diagnosticsPanel.routingDesc.badRouteSuboptimalKm',
+          params: {
+            distanceMi: distMiles.toFixed(1),
+            distanceKm: distKm.toFixed(1),
+            hops: node.hops_away ?? '?',
+          },
         },
         detectedAt: Date.now(),
         snr: node.snr,
@@ -144,8 +163,9 @@ export function detectImpossibleHop(node: MeshNode, homeNode: MeshNode | null): 
     node.latitude,
     node.longitude,
   );
-  const distMiles = distKm * 0.621371;
-  if (distMiles > 100) {
+  const distMiles = kmToMiles(distKm);
+  // Former 100 mi threshold (160.9344 km).
+  if (distKm > 100 * KM_PER_MILE) {
     return {
       nodeId: node.node_id,
       type: 'impossible_hop',
@@ -153,7 +173,8 @@ export function detectImpossibleHop(node: MeshNode, homeNode: MeshNode | null): 
       description: `Reported as 0 hops away but ${Math.round(distMiles)} miles distant — GPS or routing data suspect`,
       descriptionI18n: {
         key: 'diagnosticsPanel.routingDesc.impossibleHopMi',
-        params: { miles: Math.round(distMiles) },
+        keyKm: 'diagnosticsPanel.routingDesc.impossibleHopKm',
+        params: { miles: Math.round(distMiles), distanceKm: Math.round(distKm) },
       },
       detectedAt: Date.now(),
       snr: node.snr,
@@ -163,10 +184,7 @@ export function detectImpossibleHop(node: MeshNode, homeNode: MeshNode | null): 
   return null;
 }
 
-export function detectRouteFlapping(
-  nodeId: number,
-  hopHistory: HopHistoryPoint[],
-): NodeAnomaly | null {
+function detectRouteFlapping(nodeId: number, hopHistory: HopHistoryPoint[]): NodeAnomaly | null {
   const tenMinAgo = Date.now() - 10 * MS_PER_MINUTE;
   const recent = hopHistory.filter((p) => p.t >= tenMinAgo);
   if (recent.length < 2) return null;
@@ -325,11 +343,14 @@ export function detectNoisyNode(
   const windowHours = stats.windowMs / 3_600_000;
   const exceedPorts: number[] = [];
   const errorPorts: number[] = [];
+  const saturated = new Set(stats.saturatedPorts ?? []);
   let maxExceed = 0;
+  let maxExceedSaturated = false;
 
   for (const [portnumStr, count] of Object.entries(stats.counts)) {
     const portnum = Number(portnumStr);
     const ratePerHour = count / windowHours;
+    const portSaturated = saturated.has(portnum);
 
     let localWarn: number;
     let localError = errorThreshold;
@@ -342,19 +363,29 @@ export function detectNoisyNode(
       localError = 2;
     }
     // MeshCore: Discovery Flood > 3/hr warning, > 10/hr error
-    else if (portnum === 1001) {
+    else if (portnum === MESHCORE_NOISY_PORTS.DISCOVERY_FLOOD) {
       localWarn = 3;
       localError = 10;
     }
     // MeshCore: Room Advert > 4/hr warning (> 4/hr = every 15min = noisy)
-    else if (portnum === 1002) {
+    else if (portnum === MESHCORE_NOISY_PORTS.ROOM_ADVERT) {
       localWarn = 4;
       localError = 10;
+    }
+    // MeshCore: flood-routed REQ / ANON_REQ spam (24/7 path or status queries)
+    else if (portnum === MESHCORE_NOISY_PORTS.FLOOD_REQUEST) {
+      localWarn = MESHCORE_FLOOD_REQUEST_WARN_PER_HOUR;
+      localError = MESHCORE_FLOOD_REQUEST_ERROR_PER_HOUR;
     } else localWarn = warnThreshold;
 
     if (ratePerHour >= localWarn) {
       exceedPorts.push(portnum);
-      maxExceed = Math.max(maxExceed, ratePerHour);
+      if (ratePerHour > maxExceed) {
+        maxExceed = ratePerHour;
+        maxExceedSaturated = portSaturated;
+      } else if (ratePerHour === maxExceed && portSaturated) {
+        maxExceedSaturated = true;
+      }
       if (ratePerHour >= localError) errorPorts.push(portnum);
     }
   }
@@ -370,23 +401,25 @@ export function detectNoisyNode(
     if (p === NOISY_PORTNUMS.REMOTE_HARDWARE_APP || p === NOISY_PORTNUMS.REMOTE_HARDWARE_APP_V2)
       return 'RemoteHardware';
     if (p === NOISY_PORTNUMS.ADMIN_APP) return 'Admin';
-    if (p === 1001) return 'DiscoveryFlood';
-    if (p === 1002) return 'RoomAdvert';
+    if (p === MESHCORE_NOISY_PORTS.DISCOVERY_FLOOD) return 'DiscoveryFlood';
+    if (p === MESHCORE_NOISY_PORTS.ROOM_ADVERT) return 'RoomAdvert';
+    if (p === MESHCORE_NOISY_PORTS.FLOOD_REQUEST) return 'FloodRequest';
     return `Port${p}`;
   });
   const portLabels = portLabelKeys.join(', ');
 
   const isError = errorPorts.length > 0;
+  const ratePerHour = maxExceedSaturated ? `≥${Math.round(maxExceed)}` : Math.round(maxExceed);
 
   return {
     nodeId: stats.nodeId,
     type: 'noisy_node',
     severity: isError ? 'error' : 'warning',
     confidence: 'proven',
-    description: `Sending ${Math.round(maxExceed)}/hr on ${portLabels} — excessive traffic`,
+    description: `Sending ${ratePerHour}/hr on ${portLabels} — excessive traffic`,
     descriptionI18n: {
       key: 'diagnosticsPanel.routingDesc.noisyNode',
-      params: { ratePerHour: Math.round(maxExceed), portNums: exceedPorts.join(',') },
+      params: { ratePerHour, portNums: exceedPorts.join(',') },
     },
     detectedAt: Date.now(),
   };

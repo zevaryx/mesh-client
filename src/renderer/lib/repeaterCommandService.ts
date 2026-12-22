@@ -1,4 +1,5 @@
 import { MESHCORE_CLI_REDACTED, redactMeshcoreCliSecretsInText } from '@/shared/meshcoreCliSecrets';
+import { sanitizeMeshcoreOutgoingText } from '@/shared/utf8Text';
 
 import { serializeMeshcoreUserMessage } from './meshcore/meshcoreMessageI18n';
 import { normalizeMeshcoreCliCommand, redactMeshcoreCliSecrets } from './meshcoreRepeaterCliQueue';
@@ -49,8 +50,8 @@ interface SettledCliReply {
 }
 
 /** Floor for direct (0-hop) repeater CLI response wait. */
-export const REPEATER_CLI_BASE_TIMEOUT_MS = 30_000;
-export const REPEATER_CLI_PER_HOP_TIMEOUT_MS = 2_000;
+const REPEATER_CLI_BASE_TIMEOUT_MS = 30_000;
+const REPEATER_CLI_PER_HOP_TIMEOUT_MS = 2_000;
 /** Align multi-hop CLI ceiling with admin receipt-derived reply cap. */
 export const REPEATER_CLI_MAX_TIMEOUT_MS = MESHCORE_REPEATER_REPLY_CAP_MS;
 /** Max repeater CLI command length before send (BLE to-radio payload cap). */
@@ -62,7 +63,10 @@ export function assertMeshcoreRepeaterCliCommand(command: string): string {
   if (/[\r\n\0]/.test(trimmed)) {
     throw new Error(serializeMeshcoreUserMessage('repeatersPanel.cliCommandMustBeSingleLine'));
   }
-  if (trimmed.length > REPEATER_CLI_MAX_COMMAND_LENGTH) {
+  // v1.19 nodes validate text payloads; drop other C0 controls rather than letting the radio
+  // reject the whole command. Newline injection above is still an error, not a silent merge.
+  const sanitized = sanitizeMeshcoreOutgoingText(trimmed);
+  if (sanitized.length > REPEATER_CLI_MAX_COMMAND_LENGTH) {
     throw new Error(
       serializeMeshcoreUserMessage({
         key: 'repeatersPanel.cliCommandTooLong',
@@ -70,7 +74,7 @@ export function assertMeshcoreRepeaterCliCommand(command: string): string {
       }),
     );
   }
-  return trimmed;
+  return sanitized;
 }
 
 const DEFAULT_TIMEOUT_MS = REPEATER_CLI_BASE_TIMEOUT_MS;
@@ -129,6 +133,7 @@ export class RepeaterCommandService {
   private settled = new Map<string, SettledCliReply>();
   /** Last wire TXT timestamp (unix seconds) per node — firmware treats equal ts as empty retry. */
   private lastCliTimestampByNode = new Map<number, number>();
+  // oxlint-disable-next-line no-unused-private-class-members -- upstream field, only written so far
   private timeoutMs: number;
   private maxRetries: number;
   private baseTimeoutMs: number;
@@ -155,10 +160,6 @@ export class RepeaterCommandService {
     const next = Math.max(wall, last + 1);
     this.lastCliTimestampByNode.set(id, next);
     return next;
-  }
-
-  clearCliTimestamps(): void {
-    this.lastCliTimestampByNode.clear();
   }
 
   /**
@@ -395,12 +396,8 @@ export class RepeaterCommandService {
     return this.lookupPending(token, senderNodeId) != null;
   }
 
-  /** @deprecated Timeouts are now self-managed via internal setTimeout in registerPendingCommand. */
-  clearTimeouts(): void {
-    // no-op: each pending command self-rejects via its own setTimeout
-  }
-
-  clear(): void {
+  /** Cancel all in-flight CLI commands and reject their promises (session teardown). */
+  cancelPending(): void {
     for (const pending of this.pendingCommands.values()) {
       clearTimeout(pending.timerId);
       pending.reject(new Error('CLI command cancelled'));

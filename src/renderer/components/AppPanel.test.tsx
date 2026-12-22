@@ -2,17 +2,30 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
+import { useDisplayUnitsStore } from '@/renderer/stores/displayUnitsStore';
+import { LOCAL_API_DOCS_URL } from '@/shared/docsSite';
+
 import joeyPreferences from '../../../e2e/fixtures/renderer-preferences.json';
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
-import { APP_SETTINGS_STORAGE_KEY } from '../lib/appSettingsStorage';
+import {
+  APP_SETTINGS_STORAGE_KEY,
+  setMeshcoreReachCheckServerUrl,
+} from '../lib/appSettingsStorage';
 import { FONT_SCALE_STORAGE_KEY } from '../lib/fontScale';
 import { GPS_SETTINGS_STORAGE_KEY } from '../lib/gpsSource';
+import * as identityByProtocol from '../lib/identityByProtocol';
 import { MESSAGE_RETENTION_KEYS } from '../lib/messageRetention';
+import {
+  OFFLINE_MESHCOM_IDENTITY_ID,
+  OFFLINE_MESHCORE_IDENTITY_ID,
+  OFFLINE_MESHTASTIC_IDENTITY_ID,
+} from '../lib/offlineProtocolIdentities';
 import {
   resetSavedLocationsCacheForTests,
   SAVED_LOCATIONS_STORAGE_KEY,
   saveNewLocation,
 } from '../lib/savedLocations';
+import { mockConsoleWarn } from '../lib/vitestConsoleMock';
 import {
   resetLiveChannelKeyStoreForTests,
   setLiveChannelKeys,
@@ -111,10 +124,11 @@ describe('AppPanel docs link', () => {
       </ToastProvider>,
     );
     await screen.findByText('App Settings');
-    expect(screen.getByRole('link', { name: /docs/i })).toHaveAttribute(
-      'href',
-      'https://colorado-mesh.github.io/mesh-client/settings/',
-    );
+    const docsHrefs = screen
+      .getAllByRole('link', { name: /docs/i })
+      .map((link) => link.getAttribute('href'));
+    expect(docsHrefs).toContain('https://colorado-mesh.github.io/mesh-client/settings/');
+    expect(docsHrefs).toContain(LOCAL_API_DOCS_URL);
   });
 });
 
@@ -175,6 +189,8 @@ describe('AppPanel migrated settings preservation', () => {
       'mecpComposeEnabled',
       'mecpRebroadcastRules',
       'meshcoreContactCapCount',
+      'sarnegComposeEnabled',
+      'sarnegIncidentAutoDecode',
       'use24HourTime',
       'translationTargetLanguage',
       'translationReadLanguages',
@@ -205,7 +221,7 @@ describe('AppPanel accessibility', () => {
     expect(results).toHaveNoViolations();
   });
 
-  it('places collapsed Translation above a collapsed MECP section', async () => {
+  it('places collapsed MECP above Translation in A→Z App section order', async () => {
     const { container } = render(
       <ToastProvider>
         <AppPanel {...defaultProps} />
@@ -220,9 +236,36 @@ describe('AppPanel accessibility', () => {
     expect(mecp).toBeInstanceOf(HTMLDetailsElement);
     expect((translation as HTMLDetailsElement).open).toBe(false);
     expect(mecp!.open).toBe(false);
+    // English titles: "MECP" before "Translation".
     expect(
-      (translation as Node).compareDocumentPosition(mecp as Node) &
+      (mecp as Node).compareDocumentPosition(translation as Node) &
         Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('places Units between Translation and Updates in A→Z App section order', async () => {
+    const { container } = render(
+      <ToastProvider>
+        <AppPanel {...defaultProps} />
+      </ToastProvider>,
+    );
+    await act(async () => {});
+    const translation = container.querySelector('details[data-setting-anchor="app.translation"]');
+    const units = container.querySelector('details[data-setting-anchor="app.units"]');
+    const updates = container
+      .querySelector('[data-setting-anchor="app.updates.autoDownload"]')
+      ?.closest('details');
+    expect(translation).toBeInstanceOf(HTMLDetailsElement);
+    expect(units).toBeInstanceOf(HTMLDetailsElement);
+    expect(updates).toBeInstanceOf(HTMLDetailsElement);
+    expect((units as HTMLDetailsElement).open).toBe(false);
+    // English titles: "Translation", then "Units", then "Updates".
+    expect(
+      (translation as Node).compareDocumentPosition(units as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      (units as Node).compareDocumentPosition(updates as Node) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 });
@@ -1076,7 +1119,8 @@ describe('AppPanel: support bundle exports', () => {
       expect(await screen.findByRole('button', { name: 'Sample now' })).toBeEnabled();
       expect(screen.getByText(/recovery mode/i)).toBeInTheDocument();
       // Support export actions live in the sibling Support / Bug reports collapsible.
-      const supportDetails = memory.previousElementSibling;
+      const supportSibling = memory.parentElement?.previousElementSibling;
+      const supportDetails = supportSibling?.querySelector('details') ?? supportSibling;
       expect(supportDetails).toBeInstanceOf(HTMLDetailsElement);
       (supportDetails as HTMLDetailsElement).open = true;
       fireEvent.click(
@@ -1105,7 +1149,8 @@ describe('AppPanel: support bundle exports', () => {
       expect(details).toBeInstanceOf(HTMLDetailsElement);
       return details as HTMLDetailsElement;
     });
-    const supportDetails = memory.previousElementSibling;
+    const supportSibling = memory.parentElement?.previousElementSibling;
+    const supportDetails = supportSibling?.querySelector('details') ?? supportSibling;
     expect(supportDetails).toBeInstanceOf(HTMLDetailsElement);
     (supportDetails as HTMLDetailsElement).open = true;
 
@@ -1470,6 +1515,16 @@ describe('AppPanel: clear messages by channel (#1098)', () => {
     onLocationFilterChange: vi.fn(),
   };
 
+  beforeEach(() => {
+    vi.spyOn(identityByProtocol, 'getIdentityIdForProtocol').mockImplementation((protocol) =>
+      protocol === 'meshcore' ? OFFLINE_MESHCORE_IDENTITY_ID : OFFLINE_MESHTASTIC_IDENTITY_ID,
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('reloads the channel list each time the panel is shown', async () => {
     const getChannels = vi.mocked(window.electronAPI.db.getMeshcoreMessageChannels);
     getChannels.mockReset();
@@ -1520,7 +1575,7 @@ describe('AppPanel: clear messages by channel (#1098)', () => {
       }),
     );
     await waitFor(() => {
-      expect(clearByChannel).toHaveBeenCalledWith(3, 1, undefined);
+      expect(clearByChannel).toHaveBeenCalledWith(3, 1, undefined, OFFLINE_MESHCORE_IDENTITY_ID);
     });
   });
 
@@ -1546,7 +1601,12 @@ describe('AppPanel: clear messages by channel (#1098)', () => {
         }),
       );
       await waitFor(() => {
-        expect(clearByChannel).toHaveBeenCalledWith(3, 1, 'abcdef0123456789');
+        expect(clearByChannel).toHaveBeenCalledWith(
+          3,
+          1,
+          'abcdef0123456789',
+          OFFLINE_MESHCORE_IDENTITY_ID,
+        );
       });
     } finally {
       resetLiveChannelKeyStoreForTests();
@@ -1683,4 +1743,697 @@ describe('AppPanel fresh location consent', () => {
       expect(screen.getByRole('checkbox', { name: 'Share my location' })).toBeChecked();
     },
   );
+});
+
+// AppPanel mounts many SettingsCollapsible sections; CI shards can exceed the default 5s.
+describe('AppPanel: reach check server address', { timeout: 15_000 }, () => {
+  const props = {
+    nodeCount: 0,
+    messageCount: 0,
+    channels: [] as { index: number; name: string }[],
+    myNodeNum: null as number | null,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  function renderPanel(protocol: 'meshcore' | 'meshtastic' = 'meshcore') {
+    return render(
+      <ToastProvider>
+        <AppPanel {...props} protocol={protocol} />
+      </ToastProvider>,
+    );
+  }
+
+  function storedServer(): unknown {
+    return (
+      JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    ).meshcoreReachCheckServerUrl;
+  }
+
+  function storedPrefix(): unknown {
+    return (
+      JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>
+    ).meshcoreReachCheckCodePrefix;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('shows a blank field with a generic example on MeshCore', () => {
+    renderPanel('meshcore');
+    expect(screen.getByLabelText('Reach check server')).toHaveValue('');
+    expect(screen.getByLabelText('Reach check server')).toHaveAttribute(
+      'placeholder',
+      'https://healthcheck.example.org',
+    );
+  });
+
+  it('defaults the code prefix to MHC', () => {
+    renderPanel('meshcore');
+    expect(screen.getByLabelText('Reach check code prefix')).toHaveValue('MHC');
+  });
+
+  it('saves a comma-separated prefix list in upper case', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Reach check code prefix');
+    fireEvent.change(input, { target: { value: ' cm, mhc, cm ' } });
+    fireEvent.blur(input);
+    expect(input).toHaveValue('CM, MHC');
+    expect(storedPrefix()).toBe('CM, MHC');
+  });
+
+  it('refuses a prefix longer than 8 characters and keeps the saved list', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckCodePrefix: 'MHC' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check code prefix');
+    fireEvent.change(input, { target: { value: 'TOOLONG99' } });
+    fireEvent.blur(input);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Use 1 to 8 letters or numbers per prefix, separated by commas.',
+    );
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(storedPrefix()).toBe('MHC');
+  });
+
+  it('falls back to MHC when the field is cleared', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckCodePrefix: 'CM' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check code prefix');
+    expect(input).toHaveValue('CM');
+    fireEvent.change(input, { target: { value: '  ' } });
+    fireEvent.blur(input);
+    expect(input).toHaveValue('MHC');
+    expect(storedPrefix()).toBe('MHC');
+  });
+
+  it('says the prefix was not saved when storage refuses it, and saves on a retry', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckCodePrefix: 'MHC' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check code prefix');
+    const warn = mockConsoleWarn();
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === APP_SETTINGS_STORAGE_KEY) {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
+      originalSetItem(key, value);
+    });
+    try {
+      fireEvent.change(input, { target: { value: 'CM' } });
+      fireEvent.blur(input);
+      expect(setItem).toHaveBeenCalledWith(APP_SETTINGS_STORAGE_KEY, expect.any(String));
+    } finally {
+      setItem.mockRestore();
+      warn.restore();
+    }
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save the prefix. Try again.');
+    // The prefix itself is valid; only the save failed.
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input).toHaveValue('CM');
+    expect(storedPrefix()).toBe('MHC');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(storedPrefix()).toBe('CM');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('has no field on Meshtastic', () => {
+    renderPanel('meshtastic');
+    expect(screen.queryByLabelText('Reach check server')).toBeNull();
+  });
+
+  it('saves a pasted page address as its origin when the field loses focus', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    fireEvent.change(input, { target: { value: 'https://rangecheck.example.org/app?x=1' } });
+    fireEvent.blur(input);
+    expect(input).toHaveValue('https://rangecheck.example.org');
+    expect(storedServer()).toBe('https://rangecheck.example.org');
+  });
+
+  it('saves on Enter', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    fireEvent.change(input, { target: { value: 'https://healthcheck.example.net' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(storedServer()).toBe('https://healthcheck.example.net');
+  });
+
+  it('does not save on the Enter that commits typed input-method text', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    fireEvent.change(input, { target: { value: 'http://rangecheck.example.org' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(storedServer()).toBeUndefined();
+  });
+
+  it('shows a blank field for a saved value that is not text, and can save over it', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckServerUrl: 42 }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    expect(input).toHaveValue('');
+    fireEvent.blur(input);
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.change(input, { target: { value: 'https://healthcheck.example.net' } });
+    fireEvent.blur(input);
+    expect(storedServer()).toBe('https://healthcheck.example.net');
+  });
+
+  it.each([
+    ['http://rangecheck.example.org', 'Enter an https:// address.'],
+    ['https://10.0.0.5', "Use the server's public internet address."],
+  ])('refuses %s, shows why and keeps the saved address', (value, message) => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckServerUrl: 'https://rangecheck.example.org' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    fireEvent.change(input, { target: { value } });
+    fireEvent.blur(input);
+    expect(screen.getByRole('alert')).toHaveTextContent(message);
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(storedServer()).toBe('https://rangecheck.example.org');
+  });
+
+  it('shows an address the Chat setup dialog saves while the panel stays open', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckServerUrl: 'https://rangecheck.example.org' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    expect(input).toHaveValue('https://rangecheck.example.org');
+    act(() => {
+      setMeshcoreReachCheckServerUrl('https://healthcheck.example.net');
+    });
+    expect(input).toHaveValue('https://healthcheck.example.net');
+    fireEvent.blur(input);
+    expect(storedServer()).toBe('https://healthcheck.example.net');
+  });
+
+  it('says the address was not saved when storage refuses it, and saves on a retry', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckServerUrl: 'https://rangecheck.example.org' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    const warn = mockConsoleWarn();
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === APP_SETTINGS_STORAGE_KEY) {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
+      originalSetItem(key, value);
+    });
+    try {
+      fireEvent.change(input, { target: { value: 'https://healthcheck.example.net' } });
+      fireEvent.blur(input);
+      expect(setItem).toHaveBeenCalledWith(APP_SETTINGS_STORAGE_KEY, expect.any(String));
+    } finally {
+      setItem.mockRestore();
+      warn.restore();
+    }
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save the address. Try again.');
+    // The address itself is valid; only the save failed.
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input).toHaveAttribute('aria-describedby', expect.stringContaining('-error'));
+    expect(input).toHaveValue('https://healthcheck.example.net');
+    expect(storedServer()).toBe('https://rangecheck.example.org');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(storedServer()).toBe('https://healthcheck.example.net');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('clears the saved address when the field is emptied', () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ meshcoreReachCheckServerUrl: 'https://rangecheck.example.org' }),
+    );
+    renderPanel();
+    const input = screen.getByLabelText('Reach check server');
+    expect(input).toHaveValue('https://rangecheck.example.org');
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.blur(input);
+    expect(storedServer()).toBe('');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('has no axe violations with an error shown', async () => {
+    const { container } = renderPanel();
+    // Let the panel's load-time updates settle before acting, as the other full-panel axe tests do.
+    await screen.findByText('App Settings');
+    const input = screen.getByLabelText('Reach check server');
+    fireEvent.change(input, { target: { value: 'http://rangecheck.example.org' } });
+    fireEvent.blur(input);
+    hydrateAxeThemeColors(container);
+    const results = await axe(container);
+    expect(results).toHaveNoViolations();
+  });
+});
+
+describe('AppPanel: clears without a protocol identity', () => {
+  const props = {
+    nodeCount: 0,
+    messageCount: 4,
+    channels: [{ index: 3, name: '#test' }],
+    myNodeNum: 1 as number | null,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.spyOn(identityByProtocol, 'getIdentityIdForProtocol').mockReturnValue(null);
+    vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function confirmClearAll(): void {
+    fireEvent.click(screen.getByText('Destructive actions'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear All Local Data & Browser Session' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear Everything' }),
+    );
+  }
+
+  it.each(['meshcore', 'meshtastic', 'meshcom', 'reticulum'] as const)(
+    "Clear All Local Data clears every profile's %s history and the wardrive tables first",
+    async (protocol) => {
+      const api = window.electronAPI;
+      const calls: string[] = [];
+      vi.mocked(api.db.clearNodes).mockImplementation(() => {
+        calls.push('clearNodes');
+        return Promise.resolve(undefined);
+      });
+      vi.mocked(api.wardrive.clearAll).mockImplementation(() => {
+        calls.push('wardrive.clearAll');
+        return Promise.resolve({ ok: true });
+      });
+      vi.mocked(api.clearSessionData).mockImplementation(() => {
+        calls.push('clearSessionData');
+        return Promise.resolve();
+      });
+      render(
+        <ToastProvider>
+          <AppPanel {...props} protocol={protocol} isActive />
+        </ToastProvider>,
+      );
+      confirmClearAll();
+      await waitFor(() => {
+        expect(calls).toContain('clearSessionData');
+      });
+      // Every mesh profile, as before profiles existed; not only the resolved one.
+      expect(api.db.clearAllProfilesChatHistory).toHaveBeenCalledWith(protocol);
+      expect(api.db.clearMeshcoreMessages).not.toHaveBeenCalled();
+      expect(api.db.clearMeshcoreContacts).not.toHaveBeenCalled();
+      expect(api.db.clearMessages).not.toHaveBeenCalled();
+      expect(calls).toContain('clearNodes');
+      expect(calls).toContain('wardrive.clearAll');
+      expect(calls.indexOf('wardrive.clearAll')).toBeLessThan(calls.indexOf('clearSessionData'));
+    },
+  );
+
+  it('Clear All Local Data still resets the app when wardrive is unavailable', async () => {
+    const api = window.electronAPI;
+    vi.mocked(api.wardrive.clearAll).mockRejectedValueOnce(new Error('Wardrive unavailable'));
+    const warn = mockConsoleWarn();
+    try {
+      render(
+        <ToastProvider>
+          <AppPanel {...props} protocol="meshtastic" isActive />
+        </ToastProvider>,
+      );
+      vi.mocked(api.clearSessionData).mockClear();
+      confirmClearAll();
+      await waitFor(() => {
+        expect(api.clearSessionData).toHaveBeenCalledTimes(1);
+      });
+      expect(warn.spy).toHaveBeenCalledWith(expect.stringMatching(/^mcL\d{4} \[AppPanel\] /));
+    } finally {
+      warn.restore();
+    }
+  });
+
+  it('clears one MeshCore channel without a protocol identity', async () => {
+    vi.mocked(window.electronAPI.db.getMeshcoreMessageChannels).mockResolvedValue([{ channel: 3 }]);
+    const clearByChannel = vi.mocked(window.electronAPI.db.clearMeshcoreMessagesByChannel);
+    clearByChannel.mockReset();
+    clearByChannel.mockResolvedValue(undefined);
+    render(
+      <ToastProvider>
+        <AppPanel {...props} protocol="meshcore" isActive />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    const select = await screen.findByRole('combobox', { name: 'Channel' });
+    fireEvent.change(select, { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Messages (4)' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'Clear Channel 3: #test',
+      }),
+    );
+    await waitFor(() => {
+      expect(clearByChannel).toHaveBeenCalledWith(3, 1, undefined, OFFLINE_MESHCORE_IDENTITY_ID);
+    });
+  });
+
+  it('clears all messages for the history bucket without a protocol identity', async () => {
+    const clearAll = vi.mocked(window.electronAPI.db.clearMeshcoreMessages);
+    clearAll.mockClear();
+    render(
+      <ToastProvider>
+        <AppPanel {...props} protocol="meshcore" isActive />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Messages (4)' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear 4 Messages' }),
+    );
+    await waitFor(() => {
+      expect(clearAll).toHaveBeenCalledWith(OFFLINE_MESHCORE_IDENTITY_ID);
+    });
+  });
+});
+
+describe('AppPanel MeshCom danger zone', () => {
+  const props = {
+    protocol: 'meshcom' as const,
+    nodeCount: 3,
+    messageCount: 7,
+    channels: [],
+    myNodeNum: 1,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.spyOn(identityByProtocol, 'getIdentityIdForProtocol').mockReturnValue(
+      OFFLINE_MESHCOM_IDENTITY_ID,
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('clears MeshCom messages instead of the Meshtastic table', async () => {
+    vi.mocked(window.electronAPI.db.getMeshcomMessageChannels).mockResolvedValue([
+      { channel: 0 },
+      { channel: 42 },
+    ]);
+    const clearAll = vi.mocked(window.electronAPI.db.clearMeshcomMessages);
+    const clearMeshtastic = vi.mocked(window.electronAPI.db.clearMessages);
+    clearAll.mockClear();
+    clearMeshtastic.mockClear();
+
+    render(
+      <ToastProvider>
+        <AppPanel {...props} isActive />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    expect(await screen.findByRole('option', { name: 'ALL (*)' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Messages (7)' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear 7 Messages' }),
+    );
+
+    await waitFor(() => {
+      expect(clearAll).toHaveBeenCalledWith(OFFLINE_MESHCOM_IDENTITY_ID);
+    });
+    expect(clearMeshtastic).not.toHaveBeenCalled();
+  });
+
+  it('clears one MeshCom GRC channel by channel id', async () => {
+    vi.mocked(window.electronAPI.db.getMeshcomMessageChannels).mockResolvedValue([
+      { channel: 0 },
+      { channel: 42 },
+    ]);
+    const clearChannel = vi.mocked(window.electronAPI.db.clearMeshcomMessagesByChannel);
+    clearChannel.mockClear();
+
+    render(
+      <ToastProvider>
+        <AppPanel {...props} isActive />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    const select = await screen.findByRole('combobox', { name: 'Channel' });
+    fireEvent.change(select, { target: { value: '42' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Messages (7)' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', {
+        name: 'Clear Group 42',
+      }),
+    );
+
+    await waitFor(() => {
+      expect(clearChannel).toHaveBeenCalledWith(42, OFFLINE_MESHCOM_IDENTITY_ID);
+    });
+  });
+
+  it('clears MeshCom contacts for Clear All Nodes', async () => {
+    const clearContacts = vi.mocked(window.electronAPI.db.clearMeshcomContacts);
+    const clearNodes = vi.mocked(window.electronAPI.db.clearNodes);
+    clearContacts.mockClear();
+    clearNodes.mockClear();
+
+    render(
+      <ToastProvider>
+        <AppPanel {...props} isActive />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByText('Destructive actions'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear All Nodes (3)' }));
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear 3 Nodes' }),
+    );
+
+    await waitFor(() => {
+      expect(clearContacts).toHaveBeenCalledWith(OFFLINE_MESHCOM_IDENTITY_ID);
+    });
+    expect(clearNodes).not.toHaveBeenCalled();
+  });
+});
+
+describe('AppPanel Danger Zone capability gating across protocols', () => {
+  const baseProps = {
+    nodeCount: 4,
+    messageCount: 2,
+    channels: [],
+    myNodeNum: 1,
+    onLocationFilterChange: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValue({});
+    vi.mocked(window.electronAPI.db.clearNodes).mockClear();
+    vi.mocked(window.electronAPI.db.clearNodes).mockResolvedValue(undefined);
+    vi.mocked(window.electronAPI.db.clearMeshcoreContacts).mockClear();
+    vi.mocked(window.electronAPI.db.clearMeshcoreContacts).mockResolvedValue(undefined);
+    vi.mocked(window.electronAPI.db.clearMeshcomContacts).mockClear();
+    vi.mocked(window.electronAPI.db.clearMeshcomContacts).mockResolvedValue({ changes: 0 });
+  });
+
+  it.each(['meshtastic', 'meshcore', 'reticulum', 'meshcom'] as const)(
+    'gates Meshtastic-only node pruning controls cleanly on %s',
+    (protocol) => {
+      render(
+        <ToastProvider>
+          <AppPanel {...baseProps} protocol={protocol} isActive />
+        </ToastProvider>,
+      );
+      fireEvent.click(screen.getByText('Destructive actions'));
+
+      const hasMeshtasticPruners = protocol === 'meshtastic';
+      expect(screen.queryByRole('button', { name: 'Clear GPS Data' }) != null).toBe(
+        hasMeshtasticPruners,
+      );
+      expect(screen.queryByRole('button', { name: 'Delete Old Nodes' }) != null).toBe(
+        hasMeshtasticPruners,
+      );
+      expect(screen.queryByRole('button', { name: /Prune MQTT-only nodes/i }) != null).toBe(
+        hasMeshtasticPruners,
+      );
+      expect(screen.queryByRole('button', { name: /Clear All Nodes \(4\)/i }) != null).toBe(
+        protocol !== 'reticulum',
+      );
+    },
+  );
+
+  it('clears MeshCore contacts instead of Meshtastic nodes on MeshCore Clear All Nodes', async () => {
+    vi.spyOn(identityByProtocol, 'getIdentityIdForProtocol').mockReturnValue(
+      OFFLINE_MESHCORE_IDENTITY_ID,
+    );
+    try {
+      render(
+        <ToastProvider>
+          <AppPanel {...baseProps} protocol="meshcore" isActive />
+        </ToastProvider>,
+      );
+      fireEvent.click(screen.getByText('Destructive actions'));
+      fireEvent.click(screen.getByRole('button', { name: 'Clear All Nodes (4)' }));
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear 4 Nodes' }),
+      );
+
+      await waitFor(() => {
+        expect(window.electronAPI.db.clearMeshcoreContacts).toHaveBeenCalledWith(
+          OFFLINE_MESHCORE_IDENTITY_ID,
+        );
+      });
+      expect(window.electronAPI.db.clearNodes).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe('AppPanel distance filter unit flip', () => {
+  afterEach(() => {
+    localStorage.removeItem(APP_SETTINGS_STORAGE_KEY);
+    useDisplayUnitsStore.setState({
+      system: 'metric',
+      units: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      explicit: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      radioSyncedCustom: false,
+    });
+  });
+
+  it('converts distanceFilterMax when the display distance unit flips', async () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ distanceFilterMax: 500, distanceFilterEnabled: true }),
+    );
+    useDisplayUnitsStore.setState({
+      system: 'metric',
+      units: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      explicit: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      radioSyncedCustom: false,
+    });
+    const onLocationFilterChange = vi.fn();
+    render(
+      <ToastProvider>
+        <AppPanel
+          protocol="meshtastic"
+          nodeCount={0}
+          messageCount={0}
+          channels={[]}
+          myNodeNum={null}
+          onLocationFilterChange={onLocationFilterChange}
+        />
+      </ToastProvider>,
+    );
+    await waitFor(() => {
+      expect(onLocationFilterChange).toHaveBeenCalledWith(
+        expect.objectContaining({ maxDistance: 500, unit: 'km' }),
+      );
+    });
+    act(() => {
+      useDisplayUnitsStore.getState().setDistance('miles');
+    });
+    await waitFor(() => {
+      expect(useDisplayUnitsStore.getState().units.distance).toBe('miles');
+      expect(onLocationFilterChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxDistance: 311, unit: 'miles' }),
+      );
+    });
+    const savedMiles = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      distanceFilterMax?: number;
+      distanceFilterExact?: number;
+    };
+    expect(savedMiles.distanceFilterMax).toBe(311);
+    expect(savedMiles.distanceFilterExact).toBeGreaterThan(310);
+    expect(savedMiles.distanceFilterExact).toBeLessThan(311);
+    onLocationFilterChange.mockClear();
+    act(() => {
+      useDisplayUnitsStore.getState().setDistance('km');
+    });
+    await waitFor(() => {
+      expect(useDisplayUnitsStore.getState().units.distance).toBe('km');
+      expect(onLocationFilterChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxDistance: 500, unit: 'km' }),
+      );
+    });
+    const savedKm = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      distanceFilterMax?: number;
+      distanceFilterExact?: number;
+    };
+    expect(savedKm.distanceFilterMax).toBe(500);
+    expect(savedKm.distanceFilterExact).toBeCloseTo(500, 5);
+  });
+
+  it('rolls the distance unit back when the converted maximum cannot be saved', async () => {
+    localStorage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ distanceFilterMax: 500, distanceFilterEnabled: true }),
+    );
+    useDisplayUnitsStore.setState({
+      system: 'metric',
+      units: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      explicit: { distance: 'km', temperature: 'c', wind: 'kmh', precip: 'mm' },
+      radioSyncedCustom: false,
+    });
+    const setItem = localStorage.setItem.bind(localStorage);
+    const spy = vi
+      .spyOn(localStorage, 'setItem')
+      .mockImplementation((key: string, value: string) => {
+        if (value.includes('"distanceFilterMax":311')) {
+          throw new Error('quota');
+        }
+        setItem(key, value);
+      });
+    try {
+      const onLocationFilterChange = vi.fn();
+      render(
+        <ToastProvider>
+          <AppPanel
+            protocol="meshtastic"
+            nodeCount={0}
+            messageCount={0}
+            channels={[]}
+            myNodeNum={null}
+            onLocationFilterChange={onLocationFilterChange}
+          />
+        </ToastProvider>,
+      );
+      await waitFor(() => {
+        expect(onLocationFilterChange).toHaveBeenCalledWith(
+          expect.objectContaining({ maxDistance: 500, unit: 'km' }),
+        );
+      });
+      act(() => {
+        useDisplayUnitsStore.setState({
+          units: { distance: 'miles', temperature: 'c', wind: 'kmh', precip: 'mm' },
+        });
+      });
+      await waitFor(() => {
+        expect(useDisplayUnitsStore.getState().units.distance).toBe('km');
+      });
+      const saved = JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}') as {
+        distanceFilterMax?: number;
+      };
+      expect(saved.distanceFilterMax).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

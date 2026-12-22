@@ -17,7 +17,7 @@ function isEslintInvocation(line) {
 }
 
 /** Options that consume the following argument as their value. */
-const OPTIONS_TAKING_VALUE = new Set(['--max-warnings']);
+const OPTIONS_TAKING_VALUE = new Set(['--max-warnings', '--concurrency']);
 
 /**
  * Safe form: `pnpm exec eslint <options> -- "$@"` (+ optional `|| exit 1`), where every
@@ -33,35 +33,56 @@ function isSafeEslintInvocation(line) {
 
   const args = trimmed.slice(PREFIX.length, -SUFFIX.length).split(' ').filter(Boolean);
   let sawMaxWarnings = false;
+  let sawConcurrency = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (!arg.startsWith('-')) return false;
     if (arg === '--max-warnings' || arg.startsWith('--max-warnings=')) sawMaxWarnings = true;
+    if (arg === '--concurrency' || arg.startsWith('--concurrency=')) sawConcurrency = true;
     if (OPTIONS_TAKING_VALUE.has(arg)) {
       // A value-taking option with no following token is a malformed invocation.
       if (i + 1 >= args.length) return false;
       i += 1;
     }
   }
-  return sawMaxWarnings;
+  return sawMaxWarnings && sawConcurrency;
 }
 
-describe('pre-commit eslint batching', () => {
+describe('pre-commit eslint single-pass', () => {
   const hook = fs.readFileSync(PRE_COMMIT, 'utf8');
+  const lines = hook.split(/\r?\n/);
+  const invocations = lines.filter(isEslintInvocation);
 
-  it('batches eslint with -- so spaced/option-like paths stay literal', () => {
-    const lines = hook.split(/\r?\n/);
-    const invocations = lines.filter(isEslintInvocation);
-    expect(invocations.length).toBeGreaterThan(0);
+  it('runs one staged eslint with --concurrency 2 and -- so paths stay literal', () => {
+    expect(invocations.length).toBe(2);
+    const stagedInvocations = invocations.filter((line) => line.includes(' -- "$@"'));
+    expect(stagedInvocations).toHaveLength(1);
+    expect(isSafeEslintInvocation(stagedInvocations[0])).toBe(true);
 
-    for (const line of invocations) {
-      expect(isSafeEslintInvocation(line), `unsafe eslint invocation: ${line}`).toBe(true);
-    }
+    expect(hook).toMatch(/NODE_OPTIONS=.*max-old-space-size=8192/);
+    expect(hook).not.toMatch(/\$# -eq 50/);
 
     for (const line of lines) {
       const hasXargs = line.includes('xargs');
       const hasEslint = line.includes('eslint');
       expect(hasXargs && hasEslint, `xargs+eslint on one line: ${line}`).toBe(false);
     }
+  });
+
+  it('runs full-repo CI eslint when lint tooling or dependency manifests change', () => {
+    const fullLint = invocations.find((line) => !line.includes(' -- "$@"'));
+    expect(fullLint).toBeDefined();
+    expect(fullLint).toContain('eslint .');
+    expect(fullLint).toContain('--max-warnings 0');
+    expect(fullLint).toContain('--config eslint.ci.config.mjs');
+    expect(fullLint).toContain('--no-warn-ignored');
+    expect(fullLint).toContain('--concurrency 2');
+    expect(hook).toContain(
+      'pnpm exec eslint . --max-warnings 0 --config eslint.ci.config.mjs --no-warn-ignored --concurrency 2',
+    );
+    expect(hook).toContain(
+      '^(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|eslint\\.config\\.mjs|eslint\\.ci\\.config\\.mjs|tsconfig[^/]*\\.json)$',
+    );
+    expect(hook).toContain('pre-commit: skip full-repo eslint (no lint toolchain paths staged)');
   });
 });

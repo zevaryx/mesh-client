@@ -7,6 +7,12 @@ import {
 } from '@/renderer/lib/reticulum/reticulumSidecarReads';
 import type { RrcHubInfo, RrcHubNameSource } from '@/shared/rrc-types';
 
+const announceStampEpoch = new Map<string, number>();
+
+function bumpAnnounceStampEpoch(key: string): void {
+  announceStampEpoch.set(key, (announceStampEpoch.get(key) ?? 0) + 1);
+}
+
 const NAME_PRIORITY: Record<RrcHubNameSource, number> = {
   recommended: 40,
   welcome: 30,
@@ -21,41 +27,52 @@ function resolveNameSource(hub: RrcHubInfo): RrcHubNameSource {
   return 'announce';
 }
 
-export function mergeRrcHub(prev: RrcHubInfo | undefined, next: RrcHubInfo): RrcHubInfo {
-  const recommended = Boolean(prev?.recommended) || Boolean(next.recommended);
+function pickFirst<T>(...values: readonly (T | null | undefined)[]): T | null {
+  for (const value of values) {
+    if (value != null) return value;
+  }
+  return null;
+}
 
+function mergeDisplayName(
+  prev: RrcHubInfo | undefined,
+  next: RrcHubInfo,
+): { display_name: string | null; name_source: RrcHubNameSource | undefined } {
   const prevSource = prev ? resolveNameSource(prev) : undefined;
   const nextSource = resolveNameSource(next);
-  let display_name = prev?.display_name ?? null;
-  let name_source = prevSource;
-
-  if (next.display_name) {
-    const nextPri = NAME_PRIORITY[nextSource];
-    const prevPri = prevSource ? NAME_PRIORITY[prevSource] : 0;
-    if (!display_name || nextPri >= prevPri) {
-      display_name = next.display_name;
-      name_source = nextSource;
-    }
+  if (!next.display_name)
+    return { display_name: prev?.display_name ?? null, name_source: prevSource };
+  const nextPri = NAME_PRIORITY[nextSource];
+  const prevPri = prevSource ? NAME_PRIORITY[prevSource] : 0;
+  if (prev?.display_name && nextPri < prevPri) {
+    return { display_name: prev.display_name, name_source: prevSource };
   }
+  return { display_name: next.display_name, name_source: nextSource };
+}
 
+function mergeRrcHub(prev: RrcHubInfo | undefined, next: RrcHubInfo): RrcHubInfo {
+  const recommended = Boolean(prev?.recommended) || Boolean(next.recommended);
+  const { display_name, name_source } = mergeDisplayName(prev, next);
   return {
     destination_hash: next.destination_hash.toLowerCase(),
-    identity_hash: next.identity_hash ?? prev?.identity_hash ?? null,
+    identity_hash: pickFirst(next.identity_hash, prev?.identity_hash),
     display_name,
     name_source,
-    last_seen: next.last_seen ?? prev?.last_seen ?? null,
-    favorited: next.favorited ?? prev?.favorited ?? false,
-    hops: next.hops ?? prev?.hops ?? null,
-    status: next.status ?? prev?.status ?? null,
-    source: next.source ?? prev?.source ?? 'discovered',
+    last_seen: pickFirst(next.last_seen, prev?.last_seen),
+    favorited: pickFirst(next.favorited, prev?.favorited) ?? false,
+    hops: pickFirst(next.hops, prev?.hops),
+    status: pickFirst(next.status, prev?.status),
+    source: pickFirst(next.source, prev?.source) ?? 'discovered',
     recommended,
+    announce_stamped: pickFirst(next.announce_stamped, prev?.announce_stamped),
   };
 }
 
-interface RrcHubStoreState {
+export interface RrcHubStoreState {
   hubs: Map<string, RrcHubInfo>;
   lastRefreshAt: number | null;
   refreshFromSidecar: () => Promise<void>;
+  hydrateSatelliteHubs: (hubs: Map<string, RrcHubInfo>) => void;
   upsertFromEvent: (hub: RrcHubInfo) => void;
   applyWelcomeName: (hash: string, hubName: string) => void;
   toggleFavorite: (hash: string, favorited: boolean) => Promise<void>;
@@ -68,8 +85,16 @@ export const useRrcHubStore = create<RrcHubStoreState>((set, get) => ({
   hubs: new Map(),
   lastRefreshAt: null,
 
+  hydrateSatelliteHubs: (hubs) => {
+    for (const [key, hub] of hubs) {
+      if (typeof hub.announce_stamped === 'boolean') bumpAnnounceStampEpoch(key);
+    }
+    set({ hubs, lastRefreshAt: Date.now() });
+  },
+
   refreshFromSidecar: async () => {
     try {
+      const epochBefore = new Map(announceStampEpoch);
       if (!(await isReticulumSidecarRunning())) return;
       const body = (await window.electronAPI.reticulum.rrc.listHubs()) as {
         hubs?: RrcHubInfo[];
@@ -77,7 +102,12 @@ export const useRrcHubStore = create<RrcHubStoreState>((set, get) => ({
       const map = new Map<string, RrcHubInfo>();
       for (const hub of body.hubs ?? []) {
         const key = hub.destination_hash.toLowerCase();
-        map.set(key, mergeRrcHub(map.get(key), { ...hub, destination_hash: key }));
+        const merged = mergeRrcHub(get().hubs.get(key), { ...hub, destination_hash: key });
+        const live = get().hubs.get(key);
+        if (live && (announceStampEpoch.get(key) ?? 0) !== (epochBefore.get(key) ?? 0)) {
+          merged.announce_stamped = live.announce_stamped;
+        }
+        map.set(key, merged);
       }
       set({ hubs: map, lastRefreshAt: Date.now() });
     } catch (e) {
@@ -89,6 +119,7 @@ export const useRrcHubStore = create<RrcHubStoreState>((set, get) => ({
 
   upsertFromEvent: (hub) => {
     const key = hub.destination_hash.toLowerCase();
+    if (typeof hub.announce_stamped === 'boolean') bumpAnnounceStampEpoch(key);
     set((s) => {
       const next = new Map(s.hubs);
       next.set(key, mergeRrcHub(next.get(key), { ...hub, destination_hash: key }));
@@ -135,22 +166,20 @@ export const useRrcHubStore = create<RrcHubStoreState>((set, get) => ({
       const res = await window.electronAPI.reticulum.rrc.setFavorite(key, favorited);
       if (!res.ok) {
         console.warn('mcL1473 [rrcHubStore] favorite not ok ' + (res.error ?? ''));
-        if (prev) {
-          set((s) => {
-            const next = new Map(s.hubs);
-            next.set(key, prev);
-            return { hubs: next };
-          });
-        } else {
-          void get().refreshFromSidecar();
-        }
+        rollbackFavorite();
       }
     } catch (e) {
       console.warn('mcL1474 [rrcHubStore] favorite ' + errLikeToLogString(e));
+      rollbackFavorite();
+    }
+
+    function rollbackFavorite() {
       if (prev) {
         set((s) => {
           const next = new Map(s.hubs);
-          next.set(key, prev);
+          const cur = next.get(key);
+          if (cur) next.set(key, { ...cur, favorited: prev.favorited ?? false });
+          else next.set(key, prev);
           return { hubs: next };
         });
       } else {
@@ -193,6 +222,7 @@ export const useRrcHubStore = create<RrcHubStoreState>((set, get) => ({
   getHub: (hash) => get().hubs.get(hash.toLowerCase()),
 
   clear: () => {
+    announceStampEpoch.clear();
     set({ hubs: new Map(), lastRefreshAt: null });
   },
 }));

@@ -2,10 +2,21 @@ import { describe, expect, it } from 'vitest';
 
 import { totalUnreadCount } from './chatUnreadCounts';
 import {
+  isMeshcoreChannelSecretConfigured,
+  meshcoreChatConfiguredChannelIndices,
   meshcoreConfiguredChannelIndexSet,
   meshcoreConfiguredChatChannels,
 } from './meshcoreConfiguredChatChannels';
 import type { ChatMessage } from './types';
+
+describe('isMeshcoreChannelSecretConfigured', () => {
+  it('accepts a non-zero 16-byte PSK and rejects unset or wrong-length secrets', () => {
+    expect(isMeshcoreChannelSecretConfigured(new Uint8Array(16).fill(0x11))).toBe(true);
+    expect(isMeshcoreChannelSecretConfigured(new Uint8Array(16))).toBe(false);
+    expect(isMeshcoreChannelSecretConfigured(new Uint8Array(8).fill(0x11))).toBe(false);
+    expect(isMeshcoreChannelSecretConfigured(undefined)).toBe(false);
+  });
+});
 
 describe('meshcoreConfiguredChatChannels', () => {
   it('dedupeChannelPillsByIndex keeps last entry per index', () => {
@@ -75,5 +86,23 @@ describe('meshcoreConfiguredChatChannels', () => {
       configuredChannelIndices: configured,
     });
     expect(total).toBe(1);
+  });
+});
+
+describe('meshcoreChatConfiguredChannelIndices', () => {
+  it('falls back to restored chip indices when sources have no secrets', () => {
+    expect(meshcoreChatConfiguredChannelIndices([], [{ index: 0 }, { index: 2 }])).toEqual(
+      new Set([0, 2]),
+    );
+  });
+
+  it('prefers live configured secrets over the chip list', () => {
+    const sources = [
+      { index: 0, name: 'Public', secret: new Uint8Array(16).fill(0x11) },
+      { index: 1, name: 'Unset', secret: new Uint8Array(16) },
+    ];
+    expect(meshcoreChatConfiguredChannelIndices(sources, [{ index: 0 }, { index: 1 }])).toEqual(
+      new Set([0]),
+    );
   });
 });

@@ -28,6 +28,7 @@ class FakeClient extends EventEmitter {
     this.status = 'disconnected';
   });
   getStatus = () => this.status;
+  setDuplicateFeedWarningHandler = vi.fn();
 }
 
 const settings = {
@@ -46,14 +47,15 @@ function setup(reuse: boolean) {
   const send = vi.fn();
   registerMqttIpcHandlers({
     mqttManager: meshtastic as never,
-    meshcoreMqttAdapter: meshcore as never,
+    meshtasticFeedPool: new FakeClient() as never,
+    meshcoreMqttPool: meshcore as never,
     meshcomMqttAdapter: new FakeClient() as never,
     getMainWindow: () => ({ webContents: { send } }),
     getTakServerManager: () => null,
     ...(reuse ? { keepLiveConnection: createMqttConnectionReuse() } : {}),
   });
   const connect = (s: object) => handlers.get('mqtt:connect')?.({}, s);
-  return { meshtastic, send, connect };
+  return { meshtastic, meshcore, send, connect };
 }
 
 describe('mqtt:connect reuse (headless shared viewing)', () => {

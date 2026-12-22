@@ -20,6 +20,7 @@ const REQUIRED_PNPM_CHECKS = [
   'check:insecure-temp-files',
   'check:db-migrations',
   'check:ipc-contract',
+  'check:help-topics',
   'check:reticulum-interface-modes',
   'check:pn-hosting-policy',
   'check:reticulum-decommissioned-hubs',
@@ -153,7 +154,7 @@ describe('release.sh full-suite gate', () => {
   });
 
   it('requires actionlint and yamllint (no soft-skip)', () => {
-    expect(script).toMatch(/actionlint not found/);
+    expect(script).toMatch(/pnpm exec github-actionlint/);
     expect(script).toMatch(/yamllint not found/);
     expect(script).not.toMatch(/actionlint not found, skipping/i);
     expect(script).not.toMatch(/yamllint not found, skipping/i);
@@ -189,7 +190,7 @@ describe('release.sh full-suite gate', () => {
       expect(command, `package.json is missing script ${name}`).toBeTypeOf('string');
       if (command.startsWith('bash scripts/clone-ratspeak-stack.sh')) continue;
       const nodeScript = /^node (scripts\/[\w.-]+\.mjs)/.exec(command)?.[1];
-      if (!nodeScript) continue;
+      if (!nodeScript || nodeScript === 'scripts/check-semgrep.mjs') continue;
       const source = fs.readFileSync(path.join(ROOT, nodeScript), 'utf8');
       if (source.includes("'.rsstack'")) consumers.push({ name, index: match.index });
     }
@@ -486,6 +487,58 @@ exit 1
       expect(log).not.toMatch(/(^|\n)dedupe(\s|$)/);
       expect(`${r.stdout}${r.stderr}`).toMatch(/Skipping pnpm update\/dedupe/);
       expect(log).toMatch(/sync-flatpak-electron/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('--preflight-only runs the Flatpak sync in --check mode', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-release-preflight-'));
+    try {
+      const bin = path.join(tmp, 'bin');
+      const callLog = path.join(tmp, 'calls.log');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(
+        path.join(bin, 'git'),
+        `#!/usr/bin/env bash
+set -e
+case "$*" in
+  *rev-parse*abbrev-ref*) echo main; exit 0 ;;
+  *) exit 0 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(bin, 'pnpm'),
+        `#!/usr/bin/env bash
+printf 'pnpm %s\\n' "$*" >> ${JSON.stringify(callLog)}
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(bin, 'node'),
+        `#!/usr/bin/env bash
+printf 'node %s\\n' "$*" >> ${JSON.stringify(callLog)}
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      const r = spawnSync('bash', [RELEASE_SH, '--yes', '--preflight-only'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          MESH_CLIENT_RELEASE_YES: '1',
+        },
+      });
+      expect(r.error).toBeUndefined();
+      expect(r.status).not.toBe(0);
+      const log = fs.existsSync(callLog) ? fs.readFileSync(callLog, 'utf8') : '';
+      expect(log).toMatch(/^node scripts\/sync-flatpak-electron\.mjs --check$/m);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

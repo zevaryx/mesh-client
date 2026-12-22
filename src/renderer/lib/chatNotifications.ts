@@ -9,6 +9,7 @@ import {
   type NotificationSoundSetting,
 } from './notificationSoundSettings';
 import { audioBufferToWavBase64 } from './notificationSoundWav';
+import { setWithMaxSize } from './sessionMemoryCaps';
 
 let sharedAudioContext: AudioContext | null = null;
 let defaultSinkBound = false;
@@ -62,6 +63,7 @@ export function resetChatNotificationAudioContextForTests(): void {
   sharedAudioContext = null;
   defaultSinkBound = false;
   audioBuffers.clear();
+  renderedWavCache.clear();
   stopNotificationSoundPreview();
   stopActiveAlertPlayback();
 }
@@ -76,11 +78,12 @@ export type ChatNotificationType =
   /** US EAS-style attention signal (853+960 Hz) for MECP severity 1 URGENT. */
   | 'mecpEas'
   | 'connectionLost'
+  | 'connectionGained'
   | 'batteryLow'
   /** New error-severity diagnostic row (opt-in via App → ops alerts). */
   | 'diagnosticError';
 
-type SoundProfile =
+export type SoundProfile =
   | { kind: 'single'; freq: number; dur: number; gain?: number }
   | {
       kind: 'dual';
@@ -169,6 +172,8 @@ const SOUND_PROFILES: Record<ChatNotificationType, SoundProfile> = {
   mecpEas: { kind: 'eas', freqs: [853, 960], dur: 5, gain: 0.4 },
   // Falling pair (inverse of the DM rise) so a dropped link does not read as a new message.
   connectionLost: { kind: 'dual', pulse1Freq: 783.99, pulse2Freq: 523.25, dur: 0.12, gap: 0.06 },
+  // Rising inverse of connectionLost (E5 → G5 style) for successful reconnect / link-up.
+  connectionGained: { kind: 'dual', pulse1Freq: 523.25, pulse2Freq: 783.99, dur: 0.12, gap: 0.06 },
   batteryLow: { kind: 'dual', pulse1Freq: 440, pulse2Freq: 440, dur: 0.1, gap: 0.12 },
   // Rising triple (same shape as the alert preset) so diagnostics cut through chat tones.
   diagnosticError: {
@@ -400,23 +405,88 @@ const audioBuffers = new Map<
 >();
 let previewVersion = 0;
 let previewPlayback: Playback | null = null;
+/** Higher priority alerts must never be cancelled or cut short by lower-priority tones. */
+function notificationPlaybackPriority(type: ChatNotificationType): number {
+  switch (type) {
+    case 'mecpSiren':
+      return 4;
+    case 'mecpEas':
+      return 3;
+    case 'mecpSafety':
+      return 2;
+    case 'mecp':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 /** Stops when a newer message notification replaces the previous tone (Web Audio path). */
 let activeAlertPlayback: Playback | null = null;
+let activeAlertPriority: number | null = null;
+let activeAlertEndsAtMs = 0;
 let alertPlaybackGeneration = 0;
+
+function clearActiveAlertTracking(expectedGen?: number): void {
+  if (expectedGen != null && expectedGen !== alertPlaybackGeneration) return;
+  activeAlertPlayback = null;
+  activeAlertPriority = null;
+  activeAlertEndsAtMs = 0;
+}
+
+function hasHigherPriorityActiveAlert(incomingPriority: number): boolean {
+  if (activeAlertPriority == null) return false;
+  if (
+    activeAlertEndsAtMs !== Number.POSITIVE_INFINITY &&
+    performance.now() >= activeAlertEndsAtMs
+  ) {
+    // Expire only the priority gate; keep activeAlertPlayback until playback.finished or
+    // stopActiveAlertPlayback() so any lingering audio is cleanly stopped rather than overlapped.
+    activeAlertPriority = null;
+    activeAlertEndsAtMs = 0;
+    return false;
+  }
+  return activeAlertPriority > incomingPriority;
+}
+
+function stopNativeWavQuietly(): void {
+  void window.electronAPI.notificationSounds.stopWav().catch((e: unknown) => {
+    console.debug('[renderer/lib/chatNotifications] stopWav failed', e);
+  });
+}
 
 function stopActiveAlertPlayback(): void {
   alertPlaybackGeneration++;
   activeAlertPlayback?.stop();
   activeAlertPlayback = null;
+  activeAlertPriority = null;
+  activeAlertEndsAtMs = 0;
   if (usesNativeNotificationPlayback()) {
-    void window.electronAPI.notificationSounds.stopWav();
+    stopNativeWavQuietly();
   }
 }
 /** Preview-owned native (SoundPlayer) stop; never wired into incoming-alert playback. */
 let previewNativeStop: (() => void) | null = null;
 
+const MAX_RENDERED_WAV_CACHE = 32;
+/** Bounded WAV cache for Windows native SoundPlayer playback (avoids OfflineAudioContext per alert). */
+const renderedWavCache = new Map<string, string>();
+
+function renderedWavCacheKey(
+  event: ChatNotificationType,
+  setting: NotificationSoundSetting,
+  hasBuffer: boolean,
+): string {
+  const soundId = typeof setting.sound === 'object' ? `custom:${setting.sound.id}` : setting.sound;
+  return `${event}|${soundId}|${setting.volume}|${hasBuffer ? 'buf' : 'synth'}`;
+}
+
 export function clearNotificationSoundCache(event: ChatNotificationType): void {
   audioBuffers.delete(event);
+  const prefix = `${event}|`;
+  for (const key of renderedWavCache.keys()) {
+    if (key.startsWith(prefix)) renderedWavCache.delete(key);
+  }
 }
 
 async function validateSoundMetadata(bytes: ArrayBuffer): Promise<void> {
@@ -524,6 +594,9 @@ async function renderNotificationWav(
   setting: NotificationSoundSetting,
   buffer?: AudioBuffer,
 ): Promise<string> {
+  const cacheKey = renderedWavCacheKey(event, setting, buffer !== undefined);
+  const cached = renderedWavCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const durationSec = Math.min(
     MAX_NOTIFICATION_SOUND_SECONDS,
     Math.max(0.05, selectedDurationSec(event, setting, buffer) + 0.05),
@@ -532,7 +605,9 @@ async function renderNotificationWav(
   const offline = new OfflineAudioContext(1, frameCount, NATIVE_RENDER_SAMPLE_RATE);
   scheduleSelected(offline, event, setting, buffer);
   const rendered = await offline.startRendering();
-  return audioBufferToWavBase64(rendered);
+  const wav = audioBufferToWavBase64(rendered);
+  setWithMaxSize(renderedWavCache, cacheKey, wav, MAX_RENDERED_WAV_CACHE);
+  return wav;
 }
 
 async function playNativeNotificationSound(
@@ -565,11 +640,15 @@ export function playMessageNotification(type: ChatNotificationType = 'channel'):
   const setting = getNotificationSoundSettings()[type];
   if (setting.volume === 0) return;
 
-  stopActiveAlertPlayback();
-  const requestGen = alertPlaybackGeneration;
+  const priority = notificationPlaybackPriority(type);
+  if (hasHigherPriorityActiveAlert(priority)) return;
 
   // OS-specific: Windows SoundPlayer bypass when Chromium never opens a WASAPI session (#1487).
   if (usesNativeNotificationPlayback()) {
+    stopActiveAlertPlayback();
+    const requestGen = alertPlaybackGeneration;
+    activeAlertPriority = priority;
+    activeAlertEndsAtMs = Number.POSITIVE_INFINITY;
     void (async () => {
       const ctx = getSharedAudioContext();
       let buffer: AudioBuffer | undefined;
@@ -578,25 +657,38 @@ export function playMessageNotification(type: ChatNotificationType = 'channel'):
       }
       if (requestGen !== alertPlaybackGeneration) return;
       await playNativeNotificationSound(type, setting, buffer, requestGen);
-    })().catch((error: unknown) => {
-      console.warn('mcL0791 [notificationSounds] playback failed', error);
-    });
+    })()
+      .catch((error: unknown) => {
+        console.warn('mcL0791 [notificationSounds] playback failed', error);
+      })
+      .finally(() => {
+        clearActiveAlertTracking(requestGen);
+      });
     return;
   }
 
   const ctx = getSharedAudioContext();
   if (!ctx) return;
+  stopActiveAlertPlayback();
+  const requestGen = alertPlaybackGeneration;
+  activeAlertPriority = priority;
+  activeAlertEndsAtMs = Number.POSITIVE_INFINITY;
   const run = async () => {
     await ensureAudioContextReady(ctx);
     const buffer = await loadOptionalCustomSound(ctx, type, setting);
     if (requestGen !== alertPlaybackGeneration) return;
     const playback = scheduleSelected(ctx, type, setting, buffer);
     activeAlertPlayback = playback;
+    const durationMs = Math.max(50, selectedDurationSec(type, setting, buffer) * MS_PER_SECOND);
+    activeAlertEndsAtMs = performance.now() + durationMs;
     void playback.finished.finally(() => {
-      if (activeAlertPlayback === playback) activeAlertPlayback = null;
+      if (requestGen === alertPlaybackGeneration && activeAlertPlayback === playback) {
+        clearActiveAlertTracking(requestGen);
+      }
     });
   };
   void run().catch((error: unknown) => {
+    clearActiveAlertTracking(requestGen);
     console.warn(
       'mcL0792',
       error instanceof Error && error.message === 'Audio is unavailable'
@@ -643,7 +735,7 @@ export async function previewNotificationSound(
     // Recheck after OfflineAudioContext rendering — Stop may have fired while WAV was building.
     if (version !== previewVersion) return;
     const stopNative = (): void => {
-      void window.electronAPI.notificationSounds.stopWav();
+      stopNativeWavQuietly();
     };
     previewNativeStop = stopNative;
     try {

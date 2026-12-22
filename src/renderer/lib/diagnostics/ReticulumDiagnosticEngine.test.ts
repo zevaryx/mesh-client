@@ -707,6 +707,23 @@ describe('ReticulumDiagnosticEngine', () => {
     expect(row?.causeI18n?.key).toBe('diagnosticsPanel.reticulum.runtime.propagationSyncFailing');
   });
 
+  it('does not flag propagation-sync-failing while the local inbox is still loading', () => {
+    const rows = buildReticulumDiagnosticRows(
+      { rns_ready: true, lxmf_ready: true, interface_count: 1, peer_count: 1 },
+      {
+        propagation: {
+          syncActive: false,
+          syncProgress: 0,
+          lastSyncError: 'reticulumPropagation.syncLocalLoading',
+          lastAttemptAt: Date.now() - 60_000,
+        },
+      },
+    );
+    expect(
+      rows.some((r) => r.kind === 'rf' && r.condition === 'reticulum/propagation-sync-failing'),
+    ).toBe(false);
+  });
+
   it('flags propagation-sync-failing for establish NoLinkProof', () => {
     const rows = buildReticulumDiagnosticRows(
       { rns_ready: true, lxmf_ready: true, interface_count: 1, peer_count: 1 },
@@ -1043,5 +1060,36 @@ describe('ReticulumDiagnosticEngine', () => {
       ),
     ).toHaveLength(1);
     expect(merged.some((r) => r.kind === 'routing')).toBe(true);
+  });
+
+  it('falls back to open_interfaces instead of a dead disable action when interface id is unknown', () => {
+    const rows = buildReticulumDiagnosticRows(
+      { rns_ready: true, lxmf_ready: true, interface_count: 1, peer_count: 0 },
+      {
+        interfaces: [],
+        interfaceIssueAlert: {
+          tcpConnectFailed: ['Unmatched TCP Hub'],
+          txQueueDrops: [{ name: 'Unmatched Serial Link', dropCount: 12 }],
+          linkDeliveryTimeouts: [],
+          bleBondRemoved: [],
+          blePairingTimedOut: [],
+          transportSaturatedCount: 0,
+          slowTransportQueryCount: 0,
+          suppressedCount: 0,
+          lastAtMs: Date.now(),
+        },
+      },
+    );
+    const tcpRow = rows.find(
+      (r): r is RfDiagnosticRow =>
+        r.kind === 'rf' && r.condition === 'reticulum/tcp-connect-failed',
+    );
+    const dropRow = rows.find(
+      (r): r is RfDiagnosticRow => r.kind === 'rf' && r.condition === 'reticulum/tx-queue-drops',
+    );
+    expect(tcpRow?.reticulumInterfaceId).toBeUndefined();
+    expect(tcpRow?.reticulumRepairKind).toBe('open_interfaces');
+    expect(dropRow?.reticulumInterfaceId).toBeUndefined();
+    expect(dropRow?.reticulumRepairKind).toBe('open_interfaces');
   });
 });

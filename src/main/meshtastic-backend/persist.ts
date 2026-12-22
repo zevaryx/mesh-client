@@ -25,6 +25,7 @@ import { sanitizeEnvironmentReading } from '../../shared/environmentTelemetry';
 import { normalizeLastHeardToUnixSec } from '../../shared/lastHeardUnits';
 import type { NodeSqliteDB } from '../db-compat';
 import { insertEnvironmentTelemetryOn } from '../environment-telemetry-db';
+import { activeHistoryIdentityId } from '../historyIdentity';
 import { validateSaveMessage, validateSaveNode } from '../ipc/db-ipc-validation';
 import type {
   insertMeshtasticMessageRow,
@@ -69,6 +70,8 @@ interface ReplyParentRow {
 }
 
 export interface MeshtasticReplyLookup {
+  /** History bucket to search (`activeHistoryIdentityId`). */
+  identityId: string;
   replyId: number;
   senderId: number;
   channel: number;
@@ -88,9 +91,13 @@ export function findMeshtasticReplyParent(
   const candidates = db
     .prepareOnce(
       'SELECT sender_id, sender_name, payload, channel, to_node, timestamp FROM messages ' +
-        'WHERE packet_id = ? ORDER BY timestamp ASC, id ASC LIMIT ?',
+        'WHERE identity_id = ? AND packet_id = ? ORDER BY timestamp ASC, id ASC LIMIT ?',
     )
-    .all(reply.replyId >>> 0, REPLY_PARENT_CANDIDATES) as unknown as ReplyParentRow[];
+    .all(
+      reply.identityId,
+      reply.replyId >>> 0,
+      REPLY_PARENT_CANDIDATES,
+    ) as unknown as ReplyParentRow[];
   const inThread = candidates.filter((m) => {
     if (m.channel !== reply.channel) return false;
     if (reply.to != null) return m.to_node === reply.to || m.sender_id === reply.to;
@@ -114,9 +121,12 @@ export function findMeshtasticReplyParent(
 function persistMessage(sql: MeshtasticBackendPersistDb, db: NodeSqliteDB, row: unknown): boolean {
   validateSaveMessage(row);
   if (isMeshtasticSenderBlocked(db, row.sender_id)) return false;
+  const identityId = activeHistoryIdentityId(db, 'meshtastic');
+  row.identity_id = identityId;
   // Tapbacks carry a reply id too, but show no quote (the renderer skips them as well).
   if (row.replyId != null && row.emoji == null && row.replyPreviewText == null) {
     const parent = findMeshtasticReplyParent(db, {
+      identityId,
       replyId: row.replyId,
       senderId: row.sender_id,
       channel: row.channel,
@@ -137,10 +147,11 @@ function persistMessage(sql: MeshtasticBackendPersistDb, db: NodeSqliteDB, row: 
   return (
     db
       .prepareOnce(
-        "UPDATE messages SET received_via = 'both' WHERE sender_id = ? AND packet_id = ? " +
+        "UPDATE messages SET received_via = 'both' " +
+          'WHERE identity_id = ? AND sender_id = ? AND packet_id = ? ' +
           "AND received_via IN ('rf', 'mqtt') AND received_via != ?",
       )
-      .run(row.sender_id >>> 0, row.packetId >>> 0, row.receivedVia).changes > 0
+      .run(identityId, row.sender_id >>> 0, row.packetId >>> 0, row.receivedVia).changes > 0
   );
 }
 

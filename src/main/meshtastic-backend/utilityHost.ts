@@ -35,7 +35,7 @@ function forkWorker(): MeshtasticBackendChild | null {
   const file = path.join(__dirname, MESHTASTIC_BACKEND_WORKER_FILE);
   if (!fs.existsSync(file)) {
     console.warn(
-      `mcL1552 [meshtastic-backend] ${MESHTASTIC_BACKEND_WORKER_FILE} not built; disabled`,
+      `mcL9045 [meshtastic-backend] ${MESHTASTIC_BACKEND_WORKER_FILE} not built; disabled`,
     );
     return null;
   }
@@ -53,7 +53,7 @@ export function startUtilityMeshtasticBackend(
       child.postMessage(cmd);
     } catch (err) {
       console.warn(
-        'mcL1553 [meshtastic-backend] post to worker failed',
+        'mcL9046 [meshtastic-backend] post to worker failed',
         sanitizeLogMessage(errorMessageText(err)),
       );
     }
@@ -63,14 +63,14 @@ export function startUtilityMeshtasticBackend(
     const current = child;
     current.on('message', (message) => {
       if (!isMeshtasticBackendEvent(message)) {
-        console.warn('mcL1554 [meshtastic-backend] dropped malformed worker event');
+        console.warn('mcL9047 [meshtastic-backend] dropped malformed worker event');
         return;
       }
       dispatchMeshtasticBackendEvent(message, deps, links.write);
     });
     current.on('exit', (code) => {
       if (child !== current) return;
-      console.warn(`mcL1555 [meshtastic-backend] worker exited (code ${String(code)}); disabled`);
+      console.warn(`mcL9048 [meshtastic-backend] worker exited (code ${String(code)}); disabled`);
       child = null;
     });
   }

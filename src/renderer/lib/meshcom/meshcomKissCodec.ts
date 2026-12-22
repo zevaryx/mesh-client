@@ -6,6 +6,7 @@
 import { MESHCOM_MAX_TEXT_LEN } from '@/shared/meshcomConstants';
 
 import { KissSlipDeframer, kissSlipEncode } from './kissSlip';
+import { parseMeshcomAckPayload } from './meshcomAckPayload';
 import { buildAx25UiFrame, formatAprsAddressee, parseAx25UiFrame } from './meshcomAx25';
 import { normalizeMeshcomCallsign } from './meshcomCallsign';
 
@@ -83,13 +84,13 @@ export function parseMeshcomInfoField(info: string): MeshcomInfoParse {
     const addressee = info.slice(1, 10).trim().toUpperCase();
     // Bound before emit — DB also rejects >4 KiB, but UI insert happens first.
     const text = info.slice(11, 11 + MESHCOM_MAX_TEXT_LEN);
-    const ackMatch = /^(ack|rej)(\d{1,5})$/i.exec(text.trim());
-    if (ackMatch) {
+    const ack = parseMeshcomAckPayload(text);
+    if (ack) {
       return {
         kind: 'message',
         addressee,
         text,
-        ackNumber: ackMatch[2],
+        ackNumber: ack.ackNumber,
       };
     }
     return { kind: 'message', addressee, text };
@@ -172,6 +173,8 @@ export class MeshcomKissSession {
   private readonly deframer = new KissSlipDeframer();
   private pendingSrcInfo: string | null = null;
   private pendingData: MeshcomKissDataFrame | null = null;
+  private nextPendingDataSeq = 0;
+  private activePendingDataSeq: number | null = null;
 
   pushBytes(chunk: Uint8Array | number[]): MeshcomKissEvent[] {
     const events: MeshcomKissEvent[] = [];
@@ -181,18 +184,32 @@ export class MeshcomKissSession {
     return events;
   }
 
-  /** Flush any data waiting for RxMeta (e.g. on disconnect). */
+  /** Flush any data waiting for RxMeta (e.g. on disconnect or debounce expiry). */
+  // fallow-ignore-next-line unused-class-member
   flush(): MeshcomKissEvent[] {
     if (!this.pendingData) return [];
     const frame = this.pendingData;
     this.pendingData = null;
+    this.activePendingDataSeq = null;
     return [{ type: 'data', frame }];
   }
 
+  get hasPendingData(): boolean {
+    return this.pendingData !== null;
+  }
+
+  /** Monotonic identifier of the currently buffered DATA frame waiting for RxMeta, or null. */
+  // fallow-ignore-next-line unused-class-member
+  get pendingDataId(): number | null {
+    return this.activePendingDataSeq;
+  }
+
+  // fallow-ignore-next-line unused-class-member
   reset(): void {
     this.deframer.reset();
     this.pendingSrcInfo = null;
     this.pendingData = null;
+    this.activePendingDataSeq = null;
   }
 
   private dispatchFrame(frame: Uint8Array): MeshcomKissEvent[] {
@@ -217,6 +234,7 @@ export class MeshcomKissSession {
       if (this.pendingData) {
         const data = this.pendingData;
         this.pendingData = null;
+        this.activePendingDataSeq = null;
         return [{ type: 'data', frame: { ...data, meta } }];
       }
       return [];
@@ -228,7 +246,7 @@ export class MeshcomKissSession {
       const status = body[0];
       const result: MeshcomKissTxResult = { status };
       if (status === 0x01 && body.length >= 5) {
-        result.msgId = body[1] | (body[2] << 8) | (body[3] << 16) | (body[4] << 24);
+        result.msgId = (body[1] | (body[2] << 8) | (body[3] << 16) | (body[4] << 24)) >>> 0;
       }
       return [...flushed, { type: 'tx_result', result }];
     }
@@ -246,6 +264,8 @@ export class MeshcomKissSession {
         info: decodeLatin1(parsed.info),
       };
       this.pendingData = data;
+      this.nextPendingDataSeq += 1;
+      this.activePendingDataSeq = this.nextPendingDataSeq;
       return flushed;
     }
 
@@ -257,6 +277,7 @@ export class MeshcomKissSession {
     if (!this.pendingData) return [];
     const frame = this.pendingData;
     this.pendingData = null;
+    this.activePendingDataSeq = null;
     return [{ type: 'data', frame }];
   }
 }

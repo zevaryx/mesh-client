@@ -15,6 +15,11 @@ export const BLE_SELECTION_CLEARED_EVENT = 'mesh-client:ble-selection-cleared';
 export interface LastConnection {
   type: ConnectionType;
   httpAddress?: string;
+  /**
+   * Radio's own display name (Meshtastic/MeshCore long name, MeshCom callsign) for the
+   * Saved devices list. Display-only: dedup and reconnect still key off the endpoint.
+   */
+  deviceName?: string;
   bleDeviceId?: string;
   bleDeviceName?: string;
   /** Formatted BLE MAC when known (macOS UUID deviceId + CoreBluetoothCache address). */
@@ -25,6 +30,11 @@ export interface LastConnection {
    */
   bleRssi?: number;
   serialPortId?: string;
+  /** Radio hardware model from the last successful configure (display-only). */
+  manufacturerModel?: string;
+  /** USB identity of the serial port (display-only; reconnect keys off `serialPortId`). */
+  usbVendorId?: number;
+  usbProductId?: number;
 }
 
 function lastConnectionKey(protocol: MeshProtocol): string {
@@ -74,7 +84,7 @@ export function loadLastBleDeviceId(protocol: MeshProtocol): string | null {
   }
 }
 
-export function clearLastBleDeviceId(protocol: MeshProtocol): void {
+function clearLastBleDeviceId(protocol: MeshProtocol): void {
   try {
     removeRendererStorageItem(lastBleDeviceKey(protocol));
   } catch (e: unknown) {
@@ -119,10 +129,17 @@ export function resolveLastBlePeripheralId(protocol: MeshProtocol): string | und
   return deviceId ?? mac ?? undefined;
 }
 
-/** Meshtastic HTTP/TCP, MeshCore TCP, or MeshCom KISS/TCP / EXTUDP host. */
+/** Meshtastic HTTP/TCP, MeshCore TCP, or MeshCom KISS/TCP / EXTUDP / NET Console host. */
 export function resolveLastHttpAddress(protocol: MeshProtocol): string | undefined {
   const last = loadLastConnection(protocol);
-  if (last?.type !== 'http' && last?.type !== 'tcp' && last?.type !== 'udp') return undefined;
+  if (
+    last?.type !== 'http' &&
+    last?.type !== 'tcp' &&
+    last?.type !== 'udp' &&
+    last?.type !== 'netconsole'
+  ) {
+    return undefined;
+  }
   if (typeof last.httpAddress !== 'string') return undefined;
   const addr = last.httpAddress.trim();
   return addr || undefined;
@@ -261,4 +278,50 @@ export function rehydrateMeshtasticConnectionParamsFromStorage(): MeshtasticRfCo
   const last = loadLastConnection('meshtastic');
   if (!last) return null;
   return buildMeshtasticConnectionParamsFromLastConnection(last);
+}
+
+/** MeshCom RF reconnect params derived from persisted last connection. */
+export interface MeshcomRfConnectionParams {
+  rfType: 'ble' | 'serial' | 'tcp' | 'udp' | 'http' | 'netconsole';
+  httpAddress?: string;
+  blePeripheralId?: string;
+  serialPortId?: string | null;
+}
+
+export function buildMeshcomConnectionParamsFromLastConnection(
+  last: LastConnection,
+): MeshcomRfConnectionParams | null {
+  if (last.type === 'ble') {
+    const blePeripheralId = last.bleDeviceId ?? loadLastBleDeviceId('meshcom');
+    if (!blePeripheralId) return null;
+    return { rfType: 'ble', blePeripheralId };
+  }
+  if (last.type === 'serial') {
+    return {
+      rfType: 'serial',
+      serialPortId: last.serialPortId ?? resolveLastSerialPortId('meshcom'),
+    };
+  }
+  if (last.type === 'udp') {
+    const httpAddress = last.httpAddress?.trim();
+    if (!httpAddress) return null;
+    return { rfType: 'udp', httpAddress };
+  }
+  if (last.type === 'netconsole') {
+    const httpAddress = last.httpAddress?.trim();
+    if (!httpAddress) return null;
+    return { rfType: 'netconsole', httpAddress };
+  }
+  const kissAddress = resolveMeshcomKissReconnectAddress(last);
+  if (kissAddress) {
+    // Connection panel persists KISS as `http`; runtime accepts both `http` and `tcp`.
+    return { rfType: 'http', httpAddress: kissAddress };
+  }
+  return null;
+}
+
+export function rehydrateMeshcomConnectionParamsFromStorage(): MeshcomRfConnectionParams | null {
+  const last = loadLastConnection('meshcom');
+  if (!last) return null;
+  return buildMeshcomConnectionParamsFromLastConnection(last);
 }

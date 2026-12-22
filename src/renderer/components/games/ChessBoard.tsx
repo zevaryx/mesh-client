@@ -14,6 +14,8 @@ import {
 } from '@/renderer/lib/reticulum/reticulumGamesMetadata';
 import type { GameSession } from '@/shared/games-types';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
+
 export interface ChessBoardProps {
   session: GameSession;
   /** UCI move string, e.g. `e2e4` or `e7e8q`. */
@@ -90,6 +92,13 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
 
   const [selected, setSelected] = useState<string | null>(null);
   const [promoBase, setPromoBase] = useState<string | null>(null);
+  const boardResetKey = `${session.session_id}:${fen}`;
+  const [observedBoardKey, setObservedBoardKey] = useState(boardResetKey);
+  if (boardResetKey !== observedBoardKey) {
+    setObservedBoardKey(boardResetKey);
+    if (selected !== null) setSelected(null);
+    if (promoBase !== null) setPromoBase(null);
+  }
 
   const board = useMemo(() => parseFenBoard(fen), [fen]);
   const material = useMemo(() => chessCapturedFromFen(fen), [fen]);
@@ -121,7 +130,7 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
   } else if (terminal === 'draw') {
     statusText = t('gamesPanel.chess.draw');
   } else if (!isActive) {
-    statusText = t(`gamesPanel.status.${session.status}`, {
+    statusText = t(asAppTranslationKey(`gamesPanel.status.${session.status}`), {
       defaultValue: session.status,
     });
   } else if (isMyTurn) {
@@ -147,8 +156,8 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
     const square = squareName(actualRankIdx, actualFileIdx);
     const piece = board[actualRankIdx]?.[actualFileIdx] ?? '';
 
+    const isOwn = myColor === 'w' ? isWhitePiece(piece) : piece !== '' && !isWhitePiece(piece);
     if (!selected) {
-      const isOwn = myColor === 'w' ? isWhitePiece(piece) : piece !== '' && !isWhitePiece(piece);
       if (piece && isOwn) setSelected(square);
       return;
     }
@@ -156,18 +165,30 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
       setSelected(null);
       return;
     }
+    const base = `${selected}${square}`;
+    if (piece && isOwn && !(legalMoves.length > 0 && legalMoves.includes(base))) {
+      setSelected(square);
+      return;
+    }
     const movingPiece = pieceAt(board, selected);
     const isPromotion =
       movingPiece.toLowerCase() === 'p' && (square.endsWith('8') || square.endsWith('1'));
-    const base = `${selected}${square}`;
     if (isPromotion) {
-      const options = promotionOptionsFor(base, legalMoves);
+      const explicitPromos = PROMO_ORDER.filter((p) => legalMoves.includes(`${base}${p}`));
+      if (legalMoves.length > 0 && explicitPromos.length === 0 && !legalMoves.includes(base)) {
+        return;
+      }
+      const options =
+        explicitPromos.length > 0 ? [...explicitPromos] : promotionOptionsFor(base, legalMoves);
       if (options.length === 1) {
         commitMove(`${base}${options[0]}`);
         return;
       }
       setSelected(null);
       setPromoBase(base);
+      return;
+    }
+    if (legalMoves.length > 0 && !legalMoves.includes(base)) {
       return;
     }
     commitMove(base);
@@ -206,7 +227,9 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
                   aria-label={t('gamesPanel.chess.squareAria', {
                     square,
                     piece: piece
-                      ? t(`gamesPanel.chess.pieceNames.${piece}`, { defaultValue: piece })
+                      ? t(asAppTranslationKey(`gamesPanel.chess.pieceNames.${piece}`), {
+                          defaultValue: piece,
+                        })
                       : t('gamesPanel.chess.emptySquare'),
                   })}
                   disabled={disabled || !isMyTurn || !!promoBase}
@@ -245,7 +268,7 @@ export function ChessBoard({ session, onMove, disabled = false }: ChessBoardProp
                     key={p}
                     type="button"
                     className="text-ink-100 hover:bg-ink-800 flex h-10 w-10 items-center justify-center rounded text-2xl disabled:cursor-default disabled:opacity-40"
-                    aria-label={t(`gamesPanel.chess.promoteTo.${p}`)}
+                    aria-label={t(asAppTranslationKey(`gamesPanel.chess.promoteTo.${p}`))}
                     disabled={disabled || !isMyTurn}
                     onClick={() => {
                       commitMove(`${promoBase}${p}`);

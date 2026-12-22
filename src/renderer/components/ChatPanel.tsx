@@ -2,7 +2,6 @@
 import 'emoji-picker-element';
 
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { TFunction } from 'i18next';
 import {
   Archive,
   ArchiveRestore,
@@ -19,9 +18,11 @@ import {
   FunnelX,
   ListFilter,
   Mail,
+  MapPin,
   PARENT_HOVER_ATTR,
   Pin,
   PinOff,
+  Radar,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -33,7 +34,6 @@ import {
   X,
 } from 'lucide-react-motion';
 import {
-  type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
   memo,
   type ReactNode,
@@ -53,6 +53,7 @@ import { moveChatOrderId, useChatOrder } from '@/renderer/hooks/useChatOrder';
 import { useChipDragReorder } from '@/renderer/hooks/useChipDragReorder';
 import { useConversationSummary } from '@/renderer/hooks/useConversationSummary';
 import { useDropStaleDividerRowSize } from '@/renderer/hooks/useDropStaleDividerRowSize';
+import { useSarnegIncidentAutoDecode } from '@/renderer/hooks/useSarnegAppSettings';
 import {
   announcePoliteQueued,
   type BatchedMessageAnnouncer,
@@ -60,8 +61,10 @@ import {
   truncateForAnnouncement,
 } from '@/renderer/lib/a11yAnnouncer';
 import {
+  getMeshcoreReachCheckServerUrl,
   isMecpComposeEnabled,
   isMeshcoreOpenWireCompatEnabled,
+  setMeshcoreReachCheckServerUrl,
 } from '@/renderer/lib/appSettingsStorage';
 import { isAppWindowInactive } from '@/renderer/lib/appWindowActivity';
 import {
@@ -81,7 +84,11 @@ import {
   getComposerWireOverhead,
 } from '@/renderer/lib/chatComposerLimits';
 import type { ChatMessageRouteLookup } from '@/renderer/lib/chatMessageRoute';
-import { buildChatMessageRouteView } from '@/renderer/lib/chatMessageRouteView';
+import {
+  buildChatMessageRouteMapView,
+  buildChatMessageRouteView,
+  type ChatMessageRouteMapView,
+} from '@/renderer/lib/chatMessageRouteView';
 import { protocolMqttProvidesChatSend } from '@/renderer/lib/chatMqttHybridSend';
 import { migrateLegacyChatOrderScope } from '@/renderer/lib/chatOrderScope';
 import {
@@ -103,13 +110,17 @@ import { formatRetryCountdown } from '@/renderer/lib/formatRetryCountdown';
 import { formatShortRelativeAgo } from '@/renderer/lib/formatShortRelativeAgo';
 import { usesInlineEmojiPicker } from '@/renderer/lib/hostKind';
 import { useIconTrigger, useParentIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
+import { isMeshcomAckChatPayload } from '@/renderer/lib/meshcom/meshcomAckPayload';
 import { meshcomCallForNodeId } from '@/renderer/lib/meshcom/meshcomCallRegistry';
+import { meshcomPersistIdentityId } from '@/renderer/lib/meshcom/meshcomPersistIdentity';
+import { meshcomTransportBadgeText } from '@/renderer/lib/meshcom/meshcomTransportBadge';
 import { meshcomBodyBudgetForChat } from '@/renderer/lib/meshcom/meshcomWireLimits';
 import { hasMeshcoreDestinationPubKey } from '@/renderer/lib/meshcore/meshcoreDestinationPubKey';
 import type { MeshcoreQrImportResult } from '@/renderer/lib/meshcore/meshcoreQrIngest';
 import { meshcoreChannelScopeKey } from '@/renderer/lib/meshcoreChannelScope';
 import { MESHCORE_PUBLIC_CHANNEL_INDEX } from '@/renderer/lib/meshcoreConfiguredChatChannels';
 import { withMeshcoreFloodScopeOverride } from '@/renderer/lib/meshcoreFloodScopeSend';
+import { isMeshcoreLocalTerminalNode } from '@/renderer/lib/meshcoreLocalTerminal';
 import { recordMeshcoreSend } from '@/renderer/lib/meshcoreSendRateNotice';
 import {
   isMeshcoreDmExcludedHwModel,
@@ -121,7 +132,10 @@ import {
   MeshtasticRfPathIcon,
 } from '@/renderer/lib/meshtasticSourceIcons';
 import { withMeshtasticTextSendPacing } from '@/renderer/lib/meshtasticTextSendPacing';
-import { subscribeOpenSettingRequests } from '@/renderer/lib/openSettingRequest';
+import {
+  requestOpenSetting,
+  subscribeOpenSettingRequests,
+} from '@/renderer/lib/openSettingRequest';
 import {
   formatReticulumViaBadgeLabel,
   parseReticulumViaAtoms,
@@ -158,6 +172,7 @@ import {
 } from '@/renderer/lib/reticulumDmHeaderActions';
 import { senderInitials } from '@/renderer/lib/senderInitials';
 import { CHAT_SR_ANNOUNCE_WINDOW_MS } from '@/renderer/lib/timeConstants';
+import type { Translate } from '@/renderer/lib/translateTypes';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
 import { useAiSummaryStore } from '@/renderer/stores/aiSummaryStore';
 import { useIdentityStore } from '@/renderer/stores/identityStore';
@@ -165,6 +180,7 @@ import { getLiveChannelKey } from '@/renderer/stores/liveChannelKeyStore';
 import { CHAT_DOCS_URL } from '@/shared/docsSite';
 import type { ChatExportMessage } from '@/shared/electron-api.types';
 import { formatIsoDate, formatIsoDateTime } from '@/shared/formatIsoDate';
+import { contactTupleImportUri } from '@/shared/meshcoreContactTuple';
 import { formatMeshtasticNodeId, isMeshtasticBroadcastNodeNum } from '@/shared/nodeNameUtils';
 import { CHAT_COMPACT_CONTINUATION_TIME_GAP_MS } from '@/shared/timeConstants';
 import { touch } from '@/shared/touch';
@@ -180,9 +196,16 @@ import { useConversationMutes } from '../hooks/useConversationMutes';
 import { useConversationPins } from '../hooks/useConversationPins';
 import { useNowMs } from '../hooks/useNowMs';
 import { useOutboxRowAwaitingAck } from '../hooks/useOutboxRowAwaitingAck';
+import { useReachCheck } from '../hooks/useReachCheck';
+import { useReachCheckCodePrefixes } from '../hooks/useReachCheckCodePrefixes';
 import { useReticulumDmPathProbe } from '../hooks/useReticulumDmPathProbe';
 import { useStarredMessages } from '../hooks/useStarredMessages';
 import { chatDmPeerMessageCounts } from '../lib/chatDmPeerIndex';
+import {
+  buildChatMessageKeyCounts,
+  diffNewChatMessages,
+  setActiveChatPanelProtocol,
+} from '../lib/chatInactiveNotifications';
 import { playMessageNotification } from '../lib/chatNotifications';
 import {
   dismissedDmTabsStorageKey,
@@ -208,6 +231,7 @@ import {
   latestChatReadMs,
 } from '../lib/chatReceiveOrder';
 import {
+  buildChatMessageVirtualizerKeys,
   CHAT_SCROLL_END_THRESHOLD,
   CHAT_UNREAD_DIVIDER_ESTIMATE_EXTRA_PX,
   createChatScrollAdjustPredicate,
@@ -217,8 +241,8 @@ import {
   findMessageIndexByKey,
   findMessageIndexByReticulumHash,
   getChatDayKey,
-  getChatMessageVirtualizerKey,
   getDistFromChatBottom,
+  pruneVirtualizerItemSizeCache,
   scheduleVirtualRowRemeasure,
 } from '../lib/chatScrollUtils';
 import {
@@ -238,6 +262,7 @@ import {
   type PendingMessageFocus,
   withFocusRowLoaded,
 } from '../lib/globalMessageSearch';
+import { isChatMessageSenderBlocked } from '../lib/loraBlocklist';
 import { triggerMecpAlert } from '../lib/mecp/mecpAlert';
 import { isMecpAlertThrottled } from '../lib/mecp/mecpAlertThrottle';
 import {
@@ -248,6 +273,7 @@ import {
   mecpLanguageForAppLocale,
   tryParseMecp,
 } from '../lib/mecp/mecpMessages';
+import { addMeshcomGrcLocalChannel } from '../lib/meshcom/meshcomGrcLocalChannels';
 import {
   findMeshcoreParentMessageForReply,
   meshcoreChatMessagesForDisplay,
@@ -255,17 +281,22 @@ import {
 } from '../lib/meshcoreChannelText';
 import {
   type MeshcoreChatChannelSource,
-  meshcoreConfiguredChannelIndexSet,
+  meshcoreChatConfiguredChannelIndices,
 } from '../lib/meshcoreConfiguredChatChannels';
 import { nodeDisplayName } from '../lib/nodeLongNameOrHex';
 import { parseStoredJson } from '../lib/parseStoredJson';
 import { useRadioProvider } from '../lib/radio/providerFactory';
+import {
+  getReachCheckPreferredChannel,
+  reachCheckPreferredChannelAllowsButton,
+} from '../lib/reachCheck/reachCheckPreferredChannel';
 import {
   emojiDisplayLabel,
   isReactionPickerEmojiGlyph,
   reactionDisplayGlyph,
   reactionGlyphFromPicker,
 } from '../lib/reactions';
+import { createCoalescedFrameScheduler } from '../lib/rendererFrame';
 import {
   findMeshtasticParentMessageForReply,
   findReticulumParentMessageForReply,
@@ -280,7 +311,7 @@ import type { ChatMessage, ConnectionType, IdentityId, MeshNode, MeshProtocol } 
 import { isWeatherPost } from '../lib/weatherPosts';
 import type { RequestStoreForwardHistoryResult } from '../runtime/useMeshtasticRuntime';
 import { useBotSendersStore } from '../stores/botSendersStore';
-import { isMecpSenderBlocked, mecpBlockKey } from '../stores/mecpBlockStore';
+import { isMecpSenderBlocked, mecpBlockKey, useMecpBlockStore } from '../stores/mecpBlockStore';
 import { deleteMessage } from '../stores/messageStore';
 import { useReticulumIdentityActivityStore } from '../stores/reticulumIdentityActivityStore';
 import { useReticulumIdentityStore } from '../stores/reticulumIdentityStore';
@@ -299,6 +330,13 @@ import { ChannelSecurityBadges } from './chat/ChannelSecurityBadges';
 import { channelButtonLabel, ChatChannelSwitcher } from './chat/ChatChannelSwitcher';
 import { ChatOrderButton } from './chat/ChatOrderButton';
 import { ChatSummaryCard } from './chat/ChatSummaryCard';
+import {
+  ConversationToolbar,
+  type ConversationToolbarAction,
+  type ConversationToolbarAlwaysAction,
+  conversationToolbarButtonClass,
+  ConversationToolbarTooltipButton,
+} from './chat/ConversationToolbar';
 import { ReticulumAttachControl } from './chat/ReticulumAttachControl';
 import { ScheduledSendDialog } from './chat/ScheduledSendDialog';
 import { WeatherFilterSettings } from './chat/WeatherFilterSettings';
@@ -309,18 +347,20 @@ import { ChatDmPaperShareControl, ChatPaperScanControl } from './ChatDmPaperCont
 import { ChatPayloadText } from './ChatPayloadText';
 import { ChatRfHopLabel } from './ChatRfHopLabel';
 import { ConfirmModal } from './ConfirmModal';
-import { HelpTooltip } from './HelpTooltip';
 import { MecpComposeModal } from './mecp/MecpComposeModal';
 import { mecpChatBubbleToneClasses, MecpSeverityBadge } from './mecp/MecpSeverityBadge';
 import { MecpUnreadIcon, useMecpUnreadLabel } from './mecp/MecpUnreadIcon';
 import MeshComGrcChatManager from './MeshComGrcChatManager';
 import MeshcoreChatChannelManager from './MeshcoreChatChannelManager';
 import { MessageStatusBadge } from './MessageStatusBadge';
+import { ReachCheckDialog } from './ReachCheckDialog';
+import { ReachCheckLine } from './ReachCheckLine';
 import { RelayCoverageLine, relayCoverageMessageKey } from './RelayCoverageLine';
 import { ChatDmRncpControl } from './remote/ChatDmRncpControl';
 import { ChatDmRncpOfferBanner } from './remote/ChatDmRncpOfferBanner';
 import { ReticulumDmDestIdentityBar } from './reticulum/ReticulumDmDestIdentityBar';
 import { ReticulumGameChallengeButton } from './reticulum/ReticulumGameChallengeButton';
+import { useReticulumPeerTransferMenu } from './reticulum/ReticulumPeerTransferMenu';
 import { ReticulumVoiceCallButton } from './reticulum/ReticulumVoiceCallButton';
 import { ReticulumAttachmentLine } from './ReticulumAttachmentLine';
 import {
@@ -334,6 +374,7 @@ import {
 import { ReticulumProfileIconSlot } from './ReticulumProfileIcon';
 import { ReticulumPropagationNotice } from './ReticulumPropagationNotice';
 import { ReticulumVoiceMemoLine } from './ReticulumVoiceMemoLine';
+import { SarnegDecodeControl } from './sarneg/SarnegDecodeControl';
 import { useToast } from './Toast';
 import { Button } from './ui/Button';
 import { DocsSiteLink } from './ui/DocsSiteLink';
@@ -348,31 +389,7 @@ function chatPanelIsLinux(): boolean {
 
 /** Last-read key for the Starred list. Distinct from `ch:` / `dm:` thread watermarks. */
 const STARRED_READ_KEY_PREFIX = 'star:';
-
-/** Toolbar icon button with Electron-friendly HelpTooltip (native `title` does not show). */
-const CHAT_TOOLBAR_BUTTON_BASE =
-  'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors';
-/** Same as the base, but grows to fit an inline count next to the icon. */
-const CHAT_TOOLBAR_BUTTON_WITH_COUNT_BASE =
-  'flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-lg px-1.5 transition-colors';
-
-/** Icon buttons in the chat header: idle, toggled on, or a warning state (muted). */
-function chatToolbarButtonClass(
-  state: 'idle' | 'active' | 'starred' | 'warn' = 'idle',
-  withCount = false,
-): string {
-  const base = withCount ? CHAT_TOOLBAR_BUTTON_WITH_COUNT_BASE : CHAT_TOOLBAR_BUTTON_BASE;
-  switch (state) {
-    case 'active':
-      return `${base} bg-sidebar-active-bg text-bright-green`;
-    case 'starred':
-      return `${base} bg-sidebar-active-bg text-orange-400`;
-    case 'warn':
-      return `${base} text-orange-400 hover:bg-sidebar-active-bg hover:text-orange-300`;
-    default:
-      return `${base} text-muted hover:bg-sidebar-active-bg hover:text-ink-200`;
-  }
-}
+const EMPTY_MESHCORE_CHANNEL_SOURCES: readonly MeshcoreChatChannelSource[] = [];
 
 /** Inline unread count for conversation chips. */
 function ChipUnreadBadge({ count }: { count: number }) {
@@ -384,30 +401,6 @@ function ChipUnreadBadge({ count }: { count: number }) {
     >
       {count > 99 ? '99+' : count}
     </span>
-  );
-}
-
-function ChatToolbarTooltipButton({
-  tooltip,
-  children,
-  className,
-  ...buttonProps
-}: {
-  tooltip: string;
-  children: ReactNode;
-  className?: string;
-} & Omit<ComponentProps<'button'>, 'children'>) {
-  return (
-    <HelpTooltip text={tooltip} className="shrink-0">
-      <button
-        type="button"
-        {...{ [PARENT_HOVER_ATTR]: '' }}
-        className={className ?? chatToolbarButtonClass()}
-        {...buttonProps}
-      >
-        {children}
-      </button>
-    </HelpTooltip>
   );
 }
 
@@ -434,7 +427,7 @@ declare module 'react' {
   }
 }
 
-function DmPeerInfoBar({ dmNode, nowMs, t }: { dmNode: MeshNode; nowMs: number; t: TFunction }) {
+function DmPeerInfoBar({ dmNode, nowMs, t }: { dmNode: MeshNode; nowMs: number; t: Translate }) {
   const parts: string[] = [];
   if (dmNode.battery > 0) parts.push(t('chatPanel.dmNodeBattery', { pct: dmNode.battery }));
   const rel =
@@ -672,6 +665,7 @@ function TransportBadge({
 }) {
   const { t } = useTranslation();
   const rfLabel = t('chatPanel.receivedViaRf');
+  const gatewayLabel = t('chatPanel.receivedViaGateway');
   const mqttLabel = t('chatPanel.receivedViaMqtt');
   const tcpLabel = t('chatPanel.receivedViaTcp');
   const networkLabel = t('chatPanel.receivedViaNetwork');
@@ -686,6 +680,17 @@ function TransportBadge({
       <MeshtasticMqttPathIcon />
     </span>
   );
+
+  // MeshCom: RF vs gateway as text labels (not Meshtastic Wifi/Globe icons).
+  if (protocol === 'meshcom') {
+    const badge = meshcomTransportBadgeText(via);
+    const label = badge === 'GW' ? gatewayLabel : rfLabel;
+    return (
+      <span className="text-2xs text-sky-400" title={label} aria-label={label}>
+        {badge}
+      </span>
+    );
+  }
 
   // Reticulum: explicit atom / multi-egress text labels (never Meshtastic RF+MQTT "both").
   if (protocol === 'reticulum' && via !== 'mqtt' && via !== 'both') {
@@ -756,7 +761,7 @@ function StoreForwardBadge() {
 }
 
 /** Format a date for day separators */
-function formatDayLabel(ts: number, t: TFunction): string {
+function formatDayLabel(ts: number, t: Translate): string {
   const date = new Date(ts);
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -814,6 +819,8 @@ export interface ChatPanelProps {
   getReceptionStats?: (message: ChatMessage) => MessageReceptionStats | undefined;
   /** Find the relay route of a received message in local packet captures, on hover. */
   getMessageRoute?: (message: ChatMessage) => ChatMessageRouteLookup | undefined;
+  /** Open the Map with a captured message route (sender → relays → this radio). */
+  onShowMessageRouteOnMap?: (route: ChatMessageRouteMapView) => void;
   /** Live message list for unread badges when `messages` is frozen (leaving Chat tab). */
   messagesForUnread?: ChatMessage[];
   channels: { index: number; name: string }[];
@@ -834,6 +841,11 @@ export interface ChatPanelProps {
   meshcomGrcCanApplyToDevice?: boolean;
   /** MeshCom: book GRC ids on the node via `--setgrc`. */
   onMeshcomBookGrc?: (ids: readonly number[]) => Promise<void>;
+  /**
+   * MeshCom: hide a GRC pill and unbook from the node listen filter when possible.
+   * `radioNodeId` is the radio identity snapshotted when the confirm dialog opened.
+   */
+  onRemoveMeshcomGrc?: (id: number, radioNodeId: number) => Promise<void>;
   /** MeshCore: import a scanned contact QR from the channel manager. */
   onImportContactFromQr?: (text: string) => Promise<MeshcoreQrImportResult>;
   /** Clear one channel's saved messages (chat asks first). `channelKey` is snapshotted at dialog open. */
@@ -842,6 +854,8 @@ export interface ChatPanelProps {
     radioNodeId: number,
     channelKey?: string,
   ) => Promise<void>;
+  /** Clear one DM conversation's saved messages (chat asks for confirmation first). */
+  onClearDmMessages?: (peerNodeId: number) => Promise<void> | void;
   /** MeshCore: companion radio is unavailable for channel writes. */
   meshcoreChannelManagementDisabled?: boolean;
   myNodeNum: number;
@@ -851,9 +865,14 @@ export interface ChatPanelProps {
     channel: number,
     destination?: number,
     replyRef?: number | string,
-  ) => string | undefined | Promise<string | undefined>;
+  ) => string | null | undefined | Promise<string | null | undefined>;
   /** Block composer submits while a protocol switch has not committed. The draft stays. */
   composerDisabled?: boolean;
+  /**
+   * Radio is connected but the live channel dump has not arrived. Keep restored chips
+   * visible; channel send/react/resend stay off until the dump lands.
+   */
+  channelSendBlockedUntilDump?: boolean;
   onReact: (glyph: string, replyId: number, channel: number) => Promise<void>;
   onResend: (msg: ChatMessage) => void;
   /** MeshCore: stop waiting for a DM ACK and mark the send failed (cancels in-flight UI retry wait). */
@@ -895,6 +914,11 @@ export interface ChatPanelProps {
   alwaysShowMessageActions?: boolean;
   /** Meshtastic RF: request Store & Forward chat history from the router. */
   onFetchStoreForwardHistory?: () => Promise<RequestStoreForwardHistoryResult>;
+  /**
+   * MeshCore companion: show the Reach check toolbar button (needs `meshcoreChannelSources` and
+   * `onSetMeshcoreChannel`). MeshCore only: the health-check observers are MeshCore MQTT feeds.
+   */
+  reachCheckAvailable?: boolean;
   /** Reticulum LXMF: DM-only chat (no channel pills). */
   dmOnlyChat?: boolean;
   /** Reticulum LXMF delivery status badge on outbound/inbound messages. */
@@ -933,11 +957,15 @@ export interface ChatPanelProps {
   applyMeshcoreFloodScopeHashtag?: (hashtag: string) => Promise<void>;
   /** Resolve GPS/static position for one-click location share. */
   resolveShareLocation?: () => Promise<{ lat: number; lon: number } | null>;
+  /** Licensed amateur mode — hard-disables SARNEG compose/decode. */
+  sarnegLicensedBlocked?: boolean;
   /**
    * Meshtastic: dual-send Waypoint after location text (gated by app setting).
    * Channel index is passed so the pin matches the chat view.
    */
   onSendLocationWaypoint?: (lat: number, lon: number, channel: number) => Promise<void>;
+  /** Pop-out control rendered beside the docs link. */
+  windowActions?: ReactNode;
 }
 
 /** Protocol chat UI: conversation switcher, message stream, composer, and outbox. */
@@ -945,6 +973,7 @@ function ChatPanel({
   messages,
   getReceptionStats,
   getMessageRoute,
+  onShowMessageRouteOnMap,
   messagesForUnread,
   channels,
   channelSecurityByIndex,
@@ -954,13 +983,16 @@ function ChatPanel({
   meshcomGrcListenIds,
   meshcomGrcCanApplyToDevice = false,
   onMeshcomBookGrc,
+  onRemoveMeshcomGrc,
   onImportContactFromQr,
   onClearChannelMessages,
+  onClearDmMessages,
   meshcoreChannelManagementDisabled = false,
   myNodeNum,
   ownNodeIds,
   onSend,
   composerDisabled = false,
+  channelSendBlockedUntilDump = false,
   onReact,
   onResend,
   onCancelPendingDmAck,
@@ -986,6 +1018,7 @@ function ChatPanel({
   compactMode = false,
   alwaysShowMessageActions = false,
   onFetchStoreForwardHistory,
+  reachCheckAvailable = false,
   dmOnlyChat = false,
   showLxmfDeliveryStatus = false,
   showLxmfAttachmentLine = false,
@@ -1006,6 +1039,8 @@ function ChatPanel({
   hasLxmfPaper = false,
   resolveShareLocation,
   onSendLocationWaypoint,
+  sarnegLicensedBlocked = false,
+  windowActions,
 }: ChatPanelProps) {
   const { t, i18n } = useTranslation();
   const capabilities = useRadioProvider(protocol);
@@ -1033,7 +1068,10 @@ function ChatPanel({
 
   const meshcoreExcludeDmPeer = useMemo((): ChatUnreadDmOptions['excludeDmPeer'] | undefined => {
     if (protocol !== 'meshcore') return undefined;
-    return (peer: number) => isMeshcoreDmExcludedHwModel(nodes.get(peer)?.hw_model);
+    return (peer: number) => {
+      const node = nodes.get(peer);
+      return isMeshcoreDmExcludedHwModel(node?.hw_model) || isMeshcoreLocalTerminalNode(node);
+    };
   }, [nodes, protocol]);
 
   const chatUnreadDmOptions = useMemo(
@@ -1065,6 +1103,9 @@ function ChatPanel({
     if (persisted != null && channels.some((c) => c.index === persisted)) return persisted;
     return defaultChannelIndex;
   });
+  // Live selection for post-await remove fallback — do not use the closed-over `channel`.
+  const channelRef = useRef(channel);
+  channelRef.current = channel;
   useEffect(() => {
     if (channels.length > 0 && !channels.some((c) => c.index === channel)) {
       setChannel(defaultChannelIndex);
@@ -1297,8 +1338,12 @@ function ChatPanel({
     nodeNum: number;
   } | null>(null);
   const [removingChannel, setRemovingChannel] = useState(false);
-  const canRemoveChannel = (index: number) =>
+  const canRemoveMeshcoreChannel = (index: number) =>
     onDeleteMeshcoreChannel != null && index !== MESHCORE_PUBLIC_CHANNEL_INDEX;
+  const canRemoveMeshcomGrc = (index: number) =>
+    protocol === 'meshcom' && onRemoveMeshcomGrc != null && index > 0;
+  const canRemoveChannel = (index: number) =>
+    canRemoveMeshcoreChannel(index) || canRemoveMeshcomGrc(index);
   // Clearing messages works on every channel, Public included: the channel itself stays.
   const hasChannelMenu = (index: number) =>
     canRemoveChannel(index) || onClearChannelMessages != null;
@@ -1361,6 +1406,34 @@ function ChatPanel({
     setChannelToRemove({ index: target.index, name: target.name, nodeNum: myNodeNum });
   };
   const removeChannel = async (target: { index: number; name: string; nodeNum: number }) => {
+    const removingMeshcom = canRemoveMeshcomGrc(target.index);
+    if (removingMeshcom) {
+      if (!onRemoveMeshcomGrc) return;
+      // Local hide must run even if the radio changed; App compares `nodeNum` before --setgrc.
+      setRemovingChannel(true);
+      try {
+        await onRemoveMeshcomGrc(target.index, target.nodeNum);
+        setChannelToRemove(null);
+        // Read live selection after await so a newer navigation is not overwritten.
+        if (channelRef.current === target.index) {
+          const next = channels.find((ch) => ch.index !== target.index);
+          if (next) selectChannel(next.index);
+        }
+      } catch (e) {
+        console.warn('mcL0387 [ChatPanel] remove channel failed ' + errLikeToLogString(e));
+        setChannelToRemove(null);
+        addToast(
+          t('meshcom.grc.removeGroupFailed', {
+            name: target.name,
+            message: errLikeToLogString(e),
+          }),
+          'error',
+        );
+      } finally {
+        setRemovingChannel(false);
+      }
+      return;
+    }
     if (!onDeleteMeshcoreChannel) return;
     // The delete goes by slot on whichever radio is connected now. If another radio connected
     // while the dialog was open, its slot is not the channel the user saw: remove nothing.
@@ -1384,7 +1457,8 @@ function ChatPanel({
       await onDeleteMeshcoreChannel(target.index);
       if (scopeKey) clearFloodScopeOverride('meshcore', scopeKey);
       setChannelToRemove(null);
-      if (channel === target.index) {
+      // Read live selection after await so a newer navigation is not overwritten.
+      if (channelRef.current === target.index) {
         const next = channels.find((ch) => ch.index !== target.index);
         if (next) selectChannel(next.index);
       }
@@ -1392,7 +1466,10 @@ function ChatPanel({
       console.warn('mcL0387 [ChatPanel] remove channel failed ' + errLikeToLogString(e));
       setChannelToRemove(null);
       addToast(
-        t('chatPanel.removeChannelFailed', { name: target.name, message: errLikeToLogString(e) }),
+        t('chatPanel.removeChannelFailed', {
+          name: target.name,
+          message: errLikeToLogString(e),
+        }),
         'error',
       );
     } finally {
@@ -1411,6 +1488,7 @@ function ChatPanel({
   const [mecpComposeMode, setMecpComposeMode] = useState<'request' | 'response'>('request');
   const [mecpComposeSession, setMecpComposeSession] = useState(0);
   const [mecpComposeEnabled, setMecpComposeEnabled] = useState(() => isMecpComposeEnabled());
+  const sarnegIncidentAutoDecode = useSarnegIncidentAutoDecode();
   const [mecpLang, setMecpLang] = useState(() =>
     getCachedMecpLanguage(mecpLanguageForAppLocale(i18n.language || 'en')),
   );
@@ -1463,7 +1541,13 @@ function ChatPanel({
   const reactionCapturePendingRef = useRef(false);
 
   const handleReactRef = useRef<
-    ((glyph: string, packetId: number, msgChannel: number) => Promise<void>) | null
+    | ((
+        glyph: string,
+        packetId: number,
+        msgChannel: number,
+        opts?: { keepCaptureFocus?: boolean },
+      ) => Promise<void>)
+    | null
   >(null);
   const clearReactionCaptureRef = useRef<(opts?: { refocusComposer?: boolean }) => void>(() => {});
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1515,7 +1599,20 @@ function ChatPanel({
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [jumpDate, setJumpDate] = useState('');
 
-  const prevMessagesLengthRef = useRef(messages.length);
+  const prevMessagesKeysRef = useRef<Map<string, number> | null>(null);
+  const wasActiveForNotifRef = useRef(isActive);
+  const prevNotifScopeRef = useRef<{ protocol: MeshProtocol; identityId: IdentityId | null }>({
+    protocol,
+    identityId: identityId ?? null,
+  });
+
+  useEffect(() => {
+    if (!isActive) return;
+    setActiveChatPanelProtocol(protocol, true);
+    return () => {
+      setActiveChatPanelProtocol(protocol, false);
+    };
+  }, [isActive, protocol]);
 
   // Feature: per-conversation mute
   const [mutedViews, setMutedViews] = useConversationMutes(protocol);
@@ -1716,7 +1813,11 @@ function ChatPanel({
   }, [persistedLastRead, protocol]);
 
   const unreadSourceMessages = messagesForUnread ?? messages;
-  const prevUnreadSourceLengthRef = useRef(unreadSourceMessages.length);
+  const prevUnreadSourceKeysRef = useRef<Map<string, number> | null>(null);
+  const prevUnreadScopeRef = useRef<{ protocol: MeshProtocol; identityId: IdentityId | null }>({
+    protocol,
+    identityId: identityId ?? null,
+  });
   const messageAnnouncerRef = useRef<BatchedMessageAnnouncer | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
@@ -1730,6 +1831,10 @@ function ChatPanel({
 
   const getDmLabel = useCallback(
     (nodeNum: number) => {
+      if (protocol === 'meshcom') {
+        const fromRegistry = meshcomCallForNodeId(nodeNum);
+        if (fromRegistry) return fromRegistry;
+      }
       const node = nodes.get(nodeNum);
       const label = nodeDisplayName(node, protocol);
       if (label) return label;
@@ -1760,11 +1865,15 @@ function ChatPanel({
     }
   }, [initialDmTarget, onDmTargetConsumed]);
 
+  /** True while a reach check dialog is open; set by a layout effect below the hook. */
+  const reachCheckDialogOpenRef = useRef(false);
+
   // Launcher (or another panel) asked for a specific channel.
   useEffect(() => {
     if (initialChannelTarget == null) return;
     setViewMode('channels');
-    selectChannel(initialChannelTarget);
+    // An open reach check dialog keeps the focus; the message box behind it must not take it.
+    selectChannel(initialChannelTarget, { focusComposer: !reachCheckDialogOpenRef.current });
     onChannelTargetConsumed?.();
   }, [initialChannelTarget, onChannelTargetConsumed, selectChannel]);
 
@@ -1779,6 +1888,46 @@ function ChatPanel({
     setKeptFocus({ protocol, row: incomingFocusRow });
   }
   const keptFocusRow = keptFocus?.protocol === protocol ? keptFocus.row : null;
+
+  const [dmToClear, setDmToClear] = useState<{
+    nodeNum: number;
+    name: string;
+    protocol: MeshProtocol;
+    identityId: string | null;
+  } | null>(null);
+  const [clearingDm, setClearingDm] = useState(false);
+  const activeDmToClear =
+    dmToClear?.protocol === protocol && dmToClear.identityId === identityId ? dmToClear : null;
+  const clearDmMessages = async (target: {
+    nodeNum: number;
+    name: string;
+    protocol: MeshProtocol;
+    identityId: string | null;
+  }) => {
+    if (!onClearDmMessages || clearingDm) return;
+    if (target.protocol !== protocol || target.identityId !== identityId) {
+      setDmToClear(null);
+      return;
+    }
+    setClearingDm(true);
+    try {
+      await onClearDmMessages(target.nodeNum);
+      setKeptFocus((prev) => (prev?.protocol === protocol ? null : prev));
+      setDmToClear(null);
+    } catch (e) {
+      console.debug('[ChatPanel] clear DM messages failed ' + errLikeToLogString(e));
+      setDmToClear(null);
+      addToast(
+        t('chatPanel.clearDmMessagesFailed', {
+          name: target.name,
+          message: errLikeToLogString(e),
+        }),
+        'error',
+      );
+    } finally {
+      setClearingDm(false);
+    }
+  };
 
   const messagesWithFocus = useMemo(() => {
     const withPending = withFocusRowLoaded(messages, initialMessageFocus);
@@ -1802,9 +1951,12 @@ function ChatPanel({
 
   // Separate regular messages from reaction messages
   const { regularMessages, reactionsByParentKey } = useMemo(() => {
-    const filtered = displayMessages.filter(
-      (msg) => !(protocol === 'meshcore' && isMeshcoreRoomChatMessage(msg)),
-    );
+    const filtered = displayMessages.filter((msg) => {
+      if (protocol === 'meshcore' && isMeshcoreRoomChatMessage(msg)) return false;
+      // Historical MeshCom ACK/REJ text must not appear as chat bubbles.
+      if (protocol === 'meshcom' && isMeshcomAckChatPayload(msg.payload)) return false;
+      return true;
+    });
     return groupChatReactionsByParentKey(filtered);
   }, [displayMessages, protocol]);
 
@@ -1855,26 +2007,24 @@ function ChatPanel({
         }
       }
       for (const [nodeNum, unread] of dmUnreadCounts) {
-        if (
-          unread > 0 &&
-          (!dmOnlyChat || !isDismissedDmConversation(nodeNum, dismissedDmTabs, inferredDmTabs))
-        ) {
+        if (unread > 0 && !isDismissedDmConversation(nodeNum, dismissedDmTabs, inferredDmTabs)) {
           all.add(nodeNum);
         }
       }
     }
     return Array.from(all).filter((nodeNum) => {
       if (protocol === 'meshtastic' && isMeshtasticBroadcastNodeNum(nodeNum)) return false;
+      if (protocol === 'meshcore' && isMeshcoreLocalTerminalNode(nodes.get(nodeNum))) return false;
       if (protocol === 'reticulum' && isOwnNode(nodeNum)) return false;
       return true;
     });
   }, [
     activeDmNode,
     dismissedDmTabs,
-    dmOnlyChat,
     dmUnreadCounts,
     inferredDmTabs,
     isOwnNode,
+    nodes,
     openDmTabs,
     ownNodeIdSet,
     protocol,
@@ -1891,6 +2041,31 @@ function ChatPanel({
       return next.length === prev.length ? prev : next;
     });
   }, [activeDmNode, isOwnNode, ownNodeIdSet, protocol]);
+
+  // Device-local Meshcomod terminal traffic belongs in the Terminal tab, not a Chat DM.
+  useEffect(() => {
+    if (protocol !== 'meshcore') return;
+    const isLocal = (id: number | null) => id != null && isMeshcoreLocalTerminalNode(nodes.get(id));
+    const activeIsLocal = isLocal(activeDmNode);
+    if (!activeIsLocal && !openDmTabs.some((id) => isLocal(id))) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setOpenDmTabs((prev) => prev.filter((id) => !isLocal(id)));
+      if (!activeIsLocal) return;
+      const remaining = visibleDmTabs.filter((id) => !isLocal(id));
+      if (remaining.length > 0) {
+        setActiveDmNode(remaining[remaining.length - 1]);
+        setViewMode('dm');
+      } else {
+        setActiveDmNode(null);
+        setViewMode(dmOnlyChat ? 'dm' : 'channels');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDmNode, dmOnlyChat, nodes, openDmTabs, protocol, visibleDmTabs]);
 
   // Reticulum DM-only: when none selected, restore last-focused open tab (not
   // "most message history" — that jumped users to an older/busier peer).
@@ -1914,7 +2089,7 @@ function ChatPanel({
 
   const configuredChannelIndices = useMemo(() => {
     if (protocol === 'meshcore') {
-      return meshcoreConfiguredChannelIndexSet(meshcoreChannelSources ?? channels);
+      return meshcoreChatConfiguredChannelIndices(meshcoreChannelSources, channels);
     }
     return new Set(channels.map((ch) => ch.index));
   }, [channels, meshcoreChannelSources, protocol]);
@@ -1979,6 +2154,10 @@ function ChatPanel({
         );
         return filtered;
       }
+      // MeshCom: console `{CALL}text` attributes peer as both from and to — use resolveDmPeer.
+      if (protocol === 'meshcom') {
+        return regularMessages.filter((m) => resolveDmPeer(m) === dmPeer);
+      }
       return regularMessages.filter(
         (m) =>
           (m.to === dmPeer && isOwnNode(m.sender_id)) ||
@@ -1993,16 +2172,21 @@ function ChatPanel({
     }
 
     if (viewMode === 'weather') {
-      return regularMessages.filter(
-        (m) => !m.to && m.channel === channel && isWeatherPost(m, weatherConfig),
-      );
+      // Same channel-membership rule as the channel selector (MeshCom tolerates stray `to`).
+      return regularMessages.filter((m) => {
+        if (m.channel !== channel || !isWeatherPost(m, weatherConfig)) return false;
+        if (protocol === 'meshcom') return resolveDmPeer(m) == null;
+        return !m.to;
+      });
     }
-    return regularMessages.filter(
-      (m) =>
-        !m.to &&
-        m.channel === channel &&
-        !(weatherHideInChannels && isWeatherPost(m, weatherConfig)),
-    );
+    // MeshCom: legacy rows may still carry a stray `to` after hydrate; channel membership is
+    // `channel` + not a DM peer (resolveChatDmPeer requires channel === -1 for MeshCom).
+    return regularMessages.filter((m) => {
+      if (m.channel !== channel) return false;
+      if (weatherHideInChannels && isWeatherPost(m, weatherConfig)) return false;
+      if (protocol === 'meshcom') return resolveDmPeer(m) == null;
+      return !m.to;
+    });
   }, [
     activeDmNode,
     channel,
@@ -2010,6 +2194,7 @@ function ChatPanel({
     isOwnNode,
     protocol,
     regularMessages,
+    resolveDmPeer,
     viewMode,
     ownNodeIdSet,
     weatherConfig,
@@ -2020,10 +2205,15 @@ function ChatPanel({
     if (dmOnlyChat) return 0;
     let n = 0;
     for (const m of regularMessages) {
-      if (!m.to && m.channel === channel && isWeatherPost(m, weatherConfig)) n++;
+      if (m.channel !== channel || !isWeatherPost(m, weatherConfig)) continue;
+      if (protocol === 'meshcom') {
+        if (resolveDmPeer(m) == null) n++;
+      } else if (!m.to) {
+        n++;
+      }
     }
     return n;
-  }, [channel, dmOnlyChat, regularMessages, weatherConfig]);
+  }, [channel, dmOnlyChat, protocol, regularMessages, resolveDmPeer, weatherConfig]);
 
   // Word-filter conversation key follows the open channel/DM (not weather/starred watermarks).
   const wordFilterConversationKey = useMemo(() => {
@@ -2123,9 +2313,14 @@ function ChatPanel({
     [estimateMessageSize],
   );
 
-  const messageVirtualRowKey = useCallback(
-    (index: number) => getChatMessageVirtualizerKey(filteredMessages[index], index),
+  const messageVirtualRowKeys = useMemo(
+    () => buildChatMessageVirtualizerKeys(filteredMessages),
     [filteredMessages],
+  );
+
+  const messageVirtualRowKey = useCallback(
+    (index: number) => messageVirtualRowKeys[index] ?? `msg-slot-${index}`,
+    [messageVirtualRowKeys],
   );
 
   const messageVirtualizer = useVirtualizer({
@@ -2139,6 +2334,10 @@ function ChatPanel({
     followOnAppend: true,
     scrollEndThreshold: CHAT_SCROLL_END_THRESHOLD,
   });
+
+  useEffect(() => {
+    pruneVirtualizerItemSizeCache(messageVirtualizer, messageVirtualRowKeys);
+  }, [messageVirtualizer, messageVirtualRowKeys]);
 
   messageVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = createChatScrollAdjustPredicate({
     unreadStartIndexRef,
@@ -2276,9 +2475,20 @@ function ChatPanel({
         : viewKey;
 
   const outboxSendFn = useCallback(
-    async (text: string, ch: number, dest?: number, replyRef?: number | string) => {
-      let result: string | undefined;
+    async (
+      text: string,
+      ch: number,
+      dest?: number,
+      replyRef?: number | string,
+      stillWanted?: () => Promise<boolean>,
+    ) => {
+      let result: string | null | undefined;
       const send = async () => {
+        // Asked after any flood-scope wait: the caller may no longer want this send.
+        if (stillWanted && !(await stillWanted())) return;
+        if (channelSendBlockedUntilDump && dest == null) {
+          throw new Error(t('chatPanel.channelDumpPending'));
+        }
         result = await onSend(text, ch, dest, replyRef);
       };
       if (applyMeshcoreFloodScopeHashtag) {
@@ -2304,16 +2514,73 @@ function ChatPanel({
     },
     [
       applyMeshcoreFloodScopeHashtag,
+      channelSendBlockedUntilDump,
       meshcoreChannelSources,
       meshcoreFloodScopeHashtag,
       onSend,
       protocol,
       scopeRadioSignature,
+      t,
     ],
   );
 
   const outboxSendAvailable =
     isConnected && !(isMqttOnly && !protocolMqttProvidesChatSend(protocol));
+  const channelOutboxRowFilter = useMemo(
+    () =>
+      channelSendBlockedUntilDump
+        ? (row: { toNode: number | null }) => row.toNode != null
+        : undefined,
+    [channelSendBlockedUntilDump],
+  );
+
+  const reachCheckChannelIndexes = useMemo(() => channels.map((c) => c.index), [channels]);
+  const reachCheckCodePrefixes = useReachCheckCodePrefixes();
+  const reachCheck = useReachCheck({
+    identityId: identityId ?? null,
+    // App disables the composer while this panel is hidden or its protocol is switching; the
+    // reach check sends like a typed message, so it obeys the same guard.
+    active: !composerDisabled && !channelSendBlockedUntilDump,
+    channels: meshcoreChannelSources ?? EMPTY_MESHCORE_CHANNEL_SOURCES,
+    channelIndexes: reachCheckChannelIndexes,
+    setChannel: (index, name, secret) =>
+      onSetMeshcoreChannel
+        ? onSetMeshcoreChannel(index, name, secret)
+        : Promise.reject(new Error('Channel management unavailable')),
+    selectChannel: (index) => {
+      setViewMode('channels');
+      // An old search or sender filter would hide the code's row and its results line; selecting
+      // the channel that is already open does not reset them.
+      setShowSearch(false);
+      setSearchQuery('');
+      setFilterSender(null);
+      selectChannel(index, { focusComposer: false });
+    },
+    sendOnChannel: async (text, index, stillWanted) =>
+      (await outboxSendFn(text, index, undefined, undefined, stillWanted)) ?? undefined,
+    api: window.electronAPI.reachCheck,
+    getServerOrigin: getMeshcoreReachCheckServerUrl,
+    saveServerOrigin: setMeshcoreReachCheckServerUrl,
+  });
+  // Layout effects run before the passive channel-target effect above reads this.
+  useLayoutEffect(() => {
+    reachCheckDialogOpenRef.current = reachCheck.dialog != null;
+  }, [reachCheck.dialog]);
+  const preferredReachChannel = getReachCheckPreferredChannel();
+  const activeChannelSource = meshcoreChannelSources?.find((c) => c.index === channel);
+  const showReachCheckButton =
+    reachCheckAvailable &&
+    meshcoreChannelSources != null &&
+    onSetMeshcoreChannel != null &&
+    !meshcoreChannelManagementDisabled &&
+    outboxSendAvailable &&
+    reachCheckPreferredChannelAllowsButton({
+      preferred: preferredReachChannel,
+      viewMode,
+      identityId,
+      channelIndex: channel,
+      channelName: activeChannelSource?.name,
+    });
   // Hop pill tooltip: capture lookup and name resolution run on hover/focus only.
   const describeMessageRoute = useCallback(
     (message: ChatMessage) => {
@@ -2323,6 +2590,26 @@ function ChatPanel({
         : undefined;
     },
     [getMessageRoute, nodes, myNodeNum],
+  );
+  const showMessageRouteOnMap = useCallback(
+    (message: ChatMessage): boolean => {
+      if (!onShowMessageRouteOnMap) return false;
+      const lookup = getMessageRoute?.(message);
+      const view = lookup
+        ? buildChatMessageRouteMapView(lookup, nodes, {
+            myNodeNum,
+            senderId: message.sender_id,
+            senderName: message.sender_name,
+          })
+        : { kind: 'unavailable' as const };
+      if (view.kind !== 'route') {
+        setChatActionError({ message: t('chatPanel.messageRouteUnavailable'), viewKey });
+        return false;
+      }
+      onShowMessageRouteOnMap(view);
+      return true;
+    },
+    [getMessageRoute, nodes, myNodeNum, onShowMessageRouteOnMap, setChatActionError, t, viewKey],
   );
   const sendSignalReport = async (message: ChatMessage): Promise<void> => {
     if (
@@ -2396,12 +2683,16 @@ function ChatPanel({
     queue: queueOutbox,
     retry: retryOutbox,
     cancel: cancelOutbox,
+    discard: discardOutbox,
+    revokeRows: revokeOutboxRows,
+    publishScheduled: publishScheduledOutboxRows,
     editScheduled: editScheduledOutbox,
   } = useChatOutbox({
     protocol,
     identityId: identityId ?? null,
     isSendAvailable: outboxSendAvailable,
     sendFn: outboxSendFn,
+    rowFilter: channelOutboxRowFilter,
   });
 
   const [editingScheduledRow, setEditingScheduledRow] = useState<OutboxEntry | null>(null);
@@ -2414,15 +2705,25 @@ function ChatPanel({
     [identityId, outboxRows, viewKey],
   );
 
+  const rescheduleOutboxRow = useCallback(
+    (id: number, scheduledAt: number): Promise<boolean> => editScheduledOutbox(id, { scheduledAt }),
+    [editScheduledOutbox],
+  );
+
   const markCurrentViewRead = useCallback(() => {
     // Starred is not a conversation, so opening it must not stamp a watermark.
     if (viewMode === 'starred') return;
     if (viewMode === 'dm' && activeDmNode == null) return;
 
-    const latest = latestChatReadMs(viewMessages);
+    // Same row set as unread badges: exclude MeshCom ACK/REJ-shaped payloads.
+    const readable =
+      protocol === 'meshcom'
+        ? viewMessages.filter((m) => !isMeshcomAckChatPayload(m.payload))
+        : viewMessages;
+    const latest = latestChatReadMs(readable);
     if (latest === 0) return;
     setPersistedLastRead((prev) => mergeReadWatermarks(prev, [[readKey, latest]]));
-  }, [activeDmNode, readKey, viewMessages, viewMode]);
+  }, [activeDmNode, protocol, readKey, viewMessages, viewMode]);
 
   // On view switch: snapshot lastRead for divider + arm scroll trigger
   useEffect(() => {
@@ -2464,21 +2765,64 @@ function ChatPanel({
 
   // Sound notification: regular channel/DM tones for other views; MECP always (incl. open view).
   useEffect(() => {
-    const prevLen = prevMessagesLengthRef.current;
-    prevMessagesLengthRef.current = messages.length;
-    if (messages.length <= prevLen) return;
-    const newMsgs = messages.slice(prevLen);
+    const scopeId = identityId ?? null;
+    const scopeChanged =
+      prevNotifScopeRef.current.protocol !== protocol ||
+      prevNotifScopeRef.current.identityId !== scopeId;
+    if (prevMessagesKeysRef.current === null || scopeChanged) {
+      prevMessagesKeysRef.current = buildChatMessageKeyCounts(messages);
+      prevNotifScopeRef.current = { protocol, identityId: scopeId };
+      wasActiveForNotifRef.current = isActive;
+      return;
+    }
+    if (!isActive) {
+      wasActiveForNotifRef.current = false;
+      prevMessagesKeysRef.current = buildChatMessageKeyCounts(messages);
+      return;
+    }
+    if (!wasActiveForNotifRef.current) {
+      // Returning to Chat unfreezes messages that arrived while parked and were already notified
+      // by inactive watchers — sync the seen snapshot without replaying sounds.
+      wasActiveForNotifRef.current = true;
+      prevMessagesKeysRef.current = buildChatMessageKeyCounts(messages);
+      return;
+    }
+    const { newMessages: newMsgs, nextCounts } = diffNewChatMessages(
+      messages,
+      prevMessagesKeysRef.current,
+    );
+    prevMessagesKeysRef.current = nextCounts;
+    if (newMsgs.length === 0) return;
+
+    const globallyMuted = localStorage.getItem('mesh-client:notifMuted') === '1';
+    const isOwnOrLocalOutbound = (msg: ChatMessage): boolean =>
+      isOwnNode(msg.sender_id) ||
+      msg.status === 'sending' ||
+      msg.status === 'failed' ||
+      (protocol === 'meshcom' &&
+        msg.sender_id === 0 &&
+        typeof msg.sender_name === 'string' &&
+        msg.sender_name.trim().length > 0);
 
     // MECP: audible even when focused on the receiving conversation (0–1 mute-bypass inside).
-    if (isActive && !isAppWindowInactive()) {
+    let mecpAlerted = false;
+    if (!isAppWindowInactive()) {
       for (const msg of newMsgs) {
-        if (isOwnNode(msg.sender_id) || msg.isHistory) continue;
+        if (
+          isOwnOrLocalOutbound(msg) ||
+          msg.isHistory ||
+          msg.viaStoreForward ||
+          Boolean(msg.emoji)
+        ) {
+          continue;
+        }
         const mecp = tryParseMecp(msg.payload);
         if (mecp?.severity == null) continue;
         // The watcher owns throttle counting; this path only honors its block/throttle state.
         const mecpSenderId = String(msg.sender_id);
         if (
-          isMecpSenderBlocked(protocol, mecpSenderId) ||
+          isMecpSenderBlocked(protocol, mecpSenderId, msg.reticulum_sender_hash) ||
+          isChatMessageSenderBlocked(protocol, msg, myNodeNum) ||
           isMecpAlertThrottled(mecpBlockKey(protocol, mecpSenderId))
         ) {
           continue;
@@ -2498,16 +2842,22 @@ function ChatPanel({
           mutedViews,
           dedupeKey: `${protocol}:${dedupeId}`,
         });
+        if (
+          !mecp.isDrill &&
+          (mecp.severity <= 1 || (!globallyMuted && !mutedViews.has(msgViewKey)))
+        ) {
+          mecpAlerted = true;
+        }
       }
     }
 
-    if (localStorage.getItem('mesh-client:notifMuted') === '1') return;
+    if (mecpAlerted || globallyMuted) return;
     const gated = newMsgs.filter((msg) => {
-      if (isOwnNode(msg.sender_id) || msg.isHistory) return false;
+      if (isOwnOrLocalOutbound(msg) || msg.isHistory || msg.viaStoreForward) return false;
       const peer = resolveDmPeer(msg);
       const msgViewKey = peer != null ? `dm:${peer}` : `ch:${msg.channel}`;
       if (mutedViews.has(msgViewKey)) return false;
-      return isActive && msgViewKey !== viewKey && !isAppWindowInactive();
+      return msgViewKey !== viewKey && !isAppWindowInactive();
     });
     const type = pickAudibleNotificationType(
       gated,
@@ -2520,8 +2870,10 @@ function ChatPanel({
     if (type) playMessageNotification(type);
   }, [
     messages,
+    identityId,
     isActive,
     mutedViews,
+    myNodeNum,
     viewKey,
     isOwnNode,
     resolveDmPeer,
@@ -2557,12 +2909,22 @@ function ChatPanel({
 
   // Mark active view read when new inbound traffic arrives for the open conversation.
   useEffect(() => {
-    const prevLen = prevUnreadSourceLengthRef.current;
-    const newLen = unreadSourceMessages.length;
-    prevUnreadSourceLengthRef.current = newLen;
-    if (!isActive || isAppWindowInactive() || newLen <= prevLen) return;
+    const scopeId = identityId ?? null;
+    const scopeChanged =
+      prevUnreadScopeRef.current.protocol !== protocol ||
+      prevUnreadScopeRef.current.identityId !== scopeId;
+    if (prevUnreadSourceKeysRef.current === null || scopeChanged) {
+      prevUnreadSourceKeysRef.current = buildChatMessageKeyCounts(unreadSourceMessages);
+      prevUnreadScopeRef.current = { protocol, identityId: scopeId };
+      return;
+    }
+    const { newMessages: newMsgs, nextCounts } = diffNewChatMessages(
+      unreadSourceMessages,
+      prevUnreadSourceKeysRef.current,
+    );
+    prevUnreadSourceKeysRef.current = nextCounts;
+    if (!isActive || isAppWindowInactive() || newMsgs.length === 0) return;
 
-    const newMsgs = unreadSourceMessages.slice(prevLen);
     const inboundForView = newMsgs.filter((msg) => {
       if (isOwnNode(msg.sender_id)) return false;
       if (msg.isHistory) return false;
@@ -2614,6 +2976,7 @@ function ChatPanel({
     });
   }, [
     unreadSourceMessages,
+    identityId,
     isActive,
     viewKey,
     isOwnNode,
@@ -2701,14 +3064,16 @@ function ChatPanel({
     if (!isActive) return;
     const root = outerScrollMetricsRootRef?.current;
     if (!root || typeof ResizeObserver === 'undefined') return;
+    const scheduler = createCoalescedFrameScheduler(() => {
+      updateScrollButtonVisibility();
+    });
     const ro = new ResizeObserver(() => {
-      requestAnimationFrame(() => {
-        updateScrollButtonVisibility();
-      });
+      scheduler.schedule();
     });
     ro.observe(root);
     return () => {
       ro.disconnect();
+      scheduler.cancel();
     };
   }, [isActive, outerScrollMetricsRootRef, updateScrollButtonVisibility]);
 
@@ -2866,6 +3231,7 @@ function ChatPanel({
 
   // Escape key handler
   useEffect(() => {
+    if (!isActive) return;
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         // Escape belongs to an open modal (a confirm, for one), not to the chat behind it:
@@ -2889,7 +3255,7 @@ function ChatPanel({
           closeWordFilter();
         } else if (showSearch) {
           closeSearch();
-        } else if (viewMode === 'dm') {
+        } else if (viewMode === 'dm' && !dmOnlyChat) {
           setViewMode('channels');
         }
       }
@@ -2899,6 +3265,8 @@ function ChatPanel({
       document.removeEventListener('keydown', handleEscape);
     };
   }, [
+    isActive,
+    dmOnlyChat,
     closeSearch,
     closeWordFilter,
     showSearch,
@@ -2917,11 +3285,16 @@ function ChatPanel({
 
   /** Live send for one chunk; resolves to the send id (Reticulum pending store id) when any. */
   const sendChunkForResult = useCallback(
-    async (text: string, opts?: ChatComposerSendOpts): Promise<string | undefined> => {
+    async (text: string, opts?: ChatComposerSendOpts): Promise<string | null | undefined> => {
       const sendChannel = channel;
       const destination = viewMode === 'dm' && activeDmNode != null ? activeDmNode : undefined;
       if (dmOnlyChat && destination == null) {
         const message = t('chatPanel.selectDmFirst');
+        setChatActionError({ message, viewKey });
+        throw new Error(message);
+      }
+      if (channelSendBlockedUntilDump && destination == null) {
+        const message = t('chatPanel.channelDumpPending');
         setChatActionError({ message, viewKey });
         throw new Error(message);
       }
@@ -2933,7 +3306,7 @@ function ChatPanel({
         await onReact(text, opts.replyId, sendChannel);
         return undefined;
       }
-      let sendResult: string | undefined;
+      let sendResult: string | null | undefined;
       const doSend = async () => {
         sendResult = await Promise.resolve(
           onSend(text, sendChannel, destination, opts?.replyHash ?? opts?.replyId ?? undefined),
@@ -2964,6 +3337,7 @@ function ChatPanel({
       activeDmNode,
       applyMeshcoreFloodScopeHashtag,
       channel,
+      channelSendBlockedUntilDump,
       dmOnlyChat,
       meshcoreFloodScopeHashtag,
       onReact,
@@ -2982,10 +3356,25 @@ function ChatPanel({
     [sendChunkForResult],
   );
 
-  const handleReact = async (glyph: string, packetId: number, msgChannel: number) => {
+  const handleReact = async (
+    glyph: string,
+    packetId: number,
+    msgChannel: number,
+    opts?: { keepCaptureFocus?: boolean },
+  ) => {
     // Match handleSend: UI uses channel -1 as "primary"; MeshCore/Meshtastic send expects 0.
+    if (channelSendBlockedUntilDump && msgChannel !== -1) {
+      clearReactionCapture({ refocusComposer: true });
+      setPickerOpenFor(null);
+      return;
+    }
     const sendChannel = msgChannel === -1 ? 0 : msgChannel;
-    clearReactionCapture({ refocusComposer: true });
+    // Native macOS/Windows capture keeps focus on the hidden input until the OS insertion
+    // settles; the caller clears it on the next frame so a duplicate insertion is swallowed
+    // instead of landing in the composer (Chromium issue 40794925).
+    if (!opts?.keepCaptureFocus) {
+      clearReactionCapture({ refocusComposer: true });
+    }
     setPickerOpenFor(null);
     setChatActionError(null);
     try {
@@ -3043,7 +3432,7 @@ function ChatPanel({
   const closeDmTab = useCallback(
     (nodeNum: number) => {
       setOpenDmTabs((prev) => prev.filter((n) => n !== nodeNum));
-      if (inferredDmTabSet.has(nodeNum)) {
+      if (inferredDmTabSet.has(nodeNum) || (dmUnreadCounts.get(nodeNum) ?? 0) > 0) {
         const dmCount = inferredDmTabs.get(nodeNum) ?? 0;
         setDismissedDmTabs((prev) => ({ ...prev, [nodeNum]: dmCount }));
         const dmViewKey = `dm:${nodeNum}`;
@@ -3055,13 +3444,10 @@ function ChatPanel({
               ownNodeIdSet,
             );
           }
-          return (
-            (m.to === nodeNum && isOwnNode(m.sender_id)) ||
-            (m.sender_id === nodeNum && isOwnNode(m.to ?? 0))
-          );
+          return resolveDmPeer(m) === nodeNum;
         });
         const latest = latestChatReadMs(peerMessages);
-        if (dmOnlyChat && latest > 0) {
+        if (latest > 0) {
           setPersistedLastRead((prev) => mergeReadWatermarks(prev, [[dmViewKey, latest]]));
         }
       }
@@ -3078,12 +3464,13 @@ function ChatPanel({
     [
       activeDmNode,
       dmOnlyChat,
+      dmUnreadCounts,
       inferredDmTabSet,
       inferredDmTabs,
-      isOwnNode,
       ownNodeIdSet,
       protocol,
       regularMessages,
+      resolveDmPeer,
       visibleDmTabs,
     ],
   );
@@ -3207,14 +3594,24 @@ function ChatPanel({
     const el = reactionHiddenInputRef.current;
     if (!el) return;
     const handler = () => {
-      if (!reactionCapturePendingRef.current) return;
       const unicode = el.value;
+      // Always consume the inserted value so a duplicate OS delivery cannot linger.
       el.value = '';
-      if (!unicode) return;
+      if (!reactionCapturePendingRef.current || !unicode) return;
       const parsed = reactionGlyphFromPicker(unicode);
       const target = reactionPickerTarget.current;
       if (parsed && target && isReactionPickerEmojiGlyph(parsed.glyph)) {
-        void handleReactRef.current?.(parsed.glyph, target.id, target.channel);
+        // Chromium can deliver the native panel insertion more than once (Windows #40794925).
+        // Mark the capture consumed but keep focus here until the next frame, so any duplicate
+        // lands in this hidden input instead of the composer.
+        reactionCapturePendingRef.current = false;
+        reactionPickerTarget.current = null;
+        requestAnimationFrame(() => {
+          clearReactionCaptureRef.current({ refocusComposer: true });
+        });
+        void handleReactRef.current?.(parsed.glyph, target.id, target.channel, {
+          keepCaptureFocus: true,
+        });
       }
     };
     const onBlur = () => {
@@ -3249,19 +3646,117 @@ function ChatPanel({
   }, [activeDmNode, nodes, protocol]);
 
   const aiEnabled = useAiSummaryStore((s) => s.status?.enabled === true);
-  const summaryMessages = useMemo(
-    () =>
-      aiEnabled
-        ? viewMessages.map((m) => ({
-            at: m.timestamp,
-            // Catch up picks "since last read" lines by arrival, like the read mark, and skips the
-            // rows the unread counts skip.
-            order: chatSummaryOrderMs(m),
-            sender: m.sender_name.slice(0, 120),
-            body: m.payload,
-          }))
-        : [],
-    [aiEnabled, viewMessages],
+  const mecpBlockedSenders = useMecpBlockStore((s) => s.blocked);
+  const wordFilterActiveForSummary =
+    !revealWordFiltered &&
+    wordFilterEnabled &&
+    wordFilterWords.length > 0 &&
+    !wordFilterDisabledConversations.has(wordFilterConversationKey);
+  const summaryMessages = useMemo(() => {
+    touch(mecpBlockedSenders);
+    return aiEnabled
+      ? viewMessages
+          .filter((m) => {
+            if (
+              wordFilterActiveForSummary &&
+              !isMecpMessage(m.payload) &&
+              messageMatchesWordFilter(m.payload, wordFilterWords)
+            ) {
+              return false;
+            }
+            if (isChatMessageSenderBlocked(protocol, m, myNodeNum)) return false;
+            if (
+              isMecpMessage(m.payload) &&
+              isMecpSenderBlocked(protocol, String(m.sender_id), m.reticulum_sender_hash)
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .map((m) => {
+            // MeshCom history merge keys on full from_call — prefer registry callsign over any
+            // short_name-style display (never collapse distinct calls to a 4-char prefix).
+            const meshcomSender =
+              protocol === 'meshcom'
+                ? meshcomCallForNodeId(m.sender_id) || m.sender_name || ''
+                : m.sender_name;
+            return {
+              at: m.timestamp,
+              // Catch up picks "since last read" lines by arrival, like the read mark, and skips the
+              // rows the unread counts skip.
+              order: chatSummaryOrderMs(m),
+              sender: meshcomSender.slice(0, 120),
+              body: m.payload,
+            };
+          })
+      : [];
+  }, [
+    aiEnabled,
+    mecpBlockedSenders,
+    myNodeNum,
+    protocol,
+    viewMessages,
+    wordFilterActiveForSummary,
+    wordFilterWords,
+  ]);
+  const includeHistoryMessageForSummary = useCallback(
+    (message: { senderId?: number | null; sender: string; body: string }) => {
+      touch(mecpBlockedSenders);
+      if (
+        viewMode === 'channels' &&
+        weatherHideInChannels &&
+        isWeatherPost({ sender_id: message.senderId ?? -1, payload: message.body }, weatherConfig)
+      ) {
+        return false;
+      }
+      if (
+        wordFilterActiveForSummary &&
+        !isMecpMessage(message.body) &&
+        messageMatchesWordFilter(message.body, wordFilterWords)
+      ) {
+        return false;
+      }
+      const historySenderId = message.senderId ?? 0;
+      const historyChannel = viewMode === 'dm' ? -1 : channel;
+      const historyReticulumHash =
+        protocol === 'reticulum' && viewMode === 'dm' && !isOwnNode(historySenderId)
+          ? (reticulumDmDestinationHash ?? undefined)
+          : undefined;
+      if (
+        isChatMessageSenderBlocked(
+          protocol,
+          {
+            sender_id: historySenderId,
+            sender_name: message.sender,
+            channel: historyChannel,
+            reticulum_sender_hash: historyReticulumHash,
+          },
+          myNodeNum,
+        )
+      ) {
+        return false;
+      }
+      if (
+        isMecpMessage(message.body) &&
+        isMecpSenderBlocked(protocol, String(historySenderId), historyReticulumHash)
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [
+      channel,
+      isOwnNode,
+      mecpBlockedSenders,
+      myNodeNum,
+      protocol,
+      reticulumDmDestinationHash,
+      viewMode,
+      weatherConfig,
+      weatherHideInChannels,
+      wordFilterActiveForSummary,
+      wordFilterWords,
+    ],
   );
   const summary = useConversationSummary({
     key: `${identityId ?? protocol}:${protocol}:${viewKey}:${viewMode === 'channels' && (protocol === 'meshtastic' || protocol === 'meshcore') ? (getLiveChannelKey(protocol, channel) ?? '') : ''}`,
@@ -3269,14 +3764,7 @@ function ChatPanel({
     protocol,
     surface: viewMode === 'dm' ? 'dm' : 'channel',
     messages: summaryMessages,
-    includeHistoryMessage:
-      viewMode === 'channels' && weatherHideInChannels
-        ? (message) =>
-            !isWeatherPost(
-              { sender_id: message.senderId ?? -1, payload: message.body },
-              weatherConfig,
-            )
-        : undefined,
+    includeHistoryMessage: includeHistoryMessageForSummary,
     watermark: unreadDividerTimestamp || persistedLastRead[readKey] || 0,
     watermarkClock: 'arrival',
     available: viewMode === 'channels' || (viewMode === 'dm' && activeDmNode != null),
@@ -3290,8 +3778,14 @@ function ChatPanel({
         (protocol === 'meshtastic' || protocol === 'meshcore') && myNodeNum > 0
           ? myNodeNum
           : undefined,
-      identityId: identityId ?? undefined,
-      peerHash: reticulumDmDestinationHash ?? undefined,
+      identityId: protocol === 'meshcom' ? meshcomPersistIdentityId() : (identityId ?? undefined),
+      peerHash:
+        reticulumDmDestinationHash ??
+        (protocol === 'meshcom' && viewMode === 'dm' && activeDmNode != null
+          ? meshcomCallForNodeId(activeDmNode) ||
+            nodes.get(activeDmNode)?.long_name?.trim() ||
+            undefined
+          : undefined),
       channelKey:
         viewMode === 'channels' && (protocol === 'meshtastic' || protocol === 'meshcore')
           ? (getLiveChannelKey(protocol, channel) ?? undefined)
@@ -3302,6 +3796,7 @@ function ChatPanel({
   const isDmMode = viewMode === 'dm' && activeDmNode != null;
   const nowMs = useNowMs(isDmMode);
   const dmNodeName = activeDmNode != null ? getDmLabel(activeDmNode) : '';
+  const { openMenu: openTransferMenu, menu: transferMenu } = useReticulumPeerTransferMenu();
 
   /** MeshCom: body UTF-8 budget after `{addr}` overhead (UDP also caps at EXTUDP 150). */
   const meshcomComposerPayloadLimit = useMemo(() => {
@@ -3470,10 +3965,21 @@ function ChatPanel({
           ? t('chatPanel.composePlaceholderDm', { name: dmNodeName })
           : !isConnected
             ? t('chatPanel.composePlaceholderConnectFirst')
-            : isMqttOnly
-              ? t('chatPanel.composePlaceholderMqttOnly')
-              : t('chatPanel.composePlaceholderDefault'),
-    [activeDmNode, dmOnlyChat, dmNodeName, isConnected, isDmMode, isMqttOnly, t],
+            : channelSendBlockedUntilDump
+              ? t('chatPanel.composePlaceholderChannelDumpPending')
+              : isMqttOnly
+                ? t('chatPanel.composePlaceholderMqttOnly')
+                : t('chatPanel.composePlaceholderDefault'),
+    [
+      activeDmNode,
+      channelSendBlockedUntilDump,
+      dmOnlyChat,
+      dmNodeName,
+      isConnected,
+      isDmMode,
+      isMqttOnly,
+      t,
+    ],
   );
 
   const renderDmTabList = (children: ReactNode) =>
@@ -3541,6 +4047,349 @@ function ChatPanel({
     },
   );
 
+  const pinnedConversationKeys = conversationPins.pinned;
+  const archivedConversationKeys = conversationPins.archived;
+  const chatArchivedConversationKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const key of archivedConversationKeys) {
+      if (key.startsWith('ch:') || key.startsWith('dm:')) keys.add(key);
+    }
+    return keys;
+  }, [archivedConversationKeys]);
+  const toggleConversationPin = conversationPins.togglePin;
+  const toggleConversationArchive = conversationPins.toggleArchive;
+  const reachCheckBusy = reachCheck.busy;
+  const runReachCheck = reachCheck.run;
+
+  const chatToolbarAlwaysActions = useMemo((): ConversationToolbarAlwaysAction[] => {
+    const mutedHere = mutedViews.has(viewKey);
+    const muteLabel = mutedHere
+      ? t('chatPanel.unmuteConversation')
+      : t('chatPanel.muteConversation');
+    return [
+      {
+        id: 'search',
+        label: t('chatPanel.searchMessages'),
+        tooltip: t('chatPanel.searchMessages'),
+        pressed: showSearch,
+        state: showSearch ? 'active' : 'idle',
+        icon: <Search aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: toggleSearch,
+      },
+      {
+        id: 'starred',
+        label: t('chatPanel.starredMessages'),
+        tooltip: t('chatPanel.starredMessages'),
+        pressed: viewMode === 'starred',
+        state: viewMode === 'starred' ? 'starred' : 'idle',
+        icon: (
+          <Star
+            aria-hidden
+            className={`h-4 w-4 ${viewMode === 'starred' ? 'fill-current' : ''}`}
+            trigger={parentIconTrigger}
+            size={16}
+          />
+        ),
+        onClick: () => {
+          setViewMode((v) => (v === 'starred' ? (dmOnlyChat ? 'dm' : 'channels') : 'starred'));
+        },
+      },
+      {
+        id: 'mute',
+        // Starred reuses the channel view key; muting from that list would mute the channel.
+        hidden: viewMode === 'starred',
+        label: muteLabel,
+        tooltip: muteLabel,
+        pressed: mutedHere,
+        state: mutedHere ? 'warn' : 'idle',
+        icon: mutedHere ? (
+          <BellOff aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ) : (
+          <Bell aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ),
+        onClick: () => {
+          toggleMuteView(viewKey);
+        },
+      },
+    ];
+  }, [
+    dmOnlyChat,
+    mutedViews,
+    parentIconTrigger,
+    showSearch,
+    t,
+    toggleMuteView,
+    toggleSearch,
+    viewKey,
+    viewMode,
+  ]);
+
+  const chatToolbarActions = useMemo((): ConversationToolbarAction[] => {
+    // Mark unread, pin, and archive apply to an open channel or DM only.
+    const threadActionsHidden =
+      viewMode !== 'channels' && !(viewMode === 'dm' && activeDmNode != null);
+    const pinnedHere = pinnedConversationKeys.has(viewKey);
+    const pinLabel = pinnedHere ? t('chatPanel.unpinConversation') : t('chatPanel.pinConversation');
+    const archivedHere = archivedConversationKeys.has(viewKey);
+    const archiveLabel = archivedHere
+      ? t('chatPanel.unarchiveConversation')
+      : t('chatPanel.archiveConversation');
+    const showArchivedLabel = showArchivedConversations
+      ? t('chatPanel.hideArchivedConversations')
+      : t('chatPanel.showArchivedConversations', { count: chatArchivedConversationKeys.size });
+    const showStoreForward =
+      protocol === 'meshtastic' && isConnected && !isMqttOnly && onFetchStoreForwardHistory != null;
+    const reachCheckClass = `${conversationToolbarButtonClass()} aria-disabled:cursor-not-allowed aria-disabled:opacity-50`;
+    return [
+      {
+        id: 'jumpToDate',
+        label: t('chatPanel.jumpToDate'),
+        tooltip: t('chatPanel.jumpToDate'),
+        pressed: showDatePicker,
+        state: showDatePicker ? 'active' : 'idle',
+        icon: <Calendar aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          setShowDatePicker((open) => !open);
+        },
+      },
+      {
+        id: 'storeForward',
+        hidden: !showStoreForward,
+        label: t('chatPanel.fetchStoreForwardHistory'),
+        tooltip: t('chatPanel.fetchStoreForwardHistoryHint'),
+        icon: <Clock aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          if (onFetchStoreForwardHistory == null) return;
+          const fetchHistory = onFetchStoreForwardHistory;
+          void (async () => {
+            setChatActionError(null);
+            const result = await fetchHistory();
+            if (!result.ok) {
+              setChatActionError({
+                message: t(`chatPanel.fetchStoreForwardHistoryError.${result.code}`),
+                viewKey,
+              });
+              return;
+            }
+            addToast(t('chatPanel.fetchStoreForwardHistorySent'), 'success');
+          })();
+        },
+      },
+      {
+        id: 'reachCheck',
+        // aria-disabled, not disabled: the button keeps focus while a check runs, so
+        // closing a step returns keyboard focus here. A click while busy is ignored.
+        hidden: !showReachCheckButton,
+        label: t('reachCheck.toolbarButton'),
+        tooltip: t('reachCheck.toolbarHint'),
+        ariaBusy: reachCheckBusy ? true : undefined,
+        ariaDisabled: reachCheckBusy ? true : undefined,
+        className: reachCheckClass,
+        icon: <Radar aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: runReachCheck,
+      },
+      {
+        id: 'export',
+        label: t('chatPanel.exportChat'),
+        tooltip: t('chatPanel.exportChat'),
+        icon: <Download aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          void (async () => {
+            try {
+              const msgs: ChatExportMessage[] = filteredMessages.map((m) => ({
+                timestamp: m.timestamp,
+                sender_name: m.sender_name,
+                payload: m.payload,
+                channel: m.channel,
+                to: m.to,
+              }));
+              const result = await window.electronAPI.chat.export(msgs);
+              if (!result.success) {
+                setChatActionError({ message: t('chatPanel.exportChatFailed'), viewKey });
+              }
+            } catch (e: unknown) {
+              console.warn('mcL0395 [ChatPanel] export failed ' + errLikeToLogString(e));
+              setChatActionError({ message: t('chatPanel.exportChatFailed'), viewKey });
+            }
+          })();
+        },
+      },
+      {
+        id: 'wordFilter',
+        label: t('wordFilter.toolbar'),
+        tooltip: t('wordFilter.toolbar'),
+        pressed: showWordFilter,
+        state: showWordFilter ? 'active' : 'idle',
+        icon: <FunnelX aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: toggleWordFilter,
+      },
+      {
+        id: 'globalSearch',
+        hidden: onOpenGlobalMessageSearch == null,
+        label: t('globalMessageSearch.openFromChat'),
+        tooltip: t('globalMessageSearch.openFromChat'),
+        icon: <ListFilter aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          onOpenGlobalMessageSearch?.();
+        },
+      },
+      {
+        id: 'markUnread',
+        hidden: threadActionsHidden,
+        label: t('chatPanel.markUnread'),
+        tooltip: t('chatPanel.markUnread'),
+        icon: <Mail aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          // Set watermark just before the newest inbound arrival so it and newer stay
+          // unread. Watermark changes alone do not fire notification beeps.
+          const newestInbound = latestChatReadMs(
+            viewMessages.filter((m) => !isOwnNode(m.sender_id)),
+          );
+          if (newestInbound <= 0) return;
+          const before = newestInbound - 1;
+          // Replace (do not merge-up): mark-unread must lower an existing watermark.
+          setPersistedLastRead((prev) => {
+            if (prev[readKey] === before) return prev;
+            return { ...prev, [readKey]: before };
+          });
+        },
+      },
+      {
+        id: 'pin',
+        hidden: threadActionsHidden,
+        label: pinLabel,
+        tooltip: pinLabel,
+        pressed: pinnedHere,
+        state: pinnedHere ? 'active' : 'idle',
+        icon: pinnedHere ? (
+          <PinOff aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ) : (
+          <Pin aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ),
+        onClick: () => {
+          if (!toggleConversationPin(viewKey)) {
+            setChatActionError({
+              message: t('chatPanel.pinConversationFailed'),
+              viewKey,
+            });
+          }
+        },
+      },
+      {
+        id: 'archive',
+        hidden: threadActionsHidden,
+        label: archiveLabel,
+        tooltip: archiveLabel,
+        pressed: archivedHere,
+        state: archivedHere ? 'active' : 'idle',
+        icon: archivedHere ? (
+          <ArchiveRestore aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ) : (
+          <Archive aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
+        ),
+        onClick: () => {
+          if (!toggleConversationArchive(viewKey)) {
+            setChatActionError({
+              message: t('chatPanel.archiveConversationFailed'),
+              viewKey,
+            });
+          }
+        },
+      },
+      {
+        id: 'showArchived',
+        hidden: chatArchivedConversationKeys.size === 0,
+        label: showArchivedLabel,
+        tooltip: showArchivedLabel,
+        pressed: showArchivedConversations,
+        state: showArchivedConversations ? 'active' : 'idle',
+        icon: <Archive aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        countChip: (
+          <span className="text-2xs tabular-nums" aria-hidden="true">
+            {chatArchivedConversationKeys.size}
+          </span>
+        ),
+        onClick: () => {
+          setShowArchivedConversations((open) => !open);
+        },
+      },
+      {
+        id: 'clearDm',
+        hidden: viewMode !== 'dm' || activeDmNode == null || onClearDmMessages == null,
+        label: t('chatPanel.clearDmMessages'),
+        tooltip: t('chatPanel.clearDmMessages'),
+        disabled: clearingDm,
+        icon: <Trash2 aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        onClick: () => {
+          if (activeDmNode == null) return;
+          setDmToClear({
+            nodeNum: activeDmNode,
+            name: getDmLabel(activeDmNode),
+            protocol,
+            identityId,
+          });
+        },
+      },
+      {
+        id: 'weather',
+        hidden: dmOnlyChat,
+        label: t('weatherFilter.viewAria', { posts: channelWeatherCount }),
+        tooltip: t('weatherFilter.viewTooltip'),
+        pressed: viewMode === 'weather',
+        state: viewMode === 'weather' ? 'active' : 'idle',
+        withCount: channelWeatherCount > 0,
+        icon: <CloudSun aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />,
+        countChip:
+          channelWeatherCount > 0 ? (
+            <span
+              className="text-2xs tabular-nums"
+              data-testid="weather-count-chip"
+              aria-hidden="true"
+            >
+              {channelWeatherCount}
+            </span>
+          ) : undefined,
+        onClick: () => {
+          setViewMode((v) => (v === 'weather' ? 'channels' : 'weather'));
+        },
+      },
+    ];
+  }, [
+    activeDmNode,
+    addToast,
+    archivedConversationKeys,
+    chatArchivedConversationKeys,
+    channelWeatherCount,
+    clearingDm,
+    dmOnlyChat,
+    filteredMessages,
+    getDmLabel,
+    identityId,
+    isConnected,
+    isMqttOnly,
+    isOwnNode,
+    onClearDmMessages,
+    onFetchStoreForwardHistory,
+    onOpenGlobalMessageSearch,
+    parentIconTrigger,
+    pinnedConversationKeys,
+    protocol,
+    reachCheckBusy,
+    readKey,
+    runReachCheck,
+    showArchivedConversations,
+    showDatePicker,
+    showReachCheckButton,
+    showWordFilter,
+    t,
+    toggleConversationArchive,
+    toggleConversationPin,
+    toggleWordFilter,
+    viewKey,
+    viewMessages,
+    viewMode,
+  ]);
+
   /** Reticulum wraps its DM pills in Row 1; LoRa protocols keep the separate DM strip. */
   const dmTabPills = (
     <>
@@ -3584,6 +4433,20 @@ function ChatPanel({
                     ? 'h-auto! min-h-7 max-w-full rounded-full! py-0.5'
                     : 'shrink-0 rounded-lg!'
                 }`}
+                onContextMenu={
+                  hasRncpTransfer && protocol === 'reticulum' && faceHash
+                    ? (e) => {
+                        e.preventDefault();
+                        const anchor =
+                          e.currentTarget.querySelector<HTMLElement>('button') ?? e.currentTarget;
+                        openTransferMenu(anchor, {
+                          lxmfHash: faceHash,
+                          label: getDmLabel(nodeNum),
+                          identityId,
+                        });
+                      }
+                    : undefined
+                }
               >
                 <button
                   type="button"
@@ -3600,6 +4463,20 @@ function ChatPanel({
                   onClick={() => {
                     openDmTo(nodeNum);
                   }}
+                  onKeyDown={
+                    hasRncpTransfer && protocol === 'reticulum' && faceHash
+                      ? (e) => {
+                          if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+                            e.preventDefault();
+                            openTransferMenu(e.currentTarget, {
+                              lxmfHash: faceHash,
+                              label: getDmLabel(nodeNum),
+                              identityId,
+                            });
+                          }
+                        }
+                      : undefined
+                  }
                 >
                   {protocol === 'reticulum' ? (
                     <ReticulumProfileIconSlot
@@ -3696,6 +4573,7 @@ function ChatPanel({
       data-panel-anchor="Chat"
       className={`flex h-full min-h-0 min-w-0 flex-col ${dmOnlyChat ? 'overflow-y-auto' : ''}`}
     >
+      {transferMenu}
       {/* Row 1 — Wrapping channels (or Reticulum DMs) + toolbar utilities */}
       <div
         className={`mb-2 grid min-w-0 shrink-0 grid-cols-1 items-start gap-x-3 gap-y-2 lg:grid-cols-[minmax(0,1fr)_auto] ${
@@ -3874,12 +4752,18 @@ function ChatPanel({
                     ? [
                         {
                           id: 'remove-channel',
-                          label: t('chatPanel.removeChannel'),
+                          label: canRemoveMeshcomGrc(channelMenu.index)
+                            ? t('meshcom.grc.removeGroup')
+                            : t('chatPanel.removeChannel'),
                           tone: 'danger' as const,
-                          disabled: meshcoreChannelManagementDisabled,
-                          description: meshcoreChannelManagementDisabled
-                            ? t('chatPanel.removeChannelNeedsRadio')
-                            : undefined,
+                          disabled:
+                            canRemoveMeshcoreChannel(channelMenu.index) &&
+                            meshcoreChannelManagementDisabled,
+                          description:
+                            canRemoveMeshcoreChannel(channelMenu.index) &&
+                            meshcoreChannelManagementDisabled
+                              ? t('chatPanel.removeChannelNeedsRadio')
+                              : undefined,
                           onSelect: () => {
                             askToRemoveChannel(channelMenu);
                           },
@@ -3894,316 +4778,25 @@ function ChatPanel({
 
         <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2 justify-self-end">
           <DocsSiteLink href={CHAT_DOCS_URL} />
-          <div
-            role="group"
-            aria-label={t('chatPanel.toolbarLabel')}
-            className="border-secondary-dark bg-deep-black flex max-w-full shrink-0 flex-wrap items-center justify-end gap-0.5 rounded-lg border p-0.5"
-          >
-            <div role="group" aria-label={t('chatPanel.dms')} className="flex shrink-0">
-              <ChatOrderButton
-                items={dmOrderItems}
-                ids={dmOrder.ids}
-                onSave={dmOrder.save}
-                orderingEnabled={dmOrder.orderingEnabled}
-                title={`${t('chatOrder.title')}: ${t('chatPanel.dms')}`}
-              />
-            </div>
-            <CatchUpButton summary={summary} />
-            <ChatToolbarTooltipButton
-              tooltip={t('chatPanel.jumpToDate')}
-              aria-pressed={showDatePicker}
-              aria-label={t('chatPanel.jumpToDate')}
-              className={chatToolbarButtonClass(showDatePicker ? 'active' : 'idle')}
-              onClick={() => {
-                setShowDatePicker((v) => !v);
-              }}
-            >
-              <Calendar aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-            </ChatToolbarTooltipButton>
-
-            {protocol === 'meshtastic' &&
-              isConnected &&
-              !isMqttOnly &&
-              onFetchStoreForwardHistory && (
-                <ChatToolbarTooltipButton
-                  tooltip={t('chatPanel.fetchStoreForwardHistoryHint')}
-                  aria-label={t('chatPanel.fetchStoreForwardHistory')}
-                  onClick={() => {
-                    void (async () => {
-                      setChatActionError(null);
-                      const result = await onFetchStoreForwardHistory();
-                      if (!result.ok) {
-                        setChatActionError({
-                          message: t(`chatPanel.fetchStoreForwardHistoryError.${result.code}`),
-                          viewKey,
-                        });
-                        return;
-                      }
-                      addToast(t('chatPanel.fetchStoreForwardHistorySent'), 'success');
-                    })();
-                  }}
-                >
-                  <Clock aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                </ChatToolbarTooltipButton>
-              )}
-
-            <ChatToolbarTooltipButton
-              tooltip={t('chatPanel.exportChat')}
-              aria-label={t('chatPanel.exportChat')}
-              onClick={() => {
-                void (async () => {
-                  try {
-                    const msgs: ChatExportMessage[] = filteredMessages.map((m) => ({
-                      timestamp: m.timestamp,
-                      sender_name: m.sender_name,
-                      payload: m.payload,
-                      channel: m.channel,
-                      to: m.to,
-                    }));
-                    const result = await window.electronAPI.chat.export(msgs);
-                    if (!result.success) {
-                      setChatActionError({ message: t('chatPanel.exportChatFailed'), viewKey });
-                    }
-                  } catch (e: unknown) {
-                    console.warn('mcL0395 [ChatPanel] export failed ' + errLikeToLogString(e));
-                    setChatActionError({ message: t('chatPanel.exportChatFailed'), viewKey });
-                  }
-                })();
-              }}
-            >
-              <Download aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-            </ChatToolbarTooltipButton>
-
-            <ChatToolbarTooltipButton
-              tooltip={t('chatPanel.searchMessages')}
-              aria-pressed={showSearch}
-              aria-label={t('chatPanel.searchMessages')}
-              className={chatToolbarButtonClass(showSearch ? 'active' : 'idle')}
-              onClick={() => {
-                toggleSearch();
-              }}
-            >
-              <Search aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-            </ChatToolbarTooltipButton>
-
-            <ChatToolbarTooltipButton
-              tooltip={t('wordFilter.toolbar')}
-              aria-pressed={showWordFilter}
-              aria-label={t('wordFilter.toolbar')}
-              className={chatToolbarButtonClass(showWordFilter ? 'active' : 'idle')}
-              onClick={() => {
-                toggleWordFilter();
-              }}
-            >
-              <FunnelX aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-            </ChatToolbarTooltipButton>
-
-            {onOpenGlobalMessageSearch ? (
-              <ChatToolbarTooltipButton
-                tooltip={t('globalMessageSearch.openFromChat')}
-                aria-label={t('globalMessageSearch.openFromChat')}
-                onClick={() => {
-                  onOpenGlobalMessageSearch();
-                }}
-              >
-                <ListFilter aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-              </ChatToolbarTooltipButton>
-            ) : null}
-
-            {(viewMode === 'channels' || (viewMode === 'dm' && activeDmNode != null)) && (
-              <>
-                <ChatToolbarTooltipButton
-                  tooltip={t('chatPanel.markUnread')}
-                  aria-label={t('chatPanel.markUnread')}
-                  onClick={() => {
-                    // Set watermark just before the newest inbound arrival so it and newer stay
-                    // unread. Watermark changes alone do not fire notification beeps.
-                    const newestInbound = latestChatReadMs(
-                      viewMessages.filter((m) => !isOwnNode(m.sender_id)),
-                    );
-                    if (newestInbound <= 0) return;
-                    const before = newestInbound - 1;
-                    // Replace (do not merge-up): mark-unread must lower an existing watermark.
-                    setPersistedLastRead((prev) => {
-                      if (prev[readKey] === before) return prev;
-                      return { ...prev, [readKey]: before };
-                    });
-                  }}
-                >
-                  <Mail aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                </ChatToolbarTooltipButton>
-                <ChatToolbarTooltipButton
-                  tooltip={
-                    conversationPins.pinned.has(viewKey)
-                      ? t('chatPanel.unpinConversation')
-                      : t('chatPanel.pinConversation')
-                  }
-                  aria-pressed={conversationPins.pinned.has(viewKey)}
-                  aria-label={
-                    conversationPins.pinned.has(viewKey)
-                      ? t('chatPanel.unpinConversation')
-                      : t('chatPanel.pinConversation')
-                  }
-                  className={chatToolbarButtonClass(
-                    conversationPins.pinned.has(viewKey) ? 'active' : 'idle',
-                  )}
-                  onClick={() => {
-                    if (!conversationPins.togglePin(viewKey)) {
-                      setChatActionError({
-                        message: t('chatPanel.pinConversationFailed'),
-                        viewKey,
-                      });
-                    }
-                  }}
-                >
-                  {conversationPins.pinned.has(viewKey) ? (
-                    <PinOff aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                  ) : (
-                    <Pin aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                  )}
-                </ChatToolbarTooltipButton>
-                <ChatToolbarTooltipButton
-                  tooltip={
-                    conversationPins.archived.has(viewKey)
-                      ? t('chatPanel.unarchiveConversation')
-                      : t('chatPanel.archiveConversation')
-                  }
-                  aria-pressed={conversationPins.archived.has(viewKey)}
-                  aria-label={
-                    conversationPins.archived.has(viewKey)
-                      ? t('chatPanel.unarchiveConversation')
-                      : t('chatPanel.archiveConversation')
-                  }
-                  className={chatToolbarButtonClass(
-                    conversationPins.archived.has(viewKey) ? 'active' : 'idle',
-                  )}
-                  onClick={() => {
-                    if (!conversationPins.toggleArchive(viewKey)) {
-                      setChatActionError({
-                        message: t('chatPanel.archiveConversationFailed'),
-                        viewKey,
-                      });
-                    }
-                  }}
-                >
-                  {conversationPins.archived.has(viewKey) ? (
-                    <ArchiveRestore
-                      aria-hidden
-                      className="h-4 w-4"
-                      trigger={parentIconTrigger}
-                      size={16}
-                    />
-                  ) : (
-                    <Archive
-                      aria-hidden
-                      className="h-4 w-4"
-                      trigger={parentIconTrigger}
-                      size={16}
-                    />
-                  )}
-                </ChatToolbarTooltipButton>
-              </>
-            )}
-            {conversationPins.archived.size > 0 && (
-              <ChatToolbarTooltipButton
-                tooltip={
-                  showArchivedConversations
-                    ? t('chatPanel.hideArchivedConversations')
-                    : t('chatPanel.showArchivedConversations', {
-                        count: conversationPins.archived.size,
-                      })
-                }
-                aria-pressed={showArchivedConversations}
-                aria-label={
-                  showArchivedConversations
-                    ? t('chatPanel.hideArchivedConversations')
-                    : t('chatPanel.showArchivedConversations', {
-                        count: conversationPins.archived.size,
-                      })
-                }
-                className={chatToolbarButtonClass(showArchivedConversations ? 'active' : 'idle')}
-                onClick={() => {
-                  setShowArchivedConversations((v) => !v);
-                }}
-              >
-                <Archive aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                <span className="text-2xs tabular-nums" aria-hidden="true">
-                  {conversationPins.archived.size}
-                </span>
-              </ChatToolbarTooltipButton>
-            )}
-
-            {viewMode !== 'starred' && (
-              <ChatToolbarTooltipButton
-                tooltip={
-                  mutedViews.has(viewKey)
-                    ? t('chatPanel.unmuteConversation')
-                    : t('chatPanel.muteConversation')
-                }
-                aria-pressed={mutedViews.has(viewKey)}
-                aria-label={
-                  mutedViews.has(viewKey)
-                    ? t('chatPanel.unmuteConversation')
-                    : t('chatPanel.muteConversation')
-                }
-                className={chatToolbarButtonClass(mutedViews.has(viewKey) ? 'warn' : 'idle')}
-                onClick={() => {
-                  toggleMuteView(viewKey);
-                }}
-              >
-                {mutedViews.has(viewKey) ? (
-                  <BellOff aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                ) : (
-                  <Bell aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                )}
-              </ChatToolbarTooltipButton>
-            )}
-
-            {!dmOnlyChat && (
-              <ChatToolbarTooltipButton
-                tooltip={t('weatherFilter.viewTooltip')}
-                aria-pressed={viewMode === 'weather'}
-                aria-label={t('weatherFilter.viewAria', { posts: channelWeatherCount })}
-                className={chatToolbarButtonClass(
-                  viewMode === 'weather' ? 'active' : 'idle',
-                  channelWeatherCount > 0,
-                )}
-                onClick={() => {
-                  setViewMode((v) => (v === 'weather' ? 'channels' : 'weather'));
-                }}
-              >
-                <CloudSun aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                {channelWeatherCount > 0 ? (
-                  <span
-                    className="text-2xs tabular-nums"
-                    data-testid="weather-count-chip"
-                    aria-hidden="true"
-                  >
-                    {channelWeatherCount}
-                  </span>
-                ) : null}
-              </ChatToolbarTooltipButton>
-            )}
-
-            <ChatToolbarTooltipButton
-              tooltip={t('chatPanel.starredMessages')}
-              aria-pressed={viewMode === 'starred'}
-              aria-label={t('chatPanel.starredMessages')}
-              className={chatToolbarButtonClass(viewMode === 'starred' ? 'starred' : 'idle')}
-              onClick={() => {
-                setViewMode((v) =>
-                  v === 'starred' ? (dmOnlyChat ? 'dm' : 'channels') : 'starred',
-                );
-              }}
-            >
-              <Star
-                aria-hidden
-                className={`h-4 w-4 ${viewMode === 'starred' ? 'fill-current' : ''}`}
-                trigger={parentIconTrigger}
-                size={16}
-              />
-            </ChatToolbarTooltipButton>
-          </div>
+          {windowActions}
+          <ConversationToolbar
+            surface="chat"
+            toolbarLabel={t('chatPanel.toolbarLabel')}
+            leading={
+              <div role="group" aria-label={t('chatPanel.dms')} className="flex shrink-0">
+                <ChatOrderButton
+                  items={dmOrderItems}
+                  ids={dmOrder.ids}
+                  onSave={dmOrder.save}
+                  orderingEnabled={dmOrder.orderingEnabled}
+                  title={`${t('chatOrder.title')}: ${t('chatPanel.dms')}`}
+                />
+              </div>
+            }
+            catchUp={<CatchUpButton summary={summary} />}
+            alwaysActions={chatToolbarAlwaysActions}
+            actions={chatToolbarActions}
+          />
         </div>
       </div>
 
@@ -4211,9 +4804,21 @@ function ChatPanel({
           these dialogs and let the message list paint over them. */}
       {channelToRemove ? (
         <ConfirmModal
-          title={t('chatPanel.removeChannelTitle', { name: channelToRemove.name })}
-          message={t('chatPanel.removeChannelMessage', { name: channelToRemove.name })}
-          confirmLabel={t('chatPanel.removeChannel')}
+          title={
+            canRemoveMeshcomGrc(channelToRemove.index)
+              ? t('meshcom.grc.removeGroupTitle', { name: channelToRemove.name })
+              : t('chatPanel.removeChannelTitle', { name: channelToRemove.name })
+          }
+          message={
+            canRemoveMeshcomGrc(channelToRemove.index)
+              ? t('meshcom.grc.removeGroupMessage', { name: channelToRemove.name })
+              : t('chatPanel.removeChannelMessage', { name: channelToRemove.name })
+          }
+          confirmLabel={
+            canRemoveMeshcomGrc(channelToRemove.index)
+              ? t('meshcom.grc.removeGroup')
+              : t('chatPanel.removeChannel')
+          }
           danger
           confirmDisabled={removingChannel}
           onConfirm={() => {
@@ -4239,6 +4844,28 @@ function ChatPanel({
           onCancel={() => {
             if (!clearingChannel) setChannelToClear(null);
           }}
+        />
+      ) : null}
+      {activeDmToClear ? (
+        <ConfirmModal
+          title={t('chatPanel.clearDmMessagesTitle', { name: activeDmToClear.name })}
+          message={t('chatPanel.clearDmMessagesMessage', { name: activeDmToClear.name })}
+          confirmLabel={t('chatPanel.clearDmMessages')}
+          danger
+          confirmDisabled={clearingDm}
+          onConfirm={() => {
+            void clearDmMessages(activeDmToClear);
+          }}
+          onCancel={() => {
+            if (!clearingDm) setDmToClear(null);
+          }}
+        />
+      ) : null}
+      {reachCheck.dialog ? (
+        <ReachCheckDialog
+          key={reachCheck.dialog.kind}
+          state={reachCheck.dialog}
+          onAnswer={reachCheck.answer}
         />
       ) : null}
 
@@ -4414,6 +5041,11 @@ function ChatPanel({
       {!isConnected && (
         <div className="bg-deep-black border-ink-800 mb-2 rounded-xl border p-4 text-center">
           <p className="text-muted text-sm">{t('chatPanel.readOnlyDisconnected')}</p>
+        </div>
+      )}
+      {isConnected && channelSendBlockedUntilDump && channelViewActive && (
+        <div className="bg-deep-black border-ink-800 mb-2 rounded-xl border p-4 text-center">
+          <p className="text-muted text-sm">{t('chatPanel.readOnlyChannelDumpPending')}</p>
         </div>
       )}
 
@@ -4602,7 +5234,15 @@ function ChatPanel({
                               openDmTo(Number(raw));
                             } else {
                               setViewMode('channels');
-                              if (raw !== undefined) selectChannel(Number(raw));
+                              if (raw !== undefined) {
+                                const idx = Number(raw);
+                                // Reopen a user-hidden MeshCom GRC so the channel list
+                                // can resolve it (history discovery keeps the tombstone).
+                                if (protocol === 'meshcom' && idx > 0) {
+                                  addMeshcomGrcLocalChannel(idx);
+                                }
+                                selectChannel(idx);
+                              }
                             }
                           }}
                           {...{ [PARENT_HOVER_ATTR]: '' }}
@@ -4676,8 +5316,12 @@ function ChatPanel({
                 const i = vi.index;
                 const msg = filteredMessages[i];
                 if (!msg) return null;
-                const isOwn = isOwnNode(msg.sender_id);
-                const isDm = !!msg.to;
+                // MeshCom stamps optimistic rows from: 0 before self is known (network transports).
+                // Those, and sourceless own echoes, are ours — never render them as an incoming "00".
+                const isOwn =
+                  isOwnNode(msg.sender_id) || (protocol === 'meshcom' && msg.sender_id === 0);
+                // MeshCom: stray `to` on channel rows is not a DM (resolveDmPeer requires channel -1).
+                const isDm = protocol === 'meshcom' ? resolveDmPeer(msg) != null : !!msg.to;
                 const reactionRows = getReactionRows(msg);
                 const messageRowKey = msg.packetId ?? msg.timestamp;
                 const showPicker = pickerOpenFor === (msg.packetId ?? msg.timestamp);
@@ -4771,14 +5415,9 @@ function ChatPanel({
                 const prevMsg = i > 0 ? filteredMessages[i - 1] : null;
                 const nextMsg = i < filteredMessages.length - 1 ? filteredMessages[i + 1] : null;
                 const isContinuation =
-                  compactMode &&
-                  daySeparator === null &&
-                  prevMsg !== null &&
-                  prevMsg.sender_id === msg.sender_id;
+                  compactMode && daySeparator === null && prevMsg?.sender_id === msg.sender_id;
                 const nextIsSameSender =
-                  nextMsg !== null &&
-                  nextMsg.sender_id === msg.sender_id &&
-                  !daySeparatorIndices.has(i + 1);
+                  nextMsg?.sender_id === msg.sender_id && !daySeparatorIndices.has(i + 1);
                 const isFollowedByContinuation = compactMode && nextIsSameSender;
                 // A pause in arrivals, a stamp that jumps (a clock that is off), or a stamp on
                 // another day than the arrival day under the day separator shows the time.
@@ -4916,6 +5555,43 @@ function ChatPanel({
                                           : t('chatPanel.viewSenderDetails', {
                                               name: displaySenderName,
                                             })
+                                      }
+                                      onContextMenu={
+                                        hasRncpTransfer &&
+                                        protocol === 'reticulum' &&
+                                        isDmMode &&
+                                        !isOwn &&
+                                        senderFaceHash
+                                          ? (e) => {
+                                              e.preventDefault();
+                                              openTransferMenu(e.currentTarget, {
+                                                lxmfHash: senderFaceHash,
+                                                label: displaySenderName,
+                                                identityId,
+                                              });
+                                            }
+                                          : undefined
+                                      }
+                                      onKeyDown={
+                                        hasRncpTransfer &&
+                                        protocol === 'reticulum' &&
+                                        isDmMode &&
+                                        !isOwn &&
+                                        senderFaceHash
+                                          ? (e) => {
+                                              if (
+                                                e.key === 'ContextMenu' ||
+                                                (e.key === 'F10' && e.shiftKey)
+                                              ) {
+                                                e.preventDefault();
+                                                openTransferMenu(e.currentTarget, {
+                                                  lxmfHash: senderFaceHash,
+                                                  label: displaySenderName,
+                                                  identityId,
+                                                });
+                                              }
+                                            }
+                                          : undefined
                                       }
                                     >
                                       {displaySenderName}
@@ -5163,6 +5839,18 @@ function ChatPanel({
                                   query={searchQuery}
                                   rncpControlEnabled={capabilities.hasRncpTransfer}
                                   senderIsBot={botSenders.has(msg.sender_id)}
+                                  healthCheckPrefixes={reachCheckCodePrefixes}
+                                  contactTuplesEnabled={capabilities.hasContactTupleCards}
+                                  onAddContactCard={
+                                    capabilities.hasContactTupleCards && onImportContactFromQr
+                                      ? async (tuple) =>
+                                          (
+                                            await onImportContactFromQr(
+                                              contactTupleImportUri(tuple),
+                                            )
+                                          ).ok
+                                      : undefined
+                                  }
                                   onContentResize={() => {
                                     scheduleMessageRowRemeasure(i);
                                   }}
@@ -5183,6 +5871,17 @@ function ChatPanel({
                                   </div>
                                 );
                               })()}
+                              <SarnegDecodeControl
+                                payload={msg.payload}
+                                messageTimestampMs={
+                                  typeof msg.timestamp === 'number' ? msg.timestamp : Date.now()
+                                }
+                                licensedBlocked={sarnegLicensedBlocked}
+                                autoDecode={sarnegIncidentAutoDecode}
+                                onOpenSettings={() => {
+                                  requestOpenSetting({ slot: 'App', id: 'app.sarneg.word' });
+                                }}
+                              />
                             </div>
 
                             <TranslatedMessageBlock
@@ -5231,6 +5930,9 @@ function ChatPanel({
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
+                                        if (channelSendBlockedUntilDump && msg.channel !== -1) {
+                                          return;
+                                        }
                                         onResend(msg);
                                       }}
                                       {...{ [PARENT_HOVER_ATTR]: '' }}
@@ -5313,6 +6015,12 @@ function ChatPanel({
                                 />
                               </div>
                             )}
+                            <ReachCheckLine
+                              messageId={relayCoverageMessageKey(msg)}
+                              isOwn={isOwn}
+                              identityId={identityId}
+                              failed={msg.status === 'failed'}
+                            />
                           </div>
 
                           {/* Inline reaction trigger — visible on hover/focus-within, or always when alwaysShowMessageActions is set */}
@@ -5347,6 +6055,30 @@ function ChatPanel({
                                 size={14}
                               />
                             </button>
+                            {!isOwn &&
+                              showRfHops &&
+                              getMessageRoute &&
+                              onShowMessageRouteOnMap &&
+                              capabilities.messageRouteDetail !== 'none' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    showMessageRouteOnMap(msg);
+                                  }}
+                                  {...{ [PARENT_HOVER_ATTR]: '' }}
+                                  className="message-action text-muted rounded p-1 text-xs"
+                                  aria-label={t('chatPanel.showMessageRouteOnMap')}
+                                  title={t('chatPanel.showMessageRouteOnMap')}
+                                >
+                                  <MapPin
+                                    aria-hidden
+                                    className="h-3.5 w-3.5"
+                                    trigger={parentIconTrigger}
+                                    size={14}
+                                  />
+                                </button>
+                              )}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -5435,29 +6167,43 @@ function ChatPanel({
                                       />
                                     </button>
                                   )}
-                                {/* React — Meshtastic MQTT-origin parents cannot receive tapbacks (#341).
+                                {/* React — protocol-gated: MeshCom has no tapback primitive, and
+                                    Meshtastic MQTT-origin parents cannot receive tapbacks (#341).
                                     LXMF reactions need a message hash, same as threaded reply. */}
                                 {lxmfReplyHashReplies && !msg.reticulum_message_hash
                                   ? null
                                   : (() => {
                                       const mqttOriginReactionUnsupported =
                                         protocol === 'meshtastic' && msg.receivedVia === 'mqtt';
-                                      const reactLabel = mqttOriginReactionUnsupported
-                                        ? t('chatPanel.sendErrors.mqttOriginReactionUnsupported')
+                                      const protocolReactionsUnsupported =
+                                        !capabilities.hasTapbackReactions;
+                                      const dumpBlockedChannelReaction =
+                                        channelSendBlockedUntilDump && msg.channel !== -1;
+                                      const reactionUnsupported =
+                                        protocolReactionsUnsupported ||
+                                        mqttOriginReactionUnsupported ||
+                                        dumpBlockedChannelReaction;
+                                      const reactionUnsupportedReason = dumpBlockedChannelReaction
+                                        ? t('chatPanel.channelDumpPending')
+                                        : protocolReactionsUnsupported
+                                          ? t('chatPanel.sendErrors.meshcomReactionUnsupported')
+                                          : t('chatPanel.sendErrors.mqttOriginReactionUnsupported');
+                                      const reactLabel = reactionUnsupported
+                                        ? reactionUnsupportedReason
                                         : t('chatPanel.addReaction');
-                                      const reactTitle = mqttOriginReactionUnsupported
-                                        ? t('chatPanel.sendErrors.mqttOriginReactionUnsupported')
+                                      const reactTitle = reactionUnsupported
+                                        ? reactionUnsupportedReason
                                         : t('chatPanel.reactButton');
                                       return (
                                         <button
                                           type="button"
-                                          disabled={mqttOriginReactionUnsupported}
+                                          disabled={reactionUnsupported}
                                           onMouseDown={(e) => {
-                                            if (mqttOriginReactionUnsupported) return;
+                                            if (reactionUnsupported) return;
                                             e.preventDefault();
                                           }}
                                           onClick={() => {
-                                            if (mqttOriginReactionUnsupported) return;
+                                            if (reactionUnsupported) return;
                                             setReplyTo(null);
                                             const id = msg.packetId ?? msg.timestamp;
                                             if (chatPanelIsLinux()) {
@@ -5516,6 +6262,7 @@ function ChatPanel({
                                     (isMeshcoreDmExcludedHwModel(
                                       nodes.get(msg.sender_id)?.hw_model,
                                     ) ||
+                                      isMeshcoreLocalTerminalNode(nodes.get(msg.sender_id)) ||
                                       meshcoreIsChatStubNodeId(msg.sender_id) ||
                                       (identityId != null &&
                                         !hasMeshcoreDestinationPubKey(identityId, msg.sender_id)))
@@ -5528,10 +6275,10 @@ function ChatPanel({
                                       {...{ [PARENT_HOVER_ATTR]: '' }}
                                       className="message-action text-muted rounded p-1 text-xs"
                                       aria-label={t('chatPanel.directMessage', {
-                                        name: msg.sender_name,
+                                        name: displaySenderName,
                                       })}
                                       title={t('chatPanel.directMessage', {
-                                        name: msg.sender_name,
+                                        name: displaySenderName,
                                       })}
                                     >
                                       <Mail
@@ -5739,13 +6486,17 @@ function ChatPanel({
         <ChatComposer
           className="mt-1 shrink-0"
           protocol={protocol}
+          identityId={identityId}
           viewKey={viewKey}
           isConnected={isConnected}
           connectionType={connectionType}
           isMqttOnly={isMqttOnly}
           isDmMode={isDmMode}
           disabled={
-            composerDisabled || (dmOnlyChat && activeDmNode == null) || reticulumDmMissingLxmf
+            composerDisabled ||
+            (channelSendBlockedUntilDump && channelViewActive) ||
+            (dmOnlyChat && activeDmNode == null) ||
+            reticulumDmMissingLxmf
           }
           composerContext={viewMode === 'dm' ? 'dm' : 'channel'}
           senderDisplayName={composerSelfDisplayName}
@@ -5758,6 +6509,11 @@ function ChatPanel({
           outboxChannel={channel}
           outboxDestination={viewMode === 'dm' && activeDmNode != null ? activeDmNode : undefined}
           queueOutbox={queueOutbox}
+          outboxRows={outboxRows}
+          rescheduleOutbox={rescheduleOutboxRow}
+          discardOutbox={discardOutbox}
+          revokeOutboxRows={revokeOutboxRows}
+          publishScheduledOutboxRows={publishScheduledOutboxRows}
           allowScheduledSend
           onSendChunk={handleSendChunk}
           payloadLimit={effectiveComposerPayloadLimit}
@@ -5768,9 +6524,13 @@ function ChatPanel({
           floodScopePresets={meshcoreFloodScopePresets}
           onRememberFloodScopePreset={onRememberMeshcoreFloodScopePreset}
           resolveShareLocation={resolveShareLocation}
+          sarnegLicensedBlocked={sarnegLicensedBlocked}
           onSendLocationWaypoint={
             onSendLocationWaypoint
               ? async (lat, lon) => {
+                  if (channelSendBlockedUntilDump && channelViewActive) {
+                    throw new Error(t('chatPanel.channelDumpPending'));
+                  }
                   await onSendLocationWaypoint(lat, lon, channel === -1 ? 0 : channel);
                 }
               : undefined
@@ -5800,11 +6560,12 @@ function ChatPanel({
                   identityId={identityId}
                   destination={activeDmNode}
                   disabled={composerDisabled || !isConnected || !reticulumStackLive}
+                  onOpenPropagationSettings={onOpenPropagationSettings}
                 />
               ) : null}
               {mecpComposeEnabled ? (
                 <>
-                  <ChatToolbarTooltipButton
+                  <ConversationToolbarTooltipButton
                     tooltip={t('mecp.compose.openRequest')}
                     aria-label={t('mecp.compose.openRequest')}
                     className="flex h-[2.625rem] min-w-[2.625rem] shrink-0 items-center justify-center rounded-lg border border-red-600/70 bg-red-950/50 px-2.5 text-red-300 transition-colors hover:bg-red-900/60 hover:text-red-200 disabled:opacity-50"
@@ -5815,8 +6576,8 @@ function ChatPanel({
                     }}
                   >
                     <Siren aria-hidden className="h-4 w-4" trigger={parentIconTrigger} size={16} />
-                  </ChatToolbarTooltipButton>
-                  <ChatToolbarTooltipButton
+                  </ConversationToolbarTooltipButton>
+                  <ConversationToolbarTooltipButton
                     tooltip={t('mecp.compose.openResponse')}
                     aria-label={t('mecp.compose.openResponse')}
                     className="flex h-[2.625rem] min-w-[2.625rem] shrink-0 items-center justify-center rounded-lg border border-blue-600/70 bg-blue-950/50 px-2.5 text-blue-300 transition-colors hover:bg-blue-900/60 hover:text-blue-200 disabled:opacity-50"
@@ -5832,7 +6593,7 @@ function ChatPanel({
                       trigger={parentIconTrigger}
                       size={16}
                     />
-                  </ChatToolbarTooltipButton>
+                  </ConversationToolbarTooltipButton>
                 </>
               ) : undefined}
             </>

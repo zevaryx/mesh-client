@@ -483,6 +483,33 @@ describe('SecureSecretStore', () => {
       );
       await expect(store.get('meshcore:room:-1')).rejects.toThrow(/invalid key/);
       await expect(store.get('meshcore:room:4294967296')).rejects.toThrow(/invalid key/);
+      const meshcomScoped =
+        'meshcom:node-passwd:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      await expect(store.set(meshcomScoped, 'node-pw')).resolves.toMatchObject({ verified: true });
+      expect(await store.get(meshcomScoped)).toBe('node-pw');
+      await expect(store.set('meshcom:node-passwd:deadbeef', 'x')).rejects.toThrow(/invalid key/);
+      await expect(store.set('mqtt:meshcore:feeds', '{"feed-1":"pw"}')).resolves.toMatchObject({
+        verified: true,
+      });
+      expect(await store.get('mqtt:meshcore:feeds')).toBe('{"feed-1":"pw"}');
+      await expect(store.set('mqtt:meshcore:feeds:feed-1', 'pw')).rejects.toThrow(/invalid key/);
+      await expect(
+        store.set('mqtt:meshtastic:meshProfile:home', '{"password":"x"}'),
+      ).resolves.toMatchObject({ verified: true });
+      await expect(
+        store.set('mqtt:meshcore:feeds:meshProfile:travel-1', '{"feeds":{}}'),
+      ).resolves.toMatchObject({ verified: true });
+      await expect(
+        store.set('mqtt:meshtastic:feeds', '{"feed-1":{"password":"pw"}}'),
+      ).resolves.toMatchObject({ verified: true });
+      await expect(store.set('mqtt:meshtastic:feeds:feed-1', 'pw')).rejects.toThrow(/invalid key/);
+      await expect(
+        store.set('mqtt:meshtastic:feeds:meshProfile:travel-1', '{"feeds":{}}'),
+      ).resolves.toMatchObject({ verified: true });
+      await expect(store.set('sarneg:bundle', '{"primary":"BLACKHORSE"}')).resolves.toMatchObject({
+        verified: true,
+      });
+      expect(await store.get('sarneg:bundle')).toBe('{"primary":"BLACKHORSE"}');
     } finally {
       db.close();
     }

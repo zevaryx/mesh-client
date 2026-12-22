@@ -66,9 +66,43 @@ describe('useMeshcoreRuntime auto-reconnect (regression)', () => {
     );
   });
 
+  it('serial auto-connect sets serial params before attach, only for an open nothing superseded', () => {
+    const body = extractUseCallbackBody(RUNTIME_SOURCE, 'connectAutomatic');
+    expect(body).not.toBe('');
+    // Generation captured after prepareRfConnect, checked after the open and before any write.
+    expect(body).toMatch(
+      /await prepareRfConnect\('serial'\);\s*const autoConnectSetupGen = meshcoreSetupGenerationRef\.current;/,
+    );
+    expect(body).toMatch(
+      /consumeProtocolSerialAutoConnectOpenGuard\('meshcore'\)[\s\S]*?if \([\s\S]*?meshcoreSetupGenerationRef\.current !== autoConnectSetupGen \|\|[\s\S]*?isProtocolSerialAutoConnectOpenRejected\(serialOpenGuard\)[\s\S]*?\) \{[\s\S]*?const stalePort = getSerialPortFromMeshcoreConnection\(opened\.conn\);[\s\S]*?await retireSupersededMeshcoreOpen\(\s*opened\.transportId,\s*'serial',\s*stalePort,\s*opened\.conn,?\s*\);[\s\S]*?throw new DOMException\(MESHCORE_SETUP_ABORT_MESSAGE, 'AbortError'\);\s*\}[\s\S]*?meshcoreConnectionParamsRef\.current = \{[\s\S]*?\};\s*await attachRfSession\(opened\.driverIdentityId, 'serial'\)/,
+    );
+  });
+
+  it('manual connect does not run failure handling after a newer connect superseded it', () => {
+    const body = extractUseCallbackBody(RUNTIME_SOURCE, 'connect');
+    expect(body).not.toBe('');
+    expect(body).toMatch(
+      /\} catch \(err\) \{[\s\S]*?if \(meshcoreSetupGenerationRef\.current !== connectSetupGen\) \{\s*throw err;\s*\}[\s\S]*?const isSetupAbort = isMeshcoreSetupAbortError\(err\);/,
+    );
+  });
+
+  it('failed serial auto-connect keeps its params, as manual connect does', () => {
+    // A loss mid-initConn can start a reconnect that reads these params; clearing them on the
+    // failed attach left that reconnect with no target.
+    const body = extractUseCallbackBody(RUNTIME_SOURCE, 'connectAutomatic');
+    expect(body).not.toBe('');
+    expect(body).not.toContain('meshcoreConnectionParamsRef.current = null');
+    expect(body).toContain('isProtocolRfAutoConnectCancelled');
+    expect(body).toContain('serial retry skipped — superseded or cancelled');
+    expect(body).toContain('bindSerialClaimAttemptEpoch');
+  });
+
   it('prepareRfConnect preserves reconnect state when requested', () => {
     const prepareBody = extractUseCallbackBody(RUNTIME_SOURCE, 'prepareRfConnect');
     expect(prepareBody).toContain('preserveReconnectState');
+    expect(prepareBody).toMatch(
+      /const openHopQuietReopen =\s*meshcoreOpenHopUserTxReopenInFlightRef\.current && type === 'tcp';\s*if \(!openHopQuietReopen\) \{\s*setChannelDumpReady\(false\);\s*setChannelDumpComplete\(false\);\s*setChannelDumpSendReady\(false\);/,
+    );
     expect(prepareBody).toMatch(
       /if \(!opts\?\.preserveReconnectState\) \{[\s\S]*?meshcoreIsReconnectingRef\.current = false/,
     );
@@ -247,11 +281,11 @@ describe('useMeshcoreRuntime auto-reconnect (regression)', () => {
   it('skips reconnect on connection loss before first configure when there is no stored session', () => {
     const lostBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleMeshcoreConnectionLost');
     expect(lostBody).toMatch(
-      /if \(\s*!meshcoreEverConfiguredRef\.current &&[\s\S]*?!meshcoreIsReconnectingRef\.current\s*\) \{[\s\S]*?if \(!hasStoredSession\) \{[\s\S]*?skip reconnect \(auto-connect owns retry\)[\s\S]*?return;/,
+      /meshcoreEverConfiguredRef\.current \|\|[\s\S]*?meshcoreReconnectAttemptRef\.current !== 0 \|\|[\s\S]*?meshcoreIsReconnectingRef\.current[\s\S]*?if \(!hasStoredSession\) \{[\s\S]*?skip reconnect \(auto-connect owns retry\)[\s\S]*?return false;/,
     );
     // Auto-connect (ConnectionPanel) owns the retry in this case — the reconnect loop must
     // not also kick off attemptMeshcoreReconnect for a session that never configured.
-    const skipBranch = /if \(!hasStoredSession\) \{[\s\S]*?return;\s*\}/.exec(lostBody)?.[0];
+    const skipBranch = /if \(!hasStoredSession\) \{[\s\S]*?return false;\s*\}/.exec(lostBody)?.[0];
     expect(skipBranch).toBeDefined();
     expect(skipBranch).not.toContain('attemptMeshcoreReconnect');
   });
@@ -508,10 +542,21 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     expect(finalizeBody).toContain('meshcoreReconnectGenerationRef.current += 1');
     expect(finalizeBody).toContain('meshcoreRfReconnectRef.current.cancel()');
     expect(finalizeBody).toContain('meshcoreEverConfiguredRef.current = false');
+    expect(finalizeBody).toContain('mqttPlaceholderSavedRef.current.clear()');
     const teardownIndex = finalizeBody.indexOf('teardownMeshcoreConnEventListeners');
     const explicitIndex = finalizeBody.indexOf('meshcoreExplicitDisconnectRef.current = true');
     expect(explicitIndex).toBeGreaterThanOrEqual(0);
     expect(teardownIndex).toBeGreaterThan(explicitIndex);
+  });
+
+  it('bounds MQTT placeholder saves and clears them on profile history rebind', () => {
+    expect(RUNTIME_SOURCE).toContain('rememberMqttPlaceholderSaved');
+    expect(RUNTIME_SOURCE).toMatch(
+      /rememberMqttPlaceholderSaved\(mqttPlaceholderSavedRef\.current, resolvedId\)/,
+    );
+    expect(RUNTIME_SOURCE).toMatch(
+      /setMeshcoreIdentityId\(detail\.meshcore\);\s*mqttPlaceholderSavedRef\.current\.clear\(\);/,
+    );
   });
 
   it('disconnect delegates to finalizeDriverDisconnect (Connection panel path)', () => {
@@ -592,18 +637,30 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     expect(abortBlock).not.toMatch(/meshcoreIsReconnectingRef\.current = false/);
   });
 
-  it('attemptMeshcoreReconnect clears stuck reconnecting UI when delay aborts', () => {
-    expect(ATTEMPT_RUNNER).toMatch(
-      /delayResult === 'aborted'[\s\S]*?!deps\.isReconnecting\.get\(\)[\s\S]*?setDisconnectedUi/,
+  it('attemptMeshcoreReconnect exits cleanly on delay abort without clobbering manual connect or disconnect UI', () => {
+    const abortedBlock = ATTEMPT_RUNNER.slice(
+      ATTEMPT_RUNNER.indexOf("if (delayResult === 'aborted'"),
+      ATTEMPT_RUNNER.indexOf("if (delayResult === 'suspended'"),
     );
+    expect(abortedBlock).toContain('flushDeferredOrEnd');
+    expect(abortedBlock).not.toContain('setDisconnectedUi');
     const reconnectBody = extractUseCallbackBody(RUNTIME_SOURCE, 'attemptMeshcoreReconnect');
-    expect(reconnectBody).toMatch(/status: 'disconnected'[\s\S]*?connectionLoss: true/);
+    expect(reconnectBody).toMatch(/s\.status === 'reconnecting'[\s\S]*?status: 'disconnected'/);
   });
 
-  it('attemptMeshcoreReconnect clears stuck UI when generation mismatches after delay', () => {
-    expect(ATTEMPT_RUNNER).toMatch(
-      /generation\.get\(\) !== generation[\s\S]*?!deps\.isReconnecting\.get\(\)[\s\S]*?setDisconnectedUi/,
+  it('attemptMeshcoreReconnect exits cleanly when generation mismatches after delay without clobbering UI', () => {
+    const afterSuspended = ATTEMPT_RUNNER.indexOf("if (delayResult === 'suspended'");
+    expect(afterSuspended).toBeGreaterThan(-1);
+    const postDelayStart = ATTEMPT_RUNNER.indexOf(
+      'deps.generation.get() !== generation',
+      afterSuspended,
     );
+    expect(postDelayStart).toBeGreaterThan(afterSuspended);
+    const postDelayEnd = ATTEMPT_RUNNER.indexOf('if (deps.isBle(params))', postDelayStart);
+    expect(postDelayEnd).toBeGreaterThan(postDelayStart);
+    const postDelayBlock = ATTEMPT_RUNNER.slice(postDelayStart, postDelayEnd);
+    expect(postDelayBlock).toContain('flushDeferredOrEnd');
+    expect(postDelayBlock).not.toContain('setDisconnectedUi');
     const reconnectBody = extractUseCallbackBody(RUNTIME_SOURCE, 'attemptMeshcoreReconnect');
     expect(reconnectBody).toContain('generation:');
     expect(reconnectBody).toContain('setDisconnectedUi');
@@ -639,6 +696,21 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     expect(lostBody.slice(asyncIdx)).not.toContain('meshcoreSetupGenerationRef.current += 1');
   });
 
+  it('stops the serial loss watchdog before driver disconnect on connection lost', () => {
+    const lostBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleMeshcoreConnectionLost');
+    const stopIdx = lostBody.indexOf('stopMeshcoreSerialWatchdog()');
+    const teardownIdx = lostBody.indexOf('teardownMeshcoreConnEventListeners');
+    expect(stopIdx).toBeGreaterThan(-1);
+    expect(teardownIdx).toBeGreaterThan(-1);
+    expect(stopIdx).toBeLessThan(teardownIdx);
+    const prepareBody = extractUseCallbackBody(RUNTIME_SOURCE, 'prepareRfConnect');
+    expect(prepareBody).toContain('stopMeshcoreSerialWatchdog()');
+    const failureBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleRfConnectFailure');
+    expect(failureBody).toMatch(
+      /if \(type === 'serial'\) \{[\s\S]*?stopMeshcoreSerialWatchdog\(\)/,
+    );
+  });
+
   it('latches session before contacts dump and soft-fails without clobbering hydration', () => {
     expect(RUNTIME_SOURCE).toContain('configureBeforeContactsDump');
     expect(RUNTIME_SOURCE).toContain('promoteConfiguredAfterContactsDump');
@@ -652,6 +724,27 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     );
     expect(RUNTIME_SOURCE).toContain('contactsDumpOk');
     expect(RUNTIME_SOURCE).toContain('contacts dump soft-failed — preserving dbCache hydration');
+  });
+
+  it('reopens TCP for MsgWaiting drain when burst leaves a dead bridge', () => {
+    expect(RUNTIME_SOURCE).toContain('TCP dead-bridge — OpenHop drain-only reopen for MsgWaiting');
+    expect(RUNTIME_SOURCE).toContain('runMeshcoreUserTxWithLiveTcpRef');
+    expect(RUNTIME_SOURCE).toContain('initConn: dead-bridge MsgWaiting reopen failed');
+    expect(RUNTIME_SOURCE).toContain('isMeshcoreWaitingMessagesTransportDeadError');
+    expect(RUNTIME_SOURCE).toContain('proactiveWaitingDrainTransportDead');
+    expect(RUNTIME_SOURCE).toContain("proactiveDrainResult === 'transport-dead'");
+    // Drain fn must be resolved inside runTx after reopen (not captured beforehand).
+    expect(RUNTIME_SOURCE).toMatch(
+      /await runTx\(async \(\) => \{[\s\S]*?const drain = processWaitingMessagesRef\.current;/,
+    );
+  });
+
+  it('routes Sync now through live-TCP helper so dead-bridge reopen can drain', () => {
+    const syncBody = extractUseCallbackBody(RUNTIME_SOURCE, 'syncWaitingMessages');
+    expect(syncBody).toContain('runMeshcoreUserTxWithLiveTcpRef');
+    expect(syncBody).toMatch(
+      /await runTx\(async \(\) => \{[\s\S]*?processWaitingMessagesRef\.current/,
+    );
   });
 
   it('coalesces reconnect attempt schedules via scheduleOwner', () => {
@@ -695,11 +788,9 @@ describe('useMeshcoreRuntime manual disconnect must not auto-reconnect', () => {
     const initConnBody = extractUseCallbackBody(RUNTIME_SOURCE, 'initConn');
     expect(initConnBody).toContain('runPostConnectSelfTelemetryIfReady');
     expect(initConnBody).toMatch(
-      /await processWaitingMessagesRef\.current\?\.\(\{ showSyncBanner: false \}\)[\s\S]*?void runPostConnectSelfTelemetryIfReady\(\)/,
+      /await processWaitingMessagesRef\.current\?\.\(\{[\s\S]*?showSyncBanner: false[\s\S]*?\}\)[\s\S]*?void runPostConnectSelfTelemetryIfReady\(\)/,
     );
-    const drainIdx = initConnBody.indexOf(
-      'await processWaitingMessagesRef.current?.({ showSyncBanner: false })',
-    );
+    const drainIdx = initConnBody.indexOf('processWaitingMessagesRef.current?.({');
     const sideEffectsIdx = initConnBody.indexOf('conn.syncDeviceTime()');
     expect(drainIdx).toBeGreaterThan(-1);
     expect(sideEffectsIdx).toBeGreaterThan(-1);
@@ -880,5 +971,27 @@ describe('useMeshcoreRuntime prepareRfConnect driver teardown (regression)', () 
     expect(connectBody).toMatch(
       /meshcoreSetupGenerationRef\.current !== connectSetupGen[\s\S]*?MESHCORE_SETUP_ABORT_MESSAGE/,
     );
+  });
+
+  it('LORA-09: clears room sessions and pending room logins on connection lost, prepareRfConnect, unmount, and contact removal', () => {
+    const lostBody = extractUseCallbackBody(RUNTIME_SOURCE, 'handleMeshcoreConnectionLost');
+    expect(lostBody).toContain('meshcoreClearAllRoomSessions()');
+
+    const prepareBody = extractUseCallbackBody(RUNTIME_SOURCE, 'prepareRfConnect');
+    expect(prepareBody).toMatch(
+      /if \(!\(meshcoreOpenHopUserTxReopenInFlightRef\.current && type === 'tcp'\)\) \{\s*meshcoreClearAllRoomSessions\(\);\s*\}/,
+    );
+
+    expect(RUNTIME_SOURCE).toMatch(
+      /resetMeshcoreRoomAutoLoginSingleFlight\(\);\s*meshcoreClearAllRoomSessions\(\);[\s\S]{0,200}teardownMeshcoreConnEventListeners\(\{ driverDisconnect: true \}\)/,
+    );
+
+    const deleteBody = extractUseCallbackBody(RUNTIME_SOURCE, 'deleteNode');
+    expect(deleteBody).toContain('meshcoreCancelRoomLogin(nodeId)');
+    expect(deleteBody).toContain('meshcoreClearRoomSession(nodeId)');
+
+    const removalBody = extractUseCallbackBody(RUNTIME_SOURCE, 'applyMeshcoreContactRemoval');
+    expect(removalBody).toContain('meshcoreCancelRoomLogin(id)');
+    expect(removalBody).toContain('meshcoreClearRoomSession(id)');
   });
 });

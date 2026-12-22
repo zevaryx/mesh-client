@@ -1,10 +1,11 @@
-import type { Wllama } from '@wllama/wllama/esm/index';
+import type { Wllama } from '@wllama/wllama';
 
 import type { AiLocalJob } from '@/shared/ai-types';
 import { AI_MAX_OUTPUT_TOKENS } from '@/shared/ai-types';
 
 import { hasRepetitiveAiOutput, RepetitiveAiOutputError } from './aiSummaryOutput';
 import { getCoiMemorySnapshot } from './coiMemorySampler';
+import { type MemoryProfile, resolveMemoryProfile } from './memoryProfile';
 
 export type AiWorkerPhase = 'loadingModel' | 'readingMessages';
 
@@ -13,7 +14,7 @@ export interface AiWorkerGenerateOptions {
   keepAlive?: boolean;
 }
 
-// Wllama v3 SamplingParams names (llama-server completion JSON).
+// wllama v4 SamplingParams fields.
 const sampling = { penalty_repeat: 1.1, penalty_last_n: 64 };
 
 /**
@@ -37,7 +38,11 @@ export const AI_BUNDLED_N_CTX = 8192;
 export function bundledWllamaThreadCount(
   cores: number = typeof navigator !== 'undefined' ? Math.max(1, navigator.hardwareConcurrency) : 1,
   isolated: boolean = typeof crossOriginIsolated === 'boolean' ? crossOriginIsolated : false,
+  memoryProfile?: MemoryProfile,
 ): number {
+  const profile =
+    memoryProfile ?? (typeof localStorage !== 'undefined' ? resolveMemoryProfile() : 'default');
+  if (profile === 'constrained') return 1;
   if (!isolated) return 1;
   const half = Math.floor(Math.max(1, cores) / 2);
   return Math.max(1, Math.min(8, half));
@@ -108,7 +113,7 @@ export class AiWorkerHost {
         const loadStartedAt = performance.now();
         const [{ Wllama }, { default: wasmUrl }] = await raced(
           Promise.all([
-            import('@wllama/wllama/esm/index'),
+            import('@wllama/wllama'),
             import('@wllama/wllama/esm/wasm/wllama.wasm?url'), // source-policy-ok translation-no-bundled-models inert runtime, not model weights
           ]),
         );
@@ -138,7 +143,6 @@ export class AiWorkerHost {
             },
           },
         );
-        runtime.setCompat(null);
         this.runtime = runtime;
         onPhase?.('loadingModel');
         const response = await raced(fetch(job.modelUrl, { signal }));
@@ -157,6 +161,17 @@ export class AiWorkerHost {
             jinja: true,
             reasoning: false,
             default_template_kwargs: { enable_thinking: false },
+            ...(job.wllamaLoadOptions?.moeCpu ? { moe_cpu: true } : {}),
+            ...(job.wllamaLoadOptions?.moeCacheMib != null
+              ? { moe_cache_mib: job.wllamaLoadOptions.moeCacheMib }
+              : {}),
+            ...(job.wllamaLoadOptions?.moeDisk ? { moe_disk: true } : {}),
+            ...(job.wllamaLoadOptions?.nCtxCheckpoints != null
+              ? { n_ctx_checkpoints: job.wllamaLoadOptions.nCtxCheckpoints }
+              : {}),
+            ...(job.wllamaLoadOptions?.checkpointMinStep != null
+              ? { checkpoint_min_step: job.wllamaLoadOptions.checkpointMinStep }
+              : {}),
           }),
         );
         console.debug(

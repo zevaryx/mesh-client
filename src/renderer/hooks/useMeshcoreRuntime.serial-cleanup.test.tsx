@@ -34,10 +34,14 @@ vi.mock('@liamcottle/meshcore.js', () => {
     close = serialConnCloseMock;
     getSelfInfo = serialConnGetSelfInfoMock;
     getContacts = vi.fn().mockResolvedValue([]);
-    getChannels = vi.fn().mockResolvedValue([]);
+    getChannels = vi
+      .fn()
+      .mockResolvedValue([{ channelIdx: 0, name: 'Public', secret: new Uint8Array(16) }]);
     syncDeviceTime = vi.fn().mockResolvedValue(undefined);
     getBatteryVoltage = vi.fn().mockResolvedValue({ batteryMilliVolts: 4200 });
-    sendToRadioFrame = vi.fn().mockRejectedValue(new Error('mocked'));
+    sendToRadioFrame = vi
+      .fn()
+      .mockRejectedValue(new Error('Radio did not report a supported channel capacity'));
   }
 
   class MockSerialConnection {
@@ -82,7 +86,9 @@ vi.mock('@liamcottle/meshcore.js', () => {
       touch(args);
       return undefined;
     }
-    sendToRadioFrame = vi.fn().mockRejectedValue(new Error('mocked'));
+    sendToRadioFrame = vi
+      .fn()
+      .mockRejectedValue(new Error('Radio did not report a supported channel capacity'));
   }
 
   /** Base class for Noble-over-IPC (same surface as meshcore.js Connection). */
@@ -144,6 +150,11 @@ vi.mock('@liamcottle/meshcore.js', () => {
   };
 });
 
+import {
+  cancelProtocolRfAutoConnect,
+  isProtocolRfAutoConnectCancelled,
+  resetProtocolRfAutoConnectCancel,
+} from '../lib/protocolRfAutoConnectGate';
 import { useMeshcoreRuntime } from '../runtime/useMeshcoreRuntime';
 import { resetMeshcoreRuntimeElectronMocks } from '../vitestClearHelpers';
 
@@ -166,6 +177,7 @@ function makeMockSerialPort(portId = 'port-1'): MockSerialPort {
 describe('useMeshcoreRuntime serial cleanup', () => {
   beforeEach(() => {
     resetMeshcoreRuntimeElectronMocks();
+    resetProtocolRfAutoConnectCancel('meshcore');
     serialConnGetSelfInfoMock.mockClear();
     serialConnCloseMock.mockClear();
     serialConnGetSelfInfoMock.mockRejectedValue(new Error('serial init failed'));
@@ -189,10 +201,10 @@ describe('useMeshcoreRuntime serial cleanup', () => {
       act(async () => {
         await result.current.connectAutomatic('serial', undefined, 'auto-port');
       }),
-    ).rejects.toThrow('Serial auto-connect failed (radio did not respond)');
+    ).rejects.toThrow('meshcore.errors.serialNoAnswer');
 
     expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/connectAutomatic serial error.*Serial auto-connect failed/),
+      expect.stringMatching(/connectAutomatic serial error.*meshcore\.errors\.serialNoAnswer/),
     );
     consoleWarnSpy.mockRestore();
   });
@@ -232,6 +244,42 @@ describe('useMeshcoreRuntime serial cleanup', () => {
     }
   });
 
+  it('fresh connectAutomatic serial resets a prior manual cancel latch and retries once', async () => {
+    vi.useFakeTimers();
+    resetProtocolRfAutoConnectCancel('meshcore');
+    try {
+      const port = makeMockSerialPort('auto-port');
+      Object.defineProperty(navigator, 'serial', {
+        configurable: true,
+        value: {
+          getPorts: vi.fn().mockResolvedValue([port]),
+        },
+      });
+      serialConnGetSelfInfoMock.mockReset();
+      serialConnGetSelfInfoMock.mockRejectedValue(new Error('open failed'));
+
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      cancelProtocolRfAutoConnect('meshcore');
+      const { result } = renderHook(() => useMeshcoreRuntime());
+
+      const connectPromise = result.current.connectAutomatic('serial', undefined, 'auto-port');
+      const rejectionHandled = expect(connectPromise).rejects.toThrow('open failed');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      await rejectionHandled;
+
+      expect(serialConnGetSelfInfoMock).toHaveBeenCalledTimes(2);
+      expect(isProtocolRfAutoConnectCancelled('meshcore')).toBe(false);
+      debugSpy.mockRestore();
+      warnSpy.mockRestore();
+    } finally {
+      resetProtocolRfAutoConnectCancel('meshcore');
+      vi.useRealTimers();
+    }
+  });
+
   it('connectAutomatic closes raw port even when connection close throws', async () => {
     const port = makeMockSerialPort('auto-port');
     Object.defineProperty(navigator, 'serial', {
@@ -254,6 +302,114 @@ describe('useMeshcoreRuntime serial cleanup', () => {
     expect(result.current.state.status).toBe('disconnected');
   });
 
+  it('connectAutomatic serial starts the silence watchdog once attached', async () => {
+    // Connect setup uses real setTimeout; only the watchdog interval and its clock are faked.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let unmount: (() => void) | undefined;
+    try {
+      const port = makeMockSerialPort('auto-port');
+      Object.defineProperty(navigator, 'serial', {
+        configurable: true,
+        value: {
+          getPorts: vi.fn().mockResolvedValue([port]),
+        },
+      });
+      serialConnGetSelfInfoMock.mockReset();
+      serialConnGetSelfInfoMock.mockResolvedValue({
+        publicKey: new Uint8Array(32).fill(7),
+        name: 'Watchdog test radio',
+        type: 1,
+        txPower: 20,
+        maxTxPower: 22,
+        advLat: 0,
+        advLon: 0,
+        radioFreq: 910525,
+        radioBw: 62500,
+        radioSf: 7,
+        radioCr: 5,
+      });
+
+      const rendered = renderHook(() => useMeshcoreRuntime());
+      const { result } = rendered;
+      unmount = rendered.unmount;
+      await act(async () => {
+        await result.current.connectAutomatic('serial', undefined, 'auto-port');
+      });
+      expect(result.current.state.status).toBe('configured');
+      warnSpy.mockClear();
+
+      // No radio data for longer than SERIAL_STALE_THRESHOLD_MS (120 s), checked every 15 s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(135_000);
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/^mcL1203 .*watchdog: serial stale for \d+ms/),
+      );
+      expect(result.current.state.status).toBe('stale');
+
+      // Past SERIAL_DEAD_THRESHOLD_MS (180 s) the watchdog hands off to reconnect.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/^mcL1202 .*watchdog: serial dead for \d+ms, triggering reconnect/),
+      );
+    } finally {
+      // Stop the reconnect the dead watchdog started before real timers return.
+      unmount?.();
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('runtime unmount stops the serial watchdog started by auto-connect', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const port = makeMockSerialPort('auto-port');
+      Object.defineProperty(navigator, 'serial', {
+        configurable: true,
+        value: {
+          getPorts: vi.fn().mockResolvedValue([port]),
+        },
+      });
+      serialConnGetSelfInfoMock.mockReset();
+      serialConnGetSelfInfoMock.mockResolvedValue({
+        publicKey: new Uint8Array(32).fill(8),
+        name: 'Unmount test radio',
+        type: 1,
+        txPower: 20,
+        maxTxPower: 22,
+        advLat: 0,
+        advLon: 0,
+        radioFreq: 910525,
+        radioBw: 62500,
+        radioSf: 7,
+        radioCr: 5,
+      });
+
+      const { result, unmount } = renderHook(() => useMeshcoreRuntime());
+      await act(async () => {
+        await result.current.connectAutomatic('serial', undefined, 'auto-port');
+      });
+      expect(result.current.state.status).toBe('configured');
+
+      unmount();
+      warnSpy.mockClear();
+      // Past both the stale (120 s) and dead (180 s) thresholds.
+      await vi.advanceTimersByTimeAsync(200_000);
+
+      const watchdogWarns = warnSpy.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => /watchdog: serial (stale|dead)/.test(line));
+      expect(watchdogWarns).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('connect serial closes connection on init failure via ConnectionDriver', async () => {
     const port = makeMockSerialPort('manual-port');
     Object.defineProperty(navigator, 'serial', {
@@ -274,5 +430,27 @@ describe('useMeshcoreRuntime serial cleanup', () => {
 
     expect(serialConnCloseMock).toHaveBeenCalledTimes(1);
     expect(result.current.state.status).toBe('disconnected');
+  });
+
+  it('connect serial maps a radio that never answers to the no-answer key', async () => {
+    const port = makeMockSerialPort('silent-port');
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: {
+        requestPort: vi.fn().mockResolvedValue(port),
+      },
+    });
+    // meshcore.js getSelfInfo rejects with no value when the radio never answers.
+    serialConnGetSelfInfoMock.mockRejectedValue(undefined);
+
+    const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { result } = renderHook(() => useMeshcoreRuntime());
+
+    await expect(
+      act(async () => {
+        await result.current.connect('serial');
+      }),
+    ).rejects.toThrow('meshcore.errors.serialNoAnswer');
+    consoleWarnSpy.mockRestore();
   });
 });

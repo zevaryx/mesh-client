@@ -15,7 +15,11 @@ import {
 } from '@/renderer/lib/diagnostics/ReticulumDiagnosticEngine';
 import { translateReticulumDiagnosticCause } from '@/renderer/lib/diagnostics/reticulumDiagnosticLabels';
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
-import { restartReticulumStack } from '@/renderer/lib/reticulum/restartReticulumStack';
+import {
+  humanizeReticulumStackRestartError,
+  restartReticulumStack,
+  type RestartReticulumStackResult,
+} from '@/renderer/lib/reticulum/restartReticulumStack';
 import {
   repairReticulumConfig,
   type ReticulumConfigRepairKind,
@@ -23,6 +27,7 @@ import {
 import type { DiagnosticRow, RfDiagnosticRow } from '@/renderer/lib/types';
 import { useReticulumUiStore } from '@/renderer/stores/reticulumUiStore';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { ReticulumSystemRnsExplainer } from './reticulum/ReticulumSystemRnsExplainer';
 
 export interface ReticulumDiagnosticsSectionProps {
@@ -94,6 +99,17 @@ export function ReticulumDiagnosticsSection({
   const warningCount = reticulumRows.filter((r) => r.severity === 'warning').length;
   const meshHealth = reticulumMeshHealthBand(errorCount, warningCount);
 
+  const reportRestartResult = useCallback(
+    (res: RestartReticulumStackResult) => {
+      if (!res.ok) {
+        addToast(humanizeReticulumStackRestartError(res.message, t), 'error');
+      } else if (!res.restarted && res.unavailable) {
+        addToast(t('connectionPanel.reticulumInterfaces.restartStackUnavailable'), 'warning');
+      }
+    },
+    [addToast, t],
+  );
+
   const runRepair = useCallback(
     async (kinds: ReticulumConfigRepairKind[], rowKey: string) => {
       setBusyKey(rowKey);
@@ -110,10 +126,11 @@ export function ReticulumDiagnosticsSection({
         }
         addToast(t('diagnosticsPanel.reticulum.repairSuccess'), 'success');
         if (res.restart_required) {
-          await restartReticulumStack({
+          const restartRes = await restartReticulumStack({
             onRefresh: () => Promise.resolve(onRefreshDiagnostics?.()),
             logTag: 'ReticulumDiagnosticsSection',
           });
+          reportRestartResult(restartRes);
           return;
         }
         onRefreshDiagnostics?.();
@@ -124,7 +141,7 @@ export function ReticulumDiagnosticsSection({
         setBusyKey(null);
       }
     },
-    [onRefreshDiagnostics, t, addToast],
+    [onRefreshDiagnostics, reportRestartResult, t, addToast],
   );
 
   const runDisable = useCallback(
@@ -132,7 +149,7 @@ export function ReticulumDiagnosticsSection({
       setBusyKey(rowKey);
       try {
         await window.electronAPI.reticulum.proxyPost(
-          `/api/v1/interfaces/${interfaceId}/disable`,
+          `/api/v1/interfaces/${encodeURIComponent(interfaceId)}/disable`,
           {},
         );
         addToast(t('diagnosticsPanel.reticulum.disableSuccess'), 'success');
@@ -165,10 +182,11 @@ export function ReticulumDiagnosticsSection({
       if (kind === 'restart_stack') {
         setBusyKey(row.id);
         try {
-          await restartReticulumStack({
+          const restartRes = await restartReticulumStack({
             onRefresh: () => Promise.resolve(onRefreshDiagnostics?.()),
             logTag: 'ReticulumDiagnosticsSection',
           });
+          reportRestartResult(restartRes);
         } finally {
           setBusyKey(null);
         }
@@ -194,13 +212,22 @@ export function ReticulumDiagnosticsSection({
         await runRepair(['apply_preset'], row.id);
       }
     },
-    [onNavigateToConnection, onRefreshDiagnostics, requestInterfaceEdit, runDisable, runRepair],
+    [
+      onNavigateToConnection,
+      onRefreshDiagnostics,
+      reportRestartResult,
+      requestInterfaceEdit,
+      runDisable,
+      runRepair,
+    ],
   );
 
   if (reticulumRows.length === 0) {
     return (
       <div className={`rounded-xl border p-4 ${meshHealth.bg}`}>
-        <p className={`text-sm font-semibold ${meshHealth.textColor}`}>{t(meshHealth.labelKey)}</p>
+        <p className={`text-sm font-semibold ${meshHealth.textColor}`}>
+          {t(asAppTranslationKey(meshHealth.labelKey))}
+        </p>
         <p className="text-muted mt-1 text-xs">{t('diagnosticsPanel.reticulum.noIssues')}</p>
       </div>
     );
@@ -214,7 +241,9 @@ export function ReticulumDiagnosticsSection({
   return (
     <div className="space-y-4">
       <div className={`rounded-xl border p-4 ${meshHealth.bg}`}>
-        <p className={`text-sm font-semibold ${meshHealth.textColor}`}>{t(meshHealth.labelKey)}</p>
+        <p className={`text-sm font-semibold ${meshHealth.textColor}`}>
+          {t(asAppTranslationKey(meshHealth.labelKey))}
+        </p>
         <p className="text-muted mt-1 text-xs">
           {t('diagnosticsPanel.reticulum.summary', {
             errors: errorCount,
@@ -242,21 +271,31 @@ export function ReticulumDiagnosticsSection({
                   <tr className={DIAGNOSTICS_SEVERITY_HEADER[severity]}>
                     <td colSpan={4} className="px-4 py-1.5 text-xs font-semibold uppercase">
                       <SeverityIcon severity={severity} />{' '}
-                      {t(severityHeaderKey(severity, groupRows.length), {
+                      {t(asAppTranslationKey(severityHeaderKey(severity, groupRows.length)), {
                         count: groupRows.length,
                       })}
                     </td>
                   </tr>
                   {groupRows.map((row) => {
                     const category = remedyCategoryForRow(row);
-                    const repairKind = row.reticulumRepairKind;
+                    const rawRepairKind = row.reticulumRepairKind;
+                    const repairKind =
+                      rawRepairKind === 'disable' && !row.reticulumInterfaceId
+                        ? undefined
+                        : rawRepairKind;
+                    const paramName =
+                      typeof row.causeI18n?.params?.name === 'string' &&
+                      row.causeI18n.params.name.trim()
+                        ? row.causeI18n.params.name
+                        : undefined;
+                    const interfaceLabel =
+                      paramName ??
+                      (row.reticulumInterfaceId
+                        ? (/"([^"]+)"/.exec(row.cause)?.[1] ?? t('common.emDash'))
+                        : t('diagnosticsPanel.reticulum.stackScope'));
                     return (
                       <tr key={row.id} className="hover:bg-secondary-dark/50">
-                        <td className="text-ink-200 px-4 py-2.5">
-                          {row.reticulumInterfaceId
-                            ? (/"([^"]+)"/.exec(row.cause)?.[1] ?? t('common.emDash'))
-                            : t('diagnosticsPanel.reticulum.stackScope')}
-                        </td>
+                        <td className="text-ink-200 px-4 py-2.5">{interfaceLabel}</td>
                         <td
                           className={`px-4 py-2.5 text-xs ${DIAGNOSTICS_SEVERITY_TEXT[severity]}`}
                         >
@@ -302,7 +341,11 @@ export function ReticulumDiagnosticsSection({
                           <span
                             className={`text-2xs inline-block rounded px-2 py-0.5 font-medium whitespace-nowrap ${DIAGNOSTICS_CATEGORY_STYLES[category]}`}
                           >
-                            {t(`diagnosticsPanel.reticulum.remedy.${category.toLowerCase()}`)}
+                            {t(
+                              asAppTranslationKey(
+                                `diagnosticsPanel.reticulum.remedy.${category.toLowerCase()}`,
+                              ),
+                            )}
                           </span>
                         </td>
                         <td className="px-4 py-2.5">

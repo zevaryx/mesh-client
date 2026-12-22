@@ -62,8 +62,6 @@ import {
 export {
   MESHCORE_CHANNEL_RF_DEDUP_WINDOW_MS,
   MESHCORE_CROSS_TRANSPORT_DEDUP_WINDOW_MS,
-  MESHCORE_DM_RF_DEDUP_WINDOW_MS,
-  MESHCORE_ROOM_POST_DEDUP_WINDOW_MS,
   MESHCORE_TAPBACK_ECHO_DEDUP_WINDOW_MS,
 } from '../../lib/timeConstants';
 import type { ChatMessage, DeviceState, MeshNode } from '../../lib/types';
@@ -72,8 +70,6 @@ import type { ChatMessage, DeviceState, MeshNode } from '../../lib/types';
 export function meshcoreDmAckKeyU32(crc: number): number {
   return crc >>> 0;
 }
-
-export { MESHCORE_DM_ACK_TIMEOUT_MIN_MS } from '../../lib/timeConstants';
 
 /** Register pending DM ACK under every JS number the stack might use for the same CRC (signed vs unsigned). */
 export function meshcorePendingDmAckMapKeys(ackCrc: number): number[] {
@@ -95,6 +91,11 @@ export interface PendingDmAckEntry {
   destNodeId?: number;
   /** Path hash of the route used for this send (empty string = flood). */
   pathHash?: string;
+  /**
+   * SQLite bucket the outbound row was saved under, bound at send time so an ACK, timeout or
+   * cancel after a mesh-profile switch still updates the sending profile's copy.
+   */
+  dbIdentityId?: string;
 }
 
 export function meshcoreContactRawFromDevice(c: MeshCoreContactRaw): MeshCoreContactRaw {
@@ -144,9 +145,14 @@ export function isMeshcoreRoomChatMessage(msg: {
   return msg.roomServerId != null || msg.channel === MESHCORE_ROOM_MESSAGE_CHANNEL;
 }
 
+/**
+ * `identityId` is the mesh-profile bucket the row is saved under. It is required: main refuses
+ * a row without one, so a caller that left it out lost the message.
+ */
 export function messageToDbRow(
   msg: ChatMessage,
-  radioNodeId?: number | null,
+  radioNodeId: number | null | undefined,
+  identityId: string,
 ): Parameters<typeof window.electronAPI.db.saveMeshcoreMessage>[0] {
   const received_via =
     msg.receivedVia === 'rf' || msg.receivedVia === 'mqtt' || msg.receivedVia === 'both'
@@ -161,9 +167,11 @@ export function messageToDbRow(
   }
   const channel_idx = meshcoreMessageChannelIndex(msg.channel, msg.to, msg.roomServerId);
   return {
+    identity_id: identityId,
     sender_id,
     sender_name: msg.sender_name ?? null,
     payload: msg.payload,
+    meshcore_wire_text: msg.meshcoreWireText ?? null,
     channel_idx,
     local_order: msg.localOrder ?? null,
     received_at: msg.receivedAt ?? null,
@@ -198,7 +206,7 @@ export const MESHCORE_INIT_TIMEOUT_MS = 60_000;
 /** Companion Ok/Err for `sendFloodAdvert` — meshcore.js has no internal timeout. */
 export const MESHCORE_SEND_FLOOD_ADVERT_TIMEOUT_MS = 25_000;
 /** Companion Ok/Err for `removeContact` — meshcore.js has no internal timeout. */
-export const MESHCORE_REMOVE_CONTACT_TIMEOUT_MS = 25_000;
+const MESHCORE_REMOVE_CONTACT_TIMEOUT_MS = 25_000;
 /** Base wait for PathUpdated (129) after a flood advert when priming trace route. */
 export const MESHCORE_TRACE_PRIME_WAIT_BASE_MS = 15_000;
 /** Per-hop add-on for {@link computeMeshcoreTracePrimeWaitMs}. */
@@ -615,15 +623,6 @@ function meshcoreRoomPostContentMatch(
  * Strict sender match only — Unknown↔named bridging is handled by
  * {@link findMeshcoreRoomPostDuplicate} when exactly one resolved candidate exists.
  */
-export function meshcoreRoomPostMatch(
-  existing: ChatMessage,
-  incoming: ChatMessage,
-  windowMs: number = MESHCORE_ROOM_POST_DEDUP_WINDOW_MS,
-): boolean {
-  if (!meshcoreRoomPostContentMatch(existing, incoming, windowMs)) return false;
-  return meshcoreSenderMatchesForDedup(existing, incoming);
-}
-
 /**
  * Find a room post duplicate to merge with `incoming`.
  * Ambiguous Unknown/`sender_id` 0 may attach to a resolved twin only when content
@@ -860,6 +859,10 @@ export function buildMeshcoreNodeMapFromDb(
       hops_away: row.hops_away ?? undefined,
       // Preserve DB radio membership so QR re-import does not force on_radio:0.
       ...(row.on_radio === 1 ? { on_radio: true } : row.on_radio === 0 ? { on_radio: false } : {}),
+      ...(/^[0-9a-fA-F]{64}$/.test(row.public_key) &&
+      !meshcoreIsSyntheticPlaceholderPubKeyHex(row.public_key)
+        ? { public_key_hex: row.public_key.toLowerCase() }
+        : {}),
     };
     initial.set(row.node_id, node);
   }
@@ -896,6 +899,8 @@ export interface MeshcoreMessageDbRow {
   sender_id: number | null;
   sender_name: string | null;
   payload: string;
+  /** Exact MeshCore payload sent on air; null for incoming/legacy rows. */
+  meshcore_wire_text?: string | null;
   channel_idx: number;
   timestamp: number;
   status: string;
@@ -959,7 +964,8 @@ export async function resolveMeshcoreNodePubKey(
   if (storePublicKey && meshcorePubKeyMatchesNodeId(storePublicKey, nodeId)) return storePublicKey;
 
   try {
-    const contact = (await window.electronAPI.db.getMeshcoreContactById(nodeId)) as
+    // Any profile's row: the node id is derived from the key, and the match is checked below.
+    const contact = (await window.electronAPI.db.getMeshcoreContactById(null, nodeId)) as
       Pick<MeshcoreContactDbRow, 'public_key'> | null | undefined;
     if (contact?.public_key) {
       const fromDb = meshcoreFullPubKeyBytesFromContactDbHex(contact.public_key);
@@ -1016,11 +1022,14 @@ export interface MergeMeshcoreDbContactsRefs {
 
 /** Merge persisted SQLite contacts into an in-memory node map (off-radio imports, favorited flags). */
 export async function mergeMeshcoreContactsFromDbIntoNodeMap(
+  identityId: string,
   nextNodes: Map<number, MeshNode>,
   prevSnap: Map<number, MeshNode>,
   refs: MergeMeshcoreDbContactsRefs,
 ): Promise<void> {
-  const dbContacts = (await window.electronAPI.db.getMeshcoreContacts()) as MeshcoreContactDbRow[];
+  const dbContacts = (await window.electronAPI.db.getMeshcoreContacts(
+    identityId,
+  )) as MeshcoreContactDbRow[];
   for (const row of dbContacts) {
     if (refs.pubKeyByNodeId.has(row.node_id)) continue;
     const bytes = meshcoreFullPubKeyBytesFromContactDbHex(row.public_key);
@@ -1189,6 +1198,7 @@ export function mapMeshcoreDbRowsToChatMessages(rows: MeshcoreMessageDbRow[]): C
       replyPreviewText: typeof r.reply_preview_text === 'string' ? r.reply_preview_text : undefined,
       replyPreviewSender:
         typeof r.reply_preview_sender === 'string' ? r.reply_preview_sender : undefined,
+      meshcoreWireText: typeof r.meshcore_wire_text === 'string' ? r.meshcore_wire_text : undefined,
       rxHops: coerceOptionalDbInt(r.rx_hops),
       ...(() => {
         const bytes = coerceOptionalDbInt(r.rx_path_hash_bytes);

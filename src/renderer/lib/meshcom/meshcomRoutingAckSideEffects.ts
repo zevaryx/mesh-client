@@ -19,6 +19,8 @@ import type { IdentityId } from '../types';
 import { meshcomCallForNodeId } from './meshcomCallRegistry';
 import { normalizeMeshcomCallsign } from './meshcomCallsign';
 import { meshcomRoutingAckMatchesOutbound } from './meshcomFwMsgId';
+import { recordMeshcomPeerAck } from './meshcomPeerAckCoverage';
+import { meshcomPersistIdentityId } from './meshcomPersistIdentity';
 
 /** FAQ: undelivered DM after ~6 minutes. */
 export const MESHCOM_DM_ACK_TIMEOUT_MS = 6 * MS_PER_MINUTE;
@@ -68,11 +70,10 @@ function meshcomDmPeerBoundForAck(
   );
 }
 
-function rowEligibleForRoutingAck(
-  row: { status?: string; to?: number; channelIndex?: number },
+function rowMatchesRoutingAckPeer(
+  row: { to?: number; channelIndex?: number },
   payload: MeshtasticRoutingAckEvent,
 ): boolean {
-  if (row.status !== 'sending' && row.status !== 'failed') return false;
   if (!isMeshcomDmRow(row)) return true;
   if (payload.from != null && row.to != null && payload.from >>> 0 !== row.to >>> 0) {
     return false;
@@ -81,14 +82,35 @@ function rowEligibleForRoutingAck(
   return true;
 }
 
+/** Settle status only while in flight / previously failed. */
+function rowEligibleForRoutingAckSettle(
+  row: { status?: string; to?: number; channelIndex?: number },
+  payload: MeshtasticRoutingAckEvent,
+): boolean {
+  if (row.status !== 'sending' && row.status !== 'failed') return false;
+  return rowMatchesRoutingAckPeer(row, payload);
+}
+
+/** Coverage can accumulate after the first settle (already `acked`). */
+function rowEligibleForRoutingAckCoverage(
+  row: { status?: string; to?: number; channelIndex?: number },
+  payload: MeshtasticRoutingAckEvent,
+): boolean {
+  if (row.status !== 'sending' && row.status !== 'failed' && row.status !== 'acked') return false;
+  return rowMatchesRoutingAckPeer(row, payload);
+}
+
 function resolveOutboundRowForRoutingAck(
   identityId: IdentityId,
   requestId: number,
   payload: MeshtasticRoutingAckEvent,
-): { messageId: string; row: { status?: string; to?: number; channelIndex?: number } } | null {
+): {
+  messageId: string;
+  row: { status?: string; to?: number; channelIndex?: number; timestamp?: number };
+} | null {
   const candidates: {
     messageId: string;
-    row: { status?: string; to?: number; channelIndex?: number };
+    row: { status?: string; to?: number; channelIndex?: number; timestamp?: number };
     exactStorageId: boolean;
   }[] = [];
 
@@ -98,7 +120,7 @@ function resolveOutboundRowForRoutingAck(
   const bucket = messages[identityId];
 
   for (const [messageId, row] of Object.entries(bucket)) {
-    if (!rowEligibleForRoutingAck(row, payload)) continue;
+    if (!rowEligibleForRoutingAckCoverage(row, payload)) continue;
     const pkt = Number.parseInt(messageId, 10);
     if (!Number.isFinite(pkt)) continue;
     if (!meshcomRoutingAckMatchesOutbound(pkt >>> 0, requestId)) continue;
@@ -110,12 +132,39 @@ function resolveOutboundRowForRoutingAck(
   }
 
   if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    return { messageId: candidates[0].messageId, row: candidates[0].row };
+  }
+
+  const newestByTimestamp = <T extends { row: { timestamp?: number } }>(rows: T[]): T => {
+    let newest = rows[0];
+    for (const candidate of rows) {
+      if ((candidate.row.timestamp ?? 0) > (newest.row.timestamp ?? 0)) newest = candidate;
+    }
+    return newest;
+  };
+
+  // Prefer settle-eligible (sending/failed) over already-acked coverage-only rows so an older
+  // acked exact-id cannot block a late ACK from settling a newer failed/sending peer row.
+  const settleEligible = candidates.filter(
+    (c) => c.row.status === 'sending' || c.row.status === 'failed',
+  );
+  if (settleEligible.length > 0) {
+    const pending = settleEligible.filter((c) => c.row.status === 'sending');
+    if (pending.length > 0) {
+      const newest = newestByTimestamp(pending);
+      return { messageId: newest.messageId, row: newest.row };
+    }
+    const exactFailed = settleEligible.find((c) => c.exactStorageId);
+    if (exactFailed) return { messageId: exactFailed.messageId, row: exactFailed.row };
+    const newestFailed = newestByTimestamp(settleEligible);
+    return { messageId: newestFailed.messageId, row: newestFailed.row };
+  }
 
   const exact = candidates.find((c) => c.exactStorageId);
   if (exact) return { messageId: exact.messageId, row: exact.row };
 
-  const pending = candidates.find((c) => c.row.status === 'sending');
-  return pending ?? candidates[0];
+  return { messageId: candidates[0].messageId, row: candidates[0].row };
 }
 
 /**
@@ -134,7 +183,7 @@ function persistMeshcomTerminalStatus(
 ): void {
   void window.electronAPI.db
     .updateMeshcomMessageStatus({
-      identity_id: identityId,
+      identity_id: meshcomPersistIdentityId(),
       msg_id: messageId,
       status,
     })
@@ -171,10 +220,6 @@ export function scheduleMeshcomDmAckTimeout(identityId: IdentityId, messageId: s
 }
 
 /** Cancel a pending DM ACK timer (tests / successful ACK). */
-export function cancelMeshcomDmAckTimeout(identityId: IdentityId, messageId: string): void {
-  clearDmAckTimer(identityId, messageId);
-}
-
 /** Clear all pending MeshCom DM ACK timers (tests). */
 export function clearAllMeshcomDmAckTimeouts(): void {
   for (const timer of pendingDmTimers.values()) clearTimeout(timer);
@@ -189,12 +234,28 @@ export function attachMeshcomRoutingAckSideEffects(identityId: IdentityId): () =
     const { messageId, row } = resolved;
 
     clearDmAckTimer(identityId, messageId);
+    const from = payload.from;
+    const peerName =
+      from != null && from > 0
+        ? payload.attributionCall?.trim() || meshcomCallForNodeId(from) || undefined
+        : undefined;
+    const recordPeerCoverage = (): void => {
+      if (!payload.isAck || from == null || from <= 0) return;
+      recordMeshcomPeerAck({ identityId, messageId, nodeId: from, name: peerName });
+    };
+
+    // Coverage-only fallback: already-completed (acked) rows when nothing is settle-eligible.
+    if (!rowEligibleForRoutingAckSettle(row, payload)) {
+      if (row.status === 'acked') recordPeerCoverage();
+      return;
+    }
     updateMeshtasticDeliveryMeta(identityId, messageId, {
       ackProofStatus: meshcomAckProofStatus(payload.isAck),
     });
     if (payload.isAck) {
       if (row.status === 'sending' || row.status === 'failed') {
         settleOutboundStatus(identityId, messageId, 'acked');
+        recordPeerCoverage();
       }
     } else if (row.status === 'sending') {
       settleOutboundStatus(identityId, messageId, 'failed');

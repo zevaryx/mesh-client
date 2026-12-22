@@ -36,6 +36,9 @@ export default tseslint.config(
       'coverage/**',
       'playwright-report/**',
       'test-results/**',
+      // Semgrep rule regression fixtures intentionally contain bad patterns.
+      'scripts/semgrep-tests/**',
+      'scripts/semgrep-tests-run/**',
     ],
   },
 
@@ -103,6 +106,10 @@ export default tseslint.config(
       // this typescript-eslint 8.73 strictTypeChecked rule cannot prove. Keep off until the
       // rule can treat known factories as constructed, or call sites are reshaped.
       '@typescript-eslint/no-unsafe-class-instance-assignment': 'off',
+      // Meshtastic's AdminMessage union marks one payloadVariant arm deprecated, which
+      // typescript-eslint 8.74 cannot narrow by `case`. Those SDK construction sites carry
+      // targeted disables so the rule stays on for every other deprecated API.
+      '@typescript-eslint/no-deprecated': 'error',
       '@typescript-eslint/restrict-template-expressions': 'off',
       '@typescript-eslint/unbound-method': 'off',
       // React event handlers often return Promise<void>; void-return check is too strict for JSX attrs.

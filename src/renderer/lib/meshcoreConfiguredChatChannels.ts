@@ -21,6 +21,15 @@ function channelSecretHex(secret: Uint8Array): string {
     .join('');
 }
 
+/** True when the slot holds a real 16-byte PSK (not the firmware all-zero unset key). */
+export function isMeshcoreChannelSecretConfigured(secret: Uint8Array | undefined): boolean {
+  return (
+    secret instanceof Uint8Array &&
+    secret.length === 16 &&
+    channelSecretHex(secret) !== MESHCORE_UNCONFIGURED_CHANNEL_SECRET_HEX
+  );
+}
+
 function asMeshcoreChatChannelSources(channels: readonly unknown[]): MeshcoreChatChannelSource[] {
   const out: MeshcoreChatChannelSource[] = [];
   for (const ch of channels) {
@@ -40,14 +49,7 @@ export function meshcoreConfiguredChatChannels(
 ): { index: number; name: string }[] {
   return dedupeChannelPillsByIndex(
     asMeshcoreChatChannelSources(channels)
-      .filter((ch) => {
-        const secret = ch.secret;
-        return (
-          secret instanceof Uint8Array &&
-          secret.length === 16 &&
-          channelSecretHex(secret) !== MESHCORE_UNCONFIGURED_CHANNEL_SECRET_HEX
-        );
-      })
+      .filter((ch) => isMeshcoreChannelSecretConfigured(ch.secret))
       .map((ch) => ({ index: ch.index, name: ch.name })),
   );
 }
@@ -56,4 +58,17 @@ export function meshcoreConfiguredChannelIndexSet(
   channels: readonly unknown[],
 ): ReadonlySet<number> {
   return new Set(meshcoreConfiguredChatChannels(channels).map((c) => c.index));
+}
+
+/**
+ * Chat unread slots: live configured secrets when present, otherwise the chip list.
+ * Restored disconnected chips have names and indices only (no secrets on disk).
+ */
+export function meshcoreChatConfiguredChannelIndices(
+  sources: readonly unknown[] | undefined,
+  channels: readonly { index: number }[],
+): ReadonlySet<number> {
+  const fromSources = meshcoreConfiguredChannelIndexSet(sources ?? []);
+  if (fromSources.size > 0) return fromSources;
+  return new Set(channels.map((ch) => ch.index));
 }

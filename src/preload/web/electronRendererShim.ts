@@ -35,9 +35,9 @@ import { installHeadlessFileTransfer } from './headlessFileTransfer';
 import { installInsecureContextFallbacks } from './insecureContextFallbacks';
 import { createWebSerialPolyfill, type WebSerialPolyfill } from './webSerialPolyfill';
 
-type IpcListener = (event: IpcRendererEventLike, ...args: unknown[]) => void;
+export type IpcListener = (event: IpcRendererEventLike, ...args: unknown[]) => void;
 
-interface IpcRendererEventLike {
+export interface IpcRendererEventLike {
   sender: unknown;
 }
 

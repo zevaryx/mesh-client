@@ -10,7 +10,12 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 
-type ToastType = 'success' | 'error' | 'warning' | 'info' | 'emergency';
+import { getHelpTopic } from '@/shared/helpTopics';
+import type { MeshProtocol } from '@/shared/meshProtocol';
+
+import { requestOpenTroubleshoot } from '../lib/openTroubleshootRequest';
+
+export type ToastType = 'success' | 'error' | 'warning' | 'info' | 'emergency';
 
 const TOAST_ICON: Record<ToastType, typeof Info> = {
   success: CircleCheck,
@@ -31,10 +36,18 @@ interface Toast {
   type: ToastType;
   duration: number;
   action?: ToastAction;
+  secondaryAction?: ToastAction;
+  helpTopicId?: string;
+  protocol?: MeshProtocol;
 }
 
 export interface PushAppToastOptions {
   action?: ToastAction;
+  secondaryAction?: ToastAction;
+  /** When set and secondaryAction is omitted, auto-attach Troubleshoot. */
+  helpTopicId?: string;
+  /** Protocol that produced the error (Troubleshoot context when opening from the toast). */
+  protocol?: MeshProtocol;
 }
 
 interface ToastContextValue {
@@ -80,7 +93,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const addToast = useCallback(
     (message: string, type: ToastType = 'info', duration = 4000, options?: PushAppToastOptions) => {
       const id = nextIdRef.current++;
-      setToasts((prev) => [...prev, { id, message, type, duration, action: options?.action }]);
+      setToasts((prev) => [
+        ...prev,
+        {
+          id,
+          message,
+          type,
+          duration,
+          action: options?.action,
+          secondaryAction: options?.secondaryAction,
+          ...(options?.helpTopicId && !options.secondaryAction
+            ? { helpTopicId: options.helpTopicId, protocol: options.protocol }
+            : {}),
+        },
+      ]);
     },
     [],
   );
@@ -130,12 +156,13 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
 
   useEffect(() => {
     // Slide in
-    requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
       setVisible(true);
     });
     // Auto-dismiss
     timerRef.current = setTimeout(dismiss, toast.duration);
     return () => {
+      cancelAnimationFrame(rafId);
       clearTimeout(timerRef.current);
       clearTimeout(dismissTimerRef.current);
     };
@@ -152,6 +179,22 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
   }[toast.type];
 
   const liveRole = toast.type === 'error' || toast.type === 'emergency' ? 'alert' : 'status';
+
+  const helpSecondary: ToastAction | undefined =
+    !toast.secondaryAction && toast.helpTopicId
+      ? {
+          label: t('help.toastTroubleshoot'),
+          onClick: () => {
+            const topicId = toast.helpTopicId!;
+            requestOpenTroubleshoot({
+              topicId,
+              tab: getHelpTopic(topicId) ? 'browse' : 'now',
+              protocol: toast.protocol,
+            });
+          },
+        }
+      : undefined;
+  const secondaryAction = toast.secondaryAction ?? helpSecondary;
 
   return (
     <div
@@ -174,6 +217,19 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
           className="ml-1 shrink-0 rounded border border-current/40 px-2 py-0.5 text-xs font-medium hover:bg-white/10"
         >
           {toast.action.label}
+        </button>
+      ) : null}
+      {secondaryAction ? (
+        <button
+          type="button"
+          onClick={() => {
+            secondaryAction.onClick();
+            dismiss();
+          }}
+          aria-label={secondaryAction.label}
+          className="ml-1 shrink-0 rounded border border-current/40 px-2 py-0.5 text-xs font-medium hover:bg-white/10"
+        >
+          {secondaryAction.label}
         </button>
       ) : null}
       <button

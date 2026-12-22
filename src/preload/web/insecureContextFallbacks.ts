@@ -12,7 +12,7 @@
  */
 
 /** The part of `window.crypto` used here. */
-interface CryptoLike {
+export interface CryptoLike {
   getRandomValues(array: Uint8Array<ArrayBuffer>): unknown;
   randomUUID?: () => string;
 }

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import type { IpcMain, IpcMainInvokeEvent } from 'electron';
+import type { IpcMainInvokeEvent } from 'electron';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
@@ -23,23 +23,20 @@ vi.mock('electron', () => ({
   },
 }));
 
-vi.mock('../db-ipc-lifecycle', () => ({
-  getDbForIpc: vi.fn(() => null),
-  finishDbIpcHandler: vi.fn((_channel: string, err: unknown) => {
-    throw err;
-  }),
-}));
-
 vi.mock('../validate-ipc-sender', () => ({
   assertIpcSender: vi.fn(),
 }));
 
+import {
+  RETICULUM_MESSAGE_ID_MAX_CHARS,
+  RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS,
+} from '../../shared/reticulumMessageSaveLimits';
 import { NodeSqliteDB } from '../db-compat';
-import { getDbForIpc } from '../db-ipc-lifecycle';
 import { runSchemaUpgrade } from '../db-schema-sync';
 import { getReticulumAttachmentsDir } from '../reticulum-attachment-path';
 import {
   BLOCKED_CONTACTS_IMPORT_MAX,
+  pruneReticulumMessagesByCountOn,
   registerReticulumDbIpcHandlers,
   RETICULUM_ATTACHMENTS_JSON_MAX_CHARS,
   sanitizeAttachmentsJsonForDb,
@@ -47,7 +44,19 @@ import {
 
 type IpcHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
-const getDbForIpcMock = vi.mocked(getDbForIpc);
+const getDbForIpcMock = vi.fn((): NodeSqliteDB | null => null);
+const finishDbIpcHandlerMock = vi.fn((_channel: string, err: unknown) => {
+  throw err;
+});
+
+function registerHandlers(ipcMain: { handle(channel: string, fn: IpcHandler): void }) {
+  registerReticulumDbIpcHandlers({
+    assertIpcSender: () => {},
+    ipcMain,
+    getDbForIpc: getDbForIpcMock,
+    finishDbIpcHandler: finishDbIpcHandlerMock,
+  });
+}
 
 afterAll(() => {
   rmSync(testUserDataDir, { recursive: true, force: true });
@@ -75,12 +84,10 @@ describe('reticulum-db-handlers validation', () => {
   const event = {} as IpcMainInvokeEvent;
 
   beforeAll(() => {
-    registerReticulumDbIpcHandlers({
-      ipcMain: {
-        handle(channel: string, fn: IpcHandler) {
-          handlers.set(channel, fn);
-        },
-      } as unknown as IpcMain,
+    registerHandlers({
+      handle(channel: string, fn: IpcHandler) {
+        handlers.set(channel, fn);
+      },
     });
   });
 
@@ -175,12 +182,10 @@ describe('reticulum destination / activity prune IPC', () => {
   let db: NodeSqliteDB | undefined;
 
   beforeAll(() => {
-    registerReticulumDbIpcHandlers({
-      ipcMain: {
-        handle(channel: string, fn: IpcHandler) {
-          handlers.set(channel, fn);
-        },
-      } as unknown as IpcMain,
+    registerHandlers({
+      handle(channel: string, fn: IpcHandler) {
+        handlers.set(channel, fn);
+      },
     });
   });
 
@@ -241,6 +246,65 @@ describe('reticulum destination / activity prune IPC', () => {
     expect(result.changes).toBe(1);
   });
 
+  it('deleteReticulumDestinationsByAge clamps fractional days to one instead of zero', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    insertDestination('e1'.repeat(16), nowSec - 12 * 3600);
+    const result = handlers.get('db:deleteReticulumDestinationsByAge')?.(event, 0.5) as {
+      changes: number;
+    };
+    expect(result.changes).toBe(0);
+    const rows = db!.prepareOnce('SELECT destination_hash FROM reticulum_destinations').all() as {
+      destination_hash: string;
+    }[];
+    expect(rows).toHaveLength(1);
+  });
+
+  it('pruneReticulumDestinationsByCount clamps fractional counts to one instead of zero', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    insertDestination('f1'.repeat(16), nowSec - 300);
+    insertDestination('f2'.repeat(16), nowSec - 200);
+    const result = handlers.get('db:pruneReticulumDestinationsByCount')?.(event, 0.5) as {
+      changes: number;
+    };
+    expect(result.changes).toBe(1);
+    const rows = db!
+      .prepareOnce('SELECT destination_hash FROM reticulum_destinations ORDER BY destination_hash')
+      .all() as { destination_hash: string }[];
+    expect(rows.map((r) => r.destination_hash)).toEqual(['f2'.repeat(16)]);
+  });
+
+  it('pruneReticulumMessagesByCountOn keeps newest receipts per identity, not sender timestamps', () => {
+    const insert = db!.prepareOnce(
+      `INSERT INTO reticulum_messages (identity_id, sender_id, payload, timestamp, received_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    const now = Date.now();
+    insert.run('identity-a', 'sender', 'new-arrival-old-clock', 1, now);
+    insert.run(
+      'identity-a',
+      'sender',
+      'old-arrival-future-clock',
+      2_000_000_000_000,
+      now - 3_600_000,
+    );
+    expect(pruneReticulumMessagesByCountOn(db!, 1)).toBe(1);
+    const aRows = db!
+      .prepareOnce("SELECT payload FROM reticulum_messages WHERE identity_id = 'identity-a'")
+      .all() as { payload: string }[];
+    expect(aRows.map((r) => r.payload)).toEqual(['new-arrival-old-clock']);
+
+    insert.run('identity-b', 'sender', 'b-older', 50, now - 1000);
+    insert.run('identity-b', 'sender', 'b-newer', 10, now);
+    expect(pruneReticulumMessagesByCountOn(db!, 1)).toBe(1);
+    const remaining = db!
+      .prepareOnce('SELECT identity_id, payload FROM reticulum_messages ORDER BY identity_id')
+      .all() as { identity_id: string; payload: string }[];
+    expect(remaining).toEqual([
+      { identity_id: 'identity-a', payload: 'new-arrival-old-clock' },
+      { identity_id: 'identity-b', payload: 'b-newer' },
+    ]);
+  });
+
   it('pruneReticulumDestinationsByCount deletes oldest non-favorited with last_heard', () => {
     const nowSec = Math.floor(Date.now() / 1000);
     insertDestination('11'.repeat(16), nowSec - 300);
@@ -265,6 +329,45 @@ describe('reticulum destination / activity prune IPC', () => {
       changes: number;
     };
     expect(result.changes).toBe(0);
+  });
+
+  it('saveReticulumMessage stores rows at the shared limits and refuses one character past them', () => {
+    // Inbound ingest reads the same limits to confirm mail this handler can never store.
+    const save = handlers.get('db:saveReticulumMessage');
+    const row = (overrides: Record<string, unknown>) => ({
+      identity_id: 'id-rt-limits',
+      sender_id: 'cc'.repeat(16),
+      payload: 'hello',
+      timestamp: 1_700_000_000_000,
+      ...overrides,
+    });
+    expect(
+      save?.(
+        event,
+        row({
+          payload: 'x'.repeat(RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS),
+          message_hash: 'a1'.repeat(32),
+        }),
+      ),
+    ).toEqual({ changes: 1 });
+    expect(
+      save?.(
+        event,
+        row({
+          sender_id: 's'.repeat(RETICULUM_MESSAGE_ID_MAX_CHARS),
+          message_hash: 'a2'.repeat(32),
+        }),
+      ),
+    ).toEqual({ changes: 1 });
+    expect(() =>
+      save?.(event, row({ payload: 'x'.repeat(RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS + 1) })),
+    ).toThrow('payload invalid');
+    expect(() =>
+      save?.(event, row({ sender_id: 's'.repeat(RETICULUM_MESSAGE_ID_MAX_CHARS + 1) })),
+    ).toThrow('sender_id invalid');
+    expect(() =>
+      save?.(event, row({ identity_id: 'i'.repeat(RETICULUM_MESSAGE_ID_MAX_CHARS + 1) })),
+    ).toThrow('identity_id invalid');
   });
 
   it('saveReticulumMessage does not demote delivered to sending', () => {
@@ -295,6 +398,41 @@ describe('reticulum destination / activity prune IPC', () => {
       )
       .get(identityId, messageHash) as { delivery_status: string };
     expect(row.delivery_status).toBe('delivered');
+  });
+
+  it('saveReticulumMessage persists delivery_attempts and next_delivery_attempt_at on existing rows', () => {
+    const identityId = 'id-rt-attempts';
+    const messageHash = 'ac'.repeat(32);
+    const save = handlers.get('db:saveReticulumMessage');
+    const base = {
+      identity_id: identityId,
+      sender_id: 'cc'.repeat(16),
+      sender_name: 'Me',
+      payload: 'retry me',
+      timestamp: 1_700_000_000_000,
+      message_hash: messageHash,
+      delivery_status: 'sending',
+    };
+    save?.(event, base);
+    save?.(event, {
+      ...base,
+      delivery_status: 'delivered',
+      delivery_attempts: 3,
+      next_delivery_attempt_at: 1_700_000_100_000,
+    });
+    save?.(event, { ...base, delivery_status: 'delivered' });
+    const row = db!
+      .prepareOnce(
+        'SELECT delivery_attempts, next_delivery_attempt_at FROM reticulum_messages WHERE identity_id = ? AND message_hash = ?',
+      )
+      .get(identityId, messageHash) as {
+      delivery_attempts: number;
+      next_delivery_attempt_at: number | null;
+    };
+    expect(row).toEqual({
+      delivery_attempts: 3,
+      next_delivery_attempt_at: 1_700_000_100_000,
+    });
   });
 
   it('saveReticulumMessage still allows failed → sending on retry', () => {
@@ -420,6 +558,71 @@ describe('reticulum destination / activity prune IPC', () => {
       ['message 2', 1_700_000_060_000],
       ['message 3', 1_700_000_120_000],
     ]);
+  });
+
+  it('clearReticulumDmMessages deletes only the targeted peer thread within the given identity', () => {
+    const save = handlers.get('db:saveReticulumMessage');
+    const clearDm = handlers.get('db:clearReticulumDmMessages');
+    const selfHash = '11'.repeat(16);
+    const peerHash = 'aa'.repeat(16);
+    const peerAliasHash = 'ab'.repeat(16);
+    const otherPeerHash = 'bb'.repeat(16);
+
+    save?.(event, {
+      identity_id: 'id-rns-dm',
+      sender_id: peerHash,
+      payload: 'from peer',
+      timestamp: 1000,
+      to_hash: selfHash,
+      message_hash: '01'.repeat(32),
+    });
+    save?.(event, {
+      identity_id: 'id-rns-dm',
+      sender_id: selfHash,
+      payload: 'to peer',
+      timestamp: 1001,
+      to_hash: peerHash.toUpperCase(),
+      message_hash: '02'.repeat(32),
+    });
+    save?.(event, {
+      identity_id: 'id-rns-dm',
+      sender_id: peerAliasHash,
+      payload: 'from alias',
+      timestamp: 1002,
+      to_hash: selfHash,
+      message_hash: '03'.repeat(32),
+    });
+    save?.(event, {
+      identity_id: 'id-rns-dm',
+      sender_id: otherPeerHash,
+      payload: 'other peer',
+      timestamp: 1003,
+      to_hash: selfHash,
+      message_hash: '04'.repeat(32),
+    });
+    save?.(event, {
+      identity_id: 'id-rns-other',
+      sender_id: peerHash,
+      payload: 'other identity',
+      timestamp: 1004,
+      to_hash: selfHash,
+      message_hash: '05'.repeat(32),
+    });
+
+    const res = clearDm?.(event, 'id-rns-dm', [peerHash, peerAliasHash, 'not-a-hash']) as {
+      changes: number;
+    };
+    expect(res).toEqual({ changes: 3 });
+
+    const remainingA = db!
+      .prepareOnce('SELECT payload FROM reticulum_messages WHERE identity_id = ? ORDER BY id ASC')
+      .all('id-rns-dm') as { payload: string }[];
+    expect(remainingA.map((r) => r.payload)).toEqual(['other peer']);
+
+    const remainingB = db!
+      .prepareOnce('SELECT payload FROM reticulum_messages WHERE identity_id = ? ORDER BY id ASC')
+      .all('id-rns-other') as { payload: string }[];
+    expect(remainingB.map((r) => r.payload)).toEqual(['other identity']);
   });
 
   it('searchReticulumMessages lists hits newest arrival first on both search paths', () => {
@@ -715,6 +918,23 @@ describe('reticulum destination / activity prune IPC', () => {
     expect(remaining[0]?.destination_hash).toBe('aa'.repeat(16));
   });
 
+  it('pruneReticulumIdentityActivityByAge clamps fractional days to one instead of zero', () => {
+    db!
+      .prepareOnce(
+        `INSERT INTO reticulum_identity_activity (destination_hash, aspect, identity_hash, last_seen, hops)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run('ab'.repeat(16), 'lxmf.delivery', null, Date.now() - 12 * 3600 * 1000, 1);
+    const result = handlers.get('db:pruneReticulumIdentityActivityByAge')?.(event, 0.5) as {
+      changes: number;
+    };
+    expect(result.changes).toBe(0);
+    const rows = db!
+      .prepareOnce('SELECT destination_hash FROM reticulum_identity_activity')
+      .all() as { destination_hash: string }[];
+    expect(rows).toHaveLength(1);
+  });
+
   it('getReticulumIdentityActivityByIdentity returns rows for that identity', () => {
     const identity = 'cc'.repeat(16);
     const other = 'dd'.repeat(16);
@@ -835,6 +1055,110 @@ describe('reticulum destination / activity prune IPC', () => {
     expect(rows.map((r) => r.aspect)).toEqual(['nomadnetwork.node']);
   });
 
+  it('setReticulumDestinationVerified upserts a row for a sidecar-discovered peer and drops it on revoke', () => {
+    const setVerified = handlers.get('db:setReticulumDestinationVerified');
+    const hash = 'ab'.repeat(16);
+    const identityHash = 'cd'.repeat(16);
+    const result = setVerified?.(event, {
+      destination_hash: hash,
+      verified: true,
+      identity_hash: identityHash,
+    }) as { changes: number };
+    expect(result.changes).toBe(1);
+    const row = db!
+      .prepareOnce('SELECT * FROM reticulum_destinations WHERE destination_hash = ?')
+      .get(hash) as Record<string, unknown>;
+    expect(row.verified).toBe(1);
+    expect(row.verified_identity_hash).toBe(identityHash);
+    expect(row.verified_at).toEqual(expect.any(Number));
+    const revoked = setVerified?.(event, {
+      destination_hash: hash,
+      verified: false,
+    }) as { changes: number };
+    expect(revoked.changes).toBe(1);
+    expect(
+      db!.prepareOnce('SELECT * FROM reticulum_destinations WHERE destination_hash = ?').get(hash),
+    ).toBeUndefined();
+  });
+
+  it('revoking verification keeps a peer row that has history', () => {
+    const setVerified = handlers.get('db:setReticulumDestinationVerified');
+    const upsert = handlers.get('db:upsertReticulumDestination');
+    const hash = 'ac'.repeat(16);
+    const identityHash = 'ce'.repeat(16);
+    upsert?.(event, { destination_hash: hash, display_name: 'Peer', last_heard: 1_700_000_000 });
+    setVerified?.(event, { destination_hash: hash, verified: true, identity_hash: identityHash });
+    setVerified?.(event, { destination_hash: hash, verified: false });
+    const row = db!
+      .prepareOnce('SELECT * FROM reticulum_destinations WHERE destination_hash = ?')
+      .get(hash) as Record<string, unknown>;
+    expect(row).toBeDefined();
+    expect(row.verified).toBe(0);
+    expect(row.verified_identity_hash).toBeNull();
+    expect(row.display_name).toBe('Peer');
+  });
+
+  it('pruneReticulumDestinationsByCount protects verified rows and ignores verification-only rows', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    insertDestination('61'.repeat(16), nowSec - 300);
+    insertDestination('62'.repeat(16), nowSec - 200);
+    insertDestination('63'.repeat(16), nowSec - 100);
+    db!
+      .prepareOnce(
+        `INSERT INTO reticulum_destinations (destination_hash, verified, verified_identity_hash, verified_at)
+         VALUES (?, 1, ?, ?)`,
+      )
+      .run('64'.repeat(16), 'ef'.repeat(16), Date.now());
+    const result = handlers.get('db:pruneReticulumDestinationsByCount')?.(event, 2) as {
+      changes: number;
+    };
+    // total heard=3 (verification-only row not counted), max=2 -> delete 1 oldest heard row.
+    expect(result.changes).toBe(1);
+    const remaining = db!
+      .prepareOnce('SELECT destination_hash FROM reticulum_destinations ORDER BY destination_hash')
+      .all() as { destination_hash: string }[];
+    expect(remaining.map((r) => r.destination_hash)).toEqual([
+      '62'.repeat(16),
+      '63'.repeat(16),
+      '64'.repeat(16),
+    ]);
+  });
+
+  it('pruneReticulumDestinationsByCount keeps a verified heard row over older unverified history', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    insertDestination('71'.repeat(16), nowSec - 300);
+    insertDestination('72'.repeat(16), nowSec - 200);
+    db!
+      .prepareOnce('UPDATE reticulum_destinations SET verified = 1 WHERE destination_hash = ?')
+      .run('71'.repeat(16));
+    const result = handlers.get('db:pruneReticulumDestinationsByCount')?.(event, 1) as {
+      changes: number;
+    };
+    // total heard=2, max=1 -> can delete only unverified row 72; verified 71 stays.
+    expect(result.changes).toBe(1);
+    const remaining = db!
+      .prepareOnce('SELECT destination_hash FROM reticulum_destinations ORDER BY destination_hash')
+      .all() as { destination_hash: string }[];
+    expect(remaining.map((r) => r.destination_hash)).toEqual(['71'.repeat(16)]);
+  });
+
+  it('deleteReticulumDestinationsByAge protects verified rows', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    insertDestination('81'.repeat(16), nowSec - 40 * 86_400);
+    insertDestination('82'.repeat(16), nowSec - 40 * 86_400);
+    db!
+      .prepareOnce('UPDATE reticulum_destinations SET verified = 1 WHERE destination_hash = ?')
+      .run('81'.repeat(16));
+    const result = handlers.get('db:deleteReticulumDestinationsByAge')?.(event, 30) as {
+      changes: number;
+    };
+    expect(result.changes).toBe(1);
+    const remaining = db!
+      .prepareOnce('SELECT destination_hash FROM reticulum_destinations')
+      .all() as { destination_hash: string }[];
+    expect(remaining.map((r) => r.destination_hash)).toEqual(['81'.repeat(16)]);
+  });
+
   it('upsertReticulumDestination normalizes hash casing into one row', () => {
     const upsert = handlers.get('db:upsertReticulumDestination');
     const mixed = 'AABBCCDDEEFF00112233445566778899';
@@ -903,6 +1227,29 @@ describe('reticulum destination / activity prune IPC', () => {
       .get(hash) as Record<string, unknown>;
     expect(row.is_contact).toBe(1);
     expect(row.last_heard).toBe(1_700_000_100);
+  });
+
+  it('upsertReticulumDestination keeps last_heard monotonic', () => {
+    const upsert = handlers.get('db:upsertReticulumDestination');
+    const hash = 'b1'.repeat(16);
+    upsert?.(event, { destination_hash: hash, last_heard: 1_700_000_200 });
+    upsert?.(event, { destination_hash: hash, last_heard: 1_700_000_100 });
+    upsert?.(event, { destination_hash: hash, last_heard: null });
+    expect(
+      (
+        db!
+          .prepareOnce('SELECT last_heard FROM reticulum_destinations WHERE destination_hash = ?')
+          .get(hash) as { last_heard: number }
+      ).last_heard,
+    ).toBe(1_700_000_200);
+    upsert?.(event, { destination_hash: hash, last_heard: 1_700_000_300 });
+    expect(
+      (
+        db!
+          .prepareOnce('SELECT last_heard FROM reticulum_destinations WHERE destination_hash = ?')
+          .get(hash) as { last_heard: number }
+      ).last_heard,
+    ).toBe(1_700_000_300);
   });
 
   it('deleteReticulumDestinationsByAge keeps is_contact rows', () => {
@@ -1013,12 +1360,10 @@ describe('reticulum remote address book + inbound policy IPC', () => {
   let db: NodeSqliteDB | undefined;
 
   beforeAll(() => {
-    registerReticulumDbIpcHandlers({
-      ipcMain: {
-        handle(channel: string, fn: IpcHandler) {
-          handlers.set(channel, fn);
-        },
-      } as unknown as IpcMain,
+    registerHandlers({
+      handle(channel: string, fn: IpcHandler) {
+        handlers.set(channel, fn);
+      },
     });
   });
 
@@ -1137,12 +1482,10 @@ describe('blocked contacts IPC', () => {
   let db: NodeSqliteDB | undefined;
 
   beforeAll(() => {
-    registerReticulumDbIpcHandlers({
-      ipcMain: {
-        handle(channel: string, fn: IpcHandler) {
-          handlers.set(channel, fn);
-        },
-      } as unknown as IpcMain,
+    registerHandlers({
+      handle(channel: string, fn: IpcHandler) {
+        handlers.set(channel, fn);
+      },
     });
   });
 

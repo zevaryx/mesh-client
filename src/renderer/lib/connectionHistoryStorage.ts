@@ -1,7 +1,11 @@
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
-import { removeRendererStorageItem, setRendererStorageItem } from '@/renderer/lib/rendererStorage';
+import { setRendererStorageItem } from '@/renderer/lib/rendererStorage';
 import { parseConnectHostPort } from '@/shared/connectHost';
-import { MESHCOM_EXTUDP_PORT, MESHCOM_KISS_TCP_PORT } from '@/shared/meshcomConstants';
+import {
+  MESHCOM_EXTUDP_PORT,
+  MESHCOM_KISS_TCP_PORT,
+  MESHCOM_NETCONSOLE_PORT,
+} from '@/shared/meshcomConstants';
 
 import {
   clearLastConnection,
@@ -49,12 +53,10 @@ export function isConnectionHistoryProtocol(
 }
 
 /** Default port matching connection dispatch when the stored address omits one. */
-export function defaultPortForConnectionHistory(
-  type: ConnectionType,
-  protocol?: MeshProtocol,
-): number {
+function defaultPortForConnectionHistory(type: ConnectionType, protocol?: MeshProtocol): number {
   if (type === 'tcp') return MESHTASTIC_NATIVE_TCP_PORT;
   if (type === 'udp') return MESHCOM_EXTUDP_PORT;
+  if (type === 'netconsole') return MESHCOM_NETCONSOLE_PORT;
   if (type === 'http') {
     if (protocol === 'meshcore') return MESHCORE_COMPANION_TCP_PORT;
     if (protocol === 'meshcom') return MESHCOM_KISS_TCP_PORT;
@@ -77,7 +79,7 @@ export function connectionHistoryIdentityKey(
     const id = (conn.serialPortId ?? '').trim();
     return id ? `serial:${id}` : null;
   }
-  // Remaining: http | tcp | udp
+  // Remaining: http | tcp | udp | netconsole
   const addr = (conn.httpAddress ?? '').trim();
   if (!addr) return null;
   const { host, port } = parseConnectHostPort(
@@ -126,13 +128,21 @@ function bleHistoryEntriesConflict(a: LastConnection, b: LastConnection): boolea
 }
 
 function isConnectionType(v: unknown): v is ConnectionType {
-  return v === 'ble' || v === 'serial' || v === 'http' || v === 'tcp' || v === 'udp';
+  return (
+    v === 'ble' ||
+    v === 'serial' ||
+    v === 'http' ||
+    v === 'tcp' ||
+    v === 'udp' ||
+    v === 'netconsole'
+  );
 }
 
 /** True when a legacy lastConnection has typed fields safe for identity-key derivation. */
 export function isValidLastConnectionForHistory(last: LastConnection): boolean {
   if (!isConnectionType(last.type)) return false;
   if (last.httpAddress !== undefined && typeof last.httpAddress !== 'string') return false;
+  if (last.deviceName !== undefined && typeof last.deviceName !== 'string') return false;
   if (last.bleDeviceId !== undefined && typeof last.bleDeviceId !== 'string') return false;
   if (last.bleDeviceName !== undefined && typeof last.bleDeviceName !== 'string') return false;
   if (last.bleMac !== undefined && typeof last.bleMac !== 'string') return false;
@@ -141,29 +151,47 @@ export function isValidLastConnectionForHistory(last: LastConnection): boolean {
   return connectionHistoryIdentityKey(last) != null;
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string';
+}
+
+function isOptionalNumber(value: unknown): boolean {
+  return value === undefined || typeof value === 'number';
+}
+
 function isStoredSavedConnection(v: unknown): v is SavedConnection {
   if (!v || typeof v !== 'object') return false;
   const c = v as Record<string, unknown>;
   if (typeof c.id !== 'string' || c.id.length === 0) return false;
   if (typeof c.lastUsedAt !== 'number' || !Number.isFinite(c.lastUsedAt)) return false;
   if (!isConnectionType(c.type)) return false;
-  if (c.httpAddress !== undefined && typeof c.httpAddress !== 'string') return false;
-  if (c.bleDeviceId !== undefined && typeof c.bleDeviceId !== 'string') return false;
-  if (c.bleDeviceName !== undefined && typeof c.bleDeviceName !== 'string') return false;
-  if (c.bleMac !== undefined && typeof c.bleMac !== 'string') return false;
-  if (c.bleRssi !== undefined && typeof c.bleRssi !== 'number') return false;
-  if (c.serialPortId !== undefined && typeof c.serialPortId !== 'string') return false;
+  const optionalStrings = [
+    'httpAddress',
+    'deviceName',
+    'bleDeviceId',
+    'bleDeviceName',
+    'bleMac',
+    'serialPortId',
+    'manufacturerModel',
+  ] as const;
+  if (!optionalStrings.every((key) => isOptionalString(c[key]))) return false;
+  if (!isOptionalNumber(c.bleRssi)) return false;
+  if (!isOptionalNumber(c.usbVendorId) || !isOptionalNumber(c.usbProductId)) return false;
   return connectionHistoryIdentityKey(c as unknown as LastConnection) != null;
 }
 
 function pickLastConnectionFields(conn: LastConnection): LastConnection {
   const next: LastConnection = { type: conn.type };
   if (conn.httpAddress !== undefined) next.httpAddress = conn.httpAddress;
+  if (conn.deviceName !== undefined) next.deviceName = conn.deviceName;
   if (conn.bleDeviceId !== undefined) next.bleDeviceId = conn.bleDeviceId;
   if (conn.bleDeviceName !== undefined) next.bleDeviceName = conn.bleDeviceName;
   if (conn.bleMac !== undefined) next.bleMac = conn.bleMac;
   if (conn.bleRssi !== undefined) next.bleRssi = conn.bleRssi;
   if (conn.serialPortId !== undefined) next.serialPortId = conn.serialPortId;
+  if (conn.manufacturerModel !== undefined) next.manufacturerModel = conn.manufacturerModel;
+  if (conn.usbVendorId !== undefined) next.usbVendorId = conn.usbVendorId;
+  if (conn.usbProductId !== undefined) next.usbProductId = conn.usbProductId;
   return next;
 }
 
@@ -271,6 +299,19 @@ export function upsertConnectionHistory(
     });
   const nextEntry: SavedConnection = {
     ...fields,
+    // Keep a previously saved radio name when this write has none (panel and recorder
+    // can upsert the same endpoint from different call sites).
+    deviceName: fields.deviceName ?? existing?.deviceName,
+    // Same rule for hardware identity: a write without it must not erase what we learned.
+    ...((fields.manufacturerModel ?? existing?.manufacturerModel)
+      ? { manufacturerModel: fields.manufacturerModel ?? existing?.manufacturerModel }
+      : {}),
+    ...((fields.usbVendorId ?? existing?.usbVendorId) !== undefined
+      ? {
+          usbVendorId: fields.usbVendorId ?? existing?.usbVendorId,
+          usbProductId: fields.usbProductId ?? existing?.usbProductId,
+        }
+      : {}),
     id: existing?.id ?? id,
     lastUsedAt: nowMs,
   };
@@ -284,7 +325,7 @@ export function upsertConnectionHistory(
   });
   const next = [nextEntry, ...rest].slice(0, CONNECTION_HISTORY_MAX);
   if (!persistHistory(protocol, next)) return prev;
-  if (!saveLastConnection(protocol, fields)) {
+  if (!saveLastConnection(protocol, pickLastConnectionFields(nextEntry))) {
     // Roll back history so callers do not treat a partial write as success.
     persistHistory(protocol, prev);
     return null;
@@ -330,17 +371,10 @@ export function deleteConnectionHistory(
 }
 
 /** Clear the entire history list and the lastConnection MRU for the protocol. */
-export function clearConnectionHistory(protocol: MeshProtocol): void {
-  if (!isConnectionHistoryProtocol(protocol)) return;
-  try {
-    removeRendererStorageItem(connectionHistoryStorageKey(protocol));
-  } catch (e: unknown) {
-    console.debug('[connectionHistoryStorage] clearConnectionHistory ' + errLikeToLogString(e));
-  }
-  clearLastConnection(protocol);
-}
-
-/** Primary label for a saved/last connection row (BLE name, host:port, or serial path). */
+/**
+ * Transport endpoint label for a saved/last connection row (BLE name, host:port, or serial
+ * path). Saved-devices rows show a stored `deviceName` as the primary label when known.
+ */
 export function savedConnectionPrimaryLabel(conn: LastConnection): string | null {
   if (conn.type === 'ble') {
     const name = conn.bleDeviceName?.trim();

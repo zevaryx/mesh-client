@@ -18,13 +18,15 @@ import { getTakRadio } from '../../stores/takChannelStore';
 import { getTakRelayPrefs, type TakRelayIdentityPrefs } from '../../stores/takRelayPrefsStore';
 import { isTakSinkActive } from '../../stores/takSinkStore';
 import { errLikeToLogString } from '../errLikeToLogString';
+import { tryParseMecp } from '../mecp/mecpMessages';
 import { normalizeMeshcomCallsign } from '../meshcom/meshcomCallsign';
 import { isMeshcoreDmExcludedHwModel } from '../meshcoreUtils';
 import { resolveReticulumChatLxmfDestination } from '../reticulum/resolveReticulumChatLxmfDest';
 import type { IdentityId, MeshNode } from '../types';
+import { isTakMecpNodeBlocked, isTakNodeBlocked } from './takBlockedSender';
 import { takMecpText } from './takMecpText';
 import { capTakText } from './takReplyText';
-import { isFirstSeen } from './takSeenOnce';
+import { hasSeen, rememberSeen } from './takSeenOnce';
 
 /**
  * Whether a Reticulum peer's LXMF delivery destination is known under its own node id, so a
@@ -48,6 +50,7 @@ export function hasOwnLxmfDestination(nodeId: number): boolean {
  */
 export function canTakDirectMessage(node: MeshNode, protocol: MeshProtocol): boolean {
   if (!isTakDmProtocol(protocol) || node.node_id <= 0) return false;
+  if (isTakNodeBlocked(protocol, node.node_id, node.public_key_hex)) return false;
   const identityId = getTakRadio(protocol);
   if (!identityId || node.node_id === getConnection(identityId)?.myNodeNum) return false;
   if (protocol === 'meshtastic') return !isMeshtasticBroadcastNodeNum(node.node_id);
@@ -93,18 +96,13 @@ const RELAYED_DM_TTL_MS = 10 * 60 * 1000;
 const RELAYED_DM_MAX = 256;
 /** Direct messages already handed to TAK, by sender, send time and text, with when. */
 const relayedDms = new Map<string, number>();
-
-/**
- * True the first time a direct message is seen within the retry window. A sender that does not
- * hear its ack sends the same message again, with the same send time and text.
- */
-function isFirstCopy(key: string, nowMs: number): boolean {
-  return isFirstSeen(relayedDms, key, nowMs, RELAYED_DM_TTL_MS, RELAYED_DM_MAX);
-}
+/** Direct messages whose hand-off to TAK is still in flight. */
+const inFlightDms = new Set<string>();
 
 /** Forget which direct messages were relayed; for tests. */
 export function resetTakRelayedDirectMessages(): void {
   relayedDms.clear();
+  inFlightDms.clear();
 }
 
 export interface TakHeardDirectMessage {
@@ -137,9 +135,17 @@ export function relayDirectMessageToTak(
   }
   const text = msg.text.trim().slice(0, TAK_GEOCHAT_TEXT_MAX_LEN);
   if (!text || msg.nodeId <= 0) return;
-  if (!isFirstCopy(`${protocol}:${msg.nodeId}:${msg.timestampMs}:${text}`, Date.now())) return;
+  if (isTakNodeBlocked(protocol, msg.nodeId)) return;
+  if (tryParseMecp(text) && isTakMecpNodeBlocked(protocol, msg.nodeId)) return;
+  const copyKey = `${protocol}:${msg.nodeId}:${msg.timestampMs}:${text}`;
+  const nowMs = Date.now();
+  if (inFlightDms.has(copyKey) || hasSeen(relayedDms, copyKey, nowMs, RELAYED_DM_TTL_MS)) return;
+  inFlightDms.add(copyKey);
   const senderCallsign =
-    msg.senderName.trim().slice(0, TAK_GEOCHAT_CALLSIGN_MAX_LEN) || String(msg.nodeId);
+    msg.senderName
+      .replace(/\p{Cc}+/gu, ' ')
+      .trim()
+      .slice(0, TAK_GEOCHAT_CALLSIGN_MAX_LEN) || String(msg.nodeId);
   window.electronAPI.tak
     .pushDirectMessage({
       protocol,
@@ -149,7 +155,12 @@ export function relayDirectMessageToTak(
       text: capTakText(takMecpText(text) ?? text, TAK_GEOCHAT_TEXT_MAX_LEN),
       timeMs: msg.timestampMs,
     })
+    .then(() => {
+      inFlightDms.delete(copyKey);
+      rememberSeen(relayedDms, copyKey, Date.now(), RELAYED_DM_TTL_MS, RELAYED_DM_MAX);
+    })
     .catch((e: unknown) => {
+      inFlightDms.delete(copyKey);
       console.warn('mcL1165 [TakDirectMessages] pushDirectMessage failed ' + errLikeToLogString(e));
     });
 }
@@ -175,6 +186,7 @@ export function listTakConversationPeers(
   const peers: TakDirectPeer[] = [];
   for (const [nodeId] of [...lastMs].sort((a, b) => b[1] - a[1])) {
     if (peers.length >= TAK_DIRECT_PEERS_MAX) break;
+    if (isTakNodeBlocked('reticulum', nodeId)) continue;
     if (!hasOwnLxmfDestination(nodeId)) continue;
     const node = nodes?.[nodeId];
     const name = node?.longName?.trim() || node?.shortName?.trim() || '';

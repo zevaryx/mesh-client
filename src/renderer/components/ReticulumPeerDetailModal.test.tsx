@@ -62,8 +62,13 @@ vi.mock('./QrCodeImage', () => ({
   ),
 }));
 
+import { mockConsoleWarn } from '@/renderer/lib/vitestConsoleMock';
 import { formatReticulumIdentityFingerprint } from '@/shared/reticulumIdentityFingerprint';
 
+import { ensureOfflineProtocolIdentities } from '../lib/offlineProtocolIdentities';
+import { resolveReticulumChatLxmfDestination } from '../lib/reticulum/resolveReticulumChatLxmfDest';
+import { subscribeReticulumDestinationVerificationChanged } from '../lib/reticulum/reticulumDestinationVerificationEvents';
+import { resetFriendsStoreForTests, useFriendsStore } from '../stores/friendsStore';
 import { useReticulumIdentityActivityStore } from '../stores/reticulumIdentityActivityStore';
 import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
 import ReticulumPeerDetailModal from './ReticulumPeerDetailModal';
@@ -120,6 +125,38 @@ describe('ReticulumPeerDetailModal — copy hash', () => {
     expect(onClose).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'nodeDetailModal.closePane' }));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('offers Add to Friends without a resolved lxmf.delivery aspect', async () => {
+    ensureOfflineProtocolIdentities();
+    resetFriendsStoreForTests();
+    const telephonyRows = [
+      {
+        destination_hash: PEER_HASH,
+        aspect: 'lxst.telephony',
+        identity_hash: IDENTITY_HASH,
+        last_seen: 100,
+      },
+    ];
+    vi.mocked(window.electronAPI.db.getReticulumIdentityActivity).mockResolvedValue(telephonyRows);
+    vi.mocked(window.electronAPI.db.getReticulumIdentityActivityByIdentity).mockResolvedValue(
+      telephonyRows,
+    );
+    useReticulumIdentityActivityStore.setState({ byDestination: new Map() });
+    const user = userEvent.setup();
+    render(
+      <ReticulumPeerDetailModal peerHash={PEER_HASH} onClose={vi.fn()} onSendMessage={vi.fn()} />,
+    );
+
+    const add = await screen.findByRole('button', { name: 'friends.addAria' });
+    expect(resolveReticulumChatLxmfDestination(PEER_HASH).status).toBe('missing_lxmf');
+    await user.click(add);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'friends.removeAria' })).toBeInTheDocument();
+    });
+    const [identityId] = Object.keys(useFriendsStore.getState().byIdentity);
+    expect(identityId).toBeTruthy();
+    expect(useFriendsStore.getState().listFriends(identityId)).toHaveLength(1);
   });
 
   it('writes destination hash to clipboard via electronAPI', async () => {
@@ -263,6 +300,100 @@ describe('ReticulumPeerDetailModal — copy hash', () => {
       screen.queryByText(formatReticulumIdentityFingerprint(PEER_HASH)),
     ).not.toBeInTheDocument();
     expect(screen.queryByText('peerDetailModal.identityUnknown')).not.toBeInTheDocument();
+  });
+
+  it('notifies open destination lists after verification is saved', async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.electronAPI.db.getReticulumIdentityActivity).mockResolvedValue([
+      {
+        destination_hash: PEER_HASH,
+        aspect: 'lxmf.delivery',
+        identity_hash: IDENTITY_HASH,
+        last_seen: 100,
+      },
+    ]);
+    const changed = vi.fn();
+    const unsubscribe = subscribeReticulumDestinationVerificationChanged(changed);
+    try {
+      render(
+        <ReticulumPeerDetailModal peerHash={PEER_HASH} onClose={vi.fn()} onSendMessage={vi.fn()} />,
+      );
+      const verifyButton = await screen.findByRole('button', {
+        name: 'peerDetailModal.verifyMark',
+      });
+      await waitFor(() => {
+        expect(verifyButton).toBeEnabled();
+      });
+      await user.click(verifyButton);
+      await waitFor(() => {
+        expect(window.electronAPI.db.setReticulumDestinationVerified).toHaveBeenCalledWith({
+          destination_hash: PEER_HASH,
+          verified: true,
+          identity_hash: IDENTITY_HASH,
+        });
+      });
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('does not mark verified when persistence reports no changes', async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.electronAPI.db.getReticulumIdentityActivity).mockResolvedValue([
+      {
+        destination_hash: PEER_HASH,
+        aspect: 'lxmf.delivery',
+        identity_hash: IDENTITY_HASH,
+        last_seen: 100,
+      },
+    ]);
+    vi.mocked(window.electronAPI.db.setReticulumDestinationVerified).mockResolvedValueOnce({
+      changes: 0,
+    });
+    const changed = vi.fn();
+    const unsubscribe = subscribeReticulumDestinationVerificationChanged(changed);
+    try {
+      render(
+        <ReticulumPeerDetailModal peerHash={PEER_HASH} onClose={vi.fn()} onSendMessage={vi.fn()} />,
+      );
+      const verifyButton = await screen.findByRole('button', {
+        name: 'peerDetailModal.verifyMark',
+      });
+      await waitFor(() => {
+        expect(verifyButton).toBeEnabled();
+      });
+      await user.click(verifyButton);
+      await waitFor(() => {
+        expect(window.electronAPI.db.setReticulumDestinationVerified).toHaveBeenCalled();
+      });
+      expect(changed).not.toHaveBeenCalled();
+      expect(screen.queryByText('peerDetailModal.verifiedBadge')).not.toBeInTheDocument();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('logs favorite toggle failure without an unhandled rejection', async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.electronAPI.db.upsertReticulumDestination).mockRejectedValueOnce(
+      new Error('db down'),
+    );
+    const warn = mockConsoleWarn();
+    try {
+      render(
+        <ReticulumPeerDetailModal peerHash={PEER_HASH} onClose={vi.fn()} onSendMessage={vi.fn()} />,
+      );
+      await user.click(screen.getByRole('button', { name: 'peerListPanel.toggleFavorite' }));
+      await waitFor(() => {
+        expect(warn.spy).toHaveBeenCalledWith(
+          expect.stringContaining('mcL1659 [ReticulumPeerDetailModal] toggle favorite'),
+        );
+      });
+      expect(useReticulumPeerStore.getState().peers.get(PEER_HASH)?.favorited).not.toBe(true);
+    } finally {
+      warn.restore();
+    }
   });
 
   it('labels the destination hash as identity unknown instead of a fingerprint', async () => {

@@ -1,0 +1,23 @@
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rule-tests
+utilDirs:
+  - utils
+# Language globs explicitly include every supported extension; add new
+# languages here alongside their rules.
+languageGlobs:
+  TypeScript:
+    - '*.ts'
+    - '*.mts'
+    - '*.cts'
+    - '*.tsx'
+  JavaScript:
+    - '*.js'
+    - '*.mjs'
+    - '*.cjs'
+  Rust:
+    - '*.rs'
+ignores:
+  - '.rsstack/**'
+  - 'reticulum-sidecar/target/**'

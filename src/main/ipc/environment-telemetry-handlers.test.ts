@@ -2,19 +2,8 @@
 import type { IpcMain, IpcMainInvokeEvent } from 'electron';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../db-ipc-lifecycle', () => ({
-  getDbForIpc: vi.fn(() => null),
-  finishDbIpcHandler: vi.fn((_channel: string, err: unknown) => {
-    throw err;
-  }),
-  finishDbIpcReadHandler: vi.fn((_channel: string, err: unknown) => {
-    throw err;
-  }),
-}));
-
 import { MS_PER_DAY } from '../../shared/timeConstants';
 import { NodeSqliteDB } from '../db-compat';
-import { getDbForIpc } from '../db-ipc-lifecycle';
 import { runSchemaUpgrade } from '../db-schema-sync';
 import {
   ensureEnvironmentTelemetryNodeTimeIndexOn,
@@ -29,11 +18,18 @@ type IpcHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 const ID_MT = 'id-mt';
 const ID_MC = 'id-mc';
 
-const getDbForIpcMock = vi.mocked(getDbForIpc);
+const getDbForIpcMock = vi.fn<(_channel: string) => NodeSqliteDB | null>(() => null);
+const finishDbIpcHandlerMock = vi.fn((_channel: string, err: unknown): never => {
+  throw err;
+});
+const finishDbIpcReadHandlerMock = vi.fn((_channel: string, err: unknown): never => {
+  throw err;
+});
 const assertIpcSender = vi.fn();
 
 describe('environment-telemetry-handlers', { timeout: 30_000 }, () => {
   const handlers = new Map<string, IpcHandler>();
+  const syncHandlers = new Map<string, IpcHandler>();
   const event = {} as IpcMainInvokeEvent;
   let db: NodeSqliteDB;
 
@@ -49,8 +45,14 @@ describe('environment-telemetry-handlers', { timeout: 30_000 }, () => {
         handle(channel: string, fn: IpcHandler) {
           handlers.set(channel, fn);
         },
+        on(channel: string, fn: IpcHandler) {
+          syncHandlers.set(channel, fn);
+        },
       } as unknown as IpcMain,
       assertIpcSender,
+      getDbForIpc: getDbForIpcMock,
+      finishDbIpcHandler: finishDbIpcHandlerMock,
+      finishDbIpcReadHandler: finishDbIpcReadHandlerMock,
     });
   });
 
@@ -68,10 +70,91 @@ describe('environment-telemetry-handlers', { timeout: 30_000 }, () => {
     expect([...handlers.keys()].sort()).toEqual([
       'db:claimLegacyEnvironmentTelemetryIdentity',
       'db:clearEnvironmentTelemetry',
+      'db:clearLinkTestRuns',
+      'db:clearRadioHealth',
       'db:getEnvironmentTelemetry',
+      'db:getLinkTestRuns',
+      'db:getRadioHealthSamples',
       'db:pruneEnvironmentTelemetry',
+      'db:pruneRadioHealth',
       'db:saveEnvironmentTelemetry',
+      'db:saveLinkTestRun',
+      'db:saveRadioHealthSample',
+      'wadamesh:openConsole',
+      'wadamesh:probeConsole',
+      'wadamesh:webSettingsCode',
+      'wadamesh:webSettingsConnect',
+      'wadamesh:webSettingsRequest',
     ]);
+  });
+
+  it('validates and stores radio health samples and Link Test runs', () => {
+    const now = Date.now();
+    expect(
+      call('db:saveRadioHealthSample', {
+        protocol: 'meshcore',
+        identityId: ID_MC,
+        radioId: 9,
+        recordedAt: now,
+        rxAirSecs: 12,
+        txAirSecs: 4,
+        recvPackets: 100,
+        recvErrors: 3,
+        noiseFloorDbm: -108,
+      }),
+    ).toEqual({ changes: 1 });
+    expect(call('db:saveRadioHealthSample', { protocol: 'meshcore', radioId: 9 })).toEqual({
+      changes: 0,
+    });
+    expect(call('db:getRadioHealthSamples', 'meshcore', ID_MC, 9, now - 1)).toHaveLength(1);
+
+    const saved = call('db:saveLinkTestRun', {
+      protocol: 'meshcore',
+      identityId: ID_MC,
+      radioId: 9,
+      targetId: 42,
+      startedAt: now,
+      finishedAt: now + 1000,
+      intervalMs: 60_000,
+      maxSamples: 5,
+      status: 'cancelled',
+      samples: [{ at: now + 500, ok: true, rttMs: null, forwardSnr: 4, returnSnr: 2 }],
+    }) as { id: number | null };
+    expect(saved.id).toBeGreaterThan(0);
+    expect(call('db:getLinkTestRuns', 'meshcore', ID_MC, 42)).toHaveLength(1);
+    expect(
+      call('db:saveLinkTestRun', {
+        protocol: 'meshcore',
+        identityId: ID_MC,
+        radioId: 9,
+        targetId: 42,
+        startedAt: now,
+        finishedAt: now + 1000,
+        intervalMs: 1,
+        maxSamples: 5,
+        status: 'completed',
+        samples: [],
+      }),
+    ).toEqual({ id: null });
+    expect(call('db:clearLinkTestRuns')).toEqual({ changes: 1 });
+
+    const syncEvent = { returnValue: undefined } as unknown as IpcMainInvokeEvent;
+    syncHandlers.get('db:saveLinkTestRunSync')?.(syncEvent, {
+      protocol: 'meshcore',
+      identityId: ID_MC,
+      radioId: 9,
+      targetId: 42,
+      startedAt: now,
+      finishedAt: now + 2000,
+      intervalMs: 60_000,
+      maxSamples: 5,
+      status: 'cancelled',
+      samples: [],
+    });
+    expect(
+      (syncEvent as unknown as { returnValue: { id: number | null } }).returnValue.id,
+    ).toBeGreaterThan(0);
+    expect(call('db:getLinkTestRuns', 'meshcore', ID_MC, 42)).toHaveLength(1);
   });
 
   it('saves a sanitized reading and reads it back', () => {

@@ -8,10 +8,13 @@ import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
+import { registerMeshtasticSerialDisconnectTarget } from '@/renderer/lib/serialDisconnectRouter';
+import { listAnyInAppSerialHolders } from '@/renderer/lib/serialPortClaim';
 import type { GattBleDevice, SerialPort } from '@/shared/electron-api.types';
 import type { MeshProtocol } from '@/shared/meshProtocol';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
+import { useTroubleshooterActionsStore } from '../lib/connectionTroubleshooterActions';
 import type { FirmwareCheckResult } from '../lib/firmwareCheck';
 import { MESHCORE_IDENTITY_STORAGE_KEY } from '../lib/letsMeshJwt';
 import {
@@ -27,6 +30,7 @@ import {
 } from '../lib/secureSecretStorage';
 import type { DeviceState } from '../lib/types';
 import { mockConsoleWarn, withMockedConsoleWarn } from '../lib/vitestConsoleMock';
+import { useMeshcoreMqttFeedStatusStore } from '../stores/meshcoreMqttFeedStatusStore';
 import ConnectionPanel from './ConnectionPanel';
 
 const CONNECTION_PANEL_SOURCE = readFileSync(join(__dirname, 'ConnectionPanel.tsx'), 'utf-8');
@@ -198,6 +202,183 @@ describe('ConnectionPanel accessibility', () => {
     hydrateAxeThemeColors(container);
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    'shows model, USB id, and last-used detail on a saved serial row (%s)',
+    async (protocol) => {
+      localStorage.setItem(
+        `mesh-client:connectionHistory:${protocol}`,
+        JSON.stringify([
+          {
+            id: 'serial-meta',
+            lastUsedAt: Date.now() - 5 * 60_000,
+            type: 'serial',
+            serialPortId: 'usb:10c4:ea60',
+            manufacturerModel: 'T-Beam',
+            usbVendorId: 0x10c4,
+            usbProductId: 0xea60,
+          },
+        ]),
+      );
+      const { container } = render(
+        <ConnectionPanel
+          state={disconnectedState}
+          onConnect={vi.fn().mockResolvedValue(undefined)}
+          onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+          onDisconnect={vi.fn().mockResolvedValue(undefined)}
+          mqttStatus="disconnected"
+          protocol={protocol}
+        />,
+      );
+      expect(screen.getByText(/T-Beam · USB 10c4:ea60 · Last used 5m ago/)).toBeInTheDocument();
+      hydrateAxeThemeColors(container);
+      expect(await axe(container)).toHaveNoViolations();
+    },
+  );
+
+  it('shows Connected instead of Reconnect for the active saved TCP endpoint', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcore',
+      JSON.stringify({ type: 'http', httpAddress: '192.168.12.12:8000' }),
+    );
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshcore',
+      JSON.stringify([
+        {
+          id: 'active-tcp',
+          lastUsedAt: 3000,
+          type: 'http',
+          httpAddress: '192.168.12.12:8000',
+          deviceName: 'N4CNR-Rich',
+        },
+        {
+          id: 'other-tcp',
+          lastUsedAt: 2000,
+          type: 'http',
+          httpAddress: '10.0.0.2:5000',
+        },
+      ]),
+    );
+    const { container } = render(
+      <ConnectionPanel
+        state={{
+          status: 'configured',
+          myNodeNum: 1,
+          connectionType: 'http',
+          firmwareVersion: '1.18.0',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+        myNodeName="N4CNR-Rich"
+      />,
+    );
+    expect(
+      screen.getByLabelText('N4CNR-Rich (192.168.12.12:8000) is the active connection'),
+    ).toHaveTextContent('Connected');
+    expect(
+      screen.queryByRole('button', { name: /Reconnect to N4CNR-Rich/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Reconnect to 10\.0\.0\.2:5000/i }),
+    ).toBeInTheDocument();
+    hydrateAxeThemeColors(container);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each(['reconnecting', 'stale'] as const)(
+    'shows Reconnect instead of Connected while status is %s',
+    (status) => {
+      localStorage.setItem(
+        'mesh-client:lastConnection:meshcore',
+        JSON.stringify({ type: 'http', httpAddress: '192.168.12.12:8000' }),
+      );
+      localStorage.setItem(
+        'mesh-client:connectionHistory:meshcore',
+        JSON.stringify([
+          {
+            id: 'active-tcp',
+            lastUsedAt: 3000,
+            type: 'http',
+            httpAddress: '192.168.12.12:8000',
+            deviceName: 'N4CNR-Rich',
+          },
+        ]),
+      );
+      render(
+        <ConnectionPanel
+          state={{
+            status,
+            myNodeNum: 1,
+            connectionType: 'http',
+            firmwareVersion: '1.18.0',
+          }}
+          onConnect={vi.fn().mockResolvedValue(undefined)}
+          onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+          onDisconnect={vi.fn().mockResolvedValue(undefined)}
+          mqttStatus="disconnected"
+          protocol="meshcore"
+          myNodeName="N4CNR-Rich"
+        />,
+      );
+      expect(screen.queryByLabelText(/is the active connection/i)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Reconnect to N4CNR-Rich/i })).toBeInTheDocument();
+    },
+  );
+
+  it('does not mark another saved row Connected after deleting the live endpoint', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcore',
+      JSON.stringify({ type: 'http', httpAddress: '192.168.12.12:8000' }),
+    );
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshcore',
+      JSON.stringify([
+        {
+          id: 'active-tcp',
+          lastUsedAt: 3000,
+          type: 'http',
+          httpAddress: '192.168.12.12:8000',
+          deviceName: 'N4CNR-Rich',
+        },
+        {
+          id: 'other-tcp',
+          lastUsedAt: 2000,
+          type: 'http',
+          httpAddress: '10.0.0.2:5000',
+        },
+      ]),
+    );
+    render(
+      <ConnectionPanel
+        state={{
+          status: 'configured',
+          myNodeNum: 1,
+          connectionType: 'http',
+          firmwareVersion: '1.18.0',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+        myNodeName="N4CNR-Rich"
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Delete saved device N4CNR-Rich (192.168.12.12:8000)' }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByLabelText(/is the active connection/i)).not.toBeInTheDocument();
+    });
+    // Remaining row stays Reconnect (not Connected). Label may include myNodeName backfill.
+    expect(
+      screen.getByRole('button', { name: /Reconnect to .*10\.0\.0\.2:5000/i }),
+    ).toBeInTheDocument();
+  });
 });
 
 describe('ConnectionPanel MQTT connect error', () => {
@@ -234,9 +415,7 @@ describe('ConnectionPanel MQTT connect error', () => {
       />,
     );
 
-    const mqttCard = screen.getByText('MQTT Connection').closest('.bg-deep-black');
-    expect(mqttCard).toBeTruthy();
-    const connectBtn = within(mqttCard as HTMLElement).getByRole('button', { name: 'Connect' });
+    const connectBtn = screen.getByRole('button', { name: 'Connect mqtt.example.com' });
     await user.click(connectBtn);
 
     expect(await screen.findByText('broker refused')).toBeInTheDocument();
@@ -402,31 +581,96 @@ describe('ConnectionPanel MeshCore MQTT presets', () => {
     );
   }
 
-  it('normalizes an IATA topic prefix on blur without leaving the preset', async () => {
-    const user = userEvent.setup();
+  it('shows the Area IATA picklist for device-signing brokers and keeps the preset', () => {
     renderLetsMeshMeshcorePanel();
 
-    const topic = screen.getByLabelText<HTMLInputElement>(/^Topic Prefix$/i);
-    await user.clear(topic);
-    await user.type(topic, 'meshcore/den');
-    fireEvent.blur(topic);
-
-    expect(topic.value).toBe('meshcore/DEN');
+    const iata = screen.getByRole('button', { name: /^Area IATA$/i });
+    expect(iata).toHaveAttribute('aria-expanded', 'false');
+    expect(iata.textContent).toMatch(/test/i);
     expect(screen.getByRole('combobox', { name: 'Network Preset' })).toHaveValue('letsmesh');
   });
 
-  it('disables Connect and flags an invalid IATA topic prefix', async () => {
+  it('disables Connect and flags when Area IATA is unset', async () => {
     const user = userEvent.setup();
-    renderLetsMeshMeshcorePanel();
+    localStorage.setItem('mesh-client:coloradoMqttRegionAck-v1', '1');
+    localStorage.setItem('mesh-client:mqttPreset:meshcore', 'letsmesh');
+    localStorage.setItem(
+      'mesh-client:mqttSettings:meshcore',
+      JSON.stringify({
+        server: 'mqtt-us-v1.letsmesh.net',
+        topicPrefix: '',
+        port: 443,
+        useWebSocket: true,
+        tlsEnabled: true,
+        wsPath: '/ws',
+        keepalive: 30,
+      }),
+    );
+    localStorage.setItem('mesh-client:migrated:meshcore-letsmesh-default-v1', '1');
+    localStorage.setItem('mesh-client:migrated:meshcore-topic-iata-v1', '1');
+    localStorage.setItem('mesh-client:migrated:colorado-mesh-port-443-v1', '1');
+    localStorage.setItem('mesh-client:migrated:meshcore-topic-iata-shape-v1', '1');
 
-    const topic = screen.getByLabelText<HTMLInputElement>(/^Topic Prefix$/i);
-    await user.clear(topic);
-    await user.type(topic, 'meshcore/zzzz');
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+      />,
+    );
 
-    expect(topic).toHaveAttribute('aria-invalid', 'true');
-    const mqttCard = screen.getByText('MQTT Connection').closest('.bg-deep-black');
-    const connectBtn = within(mqttCard as HTMLElement).getByRole('button', { name: 'Connect' });
-    expect(connectBtn).toBeDisabled();
+    const iata = screen.getByRole('button', { name: /^Area IATA$/i });
+    expect(iata).toHaveAttribute('data-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/Pick an airport IATA from the list/i);
+    const connect = vi.mocked(window.electronAPI.mqtt.connect);
+    connect.mockClear();
+    await user.click(screen.getByRole('button', { name: 'Connect LetsMesh' }));
+    expect(
+      (await screen.findAllByText(/Pick an airport IATA from the list/i)).length,
+    ).toBeGreaterThan(0);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('preserves a valid IATA when switching device-signing presets', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('mesh-client:coloradoMqttRegionAck-v1', '1');
+    localStorage.setItem('mesh-client:mqttPreset:meshcore', 'letsmesh');
+    localStorage.setItem(
+      'mesh-client:mqttSettings:meshcore',
+      JSON.stringify({
+        server: 'mqtt-us-v1.letsmesh.net',
+        topicPrefix: 'meshcore/SEA',
+        port: 443,
+        useWebSocket: true,
+        tlsEnabled: true,
+        wsPath: '/ws',
+      }),
+    );
+    localStorage.setItem('mesh-client:migrated:meshcore-letsmesh-default-v1', '1');
+    localStorage.setItem('mesh-client:migrated:meshcore-topic-iata-v1', '1');
+    localStorage.setItem('mesh-client:migrated:colorado-mesh-port-443-v1', '1');
+    localStorage.setItem('mesh-client:migrated:meshcore-topic-iata-shape-v1', '1');
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+      />,
+    );
+
+    const select = screen.getByRole('combobox', { name: 'Network Preset' });
+    await user.selectOptions(select, within(select).getByRole('option', { name: 'Colorado Mesh' }));
+
+    expect(localStorage.getItem('mesh-client:mqttPreset:meshcore')).toBe('coloradomesh');
+    expect(screen.getByRole('button', { name: /^Area IATA$/i }).textContent).toMatch(/SEA/i);
   });
 
   it('offers MeshCore.CA Primary/Backup broker toggle that switches the server', async () => {
@@ -817,7 +1061,7 @@ describe('ConnectionPanel Linux BLE path', () => {
   beforeEach(() => {
     vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
     vi.mocked(window.electronAPI.startGattScanning).mockReset().mockResolvedValue({ ok: true });
-    vi.mocked(window.electronAPI.bluetoothGetInfo).mockResolvedValue('Paired: yes');
+    vi.mocked(window.electronAPI.gattPairState).mockResolvedValue({ ok: true, paired: true });
     vi.mocked(window.electronAPI.onGattDeviceDiscovered).mockImplementation((cb) => {
       discovered = cb;
       return () => {};
@@ -1263,11 +1507,8 @@ describe('ConnectionPanel MQTT cancel while connecting', () => {
         protocol="meshcore"
       />,
     );
-    const mqttCard = screen.getByText('MQTT Connection').closest('.bg-deep-black');
-    expect(mqttCard).toBeTruthy();
-    const cancelBtn = within(mqttCard as HTMLElement).getByRole('button', { name: /^Cancel$/i });
-    await user.click(cancelBtn);
-    expect(window.electronAPI.mqtt.disconnect).toHaveBeenCalledWith('meshcore');
+    await user.click(screen.getByRole('button', { name: /^Cancel / }));
+    expect(window.electronAPI.mqtt.disconnect).toHaveBeenCalledWith('meshcore', 'chat');
   });
 });
 
@@ -1457,6 +1698,36 @@ describe('ConnectionPanel connect views', () => {
         });
         expect(onConnect).toHaveBeenCalledWith('http', '192.168.1.10');
         expect(screen.getByText('Radio Connection')).toBeInTheDocument();
+      });
+    } finally {
+      localStorage.removeItem(lastConnKey);
+    }
+  });
+
+  it('MeshCom NET Console reconnect passes saved type and address to onConnect', async () => {
+    const user = userEvent.setup();
+    const lastConnKey = 'mesh-client:lastConnection:meshcom';
+    localStorage.setItem(
+      lastConnKey,
+      JSON.stringify({ type: 'netconsole', httpAddress: '10.0.0.9:2323' }),
+    );
+    const onConnect = vi.fn().mockResolvedValue(undefined);
+
+    try {
+      render(
+        <ConnectionPanel
+          state={disconnectedState}
+          onConnect={onConnect}
+          onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+          onDisconnect={vi.fn().mockResolvedValue(undefined)}
+          mqttStatus="disconnected"
+          protocol="meshcom"
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: /Reconnect to 10\.0\.0\.9:2323/i }));
+      await waitFor(() => {
+        expect(onConnect).toHaveBeenCalledWith('netconsole', '10.0.0.9:2323');
       });
     } finally {
       localStorage.removeItem(lastConnKey);
@@ -3189,6 +3460,295 @@ describe('ConnectionPanel saved device history', () => {
     });
   });
 
+  it('shows the saved radio name with the endpoint as the detail line', async () => {
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshtastic',
+      JSON.stringify([
+        {
+          id: 'tcp-named',
+          lastUsedAt: 2000,
+          type: 'tcp',
+          httpAddress: '10.0.0.9:4403',
+          deviceName: 'Ridge Fox',
+        },
+      ]),
+    );
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({ type: 'tcp', httpAddress: '10.0.0.9:4403', deviceName: 'Ridge Fox' }),
+    );
+
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshtastic"
+      />,
+    );
+
+    expect(await screen.findByText('Ridge Fox')).toBeInTheDocument();
+    expect(screen.getByText('10.0.0.9:4403')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Reconnect to Ridge Fox (10.0.0.9:4403)' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Delete saved device Ridge Fox (10.0.0.9:4403)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('stores the radio name on the saved endpoint once it is known', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({ type: 'tcp', httpAddress: '10.0.0.9:4403' }),
+    );
+
+    render(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'tcp',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshtastic"
+        myNodeName="Ridge Fox"
+      />,
+    );
+
+    await waitFor(() => {
+      const raw = localStorage.getItem('mesh-client:connectionHistory:meshtastic');
+      expect(raw).toContain('Ridge Fox');
+      expect(JSON.parse(raw!)[0]?.deviceName).toBe('Ridge Fox');
+    });
+  });
+
+  it('falls back to the endpoint when the saved radio name is blank', async () => {
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshtastic',
+      JSON.stringify([
+        {
+          id: 'tcp-blank-name',
+          lastUsedAt: 2000,
+          type: 'tcp',
+          httpAddress: '10.0.0.9:4403',
+          deviceName: '   ',
+        },
+      ]),
+    );
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({ type: 'tcp', httpAddress: '10.0.0.9:4403', deviceName: '   ' }),
+    );
+
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshtastic"
+      />,
+    );
+
+    expect(await screen.findByText('10.0.0.9:4403')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reconnect to 10.0.0.9:4403' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Delete saved device 10.0.0.9:4403' }),
+    ).toBeInTheDocument();
+  });
+
+  it('does not backfill the previous protocol endpoint under MeshCore on switch', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({
+        type: 'serial',
+        serialPortId: '/dev/ttyUSB0',
+        deviceName: 'Meshtastic Radio',
+      }),
+    );
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshtastic',
+      JSON.stringify([
+        {
+          id: 'mt-serial',
+          lastUsedAt: 1000,
+          type: 'serial',
+          serialPortId: '/dev/ttyUSB0',
+          deviceName: 'Meshtastic Radio',
+        },
+      ]),
+    );
+    const meshcoreStored = {
+      type: 'http' as const,
+      httpAddress: '192.168.1.172:5000',
+      deviceName: 'MeshCore Radio',
+    };
+    localStorage.setItem('mesh-client:lastConnection:meshcore', JSON.stringify(meshcoreStored));
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshcore',
+      JSON.stringify([{ id: 'mc-http', lastUsedAt: 2000, ...meshcoreStored }]),
+    );
+
+    const view = render(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'serial',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshtastic"
+        myNodeName="Meshtastic Radio"
+      />,
+    );
+
+    view.rerender(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'http',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+        myNodeName="MeshCore Radio"
+      />,
+    );
+
+    await waitFor(() => {
+      const last = JSON.parse(localStorage.getItem('mesh-client:lastConnection:meshcore')!);
+      expect(last).toMatchObject(meshcoreStored);
+      const history = JSON.parse(localStorage.getItem('mesh-client:connectionHistory:meshcore')!);
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject(meshcoreStored);
+      expect(
+        history.some((e: { serialPortId?: string }) => e.serialPortId === '/dev/ttyUSB0'),
+      ).toBe(false);
+    });
+  });
+
+  it('names an unnamed MeshCore HTTP destination after switching from Meshtastic serial', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({
+        type: 'serial',
+        serialPortId: '/dev/ttyUSB0',
+        deviceName: 'Meshtastic Radio',
+      }),
+    );
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcore',
+      JSON.stringify({ type: 'http', httpAddress: '192.168.1.172:5000' }),
+    );
+    localStorage.setItem(
+      'mesh-client:connectionHistory:meshcore',
+      JSON.stringify([
+        {
+          id: 'mc-http-unnamed',
+          lastUsedAt: 2000,
+          type: 'http',
+          httpAddress: '192.168.1.172:5000',
+        },
+      ]),
+    );
+
+    const view = render(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'serial',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshtastic"
+        myNodeName="Meshtastic Radio"
+      />,
+    );
+
+    view.rerender(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'http',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+        myNodeName="MeshCore Radio"
+      />,
+    );
+
+    await waitFor(() => {
+      const last = JSON.parse(localStorage.getItem('mesh-client:lastConnection:meshcore')!);
+      expect(last).toMatchObject({
+        type: 'http',
+        httpAddress: '192.168.1.172:5000',
+        deviceName: 'MeshCore Radio',
+      });
+      const history = JSON.parse(localStorage.getItem('mesh-client:connectionHistory:meshcore')!);
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({
+        type: 'http',
+        httpAddress: '192.168.1.172:5000',
+        deviceName: 'MeshCore Radio',
+      });
+      expect(
+        history.some((e: { serialPortId?: string }) => e.serialPortId === '/dev/ttyUSB0'),
+      ).toBe(false);
+    });
+  });
+
+  it('backfills MeshCom KISS when live state reports tcp but MRU is stored as http', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcom',
+      JSON.stringify({ type: 'http', httpAddress: '127.0.0.1:8001' }),
+    );
+
+    render(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'configured',
+          connectionType: 'tcp',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcom"
+        myNodeName="IK5XMK-12"
+      />,
+    );
+
+    await waitFor(() => {
+      const last = JSON.parse(localStorage.getItem('mesh-client:lastConnection:meshcom')!);
+      expect(last).toMatchObject({
+        type: 'http',
+        httpAddress: '127.0.0.1:8001',
+        deviceName: 'IK5XMK-12',
+      });
+    });
+  });
+
   it('lists multiple saved TCP hosts and reconnects the selected one', async () => {
     const user = userEvent.setup();
     localStorage.setItem(
@@ -3385,6 +3945,614 @@ describe('ConnectionPanel saved device history', () => {
       expect(raw).toBeTruthy();
       const parsed = JSON.parse(raw!) as { httpAddress?: string }[];
       expect(parsed.map((e) => e.httpAddress)).toEqual(['10.0.0.2:4403', '10.0.0.1:4403']);
+    });
+  });
+});
+
+describe('ConnectionPanel MeshCore MQTT feeds', () => {
+  const FEEDS_KEY = 'mesh-client:mqttFeeds:meshcore';
+
+  const renderPanel = (mqttStatus: 'connected' | 'disconnected' = 'disconnected') =>
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus={mqttStatus}
+        protocol="meshcore"
+      />,
+    );
+
+  const seededFeed = (index: number, enabled: boolean) => ({
+    id: `feed-${index}`,
+    name: `Feed ${index}`,
+    preset: 'custom',
+    enabled,
+    settings: {
+      server: `broker-${index}.local`,
+      port: 1883,
+      username: '',
+      topicPrefix: 'meshcore/DEN',
+      useWebSocket: false,
+      tlsEnabled: false,
+      meshcorePacketLoggerEnabled: true,
+    },
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('mesh-client:mqttPreset:meshcore', 'custom');
+    localStorage.setItem(
+      'mesh-client:mqttSettings:meshcore',
+      JSON.stringify({
+        server: 'mqtt-us-v1.letsmesh.net',
+        topicPrefix: 'meshcore/DEN',
+        port: 443,
+        useWebSocket: true,
+        tlsEnabled: true,
+        wsPath: '/ws',
+      }),
+    );
+    for (const key of [
+      'mesh-client:migrated:meshcore-letsmesh-default-v1',
+      'mesh-client:migrated:meshcore-topic-iata-v1',
+      'mesh-client:migrated:colorado-mesh-port-443-v1',
+      'mesh-client:migrated:meshcore-topic-iata-shape-v1',
+      'mesh-client:coloradoMqttRegionAck-v1',
+    ]) {
+      localStorage.setItem(key, '1');
+    }
+    useMeshcoreMqttFeedStatusStore.getState().reset();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it('adds a connection without opening the editor', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPanel();
+
+    expect(screen.getByText('MQTT connections')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit mqtt-us-v1.letsmesh.net' })).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Add MQTT connection' }));
+
+    expect(screen.getByText('New broker')).toBeInTheDocument();
+    expect(container.querySelector('details')?.open).toBe(false);
+
+    await user.click(screen.getByRole('button', { name: 'Edit New broker' }));
+    expect(container.querySelector('details')?.open).toBe(true);
+    expect(screen.getByLabelText('Name')).toHaveValue('New broker');
+    const preset = screen.getByRole('combobox', { name: 'Network Preset' });
+    expect(within(preset).getAllByRole('option')).toHaveLength(9);
+
+    const name = screen.getByLabelText('Name');
+    await user.clear(name);
+    await user.type(name, 'Local analyzer');
+    expect(screen.getByText('Local analyzer')).toBeInTheDocument();
+  });
+
+  it('exits the editor with Close or Done', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPanel();
+
+    await user.click(screen.getByRole('button', { name: 'Edit mqtt-us-v1.letsmesh.net' }));
+    expect(container.querySelector('details')?.open).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(container.querySelector('details')?.open).toBe(false);
+
+    await user.click(screen.getByRole('button', { name: 'Edit mqtt-us-v1.letsmesh.net' }));
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    expect(container.querySelector('details')?.open).toBe(false);
+  });
+
+  it('edits a feed while connected and offers Reconnect only after a change', async () => {
+    localStorage.setItem(
+      FEEDS_KEY,
+      JSON.stringify({ version: 1, chatName: 'Home mesh', feeds: [seededFeed(0, true)] }),
+    );
+    act(() => {
+      useMeshcoreMqttFeedStatusStore.getState().setStatus('feed-0', 'connected');
+    });
+    const user = userEvent.setup();
+    const { container } = renderPanel('connected');
+
+    expect(screen.getByText('Home mesh')).toBeInTheDocument();
+    expect(screen.getByText('Feed 0')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Reconnect Feed 0$/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edit Feed 0' }));
+    expect(container.querySelector('details')?.open).toBe(true);
+    const preset = screen.getByRole('combobox', { name: 'Network Preset' });
+    expect(preset).toHaveValue('custom');
+    expect(screen.getByLabelText('Server')).toHaveValue('broker-0.local');
+    // The summary follows the broker whose editor is open.
+    expect(screen.getAllByText('broker-0.local:1883').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('meshcore/DEN/meshcore/packets').length).toBeGreaterThan(0);
+
+    const name = screen.getByLabelText('Name');
+    await user.clear(name);
+    await user.type(name, 'Denver analyzer');
+    expect(screen.getByText('Denver analyzer')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /^Reconnect Denver analyzer$/i }),
+    ).not.toBeInTheDocument();
+
+    const server = screen.getByLabelText('Server');
+    await user.clear(server);
+    await user.type(server, 'analyzer.denver.local');
+    expect(screen.getByRole('button', { name: 'Reconnect Denver analyzer' })).toBeVisible();
+  });
+
+  it('shows connect and disconnect per connection status', () => {
+    localStorage.setItem(
+      FEEDS_KEY,
+      JSON.stringify({
+        version: 1,
+        chatName: 'Home mesh',
+        feeds: [seededFeed(0, true), seededFeed(1, true)],
+      }),
+    );
+    act(() => {
+      useMeshcoreMqttFeedStatusStore.getState().setStatus('feed-0', 'connected');
+      useMeshcoreMqttFeedStatusStore.getState().setStatus('feed-1', 'disconnected');
+    });
+    renderPanel('connected');
+
+    expect(screen.getByRole('button', { name: 'Disconnect Feed 0' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Connect Feed 0' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Connect Feed 1' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Disconnect Feed 1' })).not.toBeInTheDocument();
+  });
+
+  it('blocks enabling a feed past the concurrent-connection cap', async () => {
+    localStorage.setItem(
+      FEEDS_KEY,
+      JSON.stringify({
+        version: 1,
+        feeds: [
+          seededFeed(0, true),
+          seededFeed(1, true),
+          seededFeed(2, true),
+          seededFeed(3, false),
+        ],
+      }),
+    );
+    renderPanel();
+
+    const toggle = screen.getByLabelText<HTMLInputElement>('Connect Feed 3 on launch');
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/at most 3 feeds connect at once/i);
+    expect(toggle.checked).toBe(false);
+  });
+
+  it('names the chat entry after its preset instead of a hardcoded label', () => {
+    localStorage.setItem('mesh-client:mqttPreset:meshcore', 'coloradomesh');
+    localStorage.setItem(
+      'mesh-client:mqttSettings:meshcore',
+      JSON.stringify({
+        server: 'mqtt.meshcore.coloradomesh.org',
+        topicPrefix: 'meshcore/DEN',
+        port: 443,
+        useWebSocket: true,
+        tlsEnabled: true,
+        wsPath: '/ws',
+      }),
+    );
+    localStorage.setItem('mesh-client:coloradoMqttRegionAck-v1', '1');
+    renderPanel();
+    const list = screen.getByRole('list', { name: 'MeshCore MQTT brokers' });
+    expect(within(list).getByText('Colorado Mesh')).toBeInTheDocument();
+    expect(within(list).getByText('Chat')).toBeInTheDocument();
+  });
+
+  it('renames the chat connection', async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(screen.getByRole('button', { name: 'Edit mqtt-us-v1.letsmesh.net' }));
+    const name = screen.getByLabelText('Name');
+    await user.clear(name);
+    await user.type(name, 'Colorado chat');
+    expect(screen.getByText('Colorado chat')).toBeInTheDocument();
+  });
+
+  it('disconnects a feed on delete while status is disconnected', async () => {
+    localStorage.setItem(FEEDS_KEY, JSON.stringify({ version: 1, feeds: [seededFeed(0, true)] }));
+    act(() => {
+      useMeshcoreMqttFeedStatusStore.getState().setStatus('feed-0', 'disconnected');
+    });
+    vi.mocked(window.electronAPI.mqtt.disconnect).mockClear();
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(screen.getByRole('button', { name: 'Delete Feed 0' }));
+    expect(window.electronAPI.mqtt.disconnect).toHaveBeenCalledWith('meshcore', 'feed-0');
+    expect(screen.queryByText('Feed 0')).not.toBeInTheDocument();
+  });
+
+  it('deletes a feed', async () => {
+    localStorage.setItem(FEEDS_KEY, JSON.stringify({ version: 1, feeds: [seededFeed(0, true)] }));
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(screen.getByRole('button', { name: 'Delete Feed 0' }));
+    expect(screen.queryByText('Feed 0')).not.toBeInTheDocument();
+  });
+
+  it('shows per-feed connection status from the status store', () => {
+    localStorage.setItem(FEEDS_KEY, JSON.stringify({ version: 1, feeds: [seededFeed(0, true)] }));
+    act(() => {
+      useMeshcoreMqttFeedStatusStore.getState().setStatus('feed-0', 'connected');
+    });
+    renderPanel();
+    expect(screen.getByText('Connected')).toBeInTheDocument();
+  });
+});
+
+describe('ConnectionPanel serial held-by-other banner', () => {
+  const lastConnKey = 'mesh-client:lastConnection:meshcore';
+
+  afterEach(() => {
+    registerMeshtasticSerialDisconnectTarget(null);
+    localStorage.removeItem(lastConnKey);
+  });
+
+  it('shows USB hold hint while MeshCore is Connecting on serial when Meshtastic holds USB', async () => {
+    localStorage.setItem(
+      lastConnKey,
+      JSON.stringify({ type: 'serial', serialPortId: 'wio-port-1' }),
+    );
+    registerMeshtasticSerialDisconnectTarget({
+      isSerialConnected: () => true,
+      onDisconnected: vi.fn(),
+    });
+    // Same @/ module graph ConnectionPanel uses — relative ../lib can be a duplicate instance.
+    expect(listAnyInAppSerialHolders('meshcore')).toEqual(['meshtastic']);
+
+    render(
+      <ConnectionPanel
+        state={{
+          ...disconnectedState,
+          status: 'connecting',
+          connectionType: 'serial',
+        }}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcore"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/still has a USB serial connection in Mesh Client/i),
+      ).toBeInTheDocument();
+    });
+  });
+});
+
+describe('ConnectionPanel protocol keep-alive (LoRa <-> Reticulum)', () => {
+  it('keeps LoRa Connection and ReticulumStackPanel mounted as hidden siblings across MC <-> RN switches', () => {
+    const baseProps = {
+      state: disconnectedState,
+      onConnect: vi.fn().mockResolvedValue(undefined),
+      onAutoConnect: vi.fn().mockResolvedValue(undefined),
+      onDisconnect: vi.fn().mockResolvedValue(undefined),
+      mqttStatus: 'disconnected' as const,
+      isActive: true,
+    };
+
+    const { container, rerender } = render(<ConnectionPanel {...baseProps} protocol="meshcore" />);
+
+    const loraHeading = screen.getByText('Radio Connection');
+    expect(loraHeading).toBeVisible();
+    expect(container.querySelectorAll('[data-panel-anchor="Connection"]')).toHaveLength(1);
+
+    // Switch to Reticulum while Connection tab is active: LoRa stays mounted (hidden), RN mounts.
+    rerender(<ConnectionPanel {...baseProps} protocol="reticulum" />);
+    expect(screen.getByText('Radio Connection')).toBe(loraHeading);
+    expect(loraHeading).not.toBeVisible();
+    expect(container.querySelectorAll('[data-panel-anchor="Connection"]')).toHaveLength(1);
+
+    const rnAnchor = container.querySelector('[data-panel-anchor="Connection"]');
+    expect(rnAnchor).not.toBeNull();
+
+    // Switch back to MeshCore: same LoRa DOM node becomes visible again and RN stays mounted (hidden).
+    rerender(<ConnectionPanel {...baseProps} protocol="meshcore" />);
+    expect(screen.getByText('Radio Connection')).toBe(loraHeading);
+    expect(loraHeading).toBeVisible();
+    expect(container.contains(rnAnchor)).toBe(true);
+    expect(rnAnchor).toHaveAttribute('hidden');
+    expect(container.querySelectorAll('[data-panel-anchor="Connection"]')).toHaveLength(1);
+  });
+
+  it('defers mounting ReticulumStackPanel when switching to Reticulum while Connection panel is inactive', () => {
+    const baseProps = {
+      state: disconnectedState,
+      onConnect: vi.fn().mockResolvedValue(undefined),
+      onAutoConnect: vi.fn().mockResolvedValue(undefined),
+      onDisconnect: vi.fn().mockResolvedValue(undefined),
+      mqttStatus: 'disconnected' as const,
+      isActive: false,
+    };
+
+    const { container, rerender } = render(<ConnectionPanel {...baseProps} protocol="meshcore" />);
+    const loraHeading = screen.getByText('Radio Connection');
+
+    // Switching to Reticulum while on Chat/Peers/Map must hide LoRa without mounting ReticulumStackPanel.
+    rerender(<ConnectionPanel {...baseProps} protocol="reticulum" isActive={false} />);
+    expect(screen.getByText('Radio Connection')).toBe(loraHeading);
+    expect(container.querySelectorAll('[data-panel-anchor="Connection"]')).toHaveLength(0);
+
+    // Visiting Reticulum Connection (isActive=true) mounts ReticulumStackPanel on demand.
+    rerender(<ConnectionPanel {...baseProps} protocol="reticulum" isActive />);
+    expect(container.querySelectorAll('[data-panel-anchor="Connection"]')).toHaveLength(1);
+  });
+});
+
+describe('ConnectionPanel serial DTR/RTS deassert toggle (#1651)', () => {
+  const baseProps = {
+    state: disconnectedState,
+    onConnect: vi.fn().mockResolvedValue(undefined),
+    onAutoConnect: vi.fn().mockResolvedValue(undefined),
+    onDisconnect: vi.fn().mockResolvedValue(undefined),
+    mqttStatus: 'disconnected' as const,
+  };
+  const TOGGLE_NAME = /Release DTR\/RTS after opening USB serial/i;
+
+  afterEach(() => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
+    localStorage.removeItem('mesh-client:serialDeassertControlLines');
+  });
+
+  async function selectUsbSerial(user: ReturnType<typeof userEvent.setup>) {
+    const radioCard = screen.getByText('Radio Connection').closest('.bg-deep-black');
+    await user.click(within(radioCard as HTMLElement).getByRole('radio', { name: /USB Serial/i }));
+  }
+
+  it.each(['linux', 'darwin'] as const)('is hidden on %s', async (platform) => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+    const user = userEvent.setup();
+    render(<ConnectionPanel {...baseProps} protocol="meshcore" />);
+    await selectUsbSerial(user);
+    expect(screen.queryByRole('checkbox', { name: TOGGLE_NAME })).not.toBeInTheDocument();
+  });
+
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    'is shown on win32 for USB serial (%s), default on, and persists off',
+    async (protocol) => {
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue('win32');
+      const user = userEvent.setup();
+      render(<ConnectionPanel {...baseProps} protocol={protocol} />);
+      expect(screen.queryByRole('checkbox', { name: TOGGLE_NAME })).not.toBeInTheDocument();
+      await selectUsbSerial(user);
+      const toggle = screen.getByRole('checkbox', { name: TOGGLE_NAME });
+      expect(toggle).toBeChecked();
+      await user.click(toggle);
+      expect(toggle).not.toBeChecked();
+      expect(localStorage.getItem('mesh-client:serialDeassertControlLines')).toBe('0');
+    },
+  );
+
+  it('keeps the checkbox checked when saving the preference fails', async () => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue('win32');
+    const user = userEvent.setup();
+    render(<ConnectionPanel {...baseProps} protocol="meshcore" />);
+    await selectUsbSerial(user);
+    const toggle = screen.getByRole('checkbox', { name: TOGGLE_NAME });
+    const setItem = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    });
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    try {
+      await user.click(toggle);
+      expect(toggle).toBeChecked();
+    } finally {
+      setItem.mockRestore();
+      debug.mockRestore();
+    }
+    expect(localStorage.getItem('mesh-client:serialDeassertControlLines')).toBeNull();
+  });
+});
+
+describe('ConnectionPanel sibling-port troubleshooter action', () => {
+  const panelProps = {
+    state: disconnectedState,
+    onConnect: vi.fn().mockResolvedValue(undefined),
+    onAutoConnect: vi.fn().mockResolvedValue(undefined),
+    onDisconnect: vi.fn().mockResolvedValue(undefined),
+    mqttStatus: 'disconnected' as const,
+  };
+
+  it('applies the saved MeshCore host, not the host typed in the form', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshcore',
+      JSON.stringify({ type: 'http', httpAddress: '10.1.2.3:5000' }),
+    );
+    render(<ConnectionPanel {...panelProps} protocol="meshcore" />);
+    const host = await screen.findByRole('textbox', { name: 'Host' });
+    expect(host).toHaveValue('10.1.2.3');
+    fireEvent.change(host, { target: { value: '9.9.9.9' } });
+    act(() => {
+      void useTroubleshooterActionsStore
+        .getState()
+        .byProtocol.meshcore?.switch_to_sibling_port?.('4403');
+    });
+    expect(host).toHaveValue('10.1.2.3');
+    expect(document.getElementById('connection-meshcore-tcp-port')).toHaveValue(4403);
+  });
+
+  it('applies the saved Meshtastic host when the form is editing a different address', async () => {
+    localStorage.setItem(
+      'mesh-client:lastConnection:meshtastic',
+      JSON.stringify({ type: 'tcp', httpAddress: '10.1.2.3:4403' }),
+    );
+    render(<ConnectionPanel {...panelProps} protocol="meshtastic" />);
+    const tcp = await screen.findByRole('textbox', { name: /device address/i });
+    fireEvent.change(tcp, { target: { value: '9.9.9.9:4403' } });
+    act(() => {
+      void useTroubleshooterActionsStore
+        .getState()
+        .byProtocol.meshtastic?.switch_to_sibling_port?.('80');
+    });
+    expect(screen.getByRole('textbox', { name: /device address/i })).toHaveValue('10.1.2.3');
+  });
+});
+
+describe('ConnectionPanel MQTT layout order', () => {
+  function renderMqttPanel(
+    protocol: MeshProtocol,
+    mqttStatus: 'connected' | 'connecting' | 'disconnected' = 'disconnected',
+  ) {
+    return render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={vi.fn().mockResolvedValue(undefined)}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus={mqttStatus}
+        protocol={protocol}
+      />,
+    );
+  }
+
+  function mqttAnchor(name: string): Element | null {
+    return document.querySelector(`[data-setting-anchor="${name}"]`);
+  }
+
+  function expectBefore(first: Element | null, second: Element | null): void {
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(first!.compareDocumentPosition(second!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+
+  it('orders Meshtastic as brokers → summary → fields → options when idle', () => {
+    renderMqttPanel('meshtastic');
+    const summary = screen.getByTestId('mqtt-broker-summary');
+    expectBefore(
+      mqttAnchor('connection.mqtt.meshtasticPreset'),
+      mqttAnchor('connection.mqtt.meshtasticFeeds'),
+    );
+    expectBefore(mqttAnchor('connection.mqtt.meshtasticFeeds'), summary);
+    expectBefore(summary, mqttAnchor('connection.mqtt.server'));
+    expectBefore(mqttAnchor('connection.mqtt.server'), mqttAnchor('connection.mqtt.maxRetries'));
+    // The chart stays hidden until a session exists.
+    expect(mqttAnchor('connection.mqtt.protocolRate')).toBeNull();
+  });
+
+  it('lists the Meshtastic primary broker as a Chat row in the broker list', () => {
+    localStorage.clear();
+    renderMqttPanel('meshtastic');
+    const brokers = screen.getByRole('list', { name: 'Brokers' });
+
+    expect(within(brokers).getByText('Chat')).toBeInTheDocument();
+    expect(within(brokers).getByText('Official')).toBeInTheDocument();
+    expect(
+      within(brokers).getByText('mqtt.meshtastic.org:1883', { exact: false }),
+    ).toBeInTheDocument();
+  });
+
+  it('connects the Meshtastic primary broker from its broker row', async () => {
+    localStorage.clear();
+    vi.mocked(window.electronAPI.mqtt.connect).mockClear();
+    const user = userEvent.setup();
+    renderMqttPanel('meshtastic');
+    const brokers = screen.getByRole('list', { name: 'Brokers' });
+
+    await user.click(within(brokers).getByRole('button', { name: 'Connect Official' }));
+
+    await waitFor(() => {
+      expect(window.electronAPI.mqtt.connect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          server: 'mqtt.meshtastic.org',
+          port: 1883,
+          mqttTransportProtocol: 'meshtastic',
+        }),
+      );
+    });
+  });
+
+  it('orders MeshCore as brokers → summary → editor when idle', () => {
+    renderMqttPanel('meshcore');
+    const summary = screen.getByTestId('mqtt-broker-summary');
+    expectBefore(mqttAnchor('connection.mqtt.meshcoreFeeds'), summary);
+    expectBefore(summary, mqttAnchor('connection.mqtt.meshcoreFeedName'));
+  });
+
+  it('orders MeshCom as brokers → summary → fields when idle', () => {
+    renderMqttPanel('meshcom');
+    const summary = screen.getByTestId('mqtt-broker-summary');
+    expectBefore(mqttAnchor('connection.mqtt.meshcomProfiles'), summary);
+    expectBefore(summary, mqttAnchor('connection.mqtt.server'));
+  });
+
+  it('puts the chart first and omits primary fields on a live Meshtastic session', () => {
+    renderMqttPanel('meshtastic', 'connected');
+    const chart = mqttAnchor('connection.mqtt.protocolRate');
+    const summary = screen.getByTestId('mqtt-broker-summary');
+    expectBefore(chart, mqttAnchor('connection.mqtt.meshtasticFeeds'));
+    expectBefore(mqttAnchor('connection.mqtt.meshtasticFeeds'), summary);
+    expect(mqttAnchor('connection.mqtt.server')).toBeNull();
+  });
+
+  it('puts the chart before the MeshCore broker list on a live session', () => {
+    renderMqttPanel('meshcore', 'connected');
+    const summary = screen.getByTestId('mqtt-broker-summary');
+    expectBefore(
+      mqttAnchor('connection.mqtt.protocolRate'),
+      mqttAnchor('connection.mqtt.meshcoreFeeds'),
+    );
+    expectBefore(mqttAnchor('connection.mqtt.meshcoreFeeds'), summary);
+  });
+
+  it('does not render an empty connection-hints notice for MeshCom', () => {
+    renderMqttPanel('meshcom');
+    expect(screen.queryByTestId('connection-hints')).toBeNull();
+  });
+
+  it('keeps connection hints for Meshtastic', () => {
+    renderMqttPanel('meshtastic');
+    expect(screen.getByTestId('connection-hints')).toBeInTheDocument();
+  });
+
+  it('shows the MeshCom country/license hint while connecting', async () => {
+    const user = userEvent.setup();
+    let resolveConnect!: () => void;
+    const onConnect = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+    render(
+      <ConnectionPanel
+        state={disconnectedState}
+        onConnect={onConnect}
+        onAutoConnect={vi.fn().mockResolvedValue(undefined)}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        mqttStatus="disconnected"
+        protocol="meshcom"
+      />,
+    );
+
+    const radioCard = screen.getByText('Radio Connection').closest('.bg-deep-black');
+    expect(radioCard).toBeTruthy();
+    await user.click(within(radioCard as HTMLElement).getByRole('radio', { name: /udp/i }));
+    await user.type(
+      within(radioCard as HTMLElement).getByLabelText(/device address/i),
+      '192.168.1.50',
+    );
+    await user.click(within(radioCard as HTMLElement).getByRole('button', { name: 'Connect' }));
+
+    expect(screen.getByText(/MeshCom uses ham-band LoRa/)).toBeInTheDocument();
+    resolveConnect();
+    await waitFor(() => {
+      expect(onConnect).toHaveBeenCalled();
     });
   });
 });

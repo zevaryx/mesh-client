@@ -5,11 +5,14 @@ import { getConnection } from '../stores/connectionStore';
 import { type IdentityRecord, useIdentityStore } from '../stores/identityStore';
 import {
   addMessage,
+  claimOutboundMessageId,
   type MessageRecord,
   renameMessageId,
   updateMessageStatus,
+  useMessageStore,
 } from '../stores/messageStore';
 import { type NodeRecord, upsertNodeRecord, useNodeStore } from '../stores/nodeStore';
+import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
 import { isMeshcoreOpenWireCompatEnabled } from './appSettingsStorage';
 import { withMeshtasticChannelIdentity } from './channelIdentity';
 import { nextChatReceivedAt } from './chatReceiveOrder';
@@ -20,7 +23,13 @@ import { markOutboundBlocked } from './markOutboundBlocked';
 import { meshcomCallForNodeId } from './meshcom/meshcomCallRegistry';
 import { meshcomOutboundDest } from './meshcom/meshcomChannel';
 import { meshcomTransportSupportsDmDeliveryAck } from './meshcom/meshcomDmDeliveryAck';
+import { loadMeshcomOperatorCallsign } from './meshcom/meshcomOperatorCallsign';
+import { meshcomPersistIdentityId } from './meshcom/meshcomPersistIdentity';
 import { scheduleMeshcomDmAckTimeout } from './meshcom/meshcomRoutingAckSideEffects';
+import {
+  applyMeshcomSelfCallsign,
+  meshcomCallsignFromDeviceHandle,
+} from './meshcom/meshcomSelfCallsign';
 import {
   clearHeardRepeatWindowIfMessage,
   openHeardRepeatWindow,
@@ -43,9 +52,13 @@ import {
 import { listChatMessagesFromStore } from './meshcoreStoreDedup';
 import type { SendResult } from './protocols/Protocol';
 import { useRelayCoverageStore } from './relayCoverage/relayCoverageStore';
-import { sendReticulumChatMessage } from './reticulum/sendReticulumChatMessage';
+import {
+  resolveReticulumChatDestHashDetailed,
+  sendReticulumChatMessage,
+} from './reticulum/sendReticulumChatMessage';
 import { tryGetMeshcoreSession } from './sessions/meshcoreSession';
 import { tryGetMeshtasticSession } from './sessions/meshtasticSession';
+import { tryGetReticulumSession } from './sessions/reticulumSession';
 import { messageRecordToChatMessage, nodeRecordToMeshNode } from './storeRecordAdapters';
 import type { IdentityId } from './types';
 
@@ -55,6 +68,7 @@ function nodesOf(identityId: IdentityId): Record<number, NodeRecord | undefined>
 }
 
 function persistMeshcoreOutboundRow(
+  identityId: IdentityId,
   record: MessageRecord,
   myNodeNum: number,
   senderName: string,
@@ -67,7 +81,7 @@ function persistMeshcoreOutboundRow(
   if (packetId != null) chat.packetId = packetId;
   if (record.to !== 0xffffffff) chat.to = record.to;
   void window.electronAPI.db
-    .saveMeshcoreMessage(messageToDbRow(chat, myNodeNum))
+    .saveMeshcoreMessage(messageToDbRow(chat, myNodeNum, identityId))
     .catch((e: unknown) => {
       console.warn('mcL1119 [useSendMessage] saveMeshcoreMessage failed ' + errLikeToLogString(e));
     });
@@ -81,6 +95,33 @@ function meshcomCallForOutboundNode(identityId: IdentityId, nodeId: number | und
   return longName || '';
 }
 
+function resolveMeshcomFromCall(
+  identityId: IdentityId,
+  live: MessageRecord,
+  myNodeNum: number,
+  record: MessageRecord,
+): string | null {
+  const storedCall =
+    live.senderName?.trim() && live.senderName.trim() !== 'Unknown' ? live.senderName.trim() : '';
+  const fromNode =
+    (live.from > 0 ? live.from : 0) ||
+    (getConnection(identityId)?.myNodeNum ?? 0) ||
+    (myNodeNum > 0 ? myNodeNum : 0) ||
+    (record.from > 0 ? record.from : 0);
+  return (
+    storedCall ||
+    meshcomCallForOutboundNode(identityId, fromNode) ||
+    meshcomCallForOutboundNode(identityId, live.from) ||
+    null
+  );
+}
+
+function resolveMeshcomDestCall(identityId: IdentityId, live: MessageRecord): string | null {
+  if (live.channelIndex > 0) return meshcomOutboundDest({ channelIndex: live.channelIndex });
+  if (live.to === 0xffffffff) return '*';
+  return meshcomCallForOutboundNode(identityId, live.to) || null;
+}
+
 function persistMeshcomOutboundRow(
   identityId: IdentityId,
   record: MessageRecord,
@@ -88,29 +129,27 @@ function persistMeshcomOutboundRow(
   status: 'sending' | 'acked' | 'failed',
   msgId?: string,
 ): void {
-  const fromCall =
-    meshcomCallForOutboundNode(identityId, myNodeNum) ||
-    meshcomCallForOutboundNode(identityId, record.from) ||
-    null;
-  const toCallOrGroup =
-    record.channelIndex > 0
-      ? meshcomOutboundDest({ channelIndex: record.channelIndex })
-      : record.to !== 0xffffffff
-        ? meshcomCallForOutboundNode(identityId, record.to) || null
-        : '*';
+  const resolvedMsgId = msgId ?? record.id;
+  // Completion can race self-callsign remap — prefer the live store row over a captured myNodeNum:0.
+  const live =
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity/message may be absent.
+    useMessageStore.getState().messages[identityId]?.[resolvedMsgId] ?? record;
+  const fromCall = resolveMeshcomFromCall(identityId, live, myNodeNum, record);
+  const toCallOrGroup = resolveMeshcomDestCall(identityId, live);
   void window.electronAPI.db
     .saveMeshcomMessage({
-      identity_id: identityId,
-      msg_id: msgId ?? record.id,
+      // Stable offline slot — session ids can be ephemeral across rematch/restart.
+      identity_id: meshcomPersistIdentityId(),
+      msg_id: resolvedMsgId,
       from_call: fromCall,
       to_call_or_group: toCallOrGroup,
-      text: record.payload,
-      channel_idx: record.channelIndex,
+      text: live.payload,
+      channel_idx: live.channelIndex,
       // MeshCom DB only accepts rf|mqtt|both — outbound RF chat is 'rf' (not 'local').
       received_via: 'rf',
-      timestamp: record.timestamp,
+      timestamp: live.timestamp,
       status,
-      received_at: record.receivedAt ?? Date.now(),
+      received_at: live.receivedAt ?? Date.now(),
     })
     .catch((e: unknown) => {
       console.warn('mcL1120 [useSendMessage] saveMeshcomMessage failed ' + errLikeToLogString(e));
@@ -137,6 +176,7 @@ function settleMeshcoreOutboundAfterCompanionAccept(opts: {
   const packetIdU32 = opts.packetId != null ? opts.packetId >>> 0 : undefined;
   if (opts.isDm && packetIdU32 != null) {
     persistMeshcoreOutboundRow(
+      opts.identityId,
       { ...opts.record, id: opts.resolvedId, status: 'sending' },
       opts.myNodeNum,
       opts.senderName,
@@ -159,6 +199,7 @@ function settleMeshcoreOutboundAfterCompanionAccept(opts: {
   }
   updateMessageStatus(opts.identityId, opts.resolvedId, 'acked');
   persistMeshcoreOutboundRow(
+    opts.identityId,
     { ...opts.record, id: opts.resolvedId, status: 'acked' },
     opts.myNodeNum,
     opts.senderName,
@@ -243,7 +284,7 @@ export function sendChatOnIdentity(
   identityId: IdentityId,
   request: ChatSendRequest,
   notices: ChatSendNotices = {},
-): string | undefined {
+): string | null | undefined {
   const { text, channelIndex, destination, replyTo, retryOfStoreId } = request;
   // A lookup by id can miss (identity removed mid-send), whatever the record type says.
   const identity = useIdentityStore.getState().identities[identityId] as IdentityRecord | undefined;
@@ -251,24 +292,52 @@ export function sendChatOnIdentity(
     console.warn('mcL1123 [useSendMessage] no identity for', identityId);
     return;
   }
-  // Reticulum: sidecar LXMF send (no ConnectionDriver handle).
+  // Reticulum: sidecar LXMF send (no ConnectionDriver handle). Distinguish transient startup
+  // unavailability (return `undefined` so the outbox retries after hydration) from permanent
+  // routing blocks (`null` so the outbox retires unroutable rows without spawning duplicate
+  // `'blocked'` bubbles).
   if (identity.protocol.type === 'reticulum') {
-    return (
-      sendReticulumChatMessage({
-        identityId,
-        text,
-        channelIndex,
-        destination,
-        replyTo,
-        retryOfStoreId,
-        onNoPropagationNode: () => {
-          notices.onNoPropagationNode?.();
-        },
-        onMissingLxmfDelivery: () => {
-          notices.onMissingLxmfDelivery?.();
-        },
-      }) ?? undefined
-    );
+    const session = tryGetReticulumSession();
+    if (
+      !session ||
+      typeof session.sendMessage !== 'function' ||
+      typeof session.selfNodeId !== 'number'
+    ) {
+      return undefined;
+    }
+    if (destination == null || destination === 0) {
+      return null;
+    }
+    const destResolved = resolveReticulumChatDestHashDetailed(destination);
+    if (destResolved.status === 'missing_lxmf') {
+      notices.onMissingLxmfDelivery?.();
+      return null;
+    }
+    if (destResolved.status !== 'ok') {
+      const peerState = useReticulumPeerStore.getState();
+      if (
+        peerState.lastRefreshAt == null &&
+        peerState.contacts.size === 0 &&
+        peerState.history.size === 0 &&
+        peerState.peers.size === 0
+      ) {
+        return undefined;
+      }
+    }
+    return sendReticulumChatMessage({
+      identityId,
+      text,
+      channelIndex,
+      destination,
+      replyTo,
+      retryOfStoreId,
+      onNoPropagationNode: () => {
+        notices.onNoPropagationNode?.();
+      },
+      onMissingLxmfDelivery: () => {
+        notices.onMissingLxmfDelivery?.();
+      },
+    });
   }
 
   const handle = connectionDriver.getHandle(identityId);
@@ -308,7 +377,28 @@ export function sendChatOnIdentity(
     isMeshtastic,
     isMeshcoreDm,
   );
-  const myNodeNum = getConnection(identityId)?.myNodeNum ?? 0;
+  let myNodeNum = getConnection(identityId)?.myNodeNum ?? 0;
+  let meshcomSenderName: string | undefined;
+  // MeshCom self callsign can arrive after link-up; stamp from handle when myNodeNum is still 0
+  // so the first bubble is not left/"00".
+  if (isMeshcom && myNodeNum === 0) {
+    const fromHandle = meshcomCallsignFromDeviceHandle(handle);
+    // EXTUDP/KISS never read firmware settings — fall back to the durable operator callsign so
+    // the first outbound row is not stamped `from: 0` (left "00" bubble).
+    const selfCall = fromHandle.callsign || loadMeshcomOperatorCallsign(identityId);
+    if (selfCall) {
+      myNodeNum = applyMeshcomSelfCallsign(identityId, selfCall, {
+        operatorName: fromHandle.operatorName,
+      });
+      meshcomSenderName = selfCall;
+    }
+  } else if (isMeshcom && myNodeNum > 0) {
+    meshcomSenderName =
+      meshcomCallForNodeId(myNodeNum) ||
+      nodesOf(identityId)?.[myNodeNum]?.longName?.trim() ||
+      loadMeshcomOperatorCallsign(identityId) ||
+      undefined;
+  }
   const meshcoreSenderName =
     identity.protocol.type === 'meshcore'
       ? nodesOf(identityId)?.[myNodeNum]?.longName?.trim() ||
@@ -333,8 +423,10 @@ export function sendChatOnIdentity(
     from: myNodeNum,
     // Incoming MeshCore @[Name] replies resolve against this live record.
     ...(isMeshcore ? { senderName: meshcoreSenderName } : {}),
+    ...(isMeshcom && meshcomSenderName ? { senderName: meshcomSenderName } : {}),
     to: destination ?? 0xffffffff,
     payload: resolvedOutbound.displayPayload,
+    ...(isMeshcore ? { meshcoreWireText: resolvedOutbound.wireText } : {}),
     channelIndex: isMeshcoreDm || isMeshcomDm ? -1 : channelIndex,
     ...(isMeshcoreDm ? { localOrder: nextMeshcoreMessageLocalOrder() } : {}),
     timestamp: Date.now(),
@@ -345,6 +437,7 @@ export function sendChatOnIdentity(
     replyTo,
   };
   addMessage(identityId, record);
+  const meshcoreSendTimestampSec = isMeshcore ? Math.floor(record.timestamp / 1000) : undefined;
 
   // MeshCore channel floods: Chat sends via this hook (not useMeshcoreRuntime).
   // Open the heard-repeat listen window on the provisional bubble id (renameMessageId
@@ -375,14 +468,16 @@ export function sendChatOnIdentity(
 
   if (isMeshtastic) {
     void window.electronAPI.db
-      .saveMessage(withMeshtasticChannelIdentity(messageRecordToChatMessage(record)))
+      .saveMessage({
+        ...withMeshtasticChannelIdentity(messageRecordToChatMessage(record)),
+        identity_id: identityId,
+      })
       .catch((e: unknown) => {
         console.debug('[useSendMessage] saveMessage failed ' + errLikeToLogString(e));
       });
   }
-  if (isMeshcom) {
-    persistMeshcomOutboundRow(identityId, record, myNodeNum, 'sending');
-  }
+  // MeshCom deliberately persists only the outcome (below): the provisional id cannot be the
+  // wire id, so saving it first would leave a second, permanently-`sending` SQLite row behind.
 
   let destinationPubKey: Uint8Array | undefined;
   if (isMeshcoreDm) {
@@ -394,7 +489,7 @@ export function sendChatOnIdentity(
   const failMeshcoreDmNoKey = (): void => {
     console.warn('mcL1126 [useSendMessage] send blocked ' + CHAT_SEND_ERROR_DEST_KEY_KEY);
     markOutboundBlocked(identityId, provisionalId, CHAT_SEND_ERROR_DEST_KEY_KEY);
-    persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'blocked');
+    persistMeshcoreOutboundRow(identityId, record, myNodeNum, meshcoreSenderName, 'blocked');
     abandonMeshcoreHeardRepeat();
   };
 
@@ -409,6 +504,7 @@ export function sendChatOnIdentity(
       destination,
       destinationPubKey: key,
       replyTo,
+      ...(meshcoreSendTimestampSec != null ? { timestampSec: meshcoreSendTimestampSec } : {}),
     };
     try {
       return await identity.protocol.sendMessage(sendHandle, opts);
@@ -491,6 +587,9 @@ export function sendChatOnIdentity(
                     destination,
                     destinationPubKey: dmKey,
                     replyTo,
+                    ...(meshcoreSendTimestampSec != null
+                      ? { timestampSec: meshcoreSendTimestampSec }
+                      : {}),
                   });
             trackMeshcoreTcpUserTxSend(sendPromise);
             applyOpenHopSendResult(await sendPromise);
@@ -510,6 +609,9 @@ export function sendChatOnIdentity(
               destination,
               destinationPubKey: dmKey,
               replyTo,
+              ...(meshcoreSendTimestampSec != null
+                ? { timestampSec: meshcoreSendTimestampSec }
+                : {}),
             });
           });
           // Only after OpenHop retry loop resolves — not inside the parked op (latch-retry
@@ -519,7 +621,7 @@ export function sendChatOnIdentity(
           const errMsg = errLikeToLogString(e);
           console.warn('mcL1127 [useSendMessage] OpenHop live reopen failed ' + errMsg);
           updateMessageStatus(identityId, provisionalId, 'failed', errMsg);
-          persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'failed');
+          persistMeshcoreOutboundRow(identityId, record, myNodeNum, meshcoreSenderName, 'failed');
           abandonMeshcoreHeardRepeat();
         }
       })();
@@ -550,15 +652,27 @@ export function sendChatOnIdentity(
             destination,
             destinationPubKey: dmKey ?? destinationPubKey,
             replyTo,
+            ...(meshcoreSendTimestampSec != null ? { timestampSec: meshcoreSendTimestampSec } : {}),
           });
     void sendPromise.then(
       (res) => {
-        const resolvedId = res.packetId != null ? String(res.packetId >>> 0) : provisionalId;
+        const wireId = res.packetId != null ? String(res.packetId >>> 0) : provisionalId;
+        // MeshCom wire ids restart at 1 per connection and wrap at 1000, so they can collide
+        // with rows hydrated from an earlier session; suffix instead of merging into those.
+        const resolvedId =
+          isMeshcom && res.packetId != null
+            ? claimOutboundMessageId(identityId, wireId, record)
+            : wireId;
         if (res.packetId != null && resolvedId !== provisionalId) {
           renameMessageId(identityId, provisionalId, resolvedId);
           if (isMeshtastic && meshtasticTempPacketId != null) {
             void window.electronAPI.db
-              .updateMessagePacketId(meshtasticTempPacketId, res.packetId >>> 0, myNodeNum)
+              .updateMessagePacketId(
+                identityId,
+                meshtasticTempPacketId,
+                res.packetId >>> 0,
+                myNodeNum,
+              )
               .catch((e: unknown) => {
                 console.debug(
                   '[useSendMessage] updateMessagePacketId failed ' + errLikeToLogString(e),
@@ -619,7 +733,7 @@ export function sendChatOnIdentity(
         if (isMeshtastic && meshtasticTempPacketId != null) {
           const rowPacketId = res.packetId ?? meshtasticTempPacketId;
           void window.electronAPI.db
-            .updateMessageStatus(rowPacketId, 'acked')
+            .updateMessageStatus(identityId, rowPacketId, 'acked')
             .catch((e: unknown) => {
               console.debug('[useSendMessage] updateMessageStatus failed ' + errLikeToLogString(e));
             });
@@ -630,7 +744,7 @@ export function sendChatOnIdentity(
         console.warn('mcL1129 [useSendMessage] send failed ' + errMsg);
         updateMessageStatus(identityId, provisionalId, 'failed', errMsg);
         if (identity.protocol.type === 'meshcore') {
-          persistMeshcoreOutboundRow(record, myNodeNum, meshcoreSenderName, 'failed');
+          persistMeshcoreOutboundRow(identityId, record, myNodeNum, meshcoreSenderName, 'failed');
         }
         if (isMeshcom) {
           persistMeshcomOutboundRow(identityId, record, myNodeNum, 'failed');
@@ -638,7 +752,7 @@ export function sendChatOnIdentity(
         abandonMeshcoreHeardRepeat();
         if (isMeshtastic && meshtasticTempPacketId != null) {
           void window.electronAPI.db
-            .updateMessageStatus(meshtasticTempPacketId, 'failed', errMsg)
+            .updateMessageStatus(identityId, meshtasticTempPacketId, 'failed', errMsg)
             .catch((dbErr: unknown) => {
               console.debug(
                 '[useSendMessage] updateMessageStatus failed ' + errLikeToLogString(dbErr),

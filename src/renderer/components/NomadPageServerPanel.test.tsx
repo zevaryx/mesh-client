@@ -126,6 +126,76 @@ describe('NomadPageServerPanel', () => {
     expect(executableSwitch).toHaveAttribute('aria-checked', 'false');
   });
 
+  it('runs a trailing refresh after an action triggered while a refresh is in flight', async () => {
+    const user = userEvent.setup();
+    const statusCb: { current: ((status: { running: boolean; port: number }) => void) | null } = {
+      current: null,
+    };
+    onReticulumStatus.mockImplementation(
+      (cb: (status: { running: boolean; port: number }) => void) => {
+        statusCb.current = cb;
+        return () => {};
+      },
+    );
+    let resolveDeferredPages: ((value: unknown) => void) | undefined;
+    let pagesCalls = 0;
+    proxyGet.mockImplementation((path: string) => {
+      if (path === '/api/v1/nomadnetwork/serving') {
+        return Promise.resolve({ ok: true, serving: servingStatus });
+      }
+      if (path === '/api/v1/nomadnetwork/serving/pages') {
+        pagesCalls += 1;
+        if (pagesCalls === 1) {
+          return Promise.resolve({
+            ok: true,
+            pages: [
+              { path: 'index.mu', size: 12 },
+              { path: 'about.mu', size: 8 },
+            ],
+          });
+        }
+        if (pagesCalls === 2) {
+          return new Promise((resolve) => {
+            resolveDeferredPages = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true, pages: [{ path: 'about.mu', size: 8 }] });
+      }
+      return Promise.resolve({ ok: false, error: 'unexpected' });
+    });
+
+    render(<NomadPageServerPanel isActive />);
+    await waitFor(() => {
+      expect(screen.getByText('index.mu')).toBeInTheDocument();
+    });
+
+    statusCb.current?.({ running: true, port: 7700 });
+    await waitFor(() => {
+      expect(pagesCalls).toBe(2);
+    });
+
+    await user.click(
+      screen.getByRole('button', { name: 'nomadNetwork.serving.deletePage:index.mu' }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'nomadNetwork.serving.deleteConfirmAria' }),
+    );
+    await waitFor(() => {
+      expect(proxyDelete).toHaveBeenCalledWith('/api/v1/nomadnetwork/serving/pages?path=index.mu');
+    });
+
+    // The in-flight refresh returns the pre-delete list; the queued trailing refresh then applies
+    // the post-delete list.
+    resolveDeferredPages?.({ ok: true, pages: [{ path: 'index.mu', size: 12 }] });
+    await waitFor(() => {
+      expect(pagesCalls).toBe(3);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('index.mu')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('about.mu')).toBeInTheDocument();
+  });
+
   it('toggles allow executable pages via serving PUT', async () => {
     const user = userEvent.setup();
     proxyPut.mockResolvedValueOnce({
@@ -244,40 +314,75 @@ describe('NomadPageServerPanel', () => {
     expect(screen.queryByRole('textbox', { name: /nomadNetwork.serving.editorAria/ })).toBeNull();
   });
 
-  it('opens a new page editor after validating the filename', async () => {
+  it('opens a new page editor via PromptModal after validating and normalizing the filename', async () => {
     const user = userEvent.setup();
-    const prompt = vi.spyOn(window, 'prompt');
     render(<NomadPageServerPanel isActive />);
     await waitFor(() => {
       expect(screen.getByText('index.mu')).toBeInTheDocument();
     });
-    const newPage = screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' });
 
-    prompt.mockReturnValueOnce('notes.txt');
-    await user.click(newPage);
-    expect(screen.getByText('nomadNetwork.serving.invalidPageName')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' }));
+    const nameInput = screen.getByRole('textbox', { name: 'nomadNetwork.serving.newPageName' });
+    const createBtn = screen.getByRole('button', { name: 'nomadNetwork.serving.newPageConfirm' });
+
+    // Empty name is rejected inline and keeps the dialog open.
+    await user.click(createBtn);
+    expect(screen.getByRole('alert')).toHaveTextContent('nomadNetwork.serving.invalidPageName');
     expect(screen.queryByRole('textbox', { name: /nomadNetwork.serving.editorAria/ })).toBeNull();
 
-    prompt.mockReturnValueOnce('../escape.mu');
-    await user.click(newPage);
+    // Unsupported extension is rejected.
+    await user.type(nameInput, 'notes.txt');
+    await user.click(createBtn);
+    expect(screen.getByRole('alert')).toHaveTextContent('nomadNetwork.serving.invalidPageName');
     expect(screen.queryByRole('textbox', { name: /nomadNetwork.serving.editorAria/ })).toBeNull();
 
-    prompt.mockReturnValueOnce('');
-    await user.click(newPage);
+    // Path traversal is rejected.
+    await user.clear(nameInput);
+    await user.type(nameInput, '../escape.mu');
+    await user.click(createBtn);
+    expect(screen.getByRole('alert')).toHaveTextContent('nomadNetwork.serving.invalidPageName');
     expect(screen.queryByRole('textbox', { name: /nomadNetwork.serving.editorAria/ })).toBeNull();
 
-    prompt.mockReturnValueOnce('notes.mu');
-    await user.click(newPage);
+    // Bare name automatically appends .mu and opens the editor.
+    await user.clear(nameInput);
+    await user.type(nameInput, 'notes');
+    await user.click(createBtn);
+
     await waitFor(() => {
       expect(
         screen.getByRole('textbox', { name: 'nomadNetwork.serving.editorAria' }),
       ).toBeInTheDocument();
     });
+    expect(screen.getByText('notes.mu')).toBeInTheDocument();
     // A brand-new page cannot be deleted before it exists on disk.
     expect(
       screen.queryByRole('button', { name: 'nomadNetwork.serving.deletePage:notes.mu' }),
     ).toBeNull();
-    prompt.mockRestore();
+  });
+
+  it('pre-fills index.mu in the new page dialog when index.mu does not exist yet', async () => {
+    const user = userEvent.setup();
+    proxyGet.mockImplementation((path: string) => {
+      if (path === '/api/v1/nomadnetwork/serving') {
+        return Promise.resolve({ ok: true, serving: servingStatus });
+      }
+      if (path === '/api/v1/nomadnetwork/serving/pages') {
+        return Promise.resolve({ ok: true, pages: [] });
+      }
+      return Promise.resolve({ ok: false, error: 'unexpected' });
+    });
+    render(<NomadPageServerPanel isActive />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' })).toBeEnabled();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' }));
+    expect(screen.getByRole('textbox', { name: 'nomadNetwork.serving.newPageName' })).toHaveValue(
+      'index.mu',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'common.cancel' }));
+    expect(screen.queryByRole('textbox', { name: 'nomadNetwork.serving.newPageName' })).toBeNull();
   });
 
   it('deletes a page after confirmation and refreshes the list', async () => {
@@ -399,6 +504,68 @@ describe('NomadPageServerPanel', () => {
     await user.click(screen.getByRole('button', { name: 'nomadNetwork.serving.chooseFolderAria' }));
     await waitFor(() => {
       expect(setNomadContentSource).toHaveBeenCalledWith('/Users/me/repos/nomad-page');
+    });
+  });
+
+  it('accepts a new empty folder so the first page can be authored', async () => {
+    const user = userEvent.setup();
+    let currentStatus = {
+      ...servingStatus,
+      running: false,
+      content_source: null as string | null,
+      content_layout: null as string | null,
+    };
+    proxyGet.mockImplementation((path: string) => {
+      if (path === '/api/v1/nomadnetwork/serving') {
+        return Promise.resolve({ ok: true, serving: currentStatus });
+      }
+      if (path === '/api/v1/nomadnetwork/serving/pages') {
+        return Promise.resolve({ ok: true, pages: [] });
+      }
+      return Promise.resolve({ ok: false, error: 'unexpected' });
+    });
+    showNomadContentSourceDialog.mockResolvedValue({
+      canceled: false,
+      path: '/Users/me/new-pages',
+    });
+    setNomadContentSource.mockImplementation(() => {
+      currentStatus = {
+        ...currentStatus,
+        content_source: '/Users/me/new-pages',
+        content_layout: 'pages_dir',
+      };
+      return Promise.resolve({ ok: true, serving: currentStatus });
+    });
+    render(<NomadPageServerPanel isActive />);
+    await waitFor(() => {
+      expect(screen.getByText('nomadNetwork.serving.contentSourceNone')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'nomadNetwork.serving.chooseFolderAria' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('/Users/me/new-pages')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: 'nomadNetwork.serving.newPage' })).toBeEnabled();
+  });
+
+  it('explains why a folder was rejected', async () => {
+    const user = userEvent.setup();
+    showNomadContentSourceDialog.mockResolvedValue({
+      canceled: false,
+      path: '/Users/me/notes',
+    });
+    setNomadContentSource.mockResolvedValue({ ok: false, error: 'invalid_content_source' });
+    render(<NomadPageServerPanel isActive />);
+    await waitFor(() => {
+      expect(screen.getByText('index.mu')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'nomadNetwork.serving.chooseFolderAria' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('nomadNetwork.serving.invalidContentSource')).toBeInTheDocument();
     });
   });
 

@@ -69,7 +69,7 @@ describe('startUtilityMeshtasticBackend', () => {
     expect(d.persist).toHaveBeenCalledWith({ kind: 'message', row: { payload: 'x' } });
     expect(d.onCaughtUp).toHaveBeenCalledWith(3);
     expect(console.warn).toHaveBeenCalledWith(
-      'mcL1554 [meshtastic-backend] dropped malformed worker event',
+      'mcL9047 [meshtastic-backend] dropped malformed worker event',
     );
 
     handle.dispose();
@@ -165,7 +165,7 @@ describe('loadDesktopMeshtasticHost', () => {
       expect(warn).not.toHaveBeenCalled();
       expect(loadDesktopMeshtasticHost(on, dir)).toBeNull();
       expect(warn).toHaveBeenCalledWith(
-        'mcL1543 [meshtastic-backend] meshtastic-backend-host.js not built; disabled',
+        'mcL9036 [meshtastic-backend] meshtastic-backend-host.js not built; disabled',
       );
       fs.writeFileSync(
         path.join(dir, 'meshtastic-backend-host.js'),

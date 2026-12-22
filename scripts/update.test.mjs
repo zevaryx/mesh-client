@@ -110,10 +110,10 @@ describe('update.sh Reticulum stack functionality check', () => {
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).not.toContain('RATSPEAK_STACK_PR_ENTRIES:');
     expect(result.stdout).toContain('RATSPEAK_RELEASE_WATCH_ENTRIES:');
-    expect(result.stdout).toContain('ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.4.0');
-    expect(result.stdout).toContain('ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.1');
+    expect(result.stdout).toContain('ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.6.0');
+    expect(result.stdout).toContain('ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.3');
     expect(result.stdout).toContain(
-      'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.1.0',
+      'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v2.0.2',
     );
     expect(result.stdout).toContain('ratspeak/LXMFace||');
     expect(result.stdout).toContain('file:js/lxmface.js@d1af21c4f4d1c2250991b7fe02a23898fe054851');
@@ -125,25 +125,89 @@ describe('update.sh Reticulum stack functionality check', () => {
     expect(result.stdout).toContain('  rsLXMF');
     expect(result.stdout).toContain('  rsLXST');
     expect(result.stdout).toContain('  lrgp-rs');
+    expect(result.stdout).toContain('  ratspeak-agent');
+    expect(result.stdout).toContain('  ratspeak-core');
     expect(result.stdout).toContain('MECP_UPSTREAM_WATCH_ENTRIES:');
     expect(result.stdout).toContain('MECP_PR_WATCH_ENTRIES:');
     expect(result.stdout).toContain('file:engine/src@59090c8d1577');
-    expect(result.stdout).toContain('file:languages@2d43243a9f20');
-    expect(result.stdout).toContain('file:freetext@eab95105cad1');
+    expect(result.stdout).toContain('file:languages@c69da17cc8c9');
+    expect(result.stdout).toContain('file:freetext@75a8e3d81f09');
     expect(result.stdout).not.toContain('xiang-dev-1/MECP|5|M16 medical supply drop|');
     expect(result.stdout).toContain('MESHCOM_UPSTREAM_WATCH_ENTRIES:');
     expect(result.stdout).toContain(
-      'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.40a.11.14',
+      'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.41a.12.20.P',
     );
+    expect(result.stdout).toContain('MESHCORE_UPSTREAM_WATCH_ENTRIES:');
+    expect(result.stdout).toContain(
+      'meshcore-dev/MeshCore||MeshCore companion firmware (wire, CLI, telemetry, boards)|companion-v1.19.0',
+    );
+    expect(result.stdout).toContain('RNGIT_UPSTREAM_WATCH_ENTRIES:');
+    expect(result.stdout).toContain('rettui-dev/rngit-rs||rngit-rs (Git over Reticulum)|v0.5.0');
   });
 
-  it('wires check_meshcom_upstream after check_mecp_prs', () => {
+  it('tracks the latest published rngit-rs release and warns when it is newer', () => {
+    const rngitFn = updateScript.match(/check_rngit_upstream\(\) \{([\s\S]*?)^\}/m)?.[1];
+    expect(rngitFn).toBeDefined();
+    expect(rngitFn).toContain('github_latest_release_summary');
+    expect(rngitFn).not.toContain('/tags?');
+    const current = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'rngit-release-only',
+      RNGIT_TEST_LATEST_RELEASE: 'v0.5.0|2026-12-18|rngit v0.5.0|0',
+    });
+    expect(current.status).toBe(0);
+    expect(current.stdout).toContain('v0.5.0 (2026-12-18; reviewed; current)');
+    expect(current.stdout).toContain('HAS_WARNING=0');
+    const newer = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'rngit-release-only',
+      RNGIT_TEST_LATEST_RELEASE: 'v0.6.0|2026-12-19|new release notes|0',
+    });
+    expect(newer.status).toBe(0);
+    expect(newer.stdout).toContain('v0.6.0 (2026-12-19)');
+    expect(newer.stdout).toContain('published release v0.6.0 is newer than reviewed-ref v0.5.0');
+    expect(newer.stdout).toContain('HAS_WARNING=1');
+    const missing = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'rngit-release-only',
+      RNGIT_TEST_LATEST_RELEASE: '',
+    });
+    expect(missing.status).toBe(0);
+    expect(missing.stdout).toContain('could not verify the published release');
+    expect(missing.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('warns when the MeshCore release lookup cannot be verified', () => {
+    const result = runUpdate([], { UPDATE_SH_TEST_HOOK: 'meshcore-unverified-only' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('could not verify the published release');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('warns when the MeshCom release lookup cannot be verified', () => {
+    const result = runUpdate([], { UPDATE_SH_TEST_HOOK: 'meshcom-unverified-only' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('could not verify the published release');
+    expect(result.stdout).toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('warns when a MECP vendored-file lookup cannot be verified', () => {
+    const result = runUpdate([], { UPDATE_SH_TEST_HOOK: 'mecp-unverified-only' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('could not verify');
+    expect(result.stdout).toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('wires check_meshcom_upstream and check_meshcore_upstream after check_mecp_prs', () => {
     expect(updateScript).toContain('check_meshcom_upstream()');
     expect(updateScript).toContain('MESHCOM_UPSTREAM_WATCH_ENTRIES');
+    expect(updateScript).toContain('check_meshcore_upstream()');
+    expect(updateScript).toContain('MESHCORE_UPSTREAM_WATCH_ENTRIES');
     const mecpPrsCall = updateScript.lastIndexOf('\ncheck_mecp_prs\n');
     const meshcomCall = updateScript.lastIndexOf('\ncheck_meshcom_upstream\n');
+    const meshcoreCall = updateScript.lastIndexOf('\ncheck_meshcore_upstream\n');
     expect(mecpPrsCall).toBeGreaterThanOrEqual(0);
     expect(meshcomCall).toBeGreaterThan(mecpPrsCall);
+    expect(meshcoreCall).toBeGreaterThan(meshcomCall);
   });
 
   it('tracks ReplyFile and multi-file attachment overlays in RATSPEAK_PATCH_ENTRIES', () => {
@@ -426,6 +490,33 @@ exit 1
     expect(patchesCall).toBeGreaterThan(auditCall);
   });
 
+  it('wires check_translation_upstream after the audit-ignores check', () => {
+    expect(updateScript).toContain('check_translation_upstream()');
+    expect(updateScript).toContain('node scripts/check-translation-upstream.mjs --fail-on-drift');
+    const auditCall = updateScript.lastIndexOf('\ncheck_audit_ignores\n');
+    const translationCall = updateScript.lastIndexOf('\ncheck_translation_upstream\n');
+    const patchesCall = updateScript.lastIndexOf('\ncheck_ratspeak_patches\n');
+    expect(translationCall).toBeGreaterThan(auditCall);
+    expect(patchesCall).toBeGreaterThan(translationCall);
+  });
+
+  it.each([
+    { exit: 10, expected: '1', label: 'drift' },
+    { exit: 0, expected: '0', label: 'clean' },
+    { exit: 1, expected: '0', label: 'inconclusive' },
+  ])(
+    'maps check-translation-upstream $label exit to HAS_WARNING=$expected',
+    ({ exit, expected }) => {
+      const fixture = prepareStubNodeFixture(exit);
+      const result = runUpdate([], {
+        UPDATE_SH_TEST_HOOK: 'translation-upstream-only',
+        PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+      });
+      expect(result.status, result.stderr || result.stdout).toBe(0);
+      expect(result.stdout).toContain(`HAS_WARNING=${expected}`);
+    },
+  );
+
   it.each([
     { exit: 10, expected: '1', label: 'removable' },
     { exit: 0, expected: '0', label: 'clean' },
@@ -438,6 +529,19 @@ exit 1
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).toContain(`HAS_WARNING=${expected}`);
+  });
+
+  it('pins the latest pnpm via corepack before running pnpm update', () => {
+    const syncFunction = updateScript.match(/sync_pnpm_version\(\) \{([\s\S]*?)^\}/m)?.[1];
+    expect(syncFunction).toBeDefined();
+    expect(syncFunction).toContain('corepack use pnpm@latest');
+    expect(syncFunction).not.toContain('corepack use pnpm;');
+    expect(syncFunction).toContain('COREPACK_ENABLE_DOWNLOAD_PROMPT=0');
+    const syncCallIdx = updateScript.lastIndexOf('\nsync_pnpm_version\n');
+    const updateIdx = updateScript.lastIndexOf("echo 'Running pnpm update...'");
+    expect(updateIdx).toBeGreaterThanOrEqual(0);
+    expect(syncCallIdx).toBeGreaterThanOrEqual(0);
+    expect(syncCallIdx).toBeLessThan(updateIdx);
   });
 
   it('syncs Flatpak Electron archives after pnpm prune', () => {
@@ -454,11 +558,13 @@ exit 1
   const LXMFACE_REVIEWED_SHA = 'd1af21c4f4d1c2250991b7fe02a23898fe054851';
 
   /**
-   * @param {'release' | 'rate-limit' | 'malformed' | 'missing'} mode
+   * @param {'release' | 'rate-limit' | 'malformed' | 'empty' | 'missing'} mode
    * @param {{
    *   releases?: Record<string, unknown>
    *   commits?: Record<string, unknown>
    *   compare?: unknown
+   *   repoMetaDefault?: unknown
+   *   repoMeta?: Record<string, unknown>
    * }} [extra]
    */
   function prepareUpstreamGhFixture(mode, extra = {}) {
@@ -468,8 +574,20 @@ exit 1
     mkdirSync(binDir, { recursive: true });
     mkdirSync(path.join(work, 'releases'), { recursive: true });
     mkdirSync(path.join(work, 'commits'), { recursive: true });
+    mkdirSync(path.join(work, 'repo-meta'), { recursive: true });
     const releasePath = path.join(work, 'release.json');
     const reposPath = path.join(work, 'repos.json');
+    const repoMetaDefaultPath = path.join(work, 'repo-meta-default.json');
+    writeFileSync(
+      repoMetaDefaultPath,
+      JSON.stringify(extra.repoMetaDefault ?? { id: 1, full_name: 'fixture/repo' }),
+    );
+    for (const [repo, payload] of Object.entries(extra.repoMeta ?? {})) {
+      writeFileSync(
+        path.join(work, 'repo-meta', `${repo.replaceAll('/', '-')}.json`),
+        typeof payload === 'string' ? payload : JSON.stringify(payload),
+      );
+    }
     if (mode === 'release') {
       writeFileSync(
         releasePath,
@@ -486,6 +604,9 @@ exit 1
     } else if (mode === 'malformed') {
       writeFileSync(releasePath, '{not-json');
       writeFileSync(reposPath, '[]');
+    } else if (mode === 'empty') {
+      writeFileSync(releasePath, '');
+      writeFileSync(reposPath, '');
     } else {
       writeFileSync(releasePath, JSON.stringify({ message: 'Not Found' }));
       writeFileSync(reposPath, '[]');
@@ -513,6 +634,17 @@ if [[ "\${1:-}" != "api" ]]; then
   exit 1
 fi
 path="\${2:-}"
+if [[ "$path" =~ ^repos/[^/]+/[^/]+$ ]]; then
+  repo="\${path#repos/}"
+  slug="\${repo//\\//-}"
+  per=${JSON.stringify(path.join(work, 'repo-meta'))}/"\${slug}.json"
+  if [[ -f "$per" ]]; then
+    cat "$per"
+    exit 0
+  fi
+  cat ${JSON.stringify(repoMetaDefaultPath)}
+  exit 0
+fi
 if [[ "$path" == repos/*/releases/latest ]]; then
   repo="\${path#repos/}"
   repo="\${repo%/releases/latest}"
@@ -559,19 +691,19 @@ exit 0
     return {
       releases: {
         'ratspeak/rsLXST': {
-          tag_name: 'v0.4.0',
-          published_at: '2026-11-08T12:00:00Z',
-          body: 'rsLXST v0.4.0',
+          tag_name: 'v0.6.0',
+          published_at: '2026-12-16T10:29:21Z',
+          body: 'rsLXST v0.6.0',
         },
         'ratspeak/lrgp-rs': {
-          tag_name: 'v0.4.1',
-          published_at: '2026-08-17T23:34:25Z',
-          body: 'lrgp-rs v0.4.1',
+          tag_name: 'v0.4.3',
+          published_at: '2026-12-12T15:07:26Z',
+          body: 'lrgp-rs v0.4.3',
         },
         'ratspeak/Ratspeak': {
-          tag_name: 'v1.1.0',
-          published_at: '2026-11-08T12:00:00Z',
-          body: 'Ratspeak v1.1.0.',
+          tag_name: 'v2.0.2',
+          published_at: '2026-12-20T06:10:07Z',
+          body: 'Ratspeak v2.0.2.',
         },
       },
       commits: {
@@ -599,18 +731,47 @@ exit 0
       PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('GitHub API rate limit:');
+    expect(result.stderr).toContain('GitHub API rate limit:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
   });
 
-  it('upstream-check-only tolerates malformed repository JSON', () => {
+  it('upstream-check-only fails closed on malformed repository JSON', () => {
     const fixture = prepareUpstreamGhFixture('malformed');
     const result = runUpdate([], {
       UPDATE_SH_TEST_HOOK: 'upstream-check-only',
       PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('no published GitHub release');
-    expect(result.stdout).not.toContain('query failed');
+    expect(result.stdout).toContain('could not verify the published release');
+    expect(result.stdout).toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+    expect(result.stdout).not.toContain('reviewed baselines current');
+  });
+
+  it('upstream-check-only fails closed on an empty release response', () => {
+    const fixture = prepareUpstreamGhFixture('empty');
+    const result = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'upstream-check-only',
+      PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+    });
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stdout).toContain('could not verify the published release');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('upstream-check-only warns when a vendored file commit lookup fails', () => {
+    const fixture = prepareUpstreamGhFixture('release', {
+      ...currentBaselineExtra(),
+      commits: { 'ratspeak/LXMFace': '{not-json' },
+    });
+    const result = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'upstream-check-only',
+      PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+    });
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stdout).toContain('could not verify js/lxmface.js changes');
+    expect(result.stdout).toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
   });
 
   it('upstream-check-only tolerates missing releases', () => {
@@ -623,6 +784,38 @@ exit 0
     expect(result.stdout).toContain('no published GitHub release');
     expect(result.stdout).not.toContain('query failed');
     expect(result.stdout).not.toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=0');
+  });
+
+  it('pinned MeshCore/rngit release watches warn when a missing release cannot verify the reviewed pin', () => {
+    const fixture = prepareUpstreamGhFixture('missing');
+    const result = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'pinned-release-empty-only',
+      PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+    });
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stdout).toContain(
+      'MeshCore companion firmware (wire, CLI, telemetry, boards): could not verify the published release (reviewed companion-v1.19.0)',
+    );
+    expect(result.stdout).toContain(
+      'rngit-rs (Git over Reticulum): could not verify the published release (reviewed v0.5.0)',
+    );
+    expect(result.stdout).toContain('WARNING:');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+  });
+
+  it('upstream-check-only treats an inaccessible repository as an unverified release', () => {
+    const fixture = prepareUpstreamGhFixture('missing', {
+      repoMetaDefault: { message: 'Not Found' },
+    });
+    const result = runUpdate([], {
+      UPDATE_SH_TEST_HOOK: 'upstream-check-only',
+      PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+    });
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stdout).toContain('could not verify the published release');
+    expect(result.stdout).toContain('HAS_WARNING=1');
+    expect(result.stdout).not.toContain('no published GitHub release');
   });
 
   it('upstream-check-only stays quiet when published releases match reviewed-ref', () => {
@@ -632,16 +825,17 @@ exit 0
       PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('v1.1.0');
+    expect(result.stdout).toContain('v2.0.2');
     expect(result.stdout).toContain('reviewed; current');
     expect(result.stdout).toContain('js/lxmface.js @ d1af21c4f4d1 (reviewed; current)');
-    expect(result.stdout).toContain('v0.4.1');
+    expect(result.stdout).toContain('v0.4.3');
     expect(result.stdout).toContain(
       'Ratspeak upstream watch complete (reviewed baselines current; no new-repo warnings).',
     );
     expect(result.stdout).not.toContain('WARNING:');
     expect(result.stdout).not.toContain('Four in a Row');
     expect(result.stdout).not.toContain('query failed');
+    expect(result.stdout).toContain('HAS_WARNING=0');
   });
 
   it('upstream-check-only warns when a published Ratspeak release is newer than the pin', () => {
@@ -662,7 +856,7 @@ exit 0
     });
     expect(result.status, result.stderr || result.stdout).toBe(0);
     expect(result.stdout).toContain('WARNING:');
-    expect(result.stdout).toContain('v1.1.0');
+    expect(result.stdout).toContain('v2.0.2');
     expect(result.stdout).toContain('v9.9.9');
     expect(result.stdout).toContain('docs/reticulum-games-parity.md');
     expect(result.stdout).not.toContain('Four in a Row');
@@ -754,6 +948,8 @@ exit 0
     expect(result.status, result.stderr || result.stdout).toBe(0);
     const log = readFileSync(fixture.cargoLog, 'utf8');
     expect(log).toContain('build --features rns-stack,rns-ble,rns-rnode-tcp');
+    expect(log).toContain('clippy --workspace --all-targets');
+    expect(log).toContain('-D dead_code');
     expect(log).toContain('clean');
     expect(log.indexOf('build')).toBeLessThan(log.indexOf('clean'));
   });
@@ -773,6 +969,24 @@ exit 0
     expect(result.status, result.stderr || result.stdout).toBe(0);
     const log = readFileSync(fixture.cargoLog, 'utf8');
     expect(log).toContain('build --features rns-stack,rns-ble,rns-rnode-tcp');
+    expect(log).not.toContain('clean');
+  });
+
+  it('does not run cargo clean when the overlay clippy gate fails', () => {
+    const fixture = prepareRebuildFixture({ buildExit: 0, clippyExit: 1 });
+    const result = runUpdate(
+      [],
+      {
+        UPDATE_SH_TEST_HOOK: 'rebuild-only',
+        CLEAN_SIDECAR_TARGET: '1',
+        PATH: `${fixture.binDir}:${process.env.PATH ?? ''}`,
+      },
+      fixture.work,
+      fixture.scriptPath,
+    );
+    expect(result.status).not.toBe(0);
+    const log = readFileSync(fixture.cargoLog, 'utf8');
+    expect(log).toContain('-D dead_code');
     expect(log).not.toContain('clean');
   });
 
@@ -808,7 +1022,7 @@ function prepareStubNodeFixture(exitCode) {
 /**
  * Temp layout matching the repo-local .rsstack workspace: mesh-client/reticulum-sidecar +
  * .rsstack/{rsReticulum,rsLXMF,rsNomad,rsLXST,lrgp-rs}.
- * @param {{ buildExit: number }} opts
+ * @param {{ buildExit: number, clippyExit?: number }} opts
  */
 function prepareRebuildFixture(opts) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'mesh-update-root-'));
@@ -825,6 +1039,9 @@ echo "$*" >> ${JSON.stringify(cargoLog)}
 if [[ "$*" == build* ]]; then
   exit ${opts.buildExit}
 fi
+if [[ "$*" == clippy* ]]; then
+  exit ${opts.clippyExit ?? 0}
+fi
 exit 0
 `,
     { encoding: 'utf8' },
@@ -837,6 +1054,10 @@ exit 0
     '#!/usr/bin/env bash\nexit 0\n',
   );
   chmodSync(path.join(work, 'scripts', 'clone-ratspeak-stack.sh'), 0o755);
+  writeFileSync(
+    path.join(work, 'scripts', 'check-ratspeak-overlays.sh'),
+    readFileSync(path.join(repoRoot, 'scripts', 'check-ratspeak-overlays.sh'), 'utf8'),
+  );
   const scriptPath = path.join(work, 'scripts', 'update.sh');
   writeFileSync(scriptPath, updateScript);
   chmodSync(scriptPath, 0o755);
@@ -857,6 +1078,10 @@ exit 0
     const abs = path.join(work, '.rsstack', rel);
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, '[package]\nname = "stub"\n');
+  }
+  // The overlay gate only lints stacks that are already prepared.
+  for (const repo of ['rsReticulum', 'rsLXMF', 'rsNomad']) {
+    mkdirSync(path.join(work, '.rsstack', repo, '.git'), { recursive: true });
   }
 
   return { work, binDir, cargoLog, scriptPath };

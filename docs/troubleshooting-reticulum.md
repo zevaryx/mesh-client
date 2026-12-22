@@ -45,6 +45,10 @@ AGPL Rust sidecar (`mesh-client-reticulum`), interfaces, LXMF, RRC, and RNode Wi
 
 ## Reticulum sidecar won't start or health poll times out
 
+<!-- help-topics: log:reticulum-sidecar -->
+
+**Codes:** Analyze `log:reticulum-sidecar`.
+
 **Symptoms**: Connection tab **Start stack** fails; logs show `[ReticulumSidecar]` health poll timeout; `reticulum:getStatus` reports `lastError`. Identity **Generate** / **Import** errors with `Reticulum sidecar is not running`.
 
 **Health vs live ready:** Electron health only requires `GET /api/v1/status` → `status: "ok"` (HTTP listening). That is **not** the same as `rns_ready` / `lxmf_ready` (true only after live RNS/LXMF attach). A green/configured Connection after Start means the API is up + identity known; Chat LXMF and RRC may still need a few seconds for live attach. Diagnostics may show `reticulum/rns-not-ready` / `reticulum/lxmf-not-ready` briefly — see [requires live right after start](#reticulum-rrclxmf-requires-live-rns-stack-right-after-start).
@@ -139,6 +143,19 @@ Quit mesh-client fully, reopen, and click **Start stack** again.
 
 Log path: `~/Library/Application Support/mesh-client/mesh-client.log` (macOS).
 
+## Reticulum Restart stack fails with Auto data socket bind (Windows 10048)
+
+**Symptoms**: **Restart stack** (or soft-restart after an interface change) fails with `RNS init failed: interface error: Auto: I/O error: data socket bind (fe80::…%Ethernet:42671): … (os error 10048)`. Diagnostics may show **RNS stack is not ready**, **LXMF router is not ready**, and **Propagation node sync failed**. TCP hubs appear disconnected until the stack is live again. **Device → Network → clear path table** plus a later successful sync can restore routing once RNS is up, but does not fix the bind itself.
+
+**Cause**: AutoInterface binds an exclusive UDP **data** socket on fixed port **42671** per NIC link-local address (`reuse=false`). Soft-restart tears the old sockets down and immediately re-inits; on Windows the previous exclusive bind can still be held briefly (or another Reticulum app / second AutoInterface is already using 42671), so re-bind returns `WSAEADDRINUSE`. Older builds treated that Auto failure as fatal for the whole live attach, so hubs never came back.
+
+**Fix** (current mesh-client):
+
+1. Live attach uses rsReticulum `keep_starting_after_interface_failure` so TCP hubs and other interfaces still start when Auto fails; Diagnostics / config audit surfaces **Auto data-port busy** instead of leaving only generic not-ready rows.
+2. Soft-restart waits briefly after detach and retries once on Auto bind busy so the exclusive port can clear.
+3. Quit other Reticulum apps (Sideband, Nomad Network, another mesh-client) that also enable AutoInterface on the same machine, wait a few seconds, then **Restart stack** again.
+4. If hubs are up but paths still prefer a dead Auto neighbor, use **Device → Network → clear path table**, then **Announce now** and retry PN sync.
+
 ## Reticulum local DMs hang with AutoInterface + private TCP hub
 
 **Symptoms**: LXMF Direct to a LAN peer stalls on **Sending** (or takes minutes) while **AutoInterface** is enabled and a **private** TCP/UDP hub is also up (e.g. local transport at `192.168.x.x`). Disabling Auto and restarting the stack makes the same DMs work over the hub (`received_via` / path interface shows TCP). Announce flood is not required to reproduce.
@@ -215,13 +232,17 @@ In dev, **Start stack** now rebuilds when `reticulum-sidecar/src/**/*.rs` or `Ca
 
 ## Nomad My Pages hosting enabled but not serving
 
+<!-- help-topics: log:reticulum-nomad-hosting -->
+
+**Codes:** Analyze `log:reticulum-nomad-hosting`.
+
 **Symptoms**: After relaunch, **Nomad Network → My Pages** shows no green **Serving to network** chip even though you left serving on; or Start serving fails after choosing a folder. Status may show `last_error` such as `content_source_required` / `content_source_unavailable` / `invalid_content_source`.
 
-**Cause**: Hosting requires a watched folder. The remembered content folder is missing, moved, or invalid (neither `pages/` nor `.mu` files), serving was enabled without a content source, or auto-restore failed after the Reticulum stack came up. Preference `nomad_serving_enabled` may stay true so hosting can retry once the folder is fixed.
+**Cause**: Hosting requires a watched folder. The remembered content folder is missing, moved, or invalid (not a directory, unreadable, or a non-empty folder that is neither a site root nor a pages directory), serving was enabled without a content source, or auto-restore failed after the Reticulum stack came up. An **empty folder** is accepted as the pages directory so you can author the first page in-app; a folder that already holds unrelated files must contain a `pages/` child or `.mu` pages. Preference `nomad_serving_enabled` may stay true so hosting can retry once the folder is fixed.
 
 **Fix**:
 
-1. Open **My Pages**, click **Choose folder**, and select the site root (directory with `pages/`) or the `pages/` directory.
+1. Open **My Pages**, click **Choose folder**, and select the site root (directory with `pages/`), the `pages/` directory, or a new empty folder to author pages in. Rejections now show the sidecar reason (for example _Folder must contain a pages/ directory or .mu page files_).
 2. Click **Start serving** if it did not auto-resume (Start stays disabled until a folder is chosen).
 3. Check **Log → Analyze** (Reticulum protocol) for **Nomad Page Hosting Issues** (`[nomad-serving]` / `[NomadHosting]`), or **Export for GitHub** — those lines are in `mesh-client.log`.
 
@@ -402,6 +423,10 @@ Bond-stale **TX queue full** hints (`txQueueDropsHintBleBondStale`) point at the
 
 ## Reticulum remote propagation sync fails or never completes
 
+<!-- help-topics: log:reticulum-delivery, log:reticulum-backpressure -->
+
+**Codes:** Analyze `log:reticulum-delivery`, `log:reticulum-backpressure`.
+
 **Symptoms**: **Sync messages** stays Establishing, fails with “not an LXMF propagation node”, “no link proof”, “no network path”, or marks Complete incorrectly after cancel.
 
 **Cause / behavior**:
@@ -412,7 +437,7 @@ Bond-stale **TX queue full** hints (`txQueueDropsHintBleBondStale`) point at the
 - Destinations that announce as delivery/other (including TCP hubs) → `PROPAGATION_TARGET_NOT_PN`. Add a destination that announces `lxmf.propagation`.
 - Establishing with **no LRPROOF** (`NoLinkProof` / identity-missing / invalid proof) often means the PN lacks a reverse path to your LXMF identity. Sync always sends an LXMF delivery announce and waits ~10s before Linking; if that still stalls, use the Propagation recovery callout (**Announce now**, wait, **Retry Sync**), or Network → **Announce now** and retry. Auto stops cascading other remotes after this class of establish failure (client reverse-path). Dual enabled TCP backbones can cause announce/Link asymmetry — try one backbone.
 - **`LinkEstablishTimeout`** is different: the Link closed before any LRPROOF arrived (path-scaled hop budget exhausted). That usually means the PN is slow or unreachable on the current path — Auto **continues** cascading other remotes (the failed node is omitted for ~15 minutes). Device logs show `path_hops` / `link_hops` / `proof_budget_secs` on `propagation-retrieve` start and failover.
-- Soft-defer `PROPAGATION_RETRIEVE_BUSY` means Host silent `/get` or another retrieve owns the client — wait or Cancel; Cancel must call rsLXMF `abort_transfer` or the next Sync stays busy.
+- Soft-defer `PROPAGATION_RETRIEVE_BUSY` means Host silent `/get` or another retrieve owns the client — wait or Cancel; Cancel must call rsLXMF `cancel_download` or the next Sync stays busy.
 - Auto keeps picking a bad Discovered PN → **Ignore for Auto** on that row (Manual Prefer/Sync still works).
 - HaveAll / Complete is success (not failure). Cancel or Establishing stall (~45s) must not advance “last synced”.
 - Transfer-phase hangs use a renderer hard ceiling (~180s) plus lxmf-core’s own timeouts.
@@ -472,9 +497,9 @@ Bond-stale **TX queue full** hints (`txQueueDropsHintBleBondStale`) point at the
 
 **Symptoms**: MeshCore MQTT preset worked before upgrade; broker connection fails on port **1883** or wrong topic.
 
-**Cause**: Colorado Mesh moved to **wss port 443** with topic **`meshcore/DEN`**; LetsMesh uses **`meshcore/test`**. Stale `mesh-client:mqttSettings:meshcore` may retain old port/topic. Malformed topic prefixes (not `meshcore/{IATA}` or `meshcore/test`) also block Connect on device-signing brokers. A **stale WebSocket path** blocks Connect too: LetsMesh / MeshMapper / Colorado use `/ws`, while Waev / Meshat.se / MeshCore.CA / EastMesh use `/mqtt` — a mismatch gives a clear "requires WebSocket path …" error plus the amber deviation banner.
+**Cause**: Colorado Mesh moved to **wss port 443**; device-signing brokers require a user-picked **Area IATA** (`meshcore/{IATA}` or explicit `test`) — presets no longer invent DEN or test. Stale `mesh-client:mqttSettings:meshcore` may retain an old port or an unset/invalid topic. Malformed topic prefixes also block Connect on device-signing brokers. A **stale WebSocket path** blocks Connect too: LetsMesh / MeshMapper / Colorado use `/ws`, while Waev / Meshat.se / MeshCore.CA / EastMesh use `/mqtt` — a mismatch gives a clear "requires WebSocket path …" error plus the amber deviation banner.
 
-**Fix**: Re-select the preset on the Connection tab (or, for MeshCore.CA/LetsMesh, click the broker/region toggle) to repair `wsPath`/`tlsEnabled`, or clear `mesh-client:mqttSettings:meshcore` in devtools Application → Local Storage and reconnect. Migrations run on app start via `connectionPanelStorageMigrations.ts` (port/topic repair + IATA shape normalize + preset reconcile).
+**Fix**: Re-select the preset on the Connection tab (or, for MeshCore.CA/LetsMesh, click the broker/region toggle) to repair `wsPath`/`tlsEnabled`, then pick your area IATA from the Connection MQTT picklist before reconnecting. Clearing `mesh-client:mqttSettings:meshcore` in devtools Application → Local Storage restores an empty topic prefix — select an Area IATA before reconnecting, or connect preparation will fail validation. Migrations run on app start via `connectionPanelStorageMigrations.ts` (port repair + bare-prefix clear + IATA uppercase normalize + preset reconcile).
 
 ## MeshCore Colorado Mesh one-time region prompt
 
@@ -482,9 +507,13 @@ Bond-stale **TX queue full** hints (`txQueueDropsHintBleBondStale`) point at the
 
 **Cause**: Colorado Mesh is a **regional** broker. mesh-client prompts existing Colorado-preset (or Colorado host) users once so non-Colorado users can switch to **LetsMesh**. Auto-launch will not connect to Colorado until that choice is stored.
 
-**Fix**: Choose **I am in Colorado** to keep the preset (Auto-connect resumes if enabled), or **Switch to LetsMesh**. The choice is stored in `mesh-client:coloradoMqttRegionAck-v1` and is not shown again. Selecting Colorado Mesh later shows a confirm that the preset is for Colorado-area users and publishes under `meshcore/DEN`.
+**Fix**: Choose **I am in Colorado** to keep the preset (Auto-connect resumes if enabled), or **Switch to LetsMesh**. The choice is stored in `mesh-client:coloradoMqttRegionAck-v1` and is not shown again. Selecting Colorado Mesh later shows a confirm that the preset is for Colorado-area users; pick your local airport IATA for the topic prefix.
 
 ## Reticulum: announces / Nomad / RRC work but Chat fails both ways
+
+<!-- help-topics: reticulum_chat_fails_announces_ok -->
+
+**Codes:** Symptom topic `reticulum_chat_fails_announces_ok`.
 
 **Symptoms**: Both mesh-client instances hear announces, Nomad pages and RRC work, probes look reachable, but Chat DMs never arrive either way. Developer bundles show outbound `to_hash` values that are **not** the peer’s Network **LXMF** hash. Pasting the peer’s **identity** hash and their **LXMF** hash opens **two** Chat tabs. Diagnostics may list **Direct LXMF link … timed out** against a hash that identity activity marks as `lxst.telephony` (or against the RNS identity hash). When **MeshChatX** (or another RNS app) runs on one side, the other may briefly show **Delivered** via RF — that Complete is for MeshChatX’s LXMF identity, not mesh-client Chat. **Delivered to a MeshChatX-era favorite (e.g. `d010ea44…` / Ceorl-wired) is not delivery into a different mesh-client LXMF (e.g. `e3359f…` / Ceorl-test).** Peers may appear in the list (announce heard) while Network topology shows **no** RF edge (`hops` null / no path). Prefer **RF** is not the same as disabling TCP hubs.
 
@@ -505,9 +534,16 @@ Bond-stale **TX queue full** hints (`txQueueDropsHintBleBondStale`) point at the
 
 **Cause**: Usually **RNS transport overload**, not a missing mesh-client chat handshake. Common triggers:
 
-1. **Shared instance conflict** — `share_instance = Yes` with another Reticulum app still running (MeshChatX, Ratspeak, standalone `rnsd`) that already owns the shared endpoint. Mesh-client never attaches to it: it runs standalone, and Connection / Diagnostics show **Another Reticulum app owns the shared instance** with the reason. Both stacks then compete for the same hubs and radios. See [Using mesh-client with other Reticulum apps](reticulum.md#using-mesh-client-with-other-reticulum-apps).
-2. **Dead TCP hub still enabled** — outbound queue fills; path requests fail with _no available capacity_.
-3. **No PN cascade capacity** — when Direct fails and there are no enabled cascade candidates (preferred/other remotes or local-prop), the row fails with no store-and-forward retry. With remotes (and/or enabled local-prop), the sidecar cascades after Direct exhausts (see **Stale path + Failed via TCP** below). Developer bundles include `reticulum/lxmf-outbound.log` (filtered LXMF outbound / PN cascade lines).
+### Another app or external `rnsd` owns the shared instance
+
+<!-- help-topics: rnsd_external_running -->
+
+**Cause**: Host checks report `rnsd_external_running` when `share_instance = Yes` and another Reticulum app still runs (MeshChatX, Ratspeak, standalone `rnsd`) that already owns the shared endpoint. Mesh-client never attaches to it: it runs standalone, and Connection / Diagnostics show **Another Reticulum app owns the shared instance**. Both stacks compete for the same hubs and radios. See [Using mesh-client with other Reticulum apps](reticulum.md#using-mesh-client-with-other-reticulum-apps).
+
+**Fix**: Fully quit the other Reticulum app (not only close the window), stop standalone `rnsd`, **or** turn off **Share Reticulum instance** (Connection banner / Network → stack settings) and restart the mesh-client stack.
+
+1. **Dead TCP hub still enabled** — outbound queue fills; path requests fail with _no available capacity_.
+2. **No PN cascade capacity** — when Direct fails and there are no enabled cascade candidates (preferred/other remotes or local-prop), the row fails with no store-and-forward retry. With remotes (and/or enabled local-prop), the sidecar cascades after Direct exhausts (see **Stale path + Failed via TCP** below). Developer bundles include `reticulum/lxmf-outbound.log` (filtered LXMF outbound / PN cascade lines).
 
 **Fix**:
 
@@ -542,7 +578,7 @@ Export for GitHub (`reticulum.sidecar.interfaceIssueAlert`, link-timeout counts)
 
 **Symptoms**: Another Reticulum client (Ratspeak, Sideband, MeshChat, **Columba**, **Retichat**) exchanges DMs with a mobile peer after both sides announce; mesh-client shows outbound stuck **Sending** / **Queued** / **Failed**, **zero inbound**, or a Chat contact that never appears under **Peers**.
 
-**First reply Ack’d, second shows**: After mesh-client sends a **Direct** DM, the peer’s first reply often shows **Ack** on their client but never appears in mesh-client Chat/SQLite; a second reply usually lands. That reply rides the **outbound-initiated reusable Direct link**. The sidecar must wire `LinkDeliveryManager::set_inbound_packet_sender` (live stack start → `spawn_lxmf_outbound_backchannel`) so plaintext reaches the same unpack path as peer-initiated `lxmf.delivery` links — otherwise rsLXMF still sends **LinkProof** (Ack) and drops the payload. Upgrade / rebuild the sidecar and **Restart stack**. Developer bundles: look for `LXMF outbound-link backchannel packet` after the peer’s first reply; inbound ring catch-up cannot recover messages that never entered the ring.
+**First reply Ack’d, second shows**: After mesh-client sends a **Direct** DM, the peer’s first reply often shows **Ack** on their client but never appears in mesh-client Chat/SQLite; a second reply usually lands. That reply rides the **outbound-initiated reusable Direct link**. The sidecar must wire `DeliveryLinks::set_inbound_packet_sender` (live stack start → `spawn_lxmf_outbound_backchannel`) so plaintext reaches the same unpack path as peer-initiated `lxmf.delivery` links — otherwise rsLXMF still sends **LinkProof** (Ack) and drops the payload. Upgrade / rebuild the sidecar and **Restart stack**. Developer bundles: look for `LXMF outbound-link backchannel packet` after the peer’s first reply; inbound ring catch-up cannot recover messages that never entered the ring.
 
 **Cause**: LXMF requires (1) an **`lxmf.delivery` announce** so peers learn a path _to_ this identity and (2) inbound destination registration (`RegisterDestination` + LinkManager) so link payloads reach Chat. Older sidecars stored announce interval in config without scheduling announces; current builds send startup + periodic delivery announces and register `lxmf.delivery`. Short messages from Python clients (Sideband/Columba) often use **opportunistic** DATA — current sidecars wire `set_inbound_raw_channel` (lxmd parity) so those packets are not dropped after proof.
 
@@ -605,9 +641,22 @@ For bulk fixes, use Network **Config import** (merge) instead of hand-editing in
 
 1. **Refresh model**: opening Peers uses the sidecar’s short-lived soft cache. Click **Refresh** to force a live path-table read (`?refresh=1`). mesh-client virtualizes peer rows above 100 entries (never mounts the full DOM when the virtualizer is not ready), prepares labels once before filter/sort, and does **not** reload the full path table on high-frequency `stats_update` / `interface.state` WS events. The sidecar still maintains the full RNS path table (often 3k–10k rows on busy hubs). Background peer refresh runs every 30 s while the stack is configured (60 s above 2,000 peers), plus announce/`peers_updated` debounced updates.
 2. **Reduce noise**: disable unused TCP/community hub interfaces on **Connection → Interfaces** and restart the stack so RNS drops stale TCP clients. The Amsterdam official testnet hub remains decommissioned (red **decommissioned** badge; **Enable** is blocked) and is auto-disabled on stack start and by **Add default backbones** — focus remaining noise on community hubs you enabled. If an old Amsterdam row keeps turning off, that is expected; use the picker or **Directory ↗** for live hubs.
-3. **History vs Contacts**: messaging stamps **History** (`last_heard`) only. Peers you DM show under **History** until you open peer details and choose **Save as contact** (**Contacts** = `is_contact`). **Favorites** pins a short list. Removing a contact keeps History/chat messages.
+3. **History vs Contacts**: messaging stamps **History** (`last_heard`) only. Peers you DM show under **History** until you open peer details and choose **Save as contact** (**Contacts** = `is_contact`). **Favorites** pins a short list. Removing a contact keeps History/chat messages. A later **Save as contact** clears that prior removal dismissal, so a contact can always be re-added; **Add to Friends** is available from the same peer detail.
 4. **Search**: the peer search box debounces input and filters the full prepared list (not only the visible window) — wait a moment after typing before judging filter performance on very large lists.
 5. **Topology**: automatic topology rebuilds pause above the large-mesh threshold; use its manual **Refresh** after a significant route change.
+
+## Reticulum Pick device shows no serial ports on Windows
+
+**Symptoms**: **Connection → Interfaces → Pick device** reports “No serial ports detected” even though the RNode appears as a COM port in Windows Device Manager.
+
+**Checks**:
+
+1. **Sidecar build**: Windows COM enumeration is provided by the sidecar (`serialport::available_ports`). Reinstall/start the stack so the current sidecar is running, then press **Refresh** in the picker.
+2. **Port held elsewhere**: close the web RNode flasher tab, PuTTY, or any other app using that COM port. Only one program can open it — the Admin flasher shows **Serial port is already open** when another app holds it.
+3. **USB cable/mode**: use a data cable; some boards need the radio powered on and not in DFU/bootloader mode to expose their application COM port.
+4. **Manual entry**: if the list is still empty, type the path manually (`COM8`) — but the RNode must still be free of other apps for the stack to open it.
+
+See [reticulum.md — Interface management](reticulum.md#interface-management-connection-tab).
 
 ## RNode Wi-Fi interface offline or won't connect
 

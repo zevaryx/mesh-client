@@ -5,12 +5,14 @@ import { MESHTASTIC_BROADCAST_NODE_NUM } from '@/shared/nodeNameUtils';
 import type { MessageRecord } from '../stores/messageStore';
 import type { NodeRecord } from '../stores/nodeStore';
 import { nextChatReceivedAt, resetChatReceiptClockForTests } from './chatReceiveOrder';
+import { MAX_MESH_NEIGHBOR_ENTRIES, MAX_MESH_NEIGHBOR_REPORTERS } from './meshNeighborLimits';
 import {
   chatMessageToMessageRecord,
   groupChatReactionsByParentKey,
   meshNodeToNodeRecord,
   messageRecordsToChatMessages,
   messageRecordToChatMessage,
+  neighborInfoEventsToRecordMap,
   nodeRecordsToMeshNodeMap,
   nodeRecordToMeshNode,
   resetNodeRecordsToMeshNodeMapCacheForTests,
@@ -36,7 +38,7 @@ describe('store record adapters (merge precedence)', () => {
     expect(msgs[0].to).toBeUndefined();
   });
 
-  it('messageRecordToChatMessage falls back to hex node id when senderName is missing', () => {
+  it('messageRecordToChatMessage falls back to bare hex when senderName is missing', () => {
     const record: MessageRecord = {
       id: '99',
       from: 0x51f1662,
@@ -45,7 +47,8 @@ describe('store record adapters (merge precedence)', () => {
       channelIndex: 0,
       timestamp: 100,
     };
-    expect(messageRecordToChatMessage(record).sender_name).toBe('!051f1662');
+    // No Meshtastic `!` prefix — MessageRecord has no protocol (MeshCom/MeshCore must not show `!xxxxxxxx`).
+    expect(messageRecordToChatMessage(record).sender_name).toBe((0x51f1662).toString(16));
   });
 
   it('round-trips tapback reactions via tapback flag and payload glyph', () => {
@@ -143,6 +146,59 @@ describe('store record adapters (merge precedence)', () => {
       hopCount: 3,
     };
     expect(messageRecordToChatMessage(record).rxHops).toBe(3);
+  });
+
+  it('round-trips MeshCom rxPathCallsigns through MessageRecord', () => {
+    const msg: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'IK5NJM-11',
+      payload: 'via digi',
+      channel: 0,
+      timestamp: 1,
+      rxHops: 1,
+      rxPathCallsigns: ['IW5EIA-12'],
+    };
+    const record = chatMessageToMessageRecord(msg);
+    expect(record.rxPathCallsigns).toEqual(['IW5EIA-12']);
+    expect(messageRecordToChatMessage(record).rxPathCallsigns).toEqual(['IW5EIA-12']);
+  });
+
+  it('round-trips meshcoreWireText and Reticulum delivery/attachment fields through MessageRecord', () => {
+    const msg: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Me',
+      payload: 'hi',
+      channel: 0,
+      timestamp: 1,
+      meshcoreDedupeKey: 'Me: hi',
+      meshcoreWireText: '@[Bob] hi',
+      reticulumDeliveryMethod: 'propagated',
+      reticulumAttachmentPath: '/cache/memo.ogg',
+      reticulumAttachments: [
+        { path: '/cache/memo.ogg', fileName: 'memo.ogg', mimeType: 'audio/ogg' },
+      ],
+      reticulumAttachmentKind: 'audio',
+      reticulumAudioMode: 16,
+      reticulumAudioDurationSec: 1.2,
+    };
+    const record = chatMessageToMessageRecord(msg);
+    expect(record.meshcoreWireText).toBe('@[Bob] hi');
+    expect(record.reticulumDeliveryMethod).toBe('propagated');
+    expect(record.reticulumAttachmentPath).toBe('/cache/memo.ogg');
+    expect(record.reticulumAttachments).toEqual(msg.reticulumAttachments);
+    expect(record.reticulumAttachmentKind).toBe('audio');
+    expect(record.reticulumAudioMode).toBe(16);
+    expect(record.reticulumAudioDurationSec).toBe(1.2);
+
+    const back = messageRecordToChatMessage(record);
+    expect(back.meshcoreDedupeKey).toBe('Me: hi');
+    expect(back.meshcoreWireText).toBe('@[Bob] hi');
+    expect(back.reticulumDeliveryMethod).toBe('propagated');
+    expect(back.reticulumAttachmentPath).toBe('/cache/memo.ogg');
+    expect(back.reticulumAttachments).toEqual(msg.reticulumAttachments);
+    expect(back.reticulumAttachmentKind).toBe('audio');
+    expect(back.reticulumAudioMode).toBe(16);
+    expect(back.reticulumAudioDurationSec).toBe(1.2);
   });
 
   it('round-trips Meshtastic node metrics between NodeRecord and MeshNode', () => {
@@ -545,5 +601,87 @@ describe('nodeRecordsToMeshNodeMap cache invalidation', () => {
     const second = nodeRecordsToMeshNodeMap([{ ...baseRecord }]);
 
     expect(second.get(7)).toBe(first.get(7));
+  });
+
+  it('replaces a growing protocol slot in place instead of evicting sibling protocols', () => {
+    resetNodeRecordsToMeshNodeMapCacheForTests();
+    const otherProtocol: NodeRecord[] = [
+      { nodeId: 9001, longName: 'Reticulum-1', lastHeardAt: 10 },
+      { nodeId: 9002, longName: 'Reticulum-2', lastHeardAt: 20 },
+    ];
+    const otherFirst = nodeRecordsToMeshNodeMap(otherProtocol);
+
+    const growing: NodeRecord[] = [
+      { nodeId: 101, longName: 'Mesh-1', lastHeardAt: 1 },
+      { nodeId: 102, longName: 'Mesh-2', lastHeardAt: 2 },
+    ];
+    const initialMesh = nodeRecordsToMeshNodeMap(growing);
+    let latestMesh = initialMesh;
+    for (let i = 3; i <= 12; i += 1) {
+      growing.push({ nodeId: 100 + i, longName: `Mesh-${i}`, lastHeardAt: i });
+      latestMesh = nodeRecordsToMeshNodeMap([...growing]);
+    }
+    // Unchanged MeshNode instances are structurally shared across growth steps.
+    expect(latestMesh.get(101)).toBe(initialMesh.get(101));
+    // Sibling protocol's slot was NOT evicted by 10 incremental node additions.
+    expect(nodeRecordsToMeshNodeMap([...otherProtocol])).toBe(otherFirst);
+  });
+
+  it('re-exports a node when only neighbors change on a growing record set', () => {
+    resetNodeRecordsToMeshNodeMapCacheForTests();
+    const n101: NodeRecord = {
+      nodeId: 101,
+      longName: 'Mesh-1',
+      neighbors: [{ nodeId: 201, snr: 5, lastRxTime: 1 }],
+    };
+    const n102: NodeRecord = { nodeId: 102, longName: 'Mesh-2' };
+    const first = nodeRecordsToMeshNodeMap([n101, n102]);
+    expect(first.get(101)?.neighbors?.map((n) => n.nodeId)).toEqual([201]);
+
+    const updated101: NodeRecord = {
+      ...n101,
+      neighbors: [{ nodeId: 202, snr: 7, lastRxTime: 2 }],
+    };
+    const n103: NodeRecord = { nodeId: 103, longName: 'Mesh-3' };
+    const second = nodeRecordsToMeshNodeMap([updated101, n102, n103]);
+    expect(second.get(101)?.neighbors?.map((n) => n.nodeId)).toEqual([202]);
+    expect(second.get(102)).toBe(first.get(102));
+  });
+});
+
+describe('neighbor truncation before storage', () => {
+  it('caps MeshNode.neighbors when adapting to and from NodeRecord', () => {
+    const flood = Array.from({ length: MAX_MESH_NEIGHBOR_ENTRIES + 80 }, (_, i) => ({
+      nodeId: i + 1,
+      snr: 1,
+      lastRxTime: i,
+    }));
+    const record = meshNodeToNodeRecord({
+      node_id: 9,
+      long_name: 'Relay',
+      short_name: 'RL',
+      hw_model: 'T-Beam',
+      snr: 0,
+      rssi: 0,
+      battery: 0,
+      last_heard: 1,
+      latitude: null,
+      longitude: null,
+      neighbors: flood,
+    });
+    expect(record.neighbors).toHaveLength(MAX_MESH_NEIGHBOR_ENTRIES);
+    const mesh = nodeRecordToMeshNode(record);
+    expect(mesh.neighbors).toHaveLength(MAX_MESH_NEIGHBOR_ENTRIES);
+  });
+
+  it('caps NeighborInfo reporters when building the record map', () => {
+    const byNode: Record<number, { nodeId: number; neighbors: []; timestamp: number }> = {};
+    for (let i = 1; i <= MAX_MESH_NEIGHBOR_REPORTERS + 30; i += 1) {
+      byNode[i] = { nodeId: i, neighbors: [], timestamp: i };
+    }
+    const map = neighborInfoEventsToRecordMap(byNode);
+    expect(map.size).toBe(MAX_MESH_NEIGHBOR_REPORTERS);
+    expect(map.has(1)).toBe(false);
+    expect(map.has(MAX_MESH_NEIGHBOR_REPORTERS + 30)).toBe(true);
   });
 });

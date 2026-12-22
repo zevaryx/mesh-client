@@ -1,6 +1,7 @@
 //! Persistent stack state + optional live RNS/LXMF bridge.
 
 mod announce_ws_coalesce;
+mod auto_bind_busy;
 mod auto_path_policy;
 mod ble;
 pub mod config;
@@ -53,6 +54,12 @@ pub mod rf_profiles;
 mod rmap_discovery;
 mod rrc_codec;
 mod rrc_defaults;
+mod rrc_hub_audit;
+mod rrc_hub_commands;
+mod rrc_hub_protocol;
+mod rrc_hub_state;
+#[cfg(feature = "rns-stack")]
+mod stamp_activity;
 mod topology;
 mod types;
 mod via;
@@ -96,11 +103,17 @@ mod rncp_staging;
 #[cfg(feature = "rns-stack")]
 mod rncp_transfer;
 #[cfg(feature = "rns-stack")]
+mod rngit;
+#[cfg(feature = "rns-stack")]
 mod rnsh_session;
+#[cfg(feature = "rns-stack")]
+mod rrc_hub;
 #[cfg(feature = "rns-stack")]
 mod rrc_link;
 #[cfg(feature = "rns-stack")]
 mod rrc_session;
+#[cfg(feature = "rns-stack")]
+mod stamped_announce;
 #[cfg(feature = "rns-stack")]
 mod voice_memo;
 #[cfg(feature = "rns-stack")]
@@ -121,6 +134,11 @@ pub use path_medium::{PathMediumPreferenceSetting, PathMediumSetting};
 use persistence::PersistedState;
 pub use pn_hosting_policy::PnHostingPolicy;
 pub use propagation_mode::parse_propagation_mode;
+pub use rrc_hub_state::{
+    MAX_RRC_HUB_BAN_DURATION_SECONDS, MAX_RRC_HUB_BAN_REASON_CHARS, RrcHubAuditEntry,
+    RrcHubBanRecord, RrcHubConfig, RrcHubModerationRequest, RrcHubPersisted, RrcHubPerson,
+    RrcHubRoomConfig, RrcHubRoomRegistry, RrcHubRoomRow, RrcHubStatus, RrcHubStore,
+};
 use tokio::sync::{Mutex, RwLock, broadcast};
 pub use types::{
     AddInterfaceRequest, ContactRow, DiscoveredPropagationRow, InterfaceRow,
@@ -287,6 +305,10 @@ pub struct StackHandle {
     /// Serializes Nomad serving preference updates through stop/start so concurrent
     /// PUTs cannot apply an older allow_executable / display_name after a newer one.
     nomad_serving_op_lock: Mutex<()>,
+    /// Serializes RRC hub config / enable / identity mutations.
+    rrc_hub_op_lock: Mutex<()>,
+    /// Shared ordered writer lock for `rrc_hub.json` (REST mutations + hub runtime worker).
+    rrc_hub_store_lock: Arc<tokio::sync::Mutex<()>>,
     /// App-wide BLE GATT sessions (Meshtastic / MeshCore) + MAC registry.
     gatt: Arc<crate::gatt::GattManager>,
     #[cfg(feature = "rns-stack")]
@@ -298,6 +320,9 @@ pub struct StackHandle {
     /// Opus/Ogg voice-memo encoder sessions (independent of live LXST calls).
     #[cfg(feature = "rns-stack")]
     voice_memo: Arc<voice_memo::VoiceMemoManager>,
+    /// rngit client + host manager (state, jobs, hosted destination).
+    #[cfg(feature = "rns-stack")]
+    rngit: Arc<rngit::RngitManager>,
     /// Test-only: next preference/pin apply returns this error after persist (exercises rollback).
     #[cfg(test)]
     test_path_medium_apply_error: Mutex<Option<String>>,
@@ -366,6 +391,36 @@ impl StackHandle {
             }
         }
 
+        match config::repair_static_transport_identity_in_config(&config_dir) {
+            Ok(true) => {
+                tracing::info!(
+                    "enabled static_transport_identity for discoverable interfaces on a non-transport instance"
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("failed to reconcile static_transport_identity in config: {e}");
+            }
+        }
+
+        match config::repair_always_stamp_lrs_in_config(&config_dir) {
+            Ok(true) => tracing::info!("enabled [stamps] always_stamp_lrs in config"),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("failed to enable always_stamp_lrs in config: {e}");
+            }
+        }
+
+        match config::repair_enforce_stamps_default_in_config(&config_dir) {
+            Ok(true) => tracing::info!(
+                "wrote [stamps] enforce_stamps = No so older unstamped peers stay reachable"
+            ),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("failed to persist default enforce_stamps in config: {e}");
+            }
+        }
+
         let mut persisted = PersistedState::load(&config_dir, &storage_dir);
         persisted.ensure_defaults();
         if let Ok(ifaces) = config::interfaces_from_config_dir(&config_dir) {
@@ -410,6 +465,12 @@ impl StackHandle {
         let packet_log = Arc::new(PacketLogBuffer::new(MAX_WIRE_PACKET_LOG));
 
         let gatt = crate::gatt::create_gatt_manager().await;
+        let rrc_hub_store_lock = Arc::new(tokio::sync::Mutex::new(()));
+        #[cfg(feature = "rns-stack")]
+        let rngit = Arc::new(rngit::RngitManager::new(
+            storage_dir.clone(),
+            event_tx.clone(),
+        ));
 
         #[cfg(feature = "rns-stack")]
         let handle = Self {
@@ -424,10 +485,13 @@ impl StackHandle {
             path_medium_op_lock: Mutex::new(()),
             config_op_lock: Mutex::new(()),
             nomad_serving_op_lock: Mutex::new(()),
+            rrc_hub_op_lock: Mutex::new(()),
+            rrc_hub_store_lock,
             gatt,
             live: std::sync::RwLock::new(None),
             attach_live_lock: Mutex::new(()),
             voice_memo: Arc::new(voice_memo::VoiceMemoManager::new()),
+            rngit,
             #[cfg(test)]
             test_path_medium_apply_error: Mutex::new(None),
         };
@@ -444,6 +508,8 @@ impl StackHandle {
             path_medium_op_lock: Mutex::new(()),
             config_op_lock: Mutex::new(()),
             nomad_serving_op_lock: Mutex::new(()),
+            rrc_hub_op_lock: Mutex::new(()),
+            rrc_hub_store_lock,
             gatt,
             #[cfg(test)]
             test_path_medium_apply_error: Mutex::new(None),
@@ -474,11 +540,51 @@ impl StackHandle {
             self.packet_log.clone(),
             self.inbound_lxmf.clone(),
             self.inner.clone(),
+            Arc::clone(&self.rrc_hub_store_lock),
         ))
         .await
         {
             Ok(bridge) => {
                 let bridge = Arc::new(bridge);
+                // Serialize attach reconciliation + publishing with management mutations so a
+                // disable/config update during attach cannot be undone by the bridge's initial
+                // hub restore snapshot or missed because no live bridge was published yet.
+                let rrc_hub_op = self.rrc_hub_op_lock.lock().await;
+                let hub_handle = bridge.rrc_hub_handle();
+                let persisted_result = {
+                    let _store = self.rrc_hub_store_lock.lock().await;
+                    let result = RrcHubStore::load_for_update(&self.storage_dir);
+                    if let Ok(persisted) = result.as_ref()
+                        && hub_handle.is_running().await
+                        && let Err(error) = hub_handle.apply_persisted_store(persisted).await
+                    {
+                        tracing::warn!(%error, "RRC hub reconcile cache failed");
+                    }
+                    result
+                };
+                let persisted = match persisted_result {
+                    Ok(persisted) => Some(persisted),
+                    Err(error) => {
+                        tracing::warn!(%error, "[rrc-hub] failed to load store on attach");
+                        hub_handle.record_error(error);
+                        None
+                    }
+                };
+                if let Some(persisted) = persisted {
+                    if hub_handle.is_running().await && !persisted.config.enabled {
+                        if let Err(error) = hub_handle.stop().await {
+                            tracing::warn!(%error, "RRC hub disable reconcile failed");
+                        }
+                    } else if !hub_handle.is_running().await && persisted.config.enabled {
+                        let mut config = persisted.config.clone();
+                        config.enabled = true;
+                        if let Err(error) = hub_handle.start(config, persisted.rooms.clone()).await
+                        {
+                            tracing::warn!(%error, "RRC hub enable reconcile failed");
+                            hub_handle.record_error(error);
+                        }
+                    }
+                }
                 {
                     let mut inner_guard = self.inner.write().await;
                     if let Err(e) = identity_apply::reconcile_persisted_identity_from_file(
@@ -505,44 +611,39 @@ impl StackHandle {
                         *slot = Some(Arc::clone(&bridge));
                     }
                 }
+                drop(rrc_hub_op);
+                self.rngit_host_auto_restore().await;
                 if self.live_opt().is_some() {
-                    // Restore local PN serving only after messagestore load so peers do not
-                    // sync against an empty store while the background scan runs.
+                    // Peers.db restoration and local PN serving both wait for the messagestore
+                    // scan, so peers never sync against an empty store and restored handled
+                    // state is in place before serving starts.
                     {
                         let live = Arc::clone(&bridge);
                         let inner = self.inner.clone();
-                        let local_prop_enabled = {
-                            let state = inner.read().await;
-                            state
-                                .propagation
-                                .iter()
-                                .find(|p| p.id == "local-prop")
-                                .map(|p| p.enabled)
-                                .unwrap_or(false)
-                        };
-                        if local_prop_enabled {
-                            bridge.spawn_background(async move {
-                                if let Err(e) = live.wait_propagation_messagestore_loaded().await {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "skipping local-prop serve restore: messagestore load failed"
-                                    );
-                                    return;
-                                }
-                                let still_enabled = {
-                                    let state = inner.read().await;
-                                    state
-                                        .propagation
-                                        .iter()
-                                        .find(|p| p.id == "local-prop")
-                                        .map(|p| p.enabled)
-                                        .unwrap_or(false)
-                                };
-                                if still_enabled {
-                                    live.set_local_propagation_serving(true).await;
-                                }
-                            });
-                        }
+                        bridge.spawn_background(async move {
+                            if let Err(e) = live.wait_propagation_messagestore_loaded().await {
+                                tracing::warn!(
+                                    error = %e,
+                                    "skipping local-prop restore: messagestore load failed"
+                                );
+                                return;
+                            }
+                            // Restore after the messagestore is usable and before serving/sync
+                            // can write over peers.db.
+                            live.restore_propagation_peer_state().await;
+                            let still_enabled = {
+                                let state = inner.read().await;
+                                state
+                                    .propagation
+                                    .iter()
+                                    .find(|p| p.id == "local-prop")
+                                    .map(|p| p.enabled)
+                                    .unwrap_or(false)
+                            };
+                            if still_enabled {
+                                live.set_local_propagation_serving(true).await;
+                            }
+                        });
                     }
                     // BLE Peer bring-up is slow (adapter/scan); keep it off the HTTP-ready path.
                     #[cfg(feature = "rns-ble")]
@@ -618,6 +719,7 @@ impl StackHandle {
             .take();
         let stopped = if let Some(live) = prior {
             tracing::info!("detach_live: shutting down RNS bridge (GATT preserved)");
+            self.rngit_host_stop_for_detach().await;
             live.prepare_stop().await
         } else {
             Ok(())
@@ -644,6 +746,66 @@ impl StackHandle {
         Ok(())
     }
 
+    #[cfg(feature = "rns-stack")]
+    fn iface_type_for_startup_failure_name(&self, name: &str) -> Option<String> {
+        config::interfaces_from_config_dir(&self.config_dir)
+            .ok()
+            .and_then(|ifaces| {
+                ifaces
+                    .into_iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.iface_type)
+            })
+    }
+
+    #[cfg(feature = "rns-stack")]
+    fn live_auto_bind_busy_failure_message(&self) -> Option<String> {
+        let live = self.live_opt()?;
+        for (name, error) in live.startup_interface_failures() {
+            let iface_type = self.iface_type_for_startup_failure_name(name);
+            if auto_bind_busy::is_auto_data_bind_busy_error(error)
+                || auto_bind_busy::is_auto_interface_bind_busy_failure(
+                    iface_type.as_deref(),
+                    name,
+                    error,
+                )
+            {
+                return Some(format!("{name}: {error}"));
+            }
+        }
+        None
+    }
+
+    /// Attach live RNS after soft-detach, retrying when Auto data-port bind is still busy.
+    #[cfg(feature = "rns-stack")]
+    async fn soft_restart_attach_live_with_auto_bind_retry(self: &Arc<Self>) -> Result<(), String> {
+        match self.attach_live_locked().await {
+            Ok(()) => {}
+            Err(error) if auto_bind_busy::is_auto_data_bind_busy_error(&error) => {
+                tracing::warn!(
+                    error = %error,
+                    "soft_restart: Auto data bind busy after settle; retrying once"
+                );
+                tokio::time::sleep(auto_bind_busy::SOFT_RESTART_SETTLE).await;
+                self.attach_live_locked().await?;
+            }
+            Err(error) => return Err(error),
+        }
+        if let Some(failure) = self.live_auto_bind_busy_failure_message() {
+            tracing::warn!(
+                error = %failure,
+                "soft_restart: Auto data bind failed with keep_starting; detach and retry once"
+            );
+            self.detach_live_locked().await?;
+            tokio::time::sleep(auto_bind_busy::SOFT_RESTART_SETTLE).await;
+            self.attach_live_locked().await?;
+            if let Some(failure) = self.live_auto_bind_busy_failure_message() {
+                return Err(format!("RNS init failed: interface error: {failure}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Soft-restart live RNS: detach + re-attach while keeping HTTP and LoRa GATT.
     #[cfg(feature = "rns-stack")]
     pub async fn soft_restart(self: &Arc<Self>) -> Result<(), String> {
@@ -660,7 +822,10 @@ impl StackHandle {
             inner.lxmf_ready = false;
             let _ = inner.save(&self.config_dir, &self.storage_dir);
         }
-        self.attach_live_locked().await?;
+        // Windows (and some Unix stacks) can briefly hold Auto's exclusive UDP data
+        // port after Teardown drops the sockets; settle before re-bind.
+        tokio::time::sleep(auto_bind_busy::SOFT_RESTART_SETTLE).await;
+        self.soft_restart_attach_live_with_auto_bind_retry().await?;
         self.emit_event(
             "stack_restarted",
             serde_json::json!({ "ok": true, "soft": true }),
@@ -856,6 +1021,7 @@ impl StackHandle {
     pub async fn identity_status(&self) -> StackIdentity {
         #[cfg(feature = "rns-stack")]
         {
+            let _op = self.identity_op_lock.lock().await;
             let mut inner = self.inner.write().await;
             if let Err(e) = identity_apply::reconcile_persisted_identity_from_file(
                 &mut inner,
@@ -939,6 +1105,7 @@ impl StackHandle {
         replace: bool,
     ) -> Result<StackIdentity, String> {
         identity_apply::identity_requires_rns_stack()?;
+        let _op = self.identity_op_lock.lock().await;
         self.ensure_identity_replace_allowed(replace).await?;
         #[cfg(feature = "rns-stack")]
         {
@@ -969,6 +1136,7 @@ impl StackHandle {
         replace: bool,
     ) -> Result<StackIdentity, String> {
         identity_apply::identity_requires_rns_stack()?;
+        let _op = self.identity_op_lock.lock().await;
         self.ensure_identity_replace_allowed(replace).await?;
         #[cfg(feature = "rns-stack")]
         {
@@ -999,6 +1167,7 @@ impl StackHandle {
         replace: bool,
     ) -> Result<StackIdentity, String> {
         identity_apply::identity_requires_rns_stack()?;
+        let _op = self.identity_op_lock.lock().await;
         self.ensure_identity_replace_allowed(replace).await?;
         #[cfg(feature = "rns-stack")]
         {
@@ -1090,6 +1259,7 @@ impl StackHandle {
             })
             .await
             .map_err(|e| format!("identity import task failed: {e}"))??;
+            let _op = self.identity_op_lock.lock().await;
             let mut inner = self.inner.write().await;
             if inner.identity.configured && !replace {
                 return Err("identity_already_configured".into());
@@ -1113,6 +1283,7 @@ impl StackHandle {
     }
 
     pub async fn set_display_name(&self, name: &str) -> Result<(), String> {
+        let _op = self.identity_op_lock.lock().await;
         let mut inner = self.inner.write().await;
         inner.identity.display_name = Some(name.to_string());
         inner.save(&self.config_dir, &self.storage_dir)?;
@@ -1842,6 +2013,29 @@ impl StackHandle {
         Ok(())
     }
 
+    /// The app confirms inbound LXMF it has handled, by hex `message_hash`, so `local-prop` mail
+    /// held for it can leave the local store. Returns how many hashes were accepted.
+    pub fn acknowledge_inbound_lxmf(&self, message_hashes: &[String]) -> Result<usize, String> {
+        #[cfg(feature = "rns-stack")]
+        {
+            let ids = live::parse_inbound_ack_hashes(message_hashes)?;
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let Some(live) = self.live_opt() else {
+                return Err("PROPAGATION_STACK_NOT_LIVE".into());
+            };
+            let accepted = ids.len();
+            live.acknowledge_inbound_lxmf(ids);
+            Ok(accepted)
+        }
+        #[cfg(not(feature = "rns-stack"))]
+        {
+            let _ = message_hashes;
+            Err("PROPAGATION_STACK_NOT_LIVE".into())
+        }
+    }
+
     pub async fn start_propagation_sync(&self, propagation_id: &str) -> Result<(), String> {
         let prop_hash = {
             let inner = self.inner.read().await;
@@ -1881,7 +2075,21 @@ impl StackHandle {
                     // Match remotes: Auto cascade soft-defers and retries when attach lags.
                     return Err("PROPAGATION_STACK_NOT_LIVE".into());
                 };
-                live.drain_local_propagation_inbox().await;
+                // A large local store can hold the node for minutes while it loads; answer
+                // now (the drain is queued for when the load ends) instead of making the
+                // caller wait out the scan past its request timeout.
+                match live.sync_local_propagation_inbox().await {
+                    live::LocalPropagationSync::Loading => {
+                        return Err("PROPAGATION_LOCAL_STORE_LOADING".into());
+                    }
+                    // A stop closed the drain set before this Sync's drain ran: no mail moved,
+                    // so report the stack as not live (Auto defers and retries) instead of
+                    // completing.
+                    live::LocalPropagationSync::Unavailable => {
+                        return Err("PROPAGATION_STACK_NOT_LIVE".into());
+                    }
+                    live::LocalPropagationSync::Drained(_) => {}
+                }
             }
             self.emit_event(
                 "propagation_sync",
@@ -2838,6 +3046,714 @@ impl StackHandle {
         serde_json::json!({ "rooms": [] })
     }
 
+    fn rrc_hub_stored_status_from_store(&self, persisted: &RrcHubPersisted) -> RrcHubStatus {
+        let config = persisted.config.clone();
+        let mut status = RrcHubStatus {
+            enabled: config.enabled,
+            running: false,
+            destination_hash: None,
+            identity_hash: None,
+            hub_name: config.hub_name.clone(),
+            started_at_ms: None,
+            last_error: None,
+            config,
+            ..RrcHubStatus::default()
+        };
+        #[cfg(feature = "rns-stack")]
+        {
+            let path = rrc_hub_state::rrc_hub_identity_path(&self.storage_dir);
+            if path.exists()
+                && let Ok(identity) = identity_apply::load_identity_from_path(&path)
+            {
+                status.identity_hash = Some(hex::encode(identity.hash));
+                status.destination_hash = Some(hex::encode(
+                    rrc_hub::RrcHubHandle::destination_hash_for_identity(identity.hash),
+                ));
+            }
+        }
+        status
+    }
+
+    pub async fn rrc_hub_status(&self) -> RrcHubStatus {
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt() {
+            let handle = live.rrc_hub_handle();
+            if let Some(status) = handle.status().await {
+                return status;
+            }
+            return match RrcHubStore::load_for_update(&self.storage_dir) {
+                Ok(persisted) => {
+                    let mut status = self.rrc_hub_stored_status_from_store(&persisted);
+                    status.last_error = handle.current_last_error();
+                    status
+                }
+                Err(error) => {
+                    let fallback = RrcHubStore::load(&self.storage_dir);
+                    let mut status = self.rrc_hub_stored_status_from_store(&fallback);
+                    status.last_error = Some(error);
+                    status
+                }
+            };
+        }
+        match RrcHubStore::load_for_update(&self.storage_dir) {
+            Ok(persisted) => self.rrc_hub_stored_status_from_store(&persisted),
+            Err(error) => {
+                let fallback = RrcHubStore::load(&self.storage_dir);
+                let mut status = self.rrc_hub_stored_status_from_store(&fallback);
+                status.last_error = Some(error);
+                status
+            }
+        }
+    }
+
+    fn flush_pending_rrc_hub_snapshot(&self) -> Result<(), String> {
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt() {
+            let handle = live.rrc_hub_handle();
+            if let Some(snapshot) = handle.take_pending_persist_snapshot()
+                && let Err(error) = RrcHubStore::save(&self.storage_dir, &snapshot)
+            {
+                handle.restore_pending_persist_snapshot(snapshot);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn rrc_hub_update_config(
+        &self,
+        mut config: RrcHubConfig,
+    ) -> Result<RrcHubStatus, String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        {
+            let _store = self.rrc_hub_store_lock.lock().await;
+            self.flush_pending_rrc_hub_snapshot()?;
+            let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+            config.enabled = persisted.config.enabled;
+            config.validate_and_normalize()?;
+            let previous = persisted.clone();
+            let old_hub_name = persisted.config.hub_name.clone();
+            persisted.config = config.clone();
+            RrcHubStore::save(&self.storage_dir, &persisted)?;
+            #[cfg(feature = "rns-stack")]
+            if let Some(live) = self.live_opt() {
+                let handle = live.rrc_hub_handle();
+                if let Err(error) = handle.apply_config(config.clone()).await {
+                    if let Err(rollback_err) = RrcHubStore::save(&self.storage_dir, &previous) {
+                        tracing::warn!(%rollback_err, "RRC hub config rollback persist failed");
+                    }
+                    return Err(error);
+                }
+                if old_hub_name != config.hub_name
+                    && handle.is_running().await
+                    && let Err(error) = handle.announce_now().await
+                {
+                    tracing::warn!(%error, "RRC hub re-announce after rename failed");
+                }
+            }
+        }
+        Ok(self.rrc_hub_status().await)
+    }
+
+    #[allow(clippy::needless_return, clippy::redundant_else)]
+    pub async fn rrc_hub_set_enabled(&self, enabled: bool) -> Result<RrcHubStatus, String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        #[cfg(feature = "rns-stack")]
+        if enabled {
+            let store_guard = self.rrc_hub_store_lock.lock().await;
+            let live = self
+                .live_opt()
+                .ok_or_else(|| "RRC hub requires live rns-stack sidecar".to_string())?;
+            let handle = live.rrc_hub_handle();
+            if let Some(snapshot) = handle.take_pending_persist_snapshot()
+                && let Err(error) = RrcHubStore::save(&self.storage_dir, &snapshot)
+            {
+                handle.restore_pending_persist_snapshot(snapshot);
+                return Err(error);
+            }
+            let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+            let was_running = handle.is_running().await;
+            if was_running {
+                let live_config = handle
+                    .status()
+                    .await
+                    .ok_or_else(|| "RRC hub is not running".to_string())?
+                    .config;
+                let live_was_enabled = live_config.enabled;
+                let previous_live = live_config.clone();
+                let mut next_config = live_config;
+                next_config.enabled = true;
+                if !live_was_enabled {
+                    handle.apply_config(next_config.clone()).await?;
+                }
+                persisted.config = next_config;
+                if let Err(error) = RrcHubStore::save(&self.storage_dir, &persisted) {
+                    if !live_was_enabled
+                        && let Err(rollback_err) = handle.apply_config(previous_live).await
+                    {
+                        tracing::warn!(%rollback_err, "RRC hub enable rollback apply failed");
+                    }
+                    return Err(error);
+                }
+                drop(store_guard);
+                return Ok(self.rrc_hub_status().await);
+            }
+            let mut config = persisted.config.clone();
+            config.enabled = true;
+            config.validate_and_normalize()?;
+            let status = handle
+                .start(config.clone(), persisted.rooms.clone())
+                .await?;
+            persisted.config = config;
+            if let Err(error) = RrcHubStore::save(&self.storage_dir, &persisted) {
+                let _ = handle.stop().await;
+                return Err(error);
+            }
+            drop(store_guard);
+            return Ok(status);
+        } else {
+            #[cfg(feature = "rns-stack")]
+            let stop_result = if let Some(live) = self.live_opt() {
+                live.rrc_hub_handle().stop().await
+            } else {
+                Ok(())
+            };
+            #[cfg(not(feature = "rns-stack"))]
+            let stop_result: Result<(), String> = Ok(());
+            let save_result = {
+                let _store = self.rrc_hub_store_lock.lock().await;
+                match self.flush_pending_rrc_hub_snapshot() {
+                    Ok(()) => match RrcHubStore::load_for_update(&self.storage_dir) {
+                        Ok(mut persisted) => {
+                            persisted.config.enabled = false;
+                            RrcHubStore::save(&self.storage_dir, &persisted)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                }
+            };
+            save_result?;
+            stop_result?;
+            return Ok(self.rrc_hub_status().await);
+        }
+        #[cfg(not(feature = "rns-stack"))]
+        {
+            if enabled {
+                return Err("RRC hub requires live rns-stack sidecar".into());
+            }
+            let store_guard = self.rrc_hub_store_lock.lock().await;
+            let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+            persisted.config.enabled = false;
+            RrcHubStore::save(&self.storage_dir, &persisted)?;
+            drop(store_guard);
+            Ok(self.rrc_hub_status().await)
+        }
+    }
+
+    pub async fn rrc_hub_announce_now(&self) -> Result<RrcHubStatus, String> {
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt() {
+            live.rrc_hub_handle().announce_now().await?;
+            return Ok(self.rrc_hub_status().await);
+        }
+        Err("RRC hub requires live rns-stack sidecar".into())
+    }
+
+    #[allow(clippy::needless_return)]
+    pub async fn rrc_hub_regenerate_identity(self: &Arc<Self>) -> Result<RrcHubStatus, String> {
+        #[cfg(feature = "rns-stack")]
+        {
+            let stack = Arc::clone(self);
+            let task = tokio::spawn(async move {
+                let _op = stack.rrc_hub_op_lock.lock().await;
+                let persisted = {
+                    let _store = stack.rrc_hub_store_lock.lock().await;
+                    stack.flush_pending_rrc_hub_snapshot()?;
+                    RrcHubStore::load_for_update(&stack.storage_dir)?
+                };
+                let live = stack
+                    .live_opt()
+                    .ok_or_else(|| "RRC hub requires live rns-stack sidecar".to_string())?;
+                let handle = live.rrc_hub_handle();
+                handle
+                    .regenerate_identity(persisted.config, persisted.rooms)
+                    .await
+            });
+            return match task.await {
+                Ok(result) => result,
+                Err(error) => Err(format!("RRC hub identity rotation task failed: {error}")),
+            };
+        }
+        #[cfg(not(feature = "rns-stack"))]
+        {
+            Err("RRC hub requires live rns-stack sidecar".into())
+        }
+    }
+
+    fn rrc_hub_room_rows(rooms: &RrcHubRoomRegistry) -> Vec<RrcHubRoomRow> {
+        rooms
+            .iter()
+            .map(|(name, room)| RrcHubRoomRow::new(name.clone(), room.clone()))
+            .collect()
+    }
+
+    pub async fn rrc_hub_rooms(&self) -> Result<Vec<RrcHubRoomRow>, String> {
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt() {
+            let handle = live.rrc_hub_handle();
+            if let Some(rooms) = handle.rooms_snapshot().await {
+                return Ok(Self::rrc_hub_room_rows(&rooms));
+            }
+        }
+        let persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+        Ok(Self::rrc_hub_room_rows(&persisted.rooms))
+    }
+
+    pub async fn rrc_hub_upsert_room(
+        &self,
+        name: &str,
+        mut room: RrcHubRoomConfig,
+        create_only: bool,
+    ) -> Result<Vec<RrcHubRoomRow>, String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        let _store = self.rrc_hub_store_lock.lock().await;
+        self.flush_pending_rrc_hub_snapshot()?;
+        let normalized = rrc_hub_state::normalize_room_name(name)?;
+        let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+        if normalized.len() > persisted.config.max_room_name_bytes as usize {
+            return Err("room_name_too_long".into());
+        }
+        room.validate_and_normalize()?;
+        if create_only && persisted.rooms.contains_key(&normalized) {
+            return Err("room_exists".into());
+        }
+        if !persisted.rooms.contains_key(&normalized)
+            && persisted.rooms.len() >= rrc_hub_state::MAX_RRC_HUB_ROOMS
+        {
+            return Err("too_many_rooms".into());
+        }
+        let previous = persisted.clone();
+        persisted.rooms.insert(normalized.clone(), room.clone());
+        RrcHubStore::save(&self.storage_dir, &persisted)?;
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt()
+            && let Err(error) = live
+                .rrc_hub_handle()
+                .upsert_room(&normalized, room, create_only)
+                .await
+        {
+            if let Err(rollback_err) = RrcHubStore::save(&self.storage_dir, &previous) {
+                tracing::warn!(%rollback_err, "RRC hub room rollback persist failed");
+            }
+            return Err(error);
+        }
+        Ok(Self::rrc_hub_room_rows(&persisted.rooms))
+    }
+
+    pub async fn rrc_hub_delete_room(&self, name: &str) -> Result<Vec<RrcHubRoomRow>, String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        let _store = self.rrc_hub_store_lock.lock().await;
+        self.flush_pending_rrc_hub_snapshot()?;
+        let normalized = rrc_hub_state::normalize_room_name(name)?;
+        let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+        let previous = persisted.clone();
+        if persisted.rooms.remove(&normalized).is_none() {
+            return Err("room_not_found".into());
+        }
+        RrcHubStore::save(&self.storage_dir, &persisted)?;
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt()
+            && let Err(error) = live.rrc_hub_handle().delete_room(&normalized).await
+        {
+            if let Err(rollback_err) = RrcHubStore::save(&self.storage_dir, &previous) {
+                tracing::warn!(%rollback_err, "RRC hub room rollback persist failed");
+            }
+            return Err(error);
+        }
+        Ok(Self::rrc_hub_room_rows(&persisted.rooms))
+    }
+
+    pub async fn rrc_hub_people(&self, query: &str) -> Result<Vec<RrcHubPerson>, String> {
+        #[cfg(feature = "rns-stack")]
+        if let Some(live) = self.live_opt() {
+            return live.rrc_hub_handle().people(query).await;
+        }
+        let _ = query;
+        Err("RRC hub is not running".into())
+    }
+
+    pub fn rrc_hub_bans(&self) -> Result<Vec<RrcHubBanRecord>, String> {
+        let now_ms = Self::rrc_hub_now_ms();
+        let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+        persisted.normalize_moderation(now_ms)?;
+        Ok(persisted.moderation.bans)
+    }
+
+    pub fn rrc_hub_audit_list(&self) -> Result<Vec<RrcHubAuditEntry>, String> {
+        rrc_hub_audit::load_result(&self.storage_dir)
+    }
+
+    pub async fn rrc_hub_audit_clear(&self) -> Result<(), String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        let _store = self.rrc_hub_store_lock.lock().await;
+        rrc_hub_audit::clear(&self.storage_dir)
+    }
+
+    fn validate_rrc_hub_policy_snapshot(
+        persisted: &mut RrcHubPersisted,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        persisted.config.validate_and_normalize()?;
+        for room_cfg in persisted.rooms.values_mut() {
+            room_cfg.validate_and_normalize()?;
+        }
+        persisted.normalize_moderation(now_ms)
+    }
+
+    fn rrc_hub_now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    pub async fn rrc_hub_moderate(
+        &self,
+        request: RrcHubModerationRequest,
+    ) -> Result<(Vec<RrcHubBanRecord>, Option<String>, Option<String>), String> {
+        let _op = self.rrc_hub_op_lock.lock().await;
+        let store_guard = self.rrc_hub_store_lock.lock().await;
+        self.flush_pending_rrc_hub_snapshot()?;
+        let now_ms = Self::rrc_hub_now_ms();
+        let identity_hex = rrc_hub_state::normalize_identity_hash(&request.identity_hash)?;
+        let identity = <[u8; 16]>::try_from(
+            hex::decode(&identity_hex)
+                .map_err(|_| "invalid_identity_hash".to_string())?
+                .as_slice(),
+        )
+        .map_err(|_| "invalid_identity_hash".to_string())?;
+        let room = match request
+            .room
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => Some(rrc_hub_state::normalize_room_name(raw)?),
+            None => None,
+        };
+        let reason = request
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if value.chars().count() > MAX_RRC_HUB_BAN_REASON_CHARS || value.contains('\0') {
+                    Err("ban_reason_invalid".to_string())
+                } else {
+                    Ok(value.to_string())
+                }
+            })
+            .transpose()?;
+        let action = request.action.trim().to_ascii_lowercase();
+        let expires_at_ms = match request.duration_seconds {
+            None => None,
+            Some(0) => return Err("ban_duration_invalid".into()),
+            Some(seconds) if seconds > MAX_RRC_HUB_BAN_DURATION_SECONDS => {
+                return Err("ban_duration_invalid".into());
+            }
+            Some(seconds) => Some(
+                now_ms
+                    .checked_add(seconds.saturating_mul(1000))
+                    .ok_or_else(|| "ban_duration_invalid".to_string())?,
+            ),
+        };
+        let live_only = action == "disconnect" || action == "room_kick";
+        #[cfg(feature = "rns-stack")]
+        let live_handle = self.live_opt().map(|live| live.rrc_hub_handle());
+        #[cfg(feature = "rns-stack")]
+        let hub_running = match live_handle.as_ref() {
+            Some(handle) => handle.is_running().await,
+            None => false,
+        };
+        #[cfg(not(feature = "rns-stack"))]
+        let hub_running = false;
+        if live_only && !hub_running {
+            #[cfg(feature = "rns-stack")]
+            return Err("RRC hub is not running".into());
+            #[cfg(not(feature = "rns-stack"))]
+            return Err("RRC hub requires live rns-stack sidecar".into());
+        }
+        let mut persisted = RrcHubStore::load_for_update(&self.storage_dir)?;
+        persisted.normalize_moderation(now_ms)?;
+        let previous = persisted.clone();
+        let mut needs_save = true;
+        let mut disconnect_after = false;
+        let audit_room = room.clone();
+        let audit_expires = if matches!(action.as_str(), "hub_ban_add" | "room_ban_add") {
+            expires_at_ms
+        } else {
+            None
+        };
+
+        match action.as_str() {
+            "hub_op_add" => {
+                if persisted.config.banned_identities.contains(&identity_hex) {
+                    return Err("identity_is_banned".into());
+                }
+                persisted
+                    .config
+                    .trusted_identities
+                    .push(identity_hex.clone());
+                persisted.config.trusted_identities.sort();
+                persisted.config.trusted_identities.dedup();
+            }
+            "hub_op_remove" => {
+                persisted
+                    .config
+                    .trusted_identities
+                    .retain(|item| item != &identity_hex);
+            }
+            "hub_ban_add" => {
+                if persisted.config.trusted_identities.contains(&identity_hex) {
+                    return Err("identity_is_server_operator".into());
+                }
+                if !persisted.config.banned_identities.contains(&identity_hex) {
+                    persisted
+                        .config
+                        .banned_identities
+                        .push(identity_hex.clone());
+                }
+                persisted.config.banned_identities.sort();
+                persisted.moderation.bans.retain(|record| {
+                    !(record.room.is_none() && record.identity_hash == identity_hex)
+                });
+                persisted.moderation.bans.push(RrcHubBanRecord {
+                    identity_hash: identity_hex.clone(),
+                    room: None,
+                    reason: reason.clone(),
+                    created_at_ms: now_ms,
+                    expires_at_ms,
+                    created_by: Some("local-admin".into()),
+                });
+                disconnect_after = true;
+            }
+            "hub_ban_remove" => {
+                persisted
+                    .config
+                    .banned_identities
+                    .retain(|item| item != &identity_hex);
+                persisted.moderation.bans.retain(|record| {
+                    !(record.room.is_none() && record.identity_hash == identity_hex)
+                });
+            }
+            "room_op_add" | "room_op_remove" | "room_voice_add" | "room_voice_remove"
+            | "room_ban_add" | "room_ban_remove" => {
+                let room_name = room
+                    .clone()
+                    .ok_or_else(|| "room_name_required".to_string())?;
+                let Some(cfg) = persisted.rooms.get_mut(&room_name) else {
+                    return Err("room_not_found".into());
+                };
+                match action.as_str() {
+                    "room_op_add" => {
+                        if cfg.bans.contains(&identity_hex) {
+                            return Err("identity_is_room_banned".into());
+                        }
+                        if cfg.founder.as_deref() != Some(identity_hex.as_str()) {
+                            cfg.operators.push(identity_hex.clone());
+                            cfg.operators.sort();
+                            cfg.operators.dedup();
+                        }
+                    }
+                    "room_op_remove" => {
+                        if cfg.founder.as_deref() == Some(identity_hex.as_str()) {
+                            return Err("cannot_deop_founder".into());
+                        }
+                        cfg.operators.retain(|item| item != &identity_hex);
+                    }
+                    "room_voice_add" => {
+                        cfg.voiced.push(identity_hex.clone());
+                        cfg.voiced.sort();
+                        cfg.voiced.dedup();
+                    }
+                    "room_voice_remove" => {
+                        cfg.voiced.retain(|item| item != &identity_hex);
+                    }
+                    "room_ban_add" => {
+                        if cfg.founder.as_deref() == Some(identity_hex.as_str()) {
+                            return Err("cannot_ban_founder".into());
+                        }
+                        if !cfg.bans.contains(&identity_hex) {
+                            cfg.bans.push(identity_hex.clone());
+                        }
+                        cfg.bans.sort();
+                        cfg.operators.retain(|item| item != &identity_hex);
+                        cfg.voiced.retain(|item| item != &identity_hex);
+                        persisted.moderation.bans.retain(|record| {
+                            !(record.room.as_deref() == Some(room_name.as_str())
+                                && record.identity_hash == identity_hex)
+                        });
+                        persisted.moderation.bans.push(RrcHubBanRecord {
+                            identity_hash: identity_hex.clone(),
+                            room: Some(room_name.clone()),
+                            reason: reason.clone(),
+                            created_at_ms: now_ms,
+                            expires_at_ms,
+                            created_by: Some("local-admin".into()),
+                        });
+                    }
+                    "room_ban_remove" => {
+                        cfg.bans.retain(|item| item != &identity_hex);
+                        persisted.moderation.bans.retain(|record| {
+                            !(record.room.as_deref() == Some(room_name.as_str())
+                                && record.identity_hash == identity_hex)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            "disconnect" | "room_kick" => {
+                needs_save = false;
+                if action == "room_kick" && room.is_none() {
+                    return Err("room_name_required".into());
+                }
+            }
+            _ => return Err("unknown_moderation_action".into()),
+        }
+
+        if needs_save {
+            let commit_now_ms = Self::rrc_hub_now_ms();
+            Self::validate_rrc_hub_policy_snapshot(&mut persisted, commit_now_ms)?;
+            RrcHubStore::save(&self.storage_dir, &persisted)?;
+        }
+
+        // Ban notes remain local policy/audit metadata. Live enforcement uses a
+        // separate generic message so private notes never reach the target.
+        let enforcement_message = match action.as_str() {
+            "hub_ban_add" => "banned from hub".to_string(),
+            "room_ban_add" => "banned from room".to_string(),
+            "disconnect" => reason
+                .clone()
+                .unwrap_or_else(|| "disconnected by hub owner".to_string()),
+            "room_kick" => reason
+                .clone()
+                .unwrap_or_else(|| "kicked by hub owner".to_string()),
+            _ => "removed by hub owner".to_string(),
+        };
+        let live_reason = enforcement_message.as_str();
+        let mut live_error = None;
+        // Membership edits and the live policy apply stay under the store lock so a hub-loop
+        // save cannot replace the ban. Link sends happen after the lock is dropped.
+        let mut deferred_kick_actions: Vec<rrc_hub_protocol::HubAction> = Vec::new();
+        let mut disconnect_live = false;
+        #[cfg(feature = "rns-stack")]
+        if let Some(handle) = live_handle.as_ref()
+            && hub_running
+        {
+            if live_only {
+                if action == "disconnect" {
+                    disconnect_live = true;
+                } else {
+                    let room_name = room
+                        .as_deref()
+                        .ok_or_else(|| "room_name_required".to_string())?;
+                    let (count, actions) = handle
+                        .collect_kick_actions(identity, room_name, live_reason)
+                        .await?;
+                    if count == 0 {
+                        return Err("target_not_in_room".into());
+                    }
+                    deferred_kick_actions = actions;
+                }
+            } else {
+                if needs_save && action == "room_ban_add" {
+                    let room_name = room
+                        .as_deref()
+                        .ok_or_else(|| "room_name_required".to_string())?;
+                    // An absent member still needs the saved ban applied and audited.
+                    // room_kick keeps the zero-count rejection; a ban does not.
+                    let (_, actions) = match handle
+                        .collect_kick_actions(identity, room_name, live_reason)
+                        .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if let Err(rollback_err) =
+                                RrcHubStore::save(&self.storage_dir, &previous)
+                            {
+                                tracing::warn!(%rollback_err, "RRC hub moderation rollback persist failed");
+                                return Err(format!("moderation_state_uncertain: {error}"));
+                            }
+                            return Err(error);
+                        }
+                    };
+                    deferred_kick_actions = actions;
+                }
+                if needs_save {
+                    if let Err(error) = handle.apply_persisted_store(&persisted).await {
+                        if let Err(rollback_err) = RrcHubStore::save(&self.storage_dir, &previous) {
+                            tracing::warn!(%rollback_err, "RRC hub moderation rollback persist failed");
+                            return Err(format!("moderation_state_uncertain: {error}"));
+                        }
+                        let _ = handle.apply_persisted_store(&previous).await;
+                        return Err(error);
+                    }
+                    if disconnect_after {
+                        disconnect_live = true;
+                    }
+                }
+            }
+        }
+        drop(store_guard);
+        #[cfg(feature = "rns-stack")]
+        if let Some(handle) = live_handle.as_ref()
+            && hub_running
+        {
+            handle.send_hub_actions(deferred_kick_actions).await;
+            if disconnect_live {
+                match handle.disconnect_identity(identity, live_reason).await {
+                    Ok(0) if live_only => return Err("target_not_connected".into()),
+                    Ok(_) => {}
+                    Err(error) if live_only => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "RRC hub ban persisted but live disconnect failed");
+                        live_error = Some(format!("live disconnect failed: {error}"));
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "rns-stack"))]
+        {
+            let _ = (deferred_kick_actions, disconnect_live);
+        }
+
+        let mut audit_error = None;
+        let _store = self.rrc_hub_store_lock.lock().await;
+        if let Err(error) = rrc_hub_audit::append(
+            &self.storage_dir,
+            RrcHubAuditEntry {
+                actor: "local-admin".into(),
+                action,
+                target_hash: Some(identity_hex),
+                room: audit_room,
+                reason,
+                expires_at_ms: audit_expires,
+                ..RrcHubAuditEntry::default()
+            },
+        ) {
+            tracing::warn!(%error, "RRC hub moderation audit write failed");
+            audit_error = Some(error);
+        }
+        let mut bans = persisted.moderation.bans;
+        bans.sort_by(|a, b| {
+            a.room
+                .cmp(&b.room)
+                .then_with(|| a.identity_hash.cmp(&b.identity_hash))
+        });
+        Ok((bans, audit_error, live_error))
+    }
+
     pub async fn rnsh_connect(&self, destination_hash: &str) -> serde_json::Value {
         #[cfg(feature = "rns-stack")]
         if let Some(live) = self.live_opt() {
@@ -3477,16 +4393,29 @@ impl StackHandle {
     }
 
     pub async fn factory_reset(&self) -> Result<(), String> {
-        let mut inner = self.inner.write().await;
-        inner.factory_reset_state()?;
-        inner.save(&self.config_dir, &self.storage_dir)?;
+        {
+            let _op = self.identity_op_lock.lock().await;
+            let mut inner = self.inner.write().await;
+            inner.factory_reset_state()?;
+            inner.save(&self.config_dir, &self.storage_dir)?;
+        }
         self.emit_stats().await;
         Ok(())
     }
 
     pub async fn diagnostics_snapshot(&self) -> serde_json::Value {
-        let inner = self.inner.read().await;
-        let live_interfaces = self.list_interfaces().await;
+        // One budget for both optional transport queries: the proxy gives this
+        // endpoint 10s, so leave headroom for serialization and the handler.
+        const DIAGNOSTICS_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+        let started = tokio::time::Instant::now();
+        let live_interfaces = if let Ok(rows) =
+            tokio::time::timeout(DIAGNOSTICS_BUDGET, self.list_interfaces()).await
+        {
+            rows
+        } else {
+            tracing::warn!("diagnostics interface query timed out; using fallback rows");
+            self.inner.read().await.interfaces.clone()
+        };
         let interfaces: Vec<serde_json::Value> = live_interfaces
             .iter()
             .map(|i| {
@@ -3504,15 +4433,47 @@ impl StackHandle {
                 })
             })
             .collect();
+        let (rns_ready, lxmf_ready, contact_count, peer_count, message_count) = {
+            let inner = self.inner.read().await;
+            (
+                inner.rns_ready,
+                inner.lxmf_ready,
+                inner.contacts.len(),
+                inner.peers.len(),
+                inner.messages.len(),
+            )
+        };
         let announce_ws = announce_ws_coalesce::announce_ws_pressure_snapshot();
+        #[cfg(feature = "rns-stack")]
+        let tables = match self.live_opt() {
+            Some(live) => {
+                let remaining = DIAGNOSTICS_BUDGET.saturating_sub(started.elapsed());
+                live.transport_table_sizes(remaining).await
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "rns-stack"))]
+        let tables: Option<serde_json::Value> = None;
+        #[cfg(feature = "rns-stack")]
+        let stamps = match self.live_opt() {
+            Some(live) => {
+                let remaining = DIAGNOSTICS_BUDGET.saturating_sub(started.elapsed());
+                live.stamp_diagnostics(remaining).await
+            }
+            None => serde_json::json!({ "recent": stamp_activity::snapshot(), "counters": null }),
+        };
+        #[cfg(not(feature = "rns-stack"))]
+        let stamps = serde_json::json!({ "recent": [], "counters": null });
         serde_json::json!({
-            "rns_ready": inner.rns_ready,
-            "lxmf_ready": inner.lxmf_ready,
+            "rns_ready": rns_ready,
+            "lxmf_ready": lxmf_ready,
             "interface_count": live_interfaces.len(),
-            "contact_count": inner.contacts.len(),
-            "peer_count": inner.peers.len(),
-            "message_count": inner.messages.len(),
+            "contact_count": contact_count,
+            "peer_count": peer_count,
+            "message_count": message_count,
             "interfaces": interfaces,
+            "tables": tables,
+            "stamps": stamps,
             "announce_ws": {
                 "last_window_ingress": announce_ws.last_window_ingress,
                 "last_window_unique": announce_ws.last_window_unique,
@@ -3527,6 +4488,18 @@ impl StackHandle {
         let settings = config::get_stack_settings(&self.config_dir)?;
         let live = self.list_interfaces().await;
         let (_, shared_instance_conflict) = self.instance_status();
+        let startup_failures: Vec<(String, String)> = {
+            #[cfg(feature = "rns-stack")]
+            {
+                self.live_opt()
+                    .map(|live| live.startup_interface_failures().to_vec())
+                    .unwrap_or_default()
+            }
+            #[cfg(not(feature = "rns-stack"))]
+            {
+                Vec::new()
+            }
+        };
         let inner = self.inner.read().await;
         let stack_running = inner.rns_ready;
         config_audit::audit_config(
@@ -3535,6 +4508,7 @@ impl StackHandle {
             &settings,
             stack_running,
             shared_instance_conflict.as_deref(),
+            &startup_failures,
         )
     }
 
@@ -3959,43 +4933,56 @@ impl StackHandle {
             }
             let working_path = identity_slots::working_identity_path(&self.config_dir);
             let previous_working = fs::read(&working_path).ok();
-            {
+            let previous_identity = {
                 let inner = self.inner.read().await;
                 identity_slots::stash_working_into_active_slot(&self.config_dir, &inner.identity)?;
-            }
+                inner.identity.clone()
+            };
+            let target_meta = identity_slots::read_slot_meta(&self.config_dir, identity_id);
             // Install target key first; commit active pointer only after reconcile succeeds.
             identity_slots::install_slot_to_working(&self.config_dir, identity_id)?;
-            let reconciled = {
+            let reconciled: Result<(), String> = {
                 let mut inner = self.inner.write().await;
                 identity_apply::reconcile_persisted_identity_from_file(
                     &mut inner,
                     &self.config_dir,
                     &self.storage_dir,
                 )
+                .and_then(|_| {
+                    // Always load the target slot's own metadata and clear any in-memory
+                    // BIP-39 mnemonic from the previously active slot so secrets cannot
+                    // leak across slots (e.g. into .rsi backups).
+                    inner.identity.display_name =
+                        target_meta.as_ref().and_then(|m| m.display_name.clone());
+                    inner.identity.mnemonic = None;
+                    inner.save(&self.config_dir, &self.storage_dir)
+                })
             };
-            match reconciled {
-                Ok(_) => {
-                    identity_slots::write_active_id(&self.config_dir, identity_id)?;
+            let commit_result = reconciled
+                .and_then(|()| identity_slots::write_active_id(&self.config_dir, identity_id));
+            match commit_result {
+                Ok(()) => {
                     self.maybe_emit_identity_restart();
                     Ok(())
                 }
                 Err(e) => {
-                    if let Some(bytes) = previous_working
-                        && let Err(rb) = fs::write(&working_path, bytes)
-                    {
-                        tracing::error!(
-                            "switch_identity rollback working identity failed: {rb} (original: {e})"
-                        );
-                    }
+                    // Hold both identity_op_lock (outer `_op`) and `self.inner.write()`
+                    // across working-key restoration and in-memory metadata restoration
+                    // so no concurrent identity mutation or reconcile can interleave.
                     {
                         let mut inner = self.inner.write().await;
-                        if let Err(rb) = identity_apply::reconcile_persisted_identity_from_file(
-                            &mut inner,
-                            &self.config_dir,
-                            &self.storage_dir,
-                        ) {
+                        if let Some(bytes) = previous_working
+                            && let Err(rb) = fs::write(&working_path, bytes)
+                        {
                             tracing::error!(
-                                "switch_identity rollback reconcile failed: {rb} (original: {e})"
+                                "switch_identity rollback working identity failed: {rb} (original: {e})"
+                            );
+                        }
+                        inner.identity = previous_identity;
+                        inner.sync_local_propagation_hash();
+                        if let Err(rb) = inner.save(&self.config_dir, &self.storage_dir) {
+                            tracing::error!(
+                                "switch_identity rollback state save failed: {rb} (original: {e})"
                             );
                         }
                     }
@@ -4096,6 +5083,41 @@ fn serving_entry_json(entry: &nomad_core::NomadPageEntry) -> serde_json::Value {
     })
 }
 
+/// Strip control characters / collapse whitespace in a USB descriptor string so it can
+/// be rendered safely in the picker (device descriptors are untrusted input).
+fn sanitize_serial_port_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
+}
+
+/// One `/api/v1/serial/ports` row: `{ path, label? }`. Callers supply the display label.
+fn serial_port_option(path: &str, label: Option<&str>) -> serde_json::Value {
+    let path = path.trim();
+    match label.and_then(sanitize_serial_port_label) {
+        Some(label) => serde_json::json!({ "path": path, "label": label }),
+        None => serde_json::json!({ "path": path }),
+    }
+}
+
+/// Natural sort key so `COM2` comes before `COM10`; non-COM paths sort lexically after.
+fn serial_port_path_key(path: &str) -> (u8, u32, String) {
+    let upper = path.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("COM")
+        && let Ok(number) = rest.parse::<u32>()
+    {
+        return (0, number, String::new());
+    }
+    (1, 0, upper)
+}
+
 fn enumerate_serial_ports() -> Vec<serde_json::Value> {
     let mut ports: Vec<serde_json::Value> = Vec::new();
 
@@ -4107,7 +5129,7 @@ fn enumerate_serial_ports() -> Vec<serde_json::Value> {
                 let name = name.to_string_lossy();
                 if name.starts_with("cu.") {
                     let path = format!("/dev/{name}");
-                    ports.push(serde_json::json!({ "path": path, "label": name }));
+                    ports.push(serial_port_option(&path, Some(&name)));
                 }
             }
         }
@@ -4121,7 +5143,7 @@ fn enumerate_serial_ports() -> Vec<serde_json::Value> {
                 let name = name.to_string_lossy();
                 if name.starts_with("ttyUSB") || name.starts_with("ttyACM") {
                     let path = format!("/dev/{name}");
-                    ports.push(serde_json::json!({ "path": path, "label": name }));
+                    ports.push(serial_port_option(&path, Some(&name)));
                 }
             }
         }
@@ -4129,14 +5151,34 @@ fn enumerate_serial_ports() -> Vec<serde_json::Value> {
 
     #[cfg(target_os = "windows")]
     {
-        // No std library serial enumeration; users enter COM ports manually.
+        // `serialport` reads the registry / USB CDC entries; Windows RNode ports are COM<n>.
+        match serialport::available_ports() {
+            Ok(entries) => {
+                for entry in entries {
+                    let friendly = match entry.port_type {
+                        serialport::SerialPortType::UsbPort(info) => {
+                            info.product.or(info.manufacturer)
+                        }
+                        _ => None,
+                    };
+                    let label = friendly
+                        .map(|name| format!("{} — {name}", entry.port_name.trim()))
+                        .and_then(|label| sanitize_serial_port_label(&label));
+                    ports.push(serial_port_option(&entry.port_name, label.as_deref()));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "serial port enumeration failed on Windows");
+            }
+        }
     }
 
-    ports.sort_by(|a, b| {
-        a.get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .cmp(b.get("path").and_then(|v| v.as_str()).unwrap_or(""))
+    ports.sort_by_key(|port| {
+        serial_port_path_key(
+            port.get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        )
     });
     ports
 }
@@ -4361,14 +5403,89 @@ fn with_rncp_listener_ok(mut status: serde_json::Value) -> serde_json::Value {
 mod tests {
     use super::*;
     use tokio::sync::broadcast;
-    use uuid::Uuid;
+
+    #[test]
+    fn policy_snapshot_validation_rejects_growth_over_limit_but_accepts_duplicates() {
+        let mut persisted = RrcHubPersisted::default();
+        for index in 0..=super::rrc_hub_state::MAX_RRC_HUB_HASH_LIST {
+            persisted
+                .config
+                .trusted_identities
+                .push(format!("{index:032x}"));
+        }
+        assert_eq!(
+            StackHandle::validate_rrc_hub_policy_snapshot(&mut persisted, 1_000).unwrap_err(),
+            "too_many_entries: trusted"
+        );
+        persisted.config.trusted_identities.pop();
+        persisted.config.trusted_identities.push("0".repeat(32));
+        StackHandle::validate_rrc_hub_policy_snapshot(&mut persisted, 1_000).unwrap();
+        assert_eq!(
+            persisted.config.trusted_identities.len(),
+            super::rrc_hub_state::MAX_RRC_HUB_HASH_LIST
+        );
+    }
+
+    #[test]
+    fn serial_port_options_natural_sort_and_sanitize_labels() {
+        let mut ports = [
+            serial_port_option("COM10", Some("USB bridge")),
+            serial_port_option("COM2", None),
+            serial_port_option("/dev/ttyUSB0", Some("ttyUSB0")),
+        ];
+        ports.sort_by_key(|port| {
+            serial_port_path_key(
+                port.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            )
+        });
+        let paths: Vec<&str> = ports
+            .iter()
+            .map(|port| {
+                port.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+            })
+            .collect();
+        assert_eq!(paths, vec!["COM2", "COM10", "/dev/ttyUSB0"]);
+        assert_eq!(
+            serial_port_option("COM5", Some("CP2102\n USB  bridge"))["label"],
+            "CP2102 USB bridge"
+        );
+        assert!(
+            serial_port_option("COM5", Some("   "))
+                .get("label")
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_serial_enumeration_reports_com_paths_only() {
+        for port in enumerate_serial_ports() {
+            let path = port
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                path.to_ascii_uppercase().starts_with("COM"),
+                "unexpected Windows serial path {path}"
+            );
+        }
+    }
 
     fn temp_stack_dirs() -> (PathBuf, PathBuf) {
-        let id = Uuid::new_v4();
-        let config = std::env::temp_dir().join(format!("mesh_reticulum_cfg_{id}"));
-        let storage = std::env::temp_dir().join(format!("mesh_reticulum_store_{id}"));
-        std::fs::create_dir_all(&config).expect("config dir");
-        std::fs::create_dir_all(&storage).expect("storage dir");
+        let config = tempfile::Builder::new()
+            .prefix("mesh_reticulum_cfg_")
+            .tempdir()
+            .expect("config temp dir")
+            .keep();
+        let storage = tempfile::Builder::new()
+            .prefix("mesh_reticulum_store_")
+            .tempdir()
+            .expect("storage temp dir")
+            .keep();
         (config, storage)
     }
 
@@ -5404,6 +6521,261 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(config_dir);
         let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    #[tokio::test]
+    async fn factory_reset_completes_without_rwlock_self_deadlock() {
+        let (config_dir, storage_dir) = temp_stack_dirs();
+        let (tx, mut rx) = broadcast::channel(16);
+        let handle = Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                config_dir.clone(),
+                storage_dir.clone(),
+                tx,
+            ))
+            .await,
+        );
+        // Drain bootstrap events so only stats_update emitted by factory_reset counts.
+        while rx.try_recv().is_ok() {}
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle.factory_reset())
+            .await
+            .expect("factory_reset must not self-deadlock on self.inner")
+            .expect("factory_reset should succeed");
+
+        let mut saw_stats = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame.contains("\"stats_update\"") {
+                saw_stats = true;
+            }
+        }
+        assert!(saw_stats, "factory_reset should emit stats_update");
+
+        let _ = std::fs::remove_dir_all(config_dir);
+        let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_snapshot_does_not_deadlock_with_concurrent_writer() {
+        let (config_dir, storage_dir) = temp_stack_dirs();
+        let (tx, _rx) = broadcast::channel(16);
+        let handle = Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                config_dir.clone(),
+                storage_dir.clone(),
+                tx,
+            ))
+            .await,
+        );
+        let h1 = Arc::clone(&handle);
+        let h2 = Arc::clone(&handle);
+        let (snap, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+            let writer = tokio::spawn(async move {
+                for _ in 0..10 {
+                    let _guard = h2.inner.write().await;
+                    tokio::task::yield_now().await;
+                }
+            });
+            let snap = h1.diagnostics_snapshot().await;
+            writer.await.expect("writer task");
+            (snap, ())
+        })
+        .await
+        .expect("diagnostics_snapshot must not deadlock with concurrent writer");
+        assert!(snap.get("interfaces").is_some());
+        assert!(snap.get("tables").is_some());
+
+        let _ = std::fs::remove_dir_all(config_dir);
+        let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    #[cfg(feature = "rns-stack")]
+    #[tokio::test]
+    async fn switch_identity_loads_target_display_name_and_clears_previous_mnemonic() {
+        let (config_dir, storage_dir) = temp_stack_dirs();
+        let (tx, _rx) = broadcast::channel(16);
+        let handle = Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                config_dir.clone(),
+                storage_dir.clone(),
+                tx,
+            ))
+            .await,
+        );
+        let first = handle
+            .identity_generate(Some("Alpha".into()), false)
+            .await
+            .expect("generate slot A");
+        assert_eq!(first.display_name.as_deref(), Some("Alpha"));
+        assert!(first.mnemonic.is_some(), "slot A should have mnemonic");
+
+        let created = handle
+            .create_identity_slot(Some("Bravo".into()))
+            .await
+            .expect("create slot B");
+        let slot_b_id = created["id"].as_str().expect("slot B id").to_string();
+        assert_eq!(
+            handle.identity_status().await.display_name.as_deref(),
+            Some("Bravo")
+        );
+
+        // Switch back to default (Alpha): must load Alpha's display_name and clear Bravo's mnemonic.
+        handle
+            .switch_identity(identity_slots::DEFAULT_SLOT_ID)
+            .await
+            .expect("switch to default slot");
+        let after_default = handle.identity_status().await;
+        assert_eq!(after_default.identity_hash, first.identity_hash);
+        assert_eq!(after_default.display_name.as_deref(), Some("Alpha"));
+        assert!(
+            after_default.mnemonic.is_none(),
+            "switching identity must clear previous slot's in-memory mnemonic"
+        );
+
+        // Exporting an .rsi backup for the switched slot must NOT contain the previous slot's mnemonic.
+        let backup = handle
+            .identity_export_backup("test-passphrase-1234")
+            .await
+            .expect("export backup");
+        let parsed = identity_backup::parse_identity_backup(backup, "test-passphrase-1234")
+            .expect("decrypt backup");
+        assert!(
+            parsed.mnemonic.is_none(),
+            "switched slot backup must not embed previous slot's mnemonic"
+        );
+
+        // Switch back to slot B: must load Bravo's display_name and keep mnemonic None.
+        handle
+            .switch_identity(&slot_b_id)
+            .await
+            .expect("switch to slot B");
+        let after_b = handle.identity_status().await;
+        assert_eq!(after_b.display_name.as_deref(), Some("Bravo"));
+        assert!(after_b.mnemonic.is_none());
+
+        let _ = std::fs::remove_dir_all(config_dir);
+        let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    #[cfg(feature = "rns-stack")]
+    #[tokio::test]
+    async fn failed_switch_rollback_serializes_with_concurrent_identity_import_private() {
+        let (config_dir, storage_dir) = temp_stack_dirs();
+        let (tx, _rx) = broadcast::channel(16);
+        let handle = Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                config_dir.clone(),
+                storage_dir.clone(),
+                tx,
+            ))
+            .await,
+        );
+        let slot_a = handle
+            .identity_generate(Some("Alpha".into()), false)
+            .await
+            .expect("generate slot A");
+        let created = handle
+            .create_identity_slot(Some("CorruptTarget".into()))
+            .await
+            .expect("create slot B");
+        let slot_b_id = created["id"].as_str().expect("slot B id").to_string();
+        handle
+            .switch_identity(identity_slots::DEFAULT_SLOT_ID)
+            .await
+            .expect("return to slot A");
+
+        // Corrupt slot B's key file so switching to slot B fails after copying into working.
+        let slot_b_key = identity_slots::slot_identity_path(&config_dir, &slot_b_id);
+        std::fs::write(&slot_b_key, b"corrupt-key-bytes").expect("corrupt slot B key");
+
+        // Generate a valid third identity C to import concurrently via identity_import_private.
+        let (id_c, _) = identity_apply::generate_identity_with_mnemonic().expect("gen C");
+        let id_c_hex = hex::encode(*id_c.get_private_key().expect("private key"));
+        let id_c_hash = hex::encode(id_c.hash);
+
+        let h_switch = Arc::clone(&handle);
+        let h_import = Arc::clone(&handle);
+        let slot_b_clone = slot_b_id.clone();
+        let (switch_res, import_res) = tokio::join!(
+            h_switch.switch_identity(&slot_b_clone),
+            h_import.identity_import_private(&id_c_hex, Some("Charlie".into()), true),
+        );
+        assert!(switch_res.is_err(), "corrupt slot switch must fail");
+        let imported = import_res.expect("concurrent identity_import_private should succeed");
+        assert_eq!(imported.identity_hash, id_c_hash);
+
+        // Because identity_op_lock serializes rollback and import, the on-disk working key
+        // and persisted metadata must agree (never mismatched C key + Alpha metadata).
+        let final_status = handle.identity_status().await;
+        let on_disk = identity_apply::load_identity_from_file(&config_dir)
+            .expect("working key must be valid");
+        assert_eq!(final_status.identity_hash, hex::encode(on_disk.hash));
+        assert!(
+            (final_status.identity_hash == id_c_hash
+                && final_status.display_name.as_deref() == Some("Charlie"))
+                || (final_status.identity_hash == slot_a.identity_hash
+                    && final_status.display_name.as_deref() == Some("Alpha")),
+            "persisted metadata must match the winning identity, got hash={} name={:?}",
+            final_status.identity_hash,
+            final_status.display_name
+        );
+
+        let _ = std::fs::remove_dir_all(config_dir);
+        let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    #[cfg(feature = "rns-stack")]
+    #[tokio::test]
+    async fn room_ban_add_applies_when_the_target_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let storage_dir = dir.path().join("storage");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config"),
+            "[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n",
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(8);
+        let handle = std::sync::Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                config_dir.clone(),
+                storage_dir.clone(),
+                tx,
+            ))
+            .await,
+        );
+        handle.identity_generate(None, false).await.unwrap();
+        handle.attach_live().await.unwrap();
+        handle.rrc_hub_set_enabled(true).await.unwrap();
+        handle
+            .rrc_hub_upsert_room("lobby", RrcHubRoomConfig::default(), true)
+            .await
+            .unwrap();
+
+        let target = "11".repeat(16);
+        let (bans, audit_error, live_error) = handle
+            .rrc_hub_moderate(RrcHubModerationRequest {
+                action: "room_ban_add".into(),
+                identity_hash: target.clone(),
+                room: Some("lobby".into()),
+                duration_seconds: None,
+                reason: None,
+            })
+            .await
+            .expect("absent member can still be banned");
+        assert!(audit_error.is_none());
+        assert!(live_error.is_none());
+        assert!(
+            bans.iter()
+                .any(|ban| ban.identity_hash == target && ban.room.as_deref() == Some("lobby"))
+        );
+        let audit = handle.rrc_hub_audit_list().unwrap();
+        assert!(audit.iter().any(|entry| {
+            entry.action == "room_ban_add" && entry.target_hash.as_deref() == Some(target.as_str())
+        }));
+
+        let _ = handle.rrc_hub_set_enabled(false).await;
+        handle.detach_live().await.unwrap();
     }
 
     #[cfg(feature = "rns-stack")]

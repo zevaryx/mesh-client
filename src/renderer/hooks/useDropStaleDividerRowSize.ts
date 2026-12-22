@@ -1,7 +1,9 @@
 import type { Virtualizer } from '@tanstack/react-virtual';
-import { type RefObject, useLayoutEffect, useRef } from 'react';
+import { type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
 
-type RowKey = ReturnType<Virtualizer<HTMLDivElement, Element>['options']['getItemKey']>;
+import { scheduleRendererFrame } from '@/renderer/lib/rendererFrame';
+
+export type RowKey = ReturnType<Virtualizer<HTMLDivElement, Element>['options']['getItemKey']>;
 
 /** About two seconds at 60 frames per second; after that the rows are resized anyway. */
 const MAX_WAIT_FRAMES = 120;
@@ -47,7 +49,19 @@ export function useDropStaleDividerRowSize({
   const dividerKeyRef = useRef<RowKey | null>(null);
   const pendingRef = useRef(new Set<RowKey>());
   const waitingRef = useRef(false);
+  const cancelFrameRef = useRef<(() => void) | null>(null);
+  const disposedRef = useRef(false);
   const latestRef = useRef({ count, rowKey, estimateSize });
+
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      cancelFrameRef.current?.();
+      cancelFrameRef.current = null;
+      waitingRef.current = false;
+    };
+  }, []);
 
   useLayoutEffect(() => {
     latestRef.current = { count, rowKey, estimateSize };
@@ -69,13 +83,16 @@ export function useDropStaleDividerRowSize({
     waitingRef.current = true;
 
     const resizePending = (frame: number) => {
+      if (disposedRef.current) return;
       const virtualizer = virtualizerRef.current;
       if (virtualizer.isScrolling && frame < MAX_WAIT_FRAMES) {
-        requestAnimationFrame(() => {
+        cancelFrameRef.current = scheduleRendererFrame(() => {
+          cancelFrameRef.current = null;
           resizePending(frame + 1);
         });
         return;
       }
+      cancelFrameRef.current = null;
       waitingRef.current = false;
       const container = containerRef.current;
       if (!container) return;

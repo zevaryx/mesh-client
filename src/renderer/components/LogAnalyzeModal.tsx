@@ -1,14 +1,30 @@
-import type { TFunction } from 'i18next';
 import { PARENT_HOVER_ATTR, X } from 'lucide-react-motion';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { useParentIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
+import {
+  analysisResultToAiMessages,
+  logAnalyzeSummaryKey,
+} from '@/renderer/lib/logAnalysisAiMessages';
 import { buildLogAnalysisReport } from '@/renderer/lib/logAnalysisReport';
+import { requestOpenSetting } from '@/renderer/lib/openSettingRequest';
+import { requestOpenTroubleshoot } from '@/renderer/lib/openTroubleshootRequest';
+import type { Translate } from '@/renderer/lib/translateTypes';
 import { writeClipboardText } from '@/renderer/lib/writeClipboardText';
+import {
+  aiReady,
+  cancelSummary,
+  dismissSummary,
+  runSummary,
+  useAiSummaryStore,
+} from '@/renderer/stores/aiSummaryStore';
 import { useTimeFormatStore } from '@/renderer/stores/timeFormatStore';
+import { troubleshootingDocsUrl } from '@/shared/docsSite';
+import { getHelpTopic, helpTopicIdFromLogCategory } from '@/shared/helpTopics';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import {
   analyzeLogs,
   dedupeRecommendations,
@@ -20,8 +36,12 @@ import {
   resolveLogAnalyzerRecommendationKey,
 } from '../lib/logAnalyzerI18n';
 import type { MeshProtocol } from '../lib/types';
+import { HelpAiEnableNudge } from './HelpAiEnableNudge';
+import { HelpTopicDocsLink } from './HelpTopicDocsLink';
+import { Button } from './ui/Button';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 
-interface LogAnalyzeModalProps {
+export interface LogAnalyzeModalProps {
   isOpen: boolean;
   onClose: () => void;
   entries: LogEntry[];
@@ -29,7 +49,7 @@ interface LogAnalyzeModalProps {
   protocol: MeshProtocol;
 }
 
-function formatLogTimeAgo(ts: number, t: TFunction) {
+function formatLogTimeAgo(ts: number, t: Translate) {
   const diffMs = Date.now() - ts;
   const diffMin = Math.floor(diffMs / 60000);
   const diffHr = Math.floor(diffMs / 3600000);
@@ -47,15 +67,22 @@ export default function LogAnalyzeModal({
   entries,
   protocol,
 }: LogAnalyzeModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const parentIconTrigger = useParentIconTrigger();
   const use24HourTime = useTimeFormatStore((s) => s.use24HourTime);
   const dialogRef = useRef<HTMLDivElement>(null);
-
+  const summaryKey = logAnalyzeSummaryKey(protocol);
+  const aiEnabled = useAiSummaryStore((s) => s.status?.enabled ?? s.cachedEnabled);
+  const aiStatus = useAiSummaryStore((s) => s.status);
+  const aiSummary = useAiSummaryStore((s) => s.summaries[summaryKey]);
+  const canAiSummarize = aiReady(aiStatus);
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const [aiCopyError, setAiCopyError] = useState(false);
   const result = useMemo(() => analyzeLogs(entries, protocol), [entries, protocol]);
   const timeRange = formatTimeRange(result.oldestTs, result.newestTs, use24HourTime);
   const dedupedRecs = dedupeRecommendations(result.categories);
+  const docsUrl = troubleshootingDocsUrl(protocol);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -67,6 +94,46 @@ export default function LogAnalyzeModal({
       document.removeEventListener('keydown', handleKey);
     };
   }, [isOpen, onClose]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => {
+      setOnline(navigator.onLine);
+    };
+    window.addEventListener('online', sync);
+    window.addEventListener('offline', sync);
+    sync();
+    return () => {
+      window.removeEventListener('online', sync);
+      window.removeEventListener('offline', sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    // Only cancel an in-flight stream on close. Completed triage stays so Troubleshoot
+    // (same summary key) can show it after "Open in Troubleshoot".
+    return () => {
+      const current = useAiSummaryStore.getState().summaries[summaryKey];
+      if (current?.streaming) cancelSummary(summaryKey);
+    };
+  }, [isOpen, summaryKey]);
+
+  const hasFindings = result.categories.length > 0;
+
+  const runAiAnalysis = () => {
+    if (!canAiSummarize || !online || !hasFindings) return;
+    const messages = analysisResultToAiMessages(result, t);
+    void runSummary(summaryKey, {
+      requestId: crypto.randomUUID(),
+      conversationLabel: t('logAnalyzeModal.aiConversationLabel', { protocol }),
+      protocol,
+      surface: 'log',
+      locale: i18n.language || 'en',
+      messages,
+      scope: { kind: 'loaded' },
+    });
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -206,6 +273,57 @@ export default function LogAnalyzeModal({
             >
               {t('logAnalyzeModal.copyReport')}
             </button>
+            {aiEnabled ? (
+              canAiSummarize ? (
+                <Button
+                  size="sm"
+                  aria-label={t('logAnalyzeModal.aiAnalyze')}
+                  disabled={!online || !hasFindings || aiSummary?.streaming === true}
+                  title={
+                    !hasFindings
+                      ? t('logAnalyzeModal.aiNeedsFindings')
+                      : online
+                        ? t('logAnalyzeModal.aiPrivacyHint')
+                        : t('logAnalyzeModal.aiNeedsNetwork')
+                  }
+                  onClick={runAiAnalysis}
+                >
+                  {t('logAnalyzeModal.aiAnalyze')}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  aria-label={
+                    aiStatus?.engine
+                      ? t('logAnalyzeModal.aiFixEngine')
+                      : t('logAnalyzeModal.aiSetup')
+                  }
+                  onClick={() => {
+                    onClose();
+                    requestOpenSetting({ slot: 'App', id: 'app.aiProvider' });
+                  }}
+                >
+                  {aiStatus?.engine
+                    ? t('logAnalyzeModal.aiFixEngine')
+                    : t('logAnalyzeModal.aiSetup')}
+                </Button>
+              )
+            ) : null}
+            <Button
+              size="sm"
+              aria-label={t('help.openInTroubleshoot')}
+              onClick={() => {
+                onClose();
+                requestOpenTroubleshoot({ tab: 'now', protocol });
+              }}
+            >
+              {t('help.openInTroubleshoot')}
+            </Button>
+            <DocsSiteLink
+              href={docsUrl}
+              labelKey="logAnalyzeModal.troubleshootingDocs"
+              aria-label={t('logAnalyzeModal.troubleshootingDocs')}
+            />
             {copyStatus === 'copied' && (
               <span role="status" className="text-ink-300 text-xs">
                 {t('logAnalyzeModal.copySuccess')}
@@ -217,7 +335,14 @@ export default function LogAnalyzeModal({
               </span>
             )}
           </div>
+          {!aiEnabled ? <HelpAiEnableNudge variant="inline" /> : null}
           <p className="text-muted mt-1 text-xs">{t('logAnalyzeModal.copyHint')}</p>
+          {aiEnabled && canAiSummarize && !online ? (
+            <p className="text-muted mt-1 text-xs">{t('logAnalyzeModal.aiNeedsNetwork')}</p>
+          ) : null}
+          {aiEnabled && canAiSummarize ? (
+            <p className="text-muted mt-1 text-xs">{t('logAnalyzeModal.aiPrivacyHint')}</p>
+          ) : null}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
@@ -230,7 +355,7 @@ export default function LogAnalyzeModal({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="text-ink-200 text-sm">
-                        {t(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id])}
+                        {t(asAppTranslationKey(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id]))}
                       </span>
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${severityBadge(cat.severity)}`}
@@ -239,6 +364,7 @@ export default function LogAnalyzeModal({
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
+                      <HelpTopicDocsLink topicId={helpTopicIdFromLogCategory(cat.id)} />
                       <span className="text-ink-300 font-mono text-sm">{cat.count}</span>
                       <span className="text-muted text-xs">{formatLogTimeAgo(cat.lastTs, t)}</span>
                     </div>
@@ -254,7 +380,7 @@ export default function LogAnalyzeModal({
                   <details className="pt-1 text-xs">
                     <summary className="text-ink-200 cursor-pointer rounded py-1 focus-visible:outline-2 focus-visible:outline-offset-2">
                       {t('logAnalyzeModal.evidence', {
-                        category: t(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id]),
+                        category: t(asAppTranslationKey(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id])),
                       })}
                     </summary>
                     <p className="text-muted my-2">
@@ -266,7 +392,7 @@ export default function LogAnalyzeModal({
                     <ol
                       className="max-h-64 space-y-2 overflow-y-auto"
                       aria-label={t('logAnalyzeModal.evidence', {
-                        category: t(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id]),
+                        category: t(asAppTranslationKey(LOG_ANALYZER_CATEGORY_LABEL_KEYS[cat.id])),
                       })}
                     >
                       {cat.entries.slice(0, 20).map((entry, index) => (
@@ -309,12 +435,18 @@ export default function LogAnalyzeModal({
                   >
                     <span className={`${severityColor(row.severity)} mt-0.5`}>•</span>
                     <span>
-                      {t(resolveLogAnalyzerRecommendationKey(row.recommendationGroup))}
+                      {t(
+                        asAppTranslationKey(
+                          resolveLogAnalyzerRecommendationKey(row.recommendationGroup),
+                        ),
+                      )}
                       {row.categoryIds.length > 1 ? (
                         <span className="text-muted mt-0.5 block text-xs">
                           {t('logAnalyzeModal.appliesToCategories', {
                             labels: row.categoryIds
-                              .map((id) => t(LOG_ANALYZER_CATEGORY_LABEL_KEYS[id]))
+                              .map((id) =>
+                                t(asAppTranslationKey(LOG_ANALYZER_CATEGORY_LABEL_KEYS[id])),
+                              )
                               .join(', '),
                           })}
                         </span>
@@ -325,6 +457,111 @@ export default function LogAnalyzeModal({
               </ul>
             </div>
           )}
+
+          {aiSummary ? (
+            <section
+              className="border-ink-700 bg-deep-black mt-4 rounded-lg border p-3 text-sm"
+              aria-label={t('logAnalyzeModal.aiResultHeading')}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-ink-100 font-semibold">
+                  {t('logAnalyzeModal.aiResultHeading')}
+                </h3>
+                <span className="text-muted text-xs">
+                  {aiSummary.disclosure
+                    ? t('aiSummary.sentTo', { host: aiSummary.disclosure })
+                    : t('aiSummary.onDevice')}
+                </span>
+              </div>
+              <div
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className="text-ink-100 my-2 whitespace-pre-wrap"
+              >
+                {aiSummary.error
+                  ? t(`aiSummary.error.${aiSummary.error}`)
+                  : aiSummary.text ||
+                    (aiSummary.phase === 'queued'
+                      ? t('aiSummary.queued')
+                      : aiSummary.phase === 'loadingModel'
+                        ? t('aiSummary.loadingModel')
+                        : t('logAnalyzeModal.aiWorking'))}
+              </div>
+              {aiSummary.truncated ? (
+                <p className="mb-2 text-xs text-orange-300">{t('aiSummary.truncated')}</p>
+              ) : null}
+              {!aiSummary.streaming && !aiSummary.error ? (
+                <ul className="mb-2 flex flex-wrap gap-x-3 gap-y-1">
+                  {[
+                    ...new Set(
+                      result.categories
+                        .map((cat) => helpTopicIdFromLogCategory(cat.id))
+                        .filter((id) => getHelpTopic(id)),
+                    ),
+                  ].map((topicId) => (
+                    <li key={topicId}>
+                      <HelpTopicDocsLink topicId={topicId} />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              <p className="text-muted text-xs">{t('logAnalyzeModal.aiVerify')}</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  aria-label={t('aiSummary.copy')}
+                  disabled={aiSummary.streaming || !!aiSummary.error || !aiSummary.text.trim()}
+                  onClick={() => {
+                    void writeClipboardText(aiSummary.text).then(
+                      () => {
+                        setAiCopyError(false);
+                      },
+                      () => {
+                        setAiCopyError(true);
+                      },
+                    );
+                  }}
+                >
+                  {t('aiSummary.copy')}
+                </Button>
+                {aiSummary.streaming ? (
+                  <Button
+                    size="sm"
+                    aria-label={t('aiSummary.cancel')}
+                    onClick={() => {
+                      cancelSummary(summaryKey);
+                    }}
+                  >
+                    {t('aiSummary.cancel')}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    aria-label={t('aiSummary.regenerate')}
+                    disabled={!online || !canAiSummarize}
+                    onClick={runAiAnalysis}
+                  >
+                    {t('aiSummary.regenerate')}
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  aria-label={t('aiSummary.dismiss')}
+                  onClick={() => {
+                    dismissSummary(summaryKey);
+                  }}
+                >
+                  {t('aiSummary.dismiss')}
+                </Button>
+              </div>
+              {aiCopyError ? (
+                <p role="alert" className="mt-1 text-xs text-red-400">
+                  {t('aiSummary.copyFailed')}
+                </p>
+              ) : null}
+            </section>
+          ) : null}
         </div>
       </div>
     </div>

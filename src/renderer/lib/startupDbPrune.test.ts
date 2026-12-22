@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { subscribeReticulumDestinationVerificationChanged } from './reticulum/reticulumDestinationVerificationEvents';
 import {
   afterStartupDbPrune,
+  resetDbMaintenanceScheduleForTests,
   resetReticulumVacuumScheduleForTests,
   resetStartupDbPruneForTests,
   runSessionDbPrune,
   runStartupDbPrune,
+  scheduleDbMaintenanceIfNeeded,
   scheduleReticulumVacuumIfNeeded,
 } from './startupDbPrune';
 import { MESH_PROTOCOL_STORAGE_KEY } from './storedMeshProtocol';
@@ -140,6 +143,33 @@ describe('runStartupDbPrune', () => {
     expect(vacuum).not.toHaveBeenCalled();
   });
 
+  it('notifies Reticulum verification subscribers when destination retention deletes rows', async () => {
+    localStorage.setItem(
+      'mesh-client:appSettings',
+      JSON.stringify({
+        reticulumAutoPruneEnabled: true,
+        reticulumAutoPruneDays: 14,
+        reticulumDestinationCapEnabled: true,
+        reticulumDestinationCapCount: 1234,
+      }),
+    );
+    const deleteByAge = vi.fn().mockResolvedValue({ changes: 2 });
+    const pruneByCount = vi.fn().mockResolvedValue({ changes: 1 });
+    vi.mocked(window.electronAPI.db).deleteReticulumDestinationsByAge = deleteByAge;
+    vi.mocked(window.electronAPI.db).pruneReticulumIdentityActivityByAge = vi
+      .fn()
+      .mockResolvedValue({ changes: 0 });
+    vi.mocked(window.electronAPI.db).pruneReticulumDestinationsByCount = pruneByCount;
+    const onVerificationChanged = vi.fn();
+    const unsubscribe = subscribeReticulumDestinationVerificationChanged(onVerificationChanged);
+    try {
+      await runStartupDbPrune();
+      expect(onVerificationChanged).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('runs all protocol retention IPCs regardless of last-active tab', async () => {
     localStorage.setItem(MESH_PROTOCOL_STORAGE_KEY, 'reticulum');
     localStorage.setItem(
@@ -225,6 +255,30 @@ describe('runStartupDbPrune', () => {
   });
 });
 
+describe('scheduleDbMaintenanceIfNeeded', () => {
+  beforeEach(() => {
+    resetDbMaintenanceScheduleForTests();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    resetDbMaintenanceScheduleForTests();
+    vi.useRealTimers();
+  });
+
+  it('schedules idle maintenance once per session', async () => {
+    const runMaintenance = vi.fn().mockResolvedValue({ ok: true, durationMs: 1 });
+    vi.mocked(window.electronAPI.db).runMaintenance = runMaintenance;
+
+    scheduleDbMaintenanceIfNeeded();
+    scheduleDbMaintenanceIfNeeded();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.resolve();
+
+    expect(runMaintenance).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('scheduleReticulumVacuumIfNeeded', () => {
   beforeEach(() => {
     resetReticulumVacuumScheduleForTests();
@@ -299,6 +353,49 @@ describe('afterStartupDbPrune', () => {
     await prune;
     await wait;
     expect(waited).toBe(true);
+  });
+
+  it('unblocks afterStartupDbPrune after entity and message retention without waiting for history prunes', async () => {
+    localStorage.setItem(
+      'mesh-client:appSettings',
+      JSON.stringify({
+        nodeCapEnabled: true,
+        pruneEmptyNamesEnabled: true,
+        meshcoreAutoPruneEnabled: true,
+        positionHistoryPruneEnabled: true,
+      }),
+    );
+    vi.mocked(window.electronAPI.appSettings.getAll).mockResolvedValue({});
+    vi.mocked(window.electronAPI.db.pruneNodesByCount).mockClear();
+    vi.mocked(window.electronAPI.db.deleteMeshcoreContactsByAge).mockClear();
+    vi.mocked(window.electronAPI.db.pruneMessagesByCount).mockClear();
+    vi.mocked(window.electronAPI.db.pruneMeshcoreMessagesByCount).mockClear();
+    vi.mocked(window.electronAPI.db.prunePositionHistory).mockClear();
+    let releaseHistory: () => void = () => undefined;
+    vi.mocked(window.electronAPI.db.pruneEnvironmentTelemetry).mockReturnValueOnce(
+      new Promise<number>((resolve) => {
+        releaseHistory = () => {
+          resolve(0);
+        };
+      }),
+    );
+
+    const fullPrune = runStartupDbPrune();
+    await expect(afterStartupDbPrune()).resolves.toBeUndefined();
+    // Hydrations read these tables, so their retention must land before the barrier opens.
+    expect(window.electronAPI.db.pruneNodesByCount).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.db.deleteMeshcoreContactsByAge).toHaveBeenCalledTimes(1);
+    // Message hydration must not load rows the count prune is about to delete.
+    expect(window.electronAPI.db.pruneMessagesByCount).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.db.pruneMeshcoreMessagesByCount).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.db.pruneEnvironmentTelemetry).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => {
+      expect(window.electronAPI.db.pruneEnvironmentTelemetry).toHaveBeenCalled();
+    });
+    releaseHistory();
+    await fullPrune;
+    expect(window.electronAPI.db.prunePositionHistory).toHaveBeenCalledTimes(1);
   });
 
   it('resolves when the startup prune fails', async () => {

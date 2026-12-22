@@ -5,9 +5,11 @@ import {
   mapMeshcoreDbRowsToChatMessages,
   messageToDbRow,
 } from '../../hooks/meshcore/meshcoreHookPreamble';
+import { useBlockStore } from '../../stores/blockStore';
 import { setConnection, useConnectionStore } from '../../stores/connectionStore';
 import { addIdentity } from '../../stores/identityStore';
 import {
+  deleteMessage,
   upsertMessage,
   upsertMessageRecordsForIdentity,
   useMessageStore,
@@ -27,6 +29,7 @@ import {
   hydrateMeshcoreMessagesFromDb,
   meshcoreHydratedMessageRecords,
 } from '../hydrateIdentityStoresFromDb';
+import { LORA_BLOCKLIST_SCOPE_ID, meshcoreChannelNameBlockKey } from '../loraBlocklist';
 import {
   clearMeshcorePubKeyRegistry,
   registerMeshcorePubKey,
@@ -49,10 +52,12 @@ import { messageRecordToChatMessage } from '../storeRecordAdapters';
 import { resetTakRelayedChannelLines } from '../tak/takChannelRelay';
 import { resetTakRelayedDirectMessages } from '../tak/takDirectMessages';
 import { rememberTakSend, resetTakEchoForTests } from '../tak/takEchoGuard';
+import { resetCoalescedMeshcoreMessageWritesForTests } from './coalescedMeshcoreMessageWrites';
 import {
   attachMeshcoreIngest,
   meshcoreIngestHandleTextMessage,
   relayInsertedMeshcoreMqttChannel,
+  resetUnresolvedRoomAuthorPrefixesForTests,
 } from './meshcoreIngest';
 
 const ID = 'meshcore-ingest-test';
@@ -62,8 +67,16 @@ describe('attachMeshcoreIngest', () => {
   const saveMeshcoreMessage = vi.fn().mockResolvedValue(undefined);
 
   beforeEach(() => {
+    resetCoalescedMeshcoreMessageWritesForTests();
+    resetUnresolvedRoomAuthorPrefixesForTests();
     vi.spyOn(window.electronAPI.db, 'saveNode').mockImplementation(saveNode);
     vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessage').mockImplementation(saveMeshcoreMessage);
+    vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessages').mockImplementation(async (rows) => {
+      for (const row of rows) {
+        await saveMeshcoreMessage(row);
+      }
+      return { changes: rows.length };
+    });
     saveNode.mockClear();
     saveMeshcoreMessage.mockClear();
     useMessageStore.setState({ messages: {} });
@@ -125,7 +138,7 @@ describe('attachMeshcoreIngest', () => {
       ID,
     );
     expect(saveMeshcoreContact).not.toHaveBeenCalled();
-    expect(updateAdvert).toHaveBeenCalledWith(nid, 1_700_000_100, null, null, 'LiveAdvert');
+    expect(updateAdvert).toHaveBeenCalledWith(ID, nid, 1_700_000_100, null, null, 'LiveAdvert');
     detach();
   });
 
@@ -180,7 +193,8 @@ describe('attachMeshcoreIngest', () => {
     expect(row.from).toBe(0);
     expect(row.from).not.toBe(MESHCORE_UNKNOWN_SENDER_STUB_ID);
     expect(saveMeshcoreMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ sender_id: null, sender_name: 'Unknown' }),
+      // Saved under the ingest identity: main refuses a row with no identity.
+      expect.objectContaining({ identity_id: ID, sender_id: null, sender_name: 'Unknown' }),
     );
   });
 
@@ -320,7 +334,12 @@ describe('attachMeshcoreIngest', () => {
     expect(row.channelIndex).toBe(-2);
     expect(row.payload).toBe('Hi room');
     expect(saveMeshcoreMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ room_server_id: roomId, channel_idx: -2, payload: 'Hi room' }),
+      expect.objectContaining({
+        identity_id: ID,
+        room_server_id: roomId,
+        channel_idx: -2,
+        payload: 'Hi room',
+      }),
     );
   });
 
@@ -474,6 +493,7 @@ describe('attachMeshcoreIngest', () => {
       clearMeshcorePubKeyRegistry();
       clearMeshcoreDedupeIndex(ID);
       useConnectionStore.setState({ connections: {} });
+      useBlockStore.setState({ byProtocol: {} });
     });
 
     function pubKeyStartingWith(first4: readonly number[]): Uint8Array {
@@ -581,10 +601,7 @@ describe('attachMeshcoreIngest', () => {
     // What a restart does: the store and the dedupe index start empty, and the saved rows are
     // read back the way the runtime does at launch (`reloadMeshcoreNodesFromDb`: map, repair,
     // `meshcoreHydratedMessageRecords`).
-    function restartFromSavedRows(): void {
-      const rows = saveMeshcoreMessage.mock.calls.map(
-        (call, index) => ({ ...(call[0] as object), id: index + 1 }) as MeshcoreMessageDbRow,
-      );
+    function restartFromRows(rows: MeshcoreMessageDbRow[]): void {
       useMessageStore.setState({ messages: {} });
       clearMeshcoreDedupeIndex(ID);
       const { connections } = useConnectionStore.getState();
@@ -594,6 +611,14 @@ describe('attachMeshcoreIngest', () => {
         ID in connections ? connections[ID].myNodeNum : undefined,
       );
       upsertMessageRecordsForIdentity(ID, meshcoreHydratedMessageRecords(mapped, rows));
+    }
+
+    function restartFromSavedRows(): void {
+      restartFromRows(
+        saveMeshcoreMessage.mock.calls.map(
+          (call, index) => ({ ...(call[0] as object), id: index + 1 }) as MeshcoreMessageDbRow,
+        ),
+      );
     }
 
     it('labels a live post by an unknown author Unknown, not with the room name', () => {
@@ -641,6 +666,50 @@ describe('attachMeshcoreIngest', () => {
       ]);
     });
 
+    it('drops a room post from a blocked author and keeps other authors', () => {
+      seedRoomAndKnownAuthor();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([String(knownAuthorId)]),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      const detach = attachMeshcoreIngest(ID);
+      deliverRoomPost('ABCDhello from bob');
+      deliverRoomPost('zyxwhello from a stranger');
+      detach();
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'hello from a stranger' },
+      ]);
+    });
+
+    it('drops a room post matched only by the author display name', () => {
+      seedRoomAndKnownAuthor();
+      const nameKey = meshcoreChannelNameBlockKey('Bob Ascii');
+      expect(nameKey).not.toBeNull();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([nameKey ?? '']),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      const detach = attachMeshcoreIngest(ID);
+      deliverRoomPost('ABCDhello from bob');
+      deliverRoomPost('zyxwhello from a stranger');
+      detach();
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'hello from a stranger' },
+      ]);
+    });
+
     it('keeps the contact name when a known-author post is delivered twice', () => {
       seedRoomAndKnownAuthor();
       const detach = attachMeshcoreIngest(ID);
@@ -663,6 +732,145 @@ describe('attachMeshcoreIngest', () => {
       detach();
       expect(roomRows()).toEqual([
         { sender_id: lateAuthorId, sender_name: 'Zed Late', payload: 'hello from a stranger' },
+      ]);
+    });
+
+    it('hides the Unknown copy when the late author replay is name-blocked', () => {
+      seedRoomAndKnownAuthor();
+      const detach = attachMeshcoreIngest(ID);
+      const lateAuthorId = 0x7a797877;
+      deliverRoomPost('zyxwhello from a stranger');
+      deliverRoomPost('abcdunrelated from someone else');
+      addContact(lateAuthorId, 'Zed Late', pubKeyStartingWith([0x7a, 0x79, 0x78, 0x77]));
+      const nameKey = meshcoreChannelNameBlockKey('Zed Late');
+      expect(nameKey).not.toBeNull();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([nameKey ?? '']),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      deliverRoomPost('zyxwhello from a stranger');
+      detach();
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'unrelated from someone else' },
+      ]);
+    });
+
+    it('forgets the remembered prefix when the unresolved room post is deleted', () => {
+      seedRoomAndKnownAuthor();
+      const detach = attachMeshcoreIngest(ID);
+      const lateAuthorId = 0x7a797877;
+      const unknownId = deliverRoomPost('zyxwhello from a stranger');
+      deleteMessage(ID, unknownId);
+      upsertMessage(ID, {
+        id: unknownId,
+        from: 0,
+        senderName: 'Unknown',
+        to: 0,
+        payload: 'hello from a stranger',
+        channelIndex: -2,
+        timestamp: postSec * 1000,
+        roomServerId: roomId,
+      });
+      addContact(lateAuthorId, 'Zed Late', pubKeyStartingWith([0x7a, 0x79, 0x78, 0x77]));
+      const nameKey = meshcoreChannelNameBlockKey('Zed Late');
+      expect(nameKey).not.toBeNull();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([nameKey ?? '']),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      deliverRoomPost('zyxwhello from a stranger');
+      detach();
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'hello from a stranger' },
+      ]);
+    });
+
+    it('keeps a different-prefix post with the same body and timestamp', () => {
+      seedRoomAndKnownAuthor();
+      const detach = attachMeshcoreIngest(ID);
+      const blockedAuthorId = 0x71727374;
+      deliverRoomPost('zyxwsame text');
+      addContact(blockedAuthorId, 'Quentin Blocked', pubKeyStartingWith([0x71, 0x72, 0x73, 0x74]));
+      const nameKey = meshcoreChannelNameBlockKey('Quentin Blocked');
+      expect(nameKey).not.toBeNull();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([nameKey ?? '']),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      deliverRoomPost('qrstsame text');
+      detach();
+      expect(roomRows()).toEqual([{ sender_id: 0, sender_name: 'Unknown', payload: 'same text' }]);
+    });
+
+    it('drops the Unknown copy after save, same-prefix replay, and hydrate', async () => {
+      seedRoomAndKnownAuthor();
+      const drop = vi.mocked(window.electronAPI.db.deleteUnresolvedMeshcoreRoomMessage);
+      drop.mockClear();
+      const detach = attachMeshcoreIngest(ID);
+      const lateAuthorId = 0x7a797877;
+      deliverRoomPost('zyxwhello from a stranger');
+      deliverRoomPost('abcdunrelated from someone else');
+      addContact(lateAuthorId, 'Zed Late', pubKeyStartingWith([0x7a, 0x79, 0x78, 0x77]));
+      const nameKey = meshcoreChannelNameBlockKey('Zed Late');
+      expect(nameKey).not.toBeNull();
+      useBlockStore.setState({
+        byProtocol: {
+          meshcore: {
+            identityId: LORA_BLOCKLIST_SCOPE_ID,
+            hashes: new Set([nameKey ?? '']),
+            entries: [],
+            loaded: true,
+          },
+        },
+      });
+      deliverRoomPost('zyxwhello from a stranger');
+      detach();
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'unrelated from someone else' },
+      ]);
+      await vi.waitFor(() => {
+        expect(drop).toHaveBeenCalled();
+      });
+      const removed = new Set(
+        drop.mock.calls.map((call) => {
+          const key = call[1];
+          return `${call[0]}|${key.roomServerId}|${key.timestamp}|${key.payload}`;
+        }),
+      );
+      const rows = saveMeshcoreMessage.mock.calls.flatMap((call, index) => {
+        const raw = call[0] as {
+          identity_id?: string;
+          sender_id?: number | null;
+          room_server_id?: number | null;
+          timestamp?: number;
+          payload?: string;
+        };
+        const unknown = raw.sender_id == null || raw.sender_id === 0;
+        const key = `${raw.identity_id ?? ''}|${raw.room_server_id}|${raw.timestamp}|${raw.payload}`;
+        if (unknown && removed.has(key)) return [];
+        return [{ ...raw, id: index + 1 } as MeshcoreMessageDbRow];
+      });
+      restartFromRows(rows);
+      expect(roomRows()).toEqual([
+        { sender_id: 0, sender_name: 'Unknown', payload: 'unrelated from someone else' },
       ]);
     });
 
@@ -886,6 +1094,7 @@ describe('attachMeshcoreIngest', () => {
             to: roomId,
           },
           myNodeNum,
+          ID,
         ),
       );
       restartFromSavedRows();
@@ -1119,7 +1328,15 @@ describe('meshcoreIngest hop correlation (driver path)', () => {
   const dmMsgId = 'dm:abc:1700000001';
 
   beforeEach(() => {
+    resetCoalescedMeshcoreMessageWritesForTests();
+    resetUnresolvedRoomAuthorPrefixesForTests();
     vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessage').mockImplementation(saveMeshcoreMessage);
+    vi.spyOn(window.electronAPI.db, 'saveMeshcoreMessages').mockImplementation(async (rows) => {
+      for (const row of rows) {
+        await saveMeshcoreMessage(row);
+      }
+      return { changes: rows.length };
+    });
     saveMeshcoreMessage.mockClear();
     useMessageStore.setState({ messages: {} });
     addIdentity({

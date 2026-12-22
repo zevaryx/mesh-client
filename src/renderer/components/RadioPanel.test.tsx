@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
@@ -18,6 +19,7 @@ import {
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/appSettingsStorage';
+import * as letsMeshJwt from '../lib/letsMeshJwt';
 import RadioPanel, { ConfigNumber } from './RadioPanel';
 import { ToastProvider } from './Toast';
 
@@ -197,6 +199,244 @@ describe('RadioPanel MeshCore Device User / Identity', () => {
     expect(await axe(container)).toHaveNoViolations();
 
     expect(screen.getByLabelText('Name')).toHaveValue('TagName');
+  });
+});
+
+describe('RadioPanel MeshCore Import Config JSON', () => {
+  it('applies the name and radio settings of a companion file that also holds lists', async () => {
+    const user = userEvent.setup();
+    const onSetOwner = vi.fn().mockResolvedValue(undefined);
+    const onApplyLoraParams = vi.fn().mockResolvedValue(undefined);
+    const onImportMeshcoreDeviceBackup = vi.fn().mockResolvedValue(undefined);
+    const raw = JSON.stringify({
+      name: 'Ridge Relay',
+      radio_settings: {
+        frequency: 910525,
+        bandwidth: 62500,
+        spreading_factor: 7,
+        coding_rate: 5,
+        tx_power: 22,
+      },
+      contacts: [{ public_key: Array.from({ length: 32 }, (_, i) => i) }],
+    });
+    let picker: HTMLInputElement | undefined;
+
+    const realCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = realCreate(tag);
+      if (tag === 'input') {
+        picker = el as HTMLInputElement;
+        picker.click = () => undefined;
+      }
+      return el;
+    });
+    try {
+      render(
+        <ToastProvider>
+          <RadioPanel
+            {...defaultProps}
+            isConnected
+            capabilities={MESHCORE_CAPABILITIES}
+            onSetOwner={onSetOwner}
+            onApplyLoraParams={onApplyLoraParams}
+            onImportMeshcoreDeviceBackup={onImportMeshcoreDeviceBackup}
+          />
+        </ToastProvider>,
+      );
+      await user.click(screen.getByRole('button', { name: 'Import Config JSON' }));
+      expect(picker).toBeDefined();
+      Object.defineProperty(picker, 'files', {
+        value: [{ text: () => Promise.resolve(raw) }],
+      });
+      picker!.onchange?.(new Event('change'));
+
+      await waitFor(() => {
+        expect(onApplyLoraParams).toHaveBeenCalledWith({
+          freq: 910525000,
+          bw: 62500,
+          sf: 7,
+          cr: 5,
+          txPower: 22,
+        });
+      });
+      expect(onImportMeshcoreDeviceBackup).toHaveBeenCalledWith(raw, 'merge');
+      expect(onSetOwner).toHaveBeenCalledWith(expect.objectContaining({ longName: 'Ridge Relay' }));
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
+
+  it('persists MQTT identity offline even when companion list merge fails', async () => {
+    const user = userEvent.setup();
+    const persistSpy = vi
+      .spyOn(letsMeshJwt, 'tryPersistMeshcoreIdentityFromRadioExport')
+      .mockResolvedValue(true);
+    const onImportMeshcoreDeviceBackup = vi
+      .fn()
+      .mockRejectedValue(new Error('Not connected to radio'));
+    const publicKey = Array.from({ length: 32 }, (_, i) => i + 1);
+    const privateKey = Array.from({ length: 32 }, (_, i) => i + 33);
+    const raw = JSON.stringify({
+      name: 'Offline Node',
+      public_key: publicKey,
+      private_key: privateKey,
+      contacts: [{ public_key: Array.from({ length: 32 }, (_, i) => 100 + i) }],
+    });
+    let picker: HTMLInputElement | undefined;
+
+    const realCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = realCreate(tag);
+      if (tag === 'input') {
+        picker = el as HTMLInputElement;
+        picker.click = () => undefined;
+      }
+      return el;
+    });
+    try {
+      render(
+        <ToastProvider>
+          <RadioPanel
+            {...defaultProps}
+            isConnected={false}
+            capabilities={MESHCORE_CAPABILITIES}
+            onImportMeshcoreDeviceBackup={onImportMeshcoreDeviceBackup}
+          />
+        </ToastProvider>,
+      );
+      await user.click(screen.getByRole('button', { name: 'Import Config JSON' }));
+      expect(picker).toBeDefined();
+      Object.defineProperty(picker, 'files', {
+        value: [{ text: () => Promise.resolve(raw) }],
+      });
+      picker?.onchange?.(new Event('change'));
+
+      await waitFor(() => {
+        expect(persistSpy).toHaveBeenCalled();
+      });
+      const firstCall = persistSpy.mock.calls[0];
+      expect(firstCall).toBeDefined();
+      expect(firstCall?.[0]).toEqual(Uint8Array.from(publicKey));
+      expect(firstCall?.[1]).toEqual(Uint8Array.from(privateKey));
+      expect(onImportMeshcoreDeviceBackup).toHaveBeenCalledWith(raw, 'merge');
+      expect(
+        await screen.findByText(
+          /Identity saved\. Channel and contact lists need a connected radio: Not connected to radio/,
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Failed to parse config/)).not.toBeInTheDocument();
+    } finally {
+      createSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
+  });
+
+  it('uses public-key helper for public-only import and does not claim identity when persist fails', async () => {
+    const user = userEvent.setup();
+    const persistFullSpy = vi
+      .spyOn(letsMeshJwt, 'tryPersistMeshcoreIdentityFromRadioExport')
+      .mockResolvedValue(false);
+    const persistPubSpy = vi
+      .spyOn(letsMeshJwt, 'tryPersistMeshcorePublicKeyFromRadio')
+      .mockResolvedValue(false);
+    const onImportMeshcoreDeviceBackup = vi
+      .fn()
+      .mockRejectedValue(new Error('Not connected to radio'));
+    const publicKey = Array.from({ length: 32 }, (_, i) => i + 1);
+    const raw = JSON.stringify({
+      name: 'PubOnly',
+      public_key: publicKey,
+      contacts: [{ public_key: Array.from({ length: 32 }, (_, i) => 100 + i) }],
+    });
+    let picker: HTMLInputElement | undefined;
+
+    const realCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = realCreate(tag);
+      if (tag === 'input') {
+        picker = el as HTMLInputElement;
+        picker.click = () => undefined;
+      }
+      return el;
+    });
+    try {
+      render(
+        <ToastProvider>
+          <RadioPanel
+            {...defaultProps}
+            isConnected={false}
+            capabilities={MESHCORE_CAPABILITIES}
+            onImportMeshcoreDeviceBackup={onImportMeshcoreDeviceBackup}
+          />
+        </ToastProvider>,
+      );
+      await user.click(screen.getByRole('button', { name: 'Import Config JSON' }));
+      expect(picker).toBeDefined();
+      Object.defineProperty(picker, 'files', {
+        value: [{ text: () => Promise.resolve(raw) }],
+      });
+      picker?.onchange?.(new Event('change'));
+
+      await waitFor(() => {
+        expect(persistPubSpy).toHaveBeenCalledWith(Uint8Array.from(publicKey));
+      });
+      expect(persistFullSpy).not.toHaveBeenCalled();
+      expect(
+        await screen.findByText(
+          /Channel and contact lists need a connected radio: Not connected to radio/,
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Identity saved/)).not.toBeInTheDocument();
+    } finally {
+      createSpy.mockRestore();
+      persistFullSpy.mockRestore();
+      persistPubSpy.mockRestore();
+    }
+  });
+
+  it('decodes a 64-hex public_key string before public-key persist', async () => {
+    const user = userEvent.setup();
+    const persistPubSpy = vi
+      .spyOn(letsMeshJwt, 'tryPersistMeshcorePublicKeyFromRadio')
+      .mockResolvedValue(true);
+    const hex = '4852b69364572b52efa1b6bb3e6d0abed4f389a1cbfbb60a9bba2cce649caf0e';
+    const expected = Uint8Array.from(hex.match(/.{2}/g)!.map((b) => Number.parseInt(b, 16)));
+    const raw = JSON.stringify({
+      name: 'HexPub',
+      public_key: hex,
+      contacts: [{ public_key: Array.from({ length: 32 }, (_, i) => 100 + i) }],
+    });
+    let picker: HTMLInputElement | undefined;
+
+    const realCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = realCreate(tag);
+      if (tag === 'input') {
+        picker = el as HTMLInputElement;
+        picker.click = () => undefined;
+      }
+      return el;
+    });
+    try {
+      render(
+        <ToastProvider>
+          <RadioPanel {...defaultProps} isConnected={false} capabilities={MESHCORE_CAPABILITIES} />
+        </ToastProvider>,
+      );
+      await user.click(screen.getByRole('button', { name: 'Import Config JSON' }));
+      expect(picker).toBeDefined();
+      Object.defineProperty(picker, 'files', {
+        value: [{ text: () => Promise.resolve(raw) }],
+      });
+      picker?.onchange?.(new Event('change'));
+
+      await waitFor(() => {
+        expect(persistPubSpy).toHaveBeenCalledWith(expected);
+      });
+    } finally {
+      createSpy.mockRestore();
+      persistPubSpy.mockRestore();
+    }
   });
 });
 
@@ -1021,7 +1261,7 @@ describe('RadioPanel Meshtastic 2.8 LoRa options', () => {
     expect(bw.selectedOptions[0]?.textContent).toBe('Unknown (1600)');
     const field = bw.closest('[data-setting-anchor]')!;
     hydrateAxeThemeColors(field);
-    expect(await axe(field as HTMLElement)).toHaveNoViolations();
+    expect(await axe(field)).toHaveNoViolations();
   });
 
   it('restricts presets to the device region map and marks licensed-only regions', async () => {
@@ -1078,20 +1318,301 @@ describe('RadioPanel MeshCore LoRa form synchronization', () => {
 
     const frequency = screen.getByLabelText('Frequency (MHz)');
     await waitFor(() => {
-      expect(frequency).toHaveValue(869.618);
+      expect(frequency).toHaveValue('869.618');
     });
 
     fireEvent.change(frequency, { target: { value: '910.525' } });
-    expect(frequency).toHaveValue(910.525);
+    expect(frequency).toHaveValue('910.525');
 
     // New object identity, identical device values (e.g. an unrelated parent re-render).
     rerender(renderPanel({ ...deviceParams }));
-    expect(frequency).toHaveValue(910.525);
+    expect(frequency).toHaveValue('910.525');
 
     // A genuine device change still hydrates the form.
     rerender(renderPanel({ ...deviceParams, freq: 906_875_000 }));
     await waitFor(() => {
-      expect(frequency).toHaveValue(906.875);
+      expect(frequency).toHaveValue('906.875');
+    });
+
+    // ...including over a partial value that is still being typed.
+    fireEvent.change(frequency, { target: { value: '9' } });
+    expect(frequency).toHaveValue('9');
+    rerender(renderPanel({ ...deviceParams, freq: 915_000_000 }));
+    await waitFor(() => {
+      expect(frequency).toHaveValue('915.000');
+    });
+  });
+
+  /** Opens LoRa on radio A; show(keyByte, identityId) swaps the radio (null = link dropped). */
+  async function openMeshcoreRadio(
+    onApplyLoraParams: ComponentProps<typeof RadioPanel>['onApplyLoraParams'],
+  ) {
+    const user = userEvent.setup();
+    const deviceParams = { freq: 869_618_000, bw: 62_500, sf: 8, cr: 5, txPower: 10 };
+    const renderPanel = (keyByte: number | null, identityId: string) => (
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected={keyByte != null}
+          capabilities={MESHCORE_CAPABILITIES}
+          onApplyLoraParams={onApplyLoraParams}
+          identityId={identityId}
+          loraConfig={keyByte == null ? undefined : { ...deviceParams }}
+          meshcoreSelfInfo={
+            keyByte == null
+              ? null
+              : { ...meshcoreSelfInfo(0, 0), publicKey: new Uint8Array(32).fill(keyByte) }
+          }
+        />
+      </ToastProvider>
+    );
+    const { rerender } = render(renderPanel(0xa1, 'meshcore-radio-a'));
+    const loraDetails = [...document.querySelectorAll('details')].find((details) =>
+      details.textContent?.includes('LoRa / Radio'),
+    );
+    await user.click(loraDetails!.querySelector('summary')!);
+    const frequency = screen.getByLabelText<HTMLInputElement>('Frequency (MHz)');
+    await waitFor(() => {
+      expect(frequency).toHaveValue('869.618');
+    });
+    const show = (keyByte: number | null, identityId: string) => {
+      rerender(renderPanel(keyByte, identityId));
+    };
+    return { user, frequency, show };
+  }
+
+  it('drops an invalid frequency draft when another radio reports the same LoRa values', async () => {
+    const onApplyLoraParams = vi.fn().mockResolvedValue(undefined);
+    const { user, frequency, show } = await openMeshcoreRadio(onApplyLoraParams);
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    await user.tab();
+    expect(screen.getByText(rangeMessage)).toBeVisible();
+
+    // Same LoRa values, different radio: the field shows that radio's frequency again.
+    show(0xb2, 'meshcore-radio-b');
+    await waitFor(() => {
+      expect(frequency).toHaveValue('869.618');
+    });
+    expect(screen.queryByText(rangeMessage)).toBeNull();
+    expect(frequency).not.toHaveAttribute('aria-invalid', 'true');
+
+    await user.click(screen.getByRole('button', { name: 'Apply LoRa / Radio' }));
+    await waitFor(() => {
+      expect(onApplyLoraParams).toHaveBeenCalledWith(
+        expect.objectContaining({ freq: 869_618_000 }),
+      );
+    });
+  });
+
+  it('keeps a frequency draft through a link drop and reconnect to the same radio', async () => {
+    const { user, frequency, show } = await openMeshcoreRadio(vi.fn().mockResolvedValue(undefined));
+
+    await user.tripleClick(frequency);
+    await user.keyboard('910.525');
+
+    // The link drops (no self info, identity falls back to the offline bucket), then returns.
+    show(null, 'meshcore-offline');
+    show(0xa1, 'meshcore-offline');
+    show(0xa1, 'meshcore-radio-a');
+    expect(frequency).toHaveValue('910.525');
+  });
+
+  async function openMeshcoreLora(onApplyLoraParams = vi.fn().mockResolvedValue(undefined)) {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          capabilities={MESHCORE_CAPABILITIES}
+          onApplyLoraParams={onApplyLoraParams}
+          loraConfig={{ freq: 869_618_000, bw: 62_500, sf: 8, cr: 5, txPower: 10 }}
+        />
+      </ToastProvider>,
+    );
+    const loraDetails = [...document.querySelectorAll('details')].find((details) =>
+      details.textContent?.includes('LoRa / Radio'),
+    );
+    await user.click(loraDetails!.querySelector('summary')!);
+    const frequency = screen.getByLabelText<HTMLInputElement>('Frequency (MHz)');
+    await waitFor(() => {
+      expect(frequency).toHaveValue('869.618');
+    });
+    return { user, frequency, onApplyLoraParams };
+  }
+
+  const rangeMessage = 'Enter a frequency between 150 and 2500 MHz.';
+
+  it('shows each typed character of a frequency instead of reformatting it', async () => {
+    const { user, frequency } = await openMeshcoreLora();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    expect(frequency.value).toBe('9');
+    await user.keyboard('1');
+    expect(frequency.value).toBe('91');
+    await user.keyboard('0.525');
+    expect(frequency.value).toBe('910.525');
+
+    await user.keyboard(
+      '{Backspace}{Backspace}{Backspace}{Backspace}{Backspace}{Backspace}{Backspace}',
+    );
+    expect(frequency.value).toBe('');
+  });
+
+  it('formats a valid frequency on blur and keeps an invalid one visible with a message', async () => {
+    const { user, frequency } = await openMeshcoreLora();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('910.5');
+    expect(screen.queryByText(rangeMessage)).toBeNull();
+    await user.tab();
+    expect(frequency.value).toBe('910.500');
+    expect(frequency).not.toHaveAttribute('aria-invalid', 'true');
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    // No message while the value may still be on its way to a valid one.
+    expect(screen.queryByText(rangeMessage)).toBeNull();
+    await user.tab();
+    expect(frequency.value).toBe('9');
+    expect(frequency).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByText(rangeMessage)).toBeVisible();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('{Backspace}');
+    await user.tab();
+    expect(frequency.value).toBe('');
+    expect(frequency).toHaveAttribute('aria-invalid', 'true');
+
+    // Typing a valid value clears the message straight away.
+    await user.click(frequency);
+    await user.keyboard('915');
+    expect(screen.queryByText(rangeMessage)).toBeNull();
+    expect(frequency).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('applies the typed frequency and refuses one outside 150-2500 MHz', async () => {
+    const { user, frequency, onApplyLoraParams } = await openMeshcoreLora();
+    const apply = screen.getByRole('button', { name: 'Apply LoRa / Radio' });
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    await user.click(apply);
+    expect(onApplyLoraParams).not.toHaveBeenCalled();
+    expect(screen.getByText(rangeMessage)).toBeVisible();
+    expect(frequency).toHaveAttribute('aria-invalid', 'true');
+    expect(frequency).toHaveFocus();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('2500.001');
+    await user.click(apply);
+    expect(onApplyLoraParams).not.toHaveBeenCalled();
+
+    for (const notPlainDecimal of ['9e2', '0x384', '-915', '915.5.1', '915 MHz']) {
+      await user.tripleClick(frequency);
+      await user.keyboard(notPlainDecimal);
+      await user.click(apply);
+      expect(onApplyLoraParams).not.toHaveBeenCalled();
+      expect(frequency).toHaveValue(notPlainDecimal);
+    }
+
+    await user.tripleClick(frequency);
+    await user.keyboard('910.525');
+    await user.click(apply);
+    await waitFor(() => {
+      expect(onApplyLoraParams).toHaveBeenCalledWith(
+        expect.objectContaining({ freq: 910_525_000 }),
+      );
+    });
+    expect(frequency).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('shows the range message in place of the hint so Apply does not move', async () => {
+    const { user, frequency } = await openMeshcoreLora();
+    const hint = 'Operating frequency. Check local regulations.';
+    expect(screen.getByText(hint)).toBeVisible();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    await user.tab();
+    expect(screen.getByText(rangeMessage)).toBeVisible();
+    expect(screen.queryByText(hint)).toBeNull();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('915');
+    expect(screen.getByText(hint)).toBeVisible();
+    expect(screen.queryByText(rangeMessage)).toBeNull();
+  });
+
+  it('a refused Apply removes the earlier success status', async () => {
+    const { user, frequency, onApplyLoraParams } = await openMeshcoreLora();
+    const apply = screen.getByRole('button', { name: 'Apply LoRa / Radio' });
+    const success = 'LoRa settings applied successfully!';
+
+    await user.click(apply);
+    expect(await screen.findByText(success)).toBeVisible();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    await user.click(apply);
+    expect(onApplyLoraParams).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(success)).toBeNull();
+    expect(screen.getByText(rangeMessage)).toBeVisible();
+  });
+
+  it('accepts the firmware range edges, 2.4 GHz and a decimal comma', async () => {
+    const { user, frequency, onApplyLoraParams } = await openMeshcoreLora();
+    const apply = screen.getByRole('button', { name: 'Apply LoRa / Radio' });
+
+    for (const [typed, hz] of [
+      ['150', 150_000_000],
+      ['2500', 2_500_000_000],
+      ['2425.5', 2_425_500_000],
+      ['910,525', 910_525_000],
+    ] as const) {
+      await user.tripleClick(frequency);
+      await user.keyboard(typed);
+      await user.click(apply);
+      await waitFor(() => {
+        expect(onApplyLoraParams).toHaveBeenLastCalledWith(expect.objectContaining({ freq: hz }));
+      });
+    }
+  });
+
+  it('rounds to whole kHz so the shown frequency is the one the radio gets', async () => {
+    const { user, frequency, onApplyLoraParams } = await openMeshcoreLora();
+    const apply = screen.getByRole('button', { name: 'Apply LoRa / Radio' });
+
+    // Half-kHz remainder: the radio takes kHz, so the field must show the same rounded kHz.
+    await user.tripleClick(frequency);
+    await user.keyboard('910.5255');
+    await user.click(apply);
+    await waitFor(() => {
+      expect(onApplyLoraParams).toHaveBeenLastCalledWith(
+        expect.objectContaining({ freq: 910_526_000 }),
+      );
+    });
+    expect(frequency).toHaveValue('910.526');
+
+    await user.tripleClick(frequency);
+    await user.keyboard('433.0004');
+    await user.tab();
+    expect(frequency).toHaveValue('433.000');
+  });
+
+  it('TX Power apply sends the last valid frequency while the field holds an invalid one', async () => {
+    const { user, frequency, onApplyLoraParams } = await openMeshcoreLora();
+
+    await user.tripleClick(frequency);
+    await user.keyboard('9');
+    await user.click(screen.getByRole('button', { name: 'Apply TX Power' }));
+    await waitFor(() => {
+      expect(onApplyLoraParams).toHaveBeenCalledWith(
+        expect.objectContaining({ freq: 869_618_000 }),
+      );
     });
   });
 
@@ -1191,6 +1712,38 @@ describe('RadioPanel Bluetooth fixed PIN display', () => {
     expect(payload.payloadVariant.case).toBe('bluetooth');
     expect(payload.payloadVariant.value.fixedPin).toBe(12345);
   });
+
+  it('masks the pairing PIN until the operator reveals it', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          meshtasticConfigSlices={{
+            bluetooth: { enabled: true, mode: 1, fixedPin: 123456 },
+          }}
+        />
+      </ToastProvider>,
+    );
+
+    const bluetoothDetails = [...document.querySelectorAll('details')].find((d) => {
+      const span = d.querySelector(':scope > summary > span');
+      return span?.textContent?.trim() === 'Bluetooth';
+    });
+    expect(bluetoothDetails).toBeDefined();
+    await user.click(bluetoothDetails!.querySelector('summary')!);
+
+    // Protobufs 2.8.3 marks BluetoothConfig.fixed_pin sensitive: masked by default.
+    const pinInput = screen.getByLabelText('Pairing PIN');
+    expect(pinInput).toHaveAttribute('type', 'password');
+    const row = pinInput.parentElement!;
+    await user.click(within(row).getByRole('button', { name: 'Show' }));
+    expect(pinInput).toHaveAttribute('type', 'text');
+    expect(pinInput).toHaveValue('123456');
+    await user.click(within(row).getByRole('button', { name: 'Hide' }));
+    expect(pinInput).toHaveAttribute('type', 'password');
+  });
 });
 
 describe('RadioPanel HelpTooltip coverage — channel edit form', () => {
@@ -1212,6 +1765,35 @@ describe('RadioPanel HelpTooltip coverage — channel edit form', () => {
 
     expect(hasTooltipNext('Key Size')).toBe(true);
     expect(hasTooltipNext('Encryption Key (base64)')).toBe(true);
+  });
+
+  it('masks the channel PSK until the operator reveals it', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          channelConfigs={[{ ...primaryChannelConfig, psk: new Uint8Array(16).fill(7) }]}
+        />
+      </ToastProvider>,
+    );
+
+    await openChannelsSection(user);
+    const primarySlot = screen
+      .getAllByRole('button')
+      .find((b) => b.classList.contains('text-left') && b.textContent?.includes('Primary'));
+    expect(primarySlot).toBeTruthy();
+    await user.click(primarySlot!);
+
+    // Protobufs 2.8.3 marks ChannelSettings.psk sensitive: masked by default.
+    const pskInput = screen.getByLabelText('Encryption Key (base64)');
+    expect(pskInput).toHaveAttribute('type', 'password');
+    const row = pskInput.parentElement!;
+    await user.click(within(row).getByRole('button', { name: 'Show' }));
+    expect(pskInput).toHaveAttribute('type', 'text');
+    await user.click(within(row).getByRole('button', { name: 'Hide' }));
+    expect(pskInput).toHaveAttribute('type', 'password');
   });
 });
 
@@ -1868,5 +2450,48 @@ describe('RadioPanel MeshCore channel edit form placement', () => {
     await waitFor(() => {
       expect(scrollIntoView).toHaveBeenCalled();
     });
+  });
+
+  it('renders RadioPanel ConfigToggle switches with role="switch", accessible labels, high-contrast thumbs, and zero axe violations', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          capabilities={MESHTASTIC_CAPABILITIES}
+          deviceOwner={{ longName: 'Base', shortName: 'BASE', isLicensed: true }}
+        />
+      </ToastProvider>,
+    );
+
+    await user.click(screen.getByText('Device User / Identity'));
+    const licensedSwitch = screen.getByRole('switch', { name: /Licensed \(Ham Radio Operator\)/i });
+    expect(licensedSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(licensedSwitch).toHaveClass('bg-brand-green');
+    const thumb = licensedSwitch.querySelector('span[aria-hidden="true"]');
+    expect(thumb).toHaveClass('bg-app-bg');
+    expect(thumb).not.toHaveClass('bg-white');
+
+    const userSection = container.querySelector('[data-setting-anchor="radio.user.section"]');
+    expect(userSection).not.toBeNull();
+    hydrateAxeThemeColors(userSection as HTMLElement);
+    expect(await axe(userSection as HTMLElement)).toHaveNoViolations();
+  });
+
+  it('wraps the MeshCom callsign input inside its data-setting-anchor so focus jump reaches it', () => {
+    const { container } = render(
+      <ToastProvider>
+        <RadioPanel
+          {...defaultProps}
+          isConnected
+          capabilities={MESHCOM_CAPABILITIES}
+          deviceOwner={{ longName: 'OE1ABC-1', shortName: 'Alex', isLicensed: true }}
+        />
+      </ToastProvider>,
+    );
+    const anchor = container.querySelector('[data-setting-anchor="radio.user.meshcomCallsign"]');
+    expect(anchor).not.toBeNull();
+    expect(anchor?.querySelector('input#radio-long-name')).not.toBeNull();
   });
 });

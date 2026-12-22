@@ -12,7 +12,7 @@ This document is the authoritative reference for every diagnostic output in Mesh
 - **RF Histograms panel**: SNR, RSSI, and hop-count bar charts across all nodes
 - **Peer Graph panel**: SVG force-directed graph of mesh peers with hop filters — **Meshtastic and MeshCore only**; Reticulum uses the **Topology** tab instead (same 1000 visible-node cap)
 
-All three protocols share one **Diagnostics** tab in the Monitor section; sections differ by `ProtocolCapabilities` (see **Multi-protocol tab scoping** below).
+All four protocols share one **Diagnostics** tab in the Monitor section; sections differ by `ProtocolCapabilities` (see **Multi-protocol tab scoping** below).
 
 ---
 
@@ -38,13 +38,13 @@ All three protocols share one **Diagnostics** tab in the Monitor section; sectio
 
 The network health band summarizes the current diagnostic state of the mesh in the DiagnosticsPanel header.
 
-| Badge     | Condition                                   | Color  |
-| --------- | ------------------------------------------- | ------ |
-| Healthy   | 0 errors, 0 warnings                        | Green  |
-| Attention | Any errors or warnings (routing errors < 3) | Yellow |
-| Degraded  | ≥ 3 routing errors                          | Red    |
+| Badge     | Condition                                         | Color  |
+| --------- | ------------------------------------------------- | ------ |
+| Healthy   | 0 errors, 0 warnings                              | Green  |
+| Attention | Any routing or RF errors or warnings (errors < 3) | Yellow |
+| Degraded  | ≥ 3 routing or RF error rows                      | Red    |
 
-The panel also shows a breakdown of error and warning counts, and a "This node" line when your connected device has its own issues separate from the mesh-wide picture.
+Routing and RF error rows both contribute to the health band and the error count, and routing and RF warning rows both contribute to the warning count. The panel also shows a breakdown of those error and warning counts, and a "This node" line when your connected device has its own issues separate from the mesh-wide picture; its connected-node error and warning counts include non-foreign RF rows (foreign-LoRa rows are excluded).
 
 ---
 
@@ -55,11 +55,15 @@ Routing anomaly detection runs on Meshtastic nodes. MeshCore also has `hasHopCou
 Detection is run in priority order; first match wins:
 
 1. `impossible_hop`
-2. `bad_route` (error variant — e.g. high duplication)
-3. `route_flapping` / `path_instability` (MeshCore: prefers PathUpdated event timestamps when available)
-4. `hop_goblin` (Meshtastic only — requires `hasDistanceBasedHopAnomalies`)
-5. `weak_link` (MeshCore only, requires `hasPerHopSnr` capability and a completed trace)
-6. `bad_route` (warning variant — close-in over-hopping; Meshtastic only — requires `hasDistanceBasedHopAnomalies`)
+2. `noisy_node` (error variant — any tracked noisy portnum at or above its error rate: Meshtastic noisy app ports and MeshCore flood pseudo-ports)
+3. `bad_route` (error variant — e.g. high duplication)
+4. `route_flapping` / `path_instability` (MeshCore: prefers PathUpdated event timestamps when available)
+5. `hop_goblin` (Meshtastic only — requires `hasDistanceBasedHopAnomalies`)
+6. `weak_link` (MeshCore only, requires `hasPerHopSnr` capability and a completed trace)
+7. `bad_route` (warning variant — close-in over-hopping; Meshtastic only — requires `hasDistanceBasedHopAnomalies`)
+8. `noisy_node` (warning variant — final fallback; any earlier finding preempts it)
+
+A `noisy_node` warning can therefore be suppressed by a coexisting `bad_route`, `route_flapping`, `hop_goblin`, or `weak_link` finding, while a `noisy_node` error still takes precedence over those findings.
 
 Routing rows persist for up to **24 hours** by default (configurable 1–168 h in DiagnosticsPanel → Display Settings).
 
@@ -126,6 +130,22 @@ If your GPS source is IP-geolocation (low accuracy), the distance threshold is d
 **Meaning:** There is a weak relay in the traced path. The hop number and SNR are reported. The link may degrade further under noise or when the node moves.
 
 **Confidence:** `proven` (requires observed trace data, not a heuristic).
+
+---
+
+### noisy_node: Warning / Error (Meshtastic noisy portnums and MeshCore flood pseudo-ports)
+
+Per-sender rate findings for tracked noisy portnums. Meshtastic tracks noisy app ports (position, telemetry, node info, neighbor info, admin, traceroute, and remote hardware); MeshCore tracks on-air floods via pseudo-ports below. These are detection-only signals: the row reports the node and rate, and the action cell can **Block** the sender (messages only — RF counters keep sampling).
+
+| Pseudo-port           | Meaning                                                                         | Warning | Error   |
+| --------------------- | ------------------------------------------------------------------------------- | ------- | ------- |
+| `1001` DiscoveryFlood | Flood-routed non-advert, non-request packets (lost path / routing loop symptom) | ≥ 3/hr  | ≥ 10/hr |
+| `1002` RoomAdvert     | Flood-routed advertisements (room or device)                                    | ≥ 4/hr  | ≥ 10/hr |
+| `1003` FloodRequest   | Flood-routed `REQ` / `ANON_REQ` packets (24/7 path/status query spam)           | ≥ 6/hr  | ≥ 20/hr |
+
+Attribution requires proof: `ANON_REQ` carries the sender pubkey, and requests addressed to this radio resolve from the source hash. A `REQ` flood addressed elsewhere carries only a 1-byte source hash, so it is **not** attributed (no row, no Block action) rather than guessed. The rolling window is one hour, in memory.
+
+Blocking a noisy node uses the normal Meshtastic/MeshCore blocklist (stable `lora-blocklist` scope); it suppresses that sender's messages, not the RF airtime the diagnostics observe.
 
 ---
 
@@ -325,13 +345,14 @@ Selected in DiagnosticsPanel settings via a segmented control.
 
 | Your position comes from                                         | Trust         | Distance checks |
 | ---------------------------------------------------------------- | ------------- | --------------- |
-| This session's radio GPS fix                                     | Trusted       | Run             |
+| This session's live radio GPS fix                                | Trusted       | Run             |
+| MeshCore radio-advertised position (no active saved location)    | Trusted       | Run             |
 | A saved location confirmed this launch, or marked "doesn't move" | Trusted       | Run             |
 | A saved location not yet confirmed this launch                   | Needs confirm | Paused          |
 | Browser / IP geolocation (city-level)                            | Approximate   | Paused          |
 | Nothing                                                          | Unknown       | Paused          |
 
-While paused, the Diagnostics panel shows a location card ("Distance checks … are paused until your location is set") with the same set / confirm / switch controls as the startup strip and **App → Saved locations**. MeshCore advert coordinates and old static positions written into the self node do not count as radio GPS. Other routing and RF findings keep running.
+While paused, the Diagnostics panel shows a location card ("Distance checks … are paused until your location is set") with the same set / confirm / switch controls as the startup strip and **App → Saved locations**. MeshCore advert coordinates are a configured fallback, not live radio GPS, and an active app saved/static location takes precedence over them; old static positions written into the self node do not count as radio GPS. Other routing and RF findings keep running.
 
 ---
 
@@ -414,9 +435,9 @@ A 24-hour CU timeline chart in DiagnosticsPanel showing the connected node's cha
 
 Open it from Monitor > RF.
 
-A **Local noise floor** card plus bar charts built from live node data (Meshtastic and MeshCore; Reticulum has no RF tab):
+A **Local noise floor** card plus bar charts built from live node data (Meshtastic, MeshCore, and MeshCom; Reticulum has no RF tab):
 
-- **Local noise floor**: measured receiver floor from Meshtastic `LocalStats.noise_floor` (protobuf field 15) or MeshCore companion radio stats (`meshcore_local_stats.noiseFloor`). Session-only; values outside −140…−20 dBm (including firmware default `0`) are treated as not reported. When the radio does not report a floor, the card falls back to a labelled median estimate from per-node `RSSI − SNR` (≥3 peers) or an explicit empty state.
+- **Local noise floor**: measured receiver floor from Meshtastic `LocalStats.noise_floor` (protobuf field 15) or MeshCore companion radio stats (`meshcore_local_stats.noiseFloor`). Session-only; values outside −140…−20 dBm (including firmware default `0`) are treated as not reported. MeshCom firmware does not report LocalStats — the card uses only the labelled median estimate from per-node `RSSI − SNR` (≥3 peers) or an explicit empty state. When Meshtastic/MeshCore do not report a floor, they fall back the same way.
 - **SNR histogram**: distribution of last-heard SNR values in 5 dB buckets
 - **RSSI histogram**: distribution of last-heard RSSI values in 10 dBm buckets
 - **Estimated noise floor histogram**: distribution of per-node `RSSI − SNR` estimates in 10 dBm buckets
@@ -442,7 +463,7 @@ SVG force-directed graph of Meshtastic and MeshCore peers (Reticulum uses the **
 
 ## 16. Stats panel (packet distribution)
 
-Open **Monitor → Stats** (all three protocols). The panel charts packet distribution for the active protocol.
+Open **Monitor → Stats** (all four protocols). The panel charts packet distribution for the active protocol.
 
 - **Overall distribution** — share of traffic by category for the selected time window.
 - **By device** — which nodes contribute the most observed packets.
@@ -457,12 +478,14 @@ Reticulum Stats/Sniffer packet data is polled while those tabs are open (not a c
 
 ## 17. Sniffer (raw packet log)
 
-Open **Monitor → Sniffer** (UI label for the raw packet log panel; all three protocols).
+Open **Monitor → Sniffer** (UI label for the raw packet log panel; all four protocols).
 
 - Live (or polled) raw frames for the active protocol with pause/clear controls.
 - Typical fields: time, type/port, peer or path summary, transport badges where applicable, expandable hex.
 - **MeshCore sender:** adverts and anonymous requests carry the sender's key. DMs (TXT_MSG), requests, responses and path returns carry only 1-byte destination and source hashes, so their sender is named only when the packet is addressed to your radio and exactly one contact's key starts with the source byte. DMs between other nodes, bytes shared by several contacts, and echoes of your own packets stay blank.
-- Buffer caps: Meshtastic and MeshCore keep up to **2,500** entries per protocol (`MAX_RAW_PACKET_LOG_ENTRIES`); the Reticulum renderer store keeps **500** (`RETICULUM_PACKET_RING_CAPACITY`) and trims older entries.
+- **MeshCore expanded details (lazy decoder):** expanding a MeshCore row loads `@michaelhart/meshcore-decoder` 0.4.0 on demand to show decode errors, GroupData envelope and decrypted `dataType`/`length`/`hex` when a configured channel secret matches, multipart remaining/part type/part data + ACK checksum, encrypted Path envelope fields (`destinationHash`, `sourceHash`, `cipherMac`, `ciphertextLength`), advert signature verification, and payload segments. Path parsing rejects the reserved hash-size selector (`bits 7:6 = 11`) and paths longer than **64 bytes** on both RF ingest and the Sniffer decoder.
+- Buffer caps: Meshtastic, MeshCore, and MeshCom keep up to **2,500** entries per protocol (`MAX_RAW_PACKET_LOG_ENTRIES`); the Reticulum renderer store keeps **500** (`RETICULUM_PACKET_RING_CAPACITY`) and trims older entries.
+- **MeshCore Channel data (Monitor → Channel data):** MeshCore-only panel with the latest **200** received `GRP_DATA` datagrams per identity from companion `ChannelDataRecv` pushes and decrypted on-air RF GroupData. Rows show channel, data type/application namespace, byte length, source (`rf`/`companion`), SNR/RSSI/hops and path, with hex/text details and copy-hex; duplicates within 15 s merge. Buffer is in-memory per session (not persisted).
 - **Privacy:** payloads may include message text or other user content — treat exports and screenshots carefully.
 - Prefer **Diagnostics** for actionable routing findings; prefer **Sniffer** when you need wire-level confirmation of what the radio or sidecar saw.
 
@@ -532,7 +555,7 @@ For contributors who want to modify or extend the diagnostics system:
 - **Engines:** `src/renderer/lib/diagnostics/`; `RoutingDiagnosticEngine.ts`, `RFDiagnosticEngine.ts` (includes MeshCore **High Companion TX Queue** when `queueLen > 200`), `RemediationEngine.ts`, `ReticulumDiagnosticEngine.ts`.
 - **Store:** `src/renderer/stores/diagnosticsStore.ts`; routing/RF rows, foreign LoRa, MQTT ignore, redundancy.
 - **Tab scoping:** `filterDiagnosticRowsForProtocol()` — Meshtastic/MeshCore tabs show LoRa rows only; Reticulum tab shows `reticulum/*` only. Foreign-LoRa tables UI is on Meshtastic and MeshCore tabs (keyed by that protocol’s self node id).
-- **Location trust (#1110):** distance detectors use `homeNodeForDistanceChecks` (`lib/locationTrust.ts`), which clears home coordinates unless the reference from `publishOurPositionReference` (`lib/ourPositionReference.ts`) is `trusted` (radio GPS this session, or the active saved location confirmed this launch / `fixed`). `approximate` (IP / browser), `needsConfirm`, and `unknown` skip Impossible hop / Hop goblin / suboptimal route. Saved locations: `lib/savedLocations.ts` (`crypto.randomUUID` ids), parser `lib/coordinateInput.ts` (decimal, DMS, MGRS, map links), UI `SetLocationCard.tsx` / `StartupLocationPrompt.tsx` / `SavedLocationsSection.tsx`, state `stores/locationPromptStore.ts`. `useRefreshPositionOnProtocolSwitch` re-resolves the position when the active protocol changes.
+- **Location trust (#1110):** distance detectors use `homeNodeForDistanceChecks` (`lib/locationTrust.ts`), which clears home coordinates unless the reference from `publishOurPositionReference` (`lib/ourPositionReference.ts`) is `trusted` (live radio GPS this session, a MeshCore radio-advertised fallback when no active saved/static location exists, or the active saved location confirmed this launch / `fixed`). Live device GPS wins over app static unless the active location sets `preferOverDevice`; app static/saved wins over MeshCore advert coords. `approximate` (IP / browser), `needsConfirm`, and `unknown` skip Impossible hop / Hop goblin / suboptimal route; the startup `unknown` strip waits for RF connect + a grace window before nagging. Saved locations: `lib/savedLocations.ts` (`crypto.randomUUID` ids), parser `lib/coordinateInput.ts` (decimal, DMS, MGRS, map links), UI `SetLocationCard.tsx` / `StartupLocationPrompt.tsx` / `SavedLocationsSection.tsx`, state `stores/locationPromptStore.ts`. `useRefreshPositionOnProtocolSwitch` re-resolves the position when the active protocol changes.
 - **Extend:** adjust `DiagnosticRow` in `src/renderer/lib/types.ts`, add detector, wire `replaceRoutingRowsFromMap` / `replaceRfRowsForNode`; TTL defaults in `diagnosticRows.ts` (routing 24h, RF 1h).
 
 ---
@@ -792,3 +815,7 @@ For each `PacketRecord`, `paths.length` is the number of times that specific pac
 #### Cache management
 
 15-minute TTL per `PacketRecord` (keyed by `packetId`). When the cache exceeds 2000 entries, all entries older than 15 minutes are pruned. The packetCache is session-only and is not persisted to disk.
+
+## Top talkers
+
+The Stats/Sniffer panel has a collapsible **Top talkers** card ranking nodes by packet count and share over 5/15/60 minutes, with an RF-only toggle (default on). It flags likely flooding when one node takes a large share of traffic or repeats the same payload identity. Treat the flag as a heuristic: retries, acks and busy legitimate nodes look similar.

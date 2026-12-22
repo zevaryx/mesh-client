@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import yaml from 'js-yaml';
+import * as yaml from 'js-yaml';
 
 import {
   ACT_CI_JOBS,
@@ -282,7 +282,7 @@ describe('run-act ACT_PULL_IMAGES', () => {
     expect(ACT_PULL_IMAGES[0]).toBe(ACT_PLATFORM_IMAGE);
     expect(ACT_PULL_IMAGES[1]).toBe(FLATPAK_CONTAINER_IMAGE);
     expect(FLATPAK_CONTAINER_IMAGE).toBe(
-      'ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08@sha256:66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc',
+      'ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60',
     );
     expect(flatpakWorkflow.jobs.flatpak.container.image).toBe(FLATPAK_CONTAINER_IMAGE);
   });

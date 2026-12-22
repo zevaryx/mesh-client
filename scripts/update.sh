@@ -112,6 +112,27 @@ sync_flatpak_electron() {
   node scripts/sync-flatpak-electron.mjs
 }
 
+# Keep package.json#packageManager on the latest published pnpm release.
+# Runs before `pnpm update` so the refreshed pin also drives the dependency
+# bump. Non-fatal when Corepack is absent (npm/Homebrew pnpm setups) or the
+# registry lookup fails, so a network blip does not abort the rest of the run.
+#
+# Bare `corepack use pnpm` resolves `*` with prereleases included, so a
+# next-line alpha (pnpm 13.0.0-alpha.0) wins over the npm `latest` dist-tag.
+# Flatpak sync and the store-version pin require X.Y.Z, so use `@latest`.
+sync_pnpm_version() {
+  if ! command -v corepack > /dev/null 2>&1; then
+    echo 'corepack not found — skipping pnpm packageManager pin (npm install -g corepack@latest, then re-run).' >&2
+    return 0
+  fi
+  echo 'Pinning latest pnpm via corepack use pnpm@latest...'
+  if COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack use pnpm@latest; then
+    return 0
+  fi
+  echo 'Warning: corepack use pnpm@latest failed — packageManager pin left unchanged.' >&2
+  return 0
+}
+
 # Rebuild Reticulum sidecar after dependency/toolchain updates
 rebuild_reticulum_sidecar() {
   if [ ! -f 'reticulum-sidecar/Cargo.toml' ]; then
@@ -152,6 +173,9 @@ rebuild_reticulum_sidecar() {
   fi
   echo 'Checking rsReticulum, rsLXMF, rsNomad, rsLXST, and lrgp-rs via full-feature sidecar build...'
   (cd "${sidecar_dir}" && cargo build --features rns-stack,rns-ble,rns-rnode-tcp)
+  # Overlay workspaces are path dependencies of the sidecar; lint/test their own
+  # targets so dead wiring and stale overlay tests cannot hide behind the build.
+  bash scripts/check-ratspeak-overlays.sh
   if [ "${CLEAN_SIDECAR_TARGET}" = '1' ]; then
     echo 'CLEAN_SIDECAR_TARGET=1: removing reticulum-sidecar/target (next sidecar build will be cold)...'
     (cd "${sidecar_dir}" && cargo clean)
@@ -233,7 +257,7 @@ process.stdin.on("end", () => {
 check_pinned_majors() {
   if ! command -v node > /dev/null 2>&1; then
     echo ''
-    echo 'Checking pinned overrides for newer major versions... node missing — skip.'
+    echo 'Checking every dependency against the latest published major... node missing — skip.'
     return 0
   fi
 
@@ -255,7 +279,7 @@ if [ "${UPDATE_SH_TEST_HOOK:-}" = 'pinned-majors-only' ]; then
   exit 0
 fi
 
-# Warn when an advisory in pnpm-workspace.yaml auditConfig.ignoreGhsas has a patched
+# Warn when an advisory in pnpm-workspace.yaml audit.ignore has a patched
 # release (or was withdrawn) so the audit exception can be backed out. Warn-only:
 # exit 10 means removable, anything else (including offline) is treated as clean.
 # See scripts/check-audit-ignores.mjs.
@@ -284,6 +308,37 @@ if [ "${UPDATE_SH_TEST_HOOK:-}" = 'audit-ignores-only' ]; then
   exit 0
 fi
 
+# Warn when a pinned Mozilla Firefox Translations (Bergamot) model or the WASM engine in
+# src/main/translation/translationManifest.ts is behind Mozilla Remote Settings. Warn-only:
+# --fail-on-drift makes the script exit 10 on drift; anything else (including offline) is
+# treated as clean. See scripts/check-translation-upstream.mjs.
+check_translation_upstream() {
+  if ! command -v node > /dev/null 2>&1; then
+    echo ''
+    echo 'Checking pinned translation models against Mozilla Remote Settings... node missing — skip.'
+    return 0
+  fi
+
+  echo ''
+  echo 'Checking pinned translation models against Mozilla Remote Settings...'
+  local status=0
+  node scripts/check-translation-upstream.mjs --fail-on-drift || status=$?
+  if [ "${status}" -eq 10 ]; then
+    HAS_WARNING=1
+  elif [ "${status}" -ne 0 ]; then
+    echo -e "  ${YELLOW}check-translation-upstream exited ${status} — treating as inconclusive.${NC}"
+  fi
+  return 0
+}
+
+# Test hook: exercise check_translation_upstream without running the rest of the update.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'translation-upstream-only' ]; then
+  HAS_WARNING=0
+  check_translation_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
 # Warn when local Ratspeak overlays may be obsolete after upstream merges.
 # Keep patch basenames in sync with scripts/lib/ratspeak-overlay-apply-list.sh
 # and reticulum-sidecar/patches/*.patch / patches/README.md.
@@ -303,20 +358,18 @@ check_ratspeak_patches() {
     'rsReticulum-slow-rf-announce-filter.patch|ratspeak/rsReticulum||rsReticulum slow-RF announce filter (local + RF-learned + on-demand only)|'
     'rsReticulum-ble-rnode-flow-control-ready-timeout.patch|ratspeak/rsReticulum||rsReticulum BLE RNode flow-control READY timeout|'
     'rsReticulum-ble-rnode-host-rssi-cache.patch|ratspeak/rsReticulum||rsReticulum BLE RNode host-RSSI cache for Interface Signal meters|'
-    'rsReticulum-btleplug-0.13.5.patch|ratspeak/rsReticulum||rsReticulum btleplug exact pin 0.13.4→0.13.5 (shared with mesh-client btleplug_win)|'
+    'rsReticulum-btleplug-0.13.6.patch|ratspeak/rsReticulum||rsReticulum btleplug exact pin 0.13.4→0.13.6 (shared with mesh-client btleplug_win)|'
     'rsReticulum-response-resource-window-fast.patch|ratspeak/rsReticulum||rsReticulum response Resource WINDOW_MAX_FAST on sub-second RTT|'
     'rsReticulum-rncp-picker-pinned-jail.patch|ratspeak/rsReticulum||rsReticulum RNCP native-picker pinned fetch jail|'
     'rsReticulum-rncp-inbound-admission.patch|ratspeak/rsReticulum||rsReticulum RNCP pre-advertisement inbound admission|'
+    'rsReticulum-nonexpanded-discovery-stamps.patch|ratspeak/rsReticulum||rsReticulum non-expanded interface-discovery stamp generation (RNS 1.6.2)|'
+    'rsReticulum-ratkey-rsa-0.10.patch|ratspeak/rsReticulum||rsReticulum rns-ratkey rsa 0.9→0.10 (Dependabot #252)|'
     'rsNomad-picker-pinned-roots.patch|Colorado-Mesh/rsNomad||rsNomad native-picker pinned content roots|'
-    'rsNomad-request-outcome-reply-value.patch|Colorado-Mesh/rsNomad||rsNomad RequestOutcome ReplyBytes/ReplyFile source for rsReticulum 1.5|'
     'rsLXMF-file-attachments-list.patch|ratspeak/rsLXMF|7|rsLXMF multi-file attachment APIs|https://github.com/ratspeak/rsLXMF/pull/7'
-    'rsLXMF-propagation-sync-peering.patch|ratspeak/rsLXMF|4|rsLXMF propagation sync peering|https://github.com/ratspeak/rsLXMF/pull/4'
     'rsLXMF-propagation-node-policy-setters.patch|ratspeak/rsLXMF|6|rsLXMF PropagationNode policy setters|https://github.com/ratspeak/rsLXMF/pull/6'
     'rsLXMF-propagation-node-deferred-messagestore-load.patch|ratspeak/rsLXMF||rsLXMF PropagationNode deferred messagestore load|'
-    'rsLXMF-link-delivery-has-pending-to.patch|ratspeak/rsLXMF||rsLXMF LinkDeliveryManager has_pending_to|'
-    'rsLXMF-propagation-client-abort-transfer.patch|ratspeak/rsLXMF||rsLXMF PropagationClient abort_transfer for cancelled Sync|'
-    'rsLXMF-propagation-client-lrproof-diagnostics.patch|ratspeak/rsLXMF||rsLXMF PropagationClient LRPROOF establish diagnostics|'
-    'rsLXMF-propagation-client-link-hops.patch|ratspeak/rsLXMF||rsLXMF PropagationClient path-scaled link hops + LinkEstablishTimeout|'
+    'rsLXMF-nonexpanded-stamp-generation.patch|ratspeak/rsLXMF||rsLXMF non-expanded stamp generation (LXMF 1.3.2) with legacy validation|'
+    'rsLXMF-peer-sync-offer-answered.patch|ratspeak/rsLXMF||rsLXMF PeerSync /offer answered event|'
   )
   local patches_dir='reticulum-sidecar/patches'
   local has_ratspeak_warning=0
@@ -463,89 +516,158 @@ github_api_get() {
 
 warn_github_api_rate_limit_once() {
   if [[ "${GITHUB_API_RATE_LIMIT_WARNED:-0}" != '1' ]]; then
-    echo -e "  ${YELLOW}GitHub API rate limit:${NC} further Ratspeak upstream checks may be incomplete (retry later or use authenticated gh)."
+    echo -e "  ${YELLOW}GitHub API rate limit:${NC} further Ratspeak upstream checks may be incomplete (retry later or use authenticated gh)." >&2
     GITHUB_API_RATE_LIMIT_WARNED=1
     HAS_WARNING=1
   fi
 }
 
-# Latest release summary: "tag|published_at|first_body_line|four" or empty.
-# four is 1 when the published release body mentions Four in a Row.
-# /releases/latest ignores drafts and prereleases (in-flight tags/main/RCs).
-github_latest_release_summary() {
-  local repo="$1"
-  local json=''
-  local api_rc=0
-  json="$(github_api_get "repos/${repo}/releases/latest")" || api_rc=$?
+# Verify a GitHub repository is readable (not renamed, deleted, or inaccessible).
+# Exit status: 0 = accessible, 1 = unavailable/unknown, 2 = GitHub API rate limit.
+github_repo_accessible() {
+  local repo="$1" json='' api_rc=0 node_rc=0
+  json="$(github_api_get "repos/${repo}")" || api_rc=$?
   if [ "${api_rc}" -eq 2 ]; then
-    warn_github_api_rate_limit_once
-    echo ''
-    return 0
+    return 2
   fi
-  if [ -z "${json}" ]; then
-    echo ''
-    return 0
+  if [ "${api_rc}" -ne 0 ] || [ -z "${json}" ]; then
+    return 1
   fi
   printf '%s' "${json}" | node -e '
 let s = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { s += c; });
 process.stdin.on("end", () => {
+  let j;
   try {
-    const j = JSON.parse(s);
-    if (j.message === "Not Found" || (!j.tag_name && !j.name)) {
-      process.stdout.write("");
-      return;
-    }
-    const tag = String(j.tag_name || j.name || "").replace(/\|/g, "/");
-    const published = String(j.published_at || "").slice(0, 10);
-    const rawBody = String(j.body || "");
-    const body = rawBody.split(/\r?\n/).find((l) => l.trim()) || "";
-    const first = body
-      .replace(/[\u0000-\u001F\u007F]/g, "")
-      .replace(/\|/g, "/")
-      .slice(0, 120);
-    const four = /four[\s_-]*in[\s_-]*a[\s_-]*row/i.test(rawBody) ? "1" : "0";
-    process.stdout.write(`${tag}|${published}|${first}|${four}`);
+    j = JSON.parse(s);
   } catch {
-    process.stdout.write("");
+    process.exit(1);
   }
+  if (!j || typeof j !== "object" || Array.isArray(j) || j.message === "Not Found") {
+    process.exit(1);
+  }
+  if (typeof j.full_name !== "string" && typeof j.id !== "number") {
+    process.exit(1);
+  }
+  process.exit(0);
 });
-' 2> /dev/null || echo ''
+' 2> /dev/null
+  node_rc=$?
+  if [ "${node_rc}" -eq 0 ]; then
+    return 0
+  fi
+  return 1
 }
 
-# Latest commit SHA that touched path, or empty.
-github_file_latest_commit() {
-  local repo="$1" file_path="$2"
-  local json=''
-  local api_rc=0
-  json="$(github_api_get "repos/${repo}/commits?path=${file_path}&per_page=1")" || api_rc=$?
+# Latest release summary: "tag|published_at|first_body_line|four" or empty for a
+# verified "Not Found". Exit status: 0 = verified (possibly empty), 1 = lookup/parse
+# failure, 2 = GitHub API rate limit. four is 1 when the published release body
+# mentions Four in a Row. /releases/latest ignores drafts/prereleases.
+github_latest_release_summary() {
+  local repo="$1"
+  local json='' out=''
+  local api_rc=0 node_rc=0
+  json="$(github_api_get "repos/${repo}/releases/latest")" || api_rc=$?
   if [ "${api_rc}" -eq 2 ]; then
-    warn_github_api_rate_limit_once
-    echo ''
-    return 0
+    return 2
   fi
-  if [ -z "${json}" ]; then
-    echo ''
-    return 0
+  if [ "${api_rc}" -ne 0 ] || [ -z "${json}" ]; then
+    return 1
   fi
-  printf '%s' "${json}" | node -e '
+  out="$(
+    printf '%s' "${json}" | node -e '
 let s = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { s += c; });
 process.stdin.on("end", () => {
+  let j;
   try {
-    const j = JSON.parse(s);
-    if (!Array.isArray(j) || !j[0] || !j[0].sha) {
-      process.stdout.write("");
-      return;
-    }
-    process.stdout.write(String(j[0].sha).replace(/\|/g, ""));
+    j = JSON.parse(s);
   } catch {
-    process.stdout.write("");
+    process.exit(1);
   }
+  if (j && j.message === "Not Found") {
+    process.stdout.write("");
+    return;
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j) || (!j.tag_name && !j.name)) {
+    process.exit(1);
+  }
+  const tag = String(j.tag_name || j.name || "").replace(/\|/g, "/");
+  const published = String(j.published_at || "").slice(0, 10);
+  const rawBody = String(j.body || "");
+  const body = rawBody.split(/\r?\n/).find((l) => l.trim()) || "";
+  const first = body
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .replace(/\|/g, "/")
+    .slice(0, 120);
+  const four = /four[\s_-]*in[\s_-]*a[\s_-]*row/i.test(rawBody) ? "1" : "0";
+  process.stdout.write(`${tag}|${published}|${first}|${four}`);
 });
-' 2> /dev/null || echo ''
+' 2> /dev/null
+  )" || node_rc=$?
+  if [ "${node_rc}" -ne 0 ]; then
+    return 1
+  fi
+  if [ -z "${out}" ]; then
+    # GitHub returns "Not Found" both for a repo without releases and for a
+    # renamed/deleted/inaccessible repo. Verify access before treating it as
+    # verified absence so pinned upstreams cannot look current by mistake.
+    local access_rc=0
+    github_repo_accessible "${repo}" || access_rc=$?
+    if [ "${access_rc}" -ne 0 ]; then
+      return "${access_rc}"
+    fi
+  fi
+  printf '%s' "${out}"
+  return 0
+}
+
+# Latest commit SHA that touched path, or empty for a verified empty history.
+# Exit status: 0 = verified (possibly empty), 1 = lookup/parse failure, 2 = rate limit.
+github_file_latest_commit() {
+  local repo="$1" file_path="$2"
+  local json='' out=''
+  local api_rc=0 node_rc=0
+  json="$(github_api_get "repos/${repo}/commits?path=${file_path}&per_page=1")" || api_rc=$?
+  if [ "${api_rc}" -eq 2 ]; then
+    return 2
+  fi
+  if [ "${api_rc}" -ne 0 ] || [ -z "${json}" ]; then
+    return 1
+  fi
+  out="$(
+    printf '%s' "${json}" | node -e '
+let s = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { s += c; });
+process.stdin.on("end", () => {
+  let j;
+  try {
+    j = JSON.parse(s);
+  } catch {
+    process.exit(1);
+  }
+  if (!Array.isArray(j)) {
+    process.exit(1);
+  }
+  if (j.length === 0) {
+    process.stdout.write("");
+    return;
+  }
+  if (!j[0] || !j[0].sha) {
+    process.exit(1);
+  }
+  process.stdout.write(String(j[0].sha).replace(/\|/g, ""));
+});
+' 2> /dev/null
+  )" || node_rc=$?
+  if [ "${node_rc}" -ne 0 ]; then
+    return 1
+  fi
+  printf '%s' "${out}"
+  return 0
 }
 
 # 1 if GitHub compare base...head mentions Four in a Row; else 0.
@@ -612,11 +734,11 @@ process.exit(a === b || a.startsWith(b) || b.startsWith(a) ? 0 : 1);
 # stub-kind: games-parity → warn only when a published release is newer than reviewed-ref.
 # (voice/games stubs cleared after lxst-telephony / lrgp-rs integration; empty stub = informational.)
 RATSPEAK_RELEASE_WATCH_ENTRIES=(
-  'ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.4.0'
-  'ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.1'
-  'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v1.1.0'
+  'ratspeak/rsLXST||rsLXST voice (lxst-telephony)|v0.6.0'
+  'ratspeak/lrgp-rs||lrgp-rs games (LRGP)|v0.4.3'
+  'ratspeak/Ratspeak|games-parity|Ratspeak client (review Games tab parity)|v2.0.2'
   'ratspeak/LXMFace||LXMFace identicons (vendored in renderer)|file:js/lxmface.js@d1af21c4f4d1c2250991b7fe02a23898fe054851'
-  # Identity vault is refreshed from the latest ratspeak/Ratspeak release by
+  # Identity vault is refreshed from the latest ratspeak/ratspeak-core release by
   # scripts/sync-ratspeak-releases.mjs during `pnpm run update` — no file: watch.
 )
 
@@ -627,15 +749,31 @@ RATSPEAK_RELEASE_WATCH_ENTRIES=(
 # MECP 1.4.1 §6.1 patterns (R03 decimal-fraction rejection + envelope); bump the engine pin when re-syncing from mecp-app.
 MECP_UPSTREAM_WATCH_ENTRIES=(
   'mecp-org/mecp-app||MECP engine (vendored in renderer)|file:engine/src@59090c8d157754216261018aba1bdae61c28184d'
-  'mecp-org/MECP||MECP language packs (vendored in renderer)|file:languages@2d43243a9f201a01ae8c9717fcfe85d0c6818f09'
-  'mecp-org/MECP||MECP freetext patterns (vendored in renderer)|file:freetext@eab95105cad121b3b80f7a49bf5e05ca7aa80c9d'
+  'mecp-org/MECP||MECP language packs (vendored in renderer)|file:languages@c69da17cc8c9dd6bd70f5abefd690cf3682cf2a9'
+  'mecp-org/MECP||MECP freetext patterns (vendored in renderer)|file:freetext@75a8e3d81f09bdb816309244f60cc98e16d6da8b'
 )
 
 # MeshCom firmware wire contract (no npm SDK). Format matches RATSPEAK_RELEASE_WATCH_ENTRIES.
 # On newer tag: review extudp_functions.cpp, phone_commands.cpp, ble_phone_frame.h, country
 # profiles, EXTUDP JSON; update golden fixtures / meshcomCountryProfiles.ts; bump reviewed-ref.
 MESHCOM_UPSTREAM_WATCH_ENTRIES=(
-  'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.40a.11.14'
+  'icssw-org/MeshCom-Firmware||MeshCom firmware (EXTUDP/BLE/serial wire)|v4.41a.12.20.P'
+)
+
+# MeshCore companion firmware published releases (the repo marks companion-vX.Y.Z as Latest;
+# repeater-v* and room-server-v* point at the same commit). Keep the reviewed-ref at the last
+# version whose BLE/serial wire, CLI, telemetry push, credentials and board asset set were checked.
+MESHCORE_UPSTREAM_WATCH_ENTRIES=(
+  'meshcore-dev/MeshCore||MeshCore companion firmware (wire, CLI, telemetry, boards)|companion-v1.19.0'
+)
+
+# rngit-rs (Git over Reticulum) client/host embedded in the Reticulum sidecar.
+# Track the latest published GitHub Release. On a newer release: bump the rngit
+# tag/version in reticulum-sidecar/Cargo.toml, check its Cargo.toml rsReticulum
+# rev resolves to RS_RETICULUM_PIN, review protocol/Cargo changes, run sidecar
+# full-feature clippy/tests, update docs/licenses, then bump reviewed-ref.
+RNGIT_UPSTREAM_WATCH_ENTRIES=(
+  'rettui-dev/rngit-rs||rngit-rs (Git over Reticulum)|v0.5.0'
 )
 
 # Open MECP upstream PRs carried locally ahead of the languages pin.
@@ -647,7 +785,6 @@ MECP_PR_WATCH_ENTRIES=(
 
 RATSPEAK_KNOWN_ORG_REPOS=(
   '.github'
-  'C6-Reticulum-ASM'
   'LXMFace'
   'Ratspeak'
   'lrgp-py'
@@ -655,6 +792,8 @@ RATSPEAK_KNOWN_ORG_REPOS=(
   'microReticulum'
   'ratkey'
   'rathole'
+  'ratspeak-agent'
+  'ratspeak-core'
   'ratspeak-docs'
   'ratspeak-handheld'
   'ratspeak-website'
@@ -691,13 +830,21 @@ print_ratspeak_upstream_catalog() {
   for entry in "${MESHCOM_UPSTREAM_WATCH_ENTRIES[@]}"; do
     echo "  ${entry}"
   done
+  echo 'MESHCORE_UPSTREAM_WATCH_ENTRIES:'
+  for entry in "${MESHCORE_UPSTREAM_WATCH_ENTRIES[@]}"; do
+    echo "  ${entry}"
+  done
+  echo 'RNGIT_UPSTREAM_WATCH_ENTRIES:'
+  for entry in "${RNGIT_UPSTREAM_WATCH_ENTRIES[@]}"; do
+    echo "  ${entry}"
+  done
 }
 
 # Shared file:<path>@<sha> watch used by Ratspeak + MECP vendored upstreams.
 # Returns: 0 = current/skipped, 2 = drift warning emitted, 1 = not a file: ref.
 check_vendored_file_watch_entry() {
   local repo="$1" label="$2" reviewed="$3"
-  local file_spec file_path file_sha latest_sha short_pin short_latest
+  local file_spec file_path file_sha latest_sha latest_rc=0 short_pin short_latest
 
   if [[ "${reviewed}" != file:* ]]; then
     return 1
@@ -708,7 +855,18 @@ check_vendored_file_watch_entry() {
   if [ -z "${file_path}" ] || [ -z "${file_sha}" ] || [ "${file_path}" = "${file_spec}" ]; then
     return 0
   fi
-  latest_sha="$(github_file_latest_commit "${repo}" "${file_path}")"
+  latest_sha="$(github_file_latest_commit "${repo}" "${file_path}")" || latest_rc=$?
+  if [ "${latest_rc}" -eq 2 ]; then
+    warn_github_api_rate_limit_once
+  fi
+  if [ "${latest_rc}" -ne 0 ]; then
+    short_pin="${file_sha:0:12}"
+    echo "  ${label}: could not verify ${file_path} changes (reviewed ${short_pin})"
+    warn_box "${label}" "${short_pin}" "lookup failed" "https://github.com/${repo}/commits?path=${file_path}"
+    echo "  Reason tracked: could not query commits for vendored ${file_path} — verify GitHub access and re-run"
+    HAS_WARNING=1
+    return 2
+  fi
   if [ -z "${latest_sha}" ]; then
     return 0
   fi
@@ -794,7 +952,7 @@ check_btleplug_upstream() {
 
 # Warn when a published MeshCom firmware release differs from reviewed-ref.
 check_meshcom_upstream() {
-  local entry repo stub label reviewed summary tag published first four url
+  local entry repo stub label reviewed summary summary_rc tag published first four url
   local has_upstream_warning=0
 
   echo ''
@@ -804,7 +962,24 @@ check_meshcom_upstream() {
     IFS='|' read -r repo stub label reviewed <<< "${entry}"
     url="https://github.com/${repo}/releases"
 
-    summary="$(github_latest_release_summary "${repo}")"
+    summary_rc=0
+    summary="$(github_latest_release_summary "${repo}")" || summary_rc=$?
+    if [ "${summary_rc}" -eq 2 ]; then
+      warn_github_api_rate_limit_once
+    fi
+    if [ "${summary_rc}" -ne 0 ]; then
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: could not query the latest MeshCom firmware release —"
+        echo "    verify GitHub access and re-run, then review any new release before shipping."
+      else
+        echo "  ${label}: could not verify the published release"
+      fi
+      HAS_WARNING=1
+      has_upstream_warning=1
+      continue
+    fi
     if [ -z "${summary}" ]; then
       if [ -n "${reviewed}" ]; then
         echo "  ${label}: no published GitHub release (reviewed ${reviewed})"
@@ -830,6 +1005,72 @@ check_meshcom_upstream() {
 
   if [ "${has_upstream_warning}" -eq 0 ]; then
     echo '  MeshCom firmware watch complete (reviewed baselines current).'
+  fi
+}
+
+# Warn when a published MeshCore companion firmware release differs from reviewed-ref.
+check_meshcore_upstream() {
+  local entry repo stub label reviewed summary summary_rc tag published first four url
+  local has_upstream_warning=0
+
+  echo ''
+  echo 'Checking MeshCore companion firmware published releases...'
+
+  for entry in "${MESHCORE_UPSTREAM_WATCH_ENTRIES[@]}"; do
+    IFS='|' read -r repo stub label reviewed <<< "${entry}"
+    url="https://github.com/${repo}/releases"
+
+    summary_rc=0
+    summary="$(github_latest_release_summary "${repo}")" || summary_rc=$?
+    if [ "${summary_rc}" -eq 2 ]; then
+      warn_github_api_rate_limit_once
+    fi
+    if [ "${summary_rc}" -ne 0 ]; then
+      # A failed release lookup must never report the reviewed baseline as current.
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: could not query the latest MeshCore companion release —"
+        echo "    verify GitHub access and re-run, then review any new release before shipping."
+      else
+        echo "  ${label}: could not verify the published release"
+      fi
+      HAS_WARNING=1
+      has_upstream_warning=1
+      continue
+    fi
+    if [ -z "${summary}" ]; then
+      # A readable repository with no Latest release still cannot verify a reviewed pin.
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: no published GitHub release to compare against reviewed-ref ${reviewed} —"
+        echo "    verify the upstream repository has a Latest release and re-run, then review any new release before shipping."
+        HAS_WARNING=1
+        has_upstream_warning=1
+      else
+        echo "  ${label}: no published GitHub release"
+      fi
+      continue
+    fi
+    IFS='|' read -r tag published first four <<< "${summary}"
+    if [ -n "${reviewed}" ] && release_refs_equal "${tag}" "${reviewed}"; then
+      echo "  ${label}: ${tag} (${published}; reviewed; current)"
+      continue
+    fi
+    echo "  ${label}: ${tag} (${published}) — ${first}"
+    warn_box "${label}" "${reviewed:-none}" "${tag}" "${url}"
+    echo "  Reason tracked: MeshCore release is newer than reviewed-ref ${reviewed:-none} —"
+    echo "    read the companion-v*/repeater-v*/room-server-v* release notes and diff"
+    echo "    MyMesh.cpp / CommonCLI.* / ClientACL.* / SensorMesh.cpp / docs/cli_commands.md +"
+    echo "    docs/companion_cli.md; update telemetry push, CLI settings, credentials and"
+    echo "    DEVICE_FLASH_BOARDS asset prefixes; then bump the reviewed-ref."
+    has_upstream_warning=1
+    HAS_WARNING=1
+  done
+
+  if [ "${has_upstream_warning}" -eq 0 ]; then
+    echo '  MeshCore firmware watch complete (reviewed baseline current).'
   fi
 }
 
@@ -882,11 +1123,71 @@ check_mecp_prs() {
   fi
 }
 
+# Warn when the latest published rngit-rs GitHub Release differs from reviewed-ref.
+check_rngit_upstream() {
+  local entry repo stub label reviewed summary summary_rc tag published first four url
+  local has_upstream_warning=0
+  echo ''
+  echo 'Checking rngit-rs upstream published releases...'
+  for entry in "${RNGIT_UPSTREAM_WATCH_ENTRIES[@]}"; do
+    IFS='|' read -r repo stub label reviewed <<< "${entry}"
+    url="https://github.com/${repo}/releases"
+    summary_rc=0
+    summary="$(github_latest_release_summary "${repo}")" || summary_rc=$?
+    if [ "${summary_rc}" -eq 2 ]; then
+      warn_github_api_rate_limit_once
+    fi
+    if [ "${summary_rc}" -ne 0 ]; then
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: could not query the latest rngit-rs release —"
+        echo "    verify GitHub access and re-run, then review any new release before bumping the pin."
+      else
+        echo "  ${label}: could not verify the published release"
+      fi
+      HAS_WARNING=1
+      has_upstream_warning=1
+      continue
+    fi
+    if [ -z "${summary}" ]; then
+      # A readable repository with no Latest release still cannot verify a reviewed pin.
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: no published GitHub release to compare against reviewed-ref ${reviewed} —"
+        echo "    verify the upstream repository has a Latest release and re-run, then review any new release before shipping."
+        HAS_WARNING=1
+        has_upstream_warning=1
+      else
+        echo "  ${label}: no published GitHub release"
+      fi
+      continue
+    fi
+    IFS='|' read -r tag published first four <<< "${summary}"
+    if [ -n "${reviewed}" ] && release_refs_equal "${tag}" "${reviewed}"; then
+      echo "  ${label}: ${tag} (${published}; reviewed; current)"
+      continue
+    fi
+    echo "  ${label}: ${tag} (${published}) — ${first}"
+    warn_box "${label}" "${reviewed:-none}" "${tag}" "${url}"
+    echo "  Reason tracked: rngit-rs published release ${tag} is newer than reviewed-ref ${reviewed:-none} —"
+    echo "    bump reticulum-sidecar/Cargo.toml rngit tag/version, verify its Cargo.toml rsReticulum rev"
+    echo "    resolves to RS_RETICULUM_PIN, review protocol/Cargo changes, run sidecar full-feature"
+    echo "    clippy/tests, update docs/credits/licenses, then bump RNGIT_UPSTREAM_WATCH_ENTRIES reviewed-ref."
+    has_upstream_warning=1
+    HAS_WARNING=1
+  done
+  if [ "${has_upstream_warning}" -eq 0 ]; then
+    echo '  rngit-rs upstream watch complete (reviewed baseline current).'
+  fi
+}
+
 # Surface new Ratspeak library releases and brand-new org repos for reviewed pin updates.
 # Warn only when a published GitHub Release (or vendored file commit) differs from reviewed-ref.
 check_ratspeak_upstream() {
   local has_upstream_warning=0
-  local entry repo stub label reviewed summary tag published first four url
+  local entry repo stub label reviewed summary summary_rc tag published first four url
   local file_spec file_path file_sha latest_sha short_pin short_latest cmp_four
 
   echo ''
@@ -906,7 +1207,24 @@ check_ratspeak_upstream() {
       continue
     fi
 
-    summary="$(github_latest_release_summary "${repo}")"
+    summary_rc=0
+    summary="$(github_latest_release_summary "${repo}")" || summary_rc=$?
+    if [ "${summary_rc}" -eq 2 ]; then
+      warn_github_api_rate_limit_once
+    fi
+    if [ "${summary_rc}" -ne 0 ]; then
+      if [ -n "${reviewed}" ]; then
+        echo "  ${label}: could not verify the published release (reviewed ${reviewed})"
+        warn_box "${label}" "${reviewed}" "release lookup failed" "${url}"
+        echo "  Reason tracked: could not query the latest Ratspeak release —"
+        echo "    verify GitHub access and re-run, then review any new release before bumping the pin."
+      else
+        echo "  ${label}: could not verify the published release"
+      fi
+      HAS_WARNING=1
+      has_upstream_warning=1
+      continue
+    fi
     if [ -z "${summary}" ]; then
       if [ -n "${reviewed}" ]; then
         echo "  ${label}: no published GitHub release (reviewed ${reviewed})"
@@ -926,7 +1244,7 @@ check_ratspeak_upstream() {
       echo "  Reason tracked: mesh-client still stubs this feature; review integrating ${repo} @ ${tag}"
     elif [ "${stub}" = 'games-parity' ]; then
       echo "  Reason tracked: compare Ratspeak Games tab with mesh-client:"
-      echo "    crates/ratspeak-tauri/src/commands/games.rs"
+      echo "    crates/ratspeak-host/src/commands/games.rs"
       echo "    dashboard/static/js/games_tab.js"
       echo "    docs/reticulum-games-parity.md"
       cmp_four='0'
@@ -1002,7 +1320,18 @@ fi
 
 # Test hook: exercise check_ratspeak_upstream (fake gh/curl via PATH).
 if [ "${UPDATE_SH_TEST_HOOK:-}" = 'upstream-check-only' ]; then
+  HAS_WARNING=0
   check_ratspeak_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
+# Test hook: exercise the reviewed-pin MeshCore and rngit-rs release watches.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'pinned-release-empty-only' ]; then
+  HAS_WARNING=0
+  check_meshcore_upstream
+  check_rngit_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
   exit 0
 fi
 
@@ -1010,6 +1339,48 @@ fi
 if [ "${UPDATE_SH_TEST_HOOK:-}" = 'ratspeak-patches-only' ]; then
   HAS_WARNING=0
   check_ratspeak_patches
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
+# Test hook: exercise check_rngit_upstream with a controlled release summary.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'rngit-release-only' ]; then
+  github_latest_release_summary() {
+    if [ -n "${RNGIT_TEST_LATEST_RELEASE:-}" ]; then
+      printf '%s' "${RNGIT_TEST_LATEST_RELEASE}"
+      return 0
+    fi
+    return 1
+  }
+  HAS_WARNING=0
+  check_rngit_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
+# Test hook: exercise check_meshcore_upstream with an unverifiable release lookup.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'meshcore-unverified-only' ]; then
+  github_latest_release_summary() { return 1; }
+  HAS_WARNING=0
+  check_meshcore_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
+# Test hook: exercise check_meshcom_upstream with an unverifiable release lookup.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'meshcom-unverified-only' ]; then
+  github_latest_release_summary() { return 1; }
+  HAS_WARNING=0
+  check_meshcom_upstream
+  printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
+  exit 0
+fi
+
+# Test hook: exercise check_mecp_upstream with an unverifiable vendored-file lookup.
+if [ "${UPDATE_SH_TEST_HOOK:-}" = 'mecp-unverified-only' ]; then
+  github_file_latest_commit() { return 1; }
+  HAS_WARNING=0
+  check_mecp_upstream
   printf 'HAS_WARNING=%s\n' "${HAS_WARNING}"
   exit 0
 fi
@@ -1046,6 +1417,7 @@ WATCH_ENTRIES=(
   'debug|debug|https://www.npmjs.com/package/debug|Custom patch (inlined ms/humanize for bundler compat)'
   'mqtt-packet|mqtt-packet|https://www.npmjs.com/package/mqtt-packet|Custom patch (reject oversized inbound MQTT packets before buffering)'
   'eslint-plugin-jsx-a11y|eslint-plugin-jsx-a11y|https://www.npmjs.com/package/eslint-plugin-jsx-a11y|Custom patch (minimatch@11 named export compat for GHSA-g3hv-75wg-m249 floor)'
+  'motion-dom|motion-dom|https://github.com/motiondivision/motion|Custom patch (prevent rAF-gated unmount retention leak in MotionNode/VisualElement/MotionValue)'
 )
 
 # --- Snapshot old versions ---
@@ -1074,6 +1446,9 @@ if [ -n "${OLD_RUSTC}" ]; then
 fi
 
 # --- Run updates ---
+echo ''
+sync_pnpm_version
+
 echo ''
 echo 'Running pnpm update...'
 pnpm update
@@ -1123,11 +1498,14 @@ done
 
 check_pinned_majors
 check_audit_ignores
+check_translation_upstream
 check_ratspeak_patches
 check_ratspeak_upstream
 check_mecp_upstream
 check_mecp_prs
 check_meshcom_upstream
+check_meshcore_upstream
+check_rngit_upstream
 check_btleplug_upstream
 
 if [ "${HAS_WARNING}" -eq 0 ]; then

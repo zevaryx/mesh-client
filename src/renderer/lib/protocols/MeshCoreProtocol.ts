@@ -2,10 +2,15 @@
 import type { Connection } from '@liamcottle/meshcore.js';
 
 import { meshcoreDmAckKeyU32 } from '../../hooks/meshcore/meshcoreHookPreamble';
+import { closeSerialPortIfOpen } from '../connection';
 import { rememberMeshcoreDiscoverSelf } from '../meshcore/meshcoreDiscoverSelfCache';
-import { meshcoreSendTextMessageWithErrCode } from '../meshcore/meshcoreDmSend';
+import {
+  meshcoreSendChannelTextMessageWithTimestamp,
+  meshcoreSendTextMessageWithErrCode,
+} from '../meshcore/meshcoreDmSend';
 import type { MeshCoreContactRaw } from '../meshcore/meshcoreHookTypes';
 import { seedMeshcorePrefixLookupMaps } from '../meshcore/meshcorePubKeyRegistry';
+import { getSerialPortFromMeshcoreConnection } from '../meshcore/meshcoreSerialTransportLoss';
 import { meshcoreCoerceRadioRxFrame, parseAutoaddConfigResponse } from '../meshcoreContactAutoAdd';
 import { decodeMeshcoreDirectMessageEvents } from '../meshcoreDirectMessageDecode';
 import { isMeshcoreRoomServerContactType } from '../meshcoreRoomMessageRouting';
@@ -44,6 +49,7 @@ const MESHCORE_COORD_SCALE = 1e6;
 const EVENT_ADVERT = 128;
 const EVENT_DIRECT_MESSAGE = 7;
 const EVENT_CHANNEL_MESSAGE = 8;
+const EVENT_CHANNEL_DATA = 27;
 const EVENT_NEW_CONTACT = 138;
 const EVENT_PATH_UPDATED = 129;
 const EVENT_DM_ACK = 130;
@@ -55,16 +61,6 @@ const EVENT_RX = 'rx';
 const EVENT_DISCONNECTED = 'disconnected';
 
 // --- Canonical MeshCore types live in meshcoreHookTypes; re-export for legacy imports ---
-
-export type {
-  CayenneLppEntry,
-  MeshCoreContactRaw,
-  MeshCoreNeighborEntry,
-  MeshCoreNeighborResult,
-  MeshCoreNodeTelemetry,
-  MeshCoreRepeaterStatus,
-  RxPacketEntry,
-} from '../meshcore/meshcoreHookTypes';
 
 interface MeshCoreEventBus {
   on(event: string | number, cb: (...args: unknown[]) => void): void;
@@ -81,7 +77,7 @@ interface MeshCoreEventBus {
  * path throw `UnsupportedOperation` — UI must gate with `ProtocolCapabilities`
  * and call `useMeshcorePanelActions` instead until step 2d lands in Protocol.
  */
-export class MeshCoreProtocol implements Protocol {
+class MeshCoreProtocol implements Protocol {
   readonly type = 'meshcore';
   readonly capabilities: ProtocolCapabilities = MESHCORE_CAPABILITIES;
 
@@ -97,16 +93,24 @@ export class MeshCoreProtocol implements Protocol {
 
   async destroyDevice(handle: unknown): Promise<void> {
     const conn = handle as Connection | null;
-    if (conn) {
-      try {
-        await conn.close();
-      } catch (e) {
-        console.debug('[MeshCoreProtocol] close error', e);
-      }
+    if (!conn) return;
+    const port = getSerialPortFromMeshcoreConnection(conn);
+    try {
+      await conn.close();
+    } catch (e) {
+      console.debug('[MeshCoreProtocol] close error', e);
+    }
+    // meshcore.js WebSerialConnection.close only releaseLock+port.close; cancel/abort first.
+    if (port) {
+      await closeSerialPortIfOpen(port);
     }
   }
 
-  subscribe(handle: unknown, emit: (event: DomainEvent) => void): () => void {
+  subscribe(
+    handle: unknown,
+    emit: (event: DomainEvent) => void,
+    onActivity?: () => void,
+  ): () => void {
     const conn = handle as Connection;
     const bus = conn as unknown as MeshCoreEventBus;
 
@@ -137,13 +141,18 @@ export class MeshCoreProtocol implements Protocol {
     const onChannel = (data: unknown) => {
       this.decodeChannelMessage(data).forEach(emit);
     };
+    const onChannelData = (data: unknown) => {
+      this.decodeChannelData(data).forEach(emit);
+    };
     const onContact = (data: unknown) => {
       this.decodeContact(data, pubKeyByNodeId, nodeIdByPrefix, roomNodeIds).forEach(emit);
     };
     const onPathUpdated = (data: unknown) => {
       this.decodePathUpdated(data).forEach(emit);
     };
+    // EVENT_RX carries every inbound frame (RPC replies included), not just domain events.
     const onRx = (data: unknown) => {
+      onActivity?.();
       this.decodeRx(data).forEach(emit);
     };
     const onDmAck = (data: unknown) => {
@@ -168,6 +177,7 @@ export class MeshCoreProtocol implements Protocol {
     bus.on(EVENT_ADVERT, onAdvert);
     bus.on(EVENT_DIRECT_MESSAGE, onDm);
     bus.on(EVENT_CHANNEL_MESSAGE, onChannel);
+    bus.on(EVENT_CHANNEL_DATA, onChannelData);
     bus.on(EVENT_NEW_CONTACT, onContact);
     bus.on(EVENT_PATH_UPDATED, onPathUpdated);
     bus.on(EVENT_DM_ACK, onDmAck);
@@ -182,6 +192,7 @@ export class MeshCoreProtocol implements Protocol {
       bus.off(EVENT_ADVERT, onAdvert);
       bus.off(EVENT_DIRECT_MESSAGE, onDm);
       bus.off(EVENT_CHANNEL_MESSAGE, onChannel);
+      bus.off(EVENT_CHANNEL_DATA, onChannelData);
       bus.off(EVENT_NEW_CONTACT, onContact);
       bus.off(EVENT_PATH_UPDATED, onPathUpdated);
       bus.off(EVENT_DM_ACK, onDmAck);
@@ -254,6 +265,7 @@ export class MeshCoreProtocol implements Protocol {
         conn,
         opts.destinationPubKey,
         opts.text,
+        opts.timestampSec,
       );
       const ackCrc = result.expectedAckCrc;
       if (ackCrc == null) return {};
@@ -266,7 +278,12 @@ export class MeshCoreProtocol implements Protocol {
         ...(estTimeout != null ? { estTimeoutMs: estTimeout } : {}),
       };
     }
-    await conn.sendChannelTextMessage(opts.channelIndex ?? 0, opts.text);
+    await meshcoreSendChannelTextMessageWithTimestamp(
+      conn,
+      opts.channelIndex ?? 0,
+      opts.text,
+      opts.timestampSec,
+    );
     return {};
   }
 
@@ -502,7 +519,7 @@ export class MeshCoreProtocol implements Protocol {
           nodeId,
           latitude: d.advLat! / MESHCORE_COORD_SCALE,
           longitude: d.advLon! / MESHCORE_COORD_SCALE,
-          timestamp: d.lastAdvert ?? Date.now(),
+          timestamp: d.lastAdvert != null ? d.lastAdvert * 1000 : Date.now(),
         },
       });
     }
@@ -552,6 +569,41 @@ export class MeshCoreProtocol implements Protocol {
           timestamp: effectiveMessageTimestampMs(d.senderTimestamp * 1000),
           ...(hopCount != null ? { hopCount } : {}),
           ...(pathHashSizeBytes != null ? { pathHashSizeBytes } : {}),
+        },
+      },
+    ];
+  }
+
+  private decodeChannelData(raw: unknown): DomainEvent[] {
+    const d = raw as {
+      snr?: unknown;
+      channelIdx?: unknown;
+      pathLen?: unknown;
+      dataType?: unknown;
+      dataLen?: unknown;
+      data?: unknown;
+    };
+    const channelIdx =
+      typeof d.channelIdx === 'number' && Number.isFinite(d.channelIdx)
+        ? d.channelIdx & 0xff
+        : null;
+    const dataType =
+      typeof d.dataType === 'number' && Number.isFinite(d.dataType) ? d.dataType & 0xffff : null;
+    const data = d.data instanceof Uint8Array ? new Uint8Array(d.data) : null;
+    if (channelIdx == null || dataType == null || data == null || data.length > 165) return [];
+    const snr = typeof d.snr === 'number' && Number.isFinite(d.snr) ? d.snr : 0;
+    const pathLen =
+      typeof d.pathLen === 'number' && Number.isFinite(d.pathLen) ? d.pathLen & 0xff : 0xff;
+    return [
+      {
+        type: 'meshcore_channel_data',
+        payload: {
+          snr,
+          channelIdx,
+          pathLen,
+          dataType,
+          dataLen: data.length,
+          data,
         },
       },
     ];

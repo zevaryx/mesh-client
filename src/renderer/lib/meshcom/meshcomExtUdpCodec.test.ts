@@ -39,7 +39,12 @@ describe('meshcomExtUdpCodec', () => {
         snr: 5,
       }),
     );
-    expect(msg).toMatchObject({ type: 'msg', dst: '*', msg: 'hello' });
+    expect(msg).toMatchObject({
+      type: 'msg',
+      src: 'DH1FR-2,OE1ABC-1',
+      dst: '*',
+      msg: 'hello',
+    });
 
     const pos = parseMeshcomExtUdp(
       JSON.stringify({
@@ -54,6 +59,20 @@ describe('meshcomExtUdpCodec', () => {
       }),
     );
     expect(pos).toMatchObject({ type: 'pos', src: 'DH1FR-2', lat: 48.2, long: 16.3 });
+  });
+
+  it('preserves digipeater src paths on inbound msg/pos/tele (#1582)', () => {
+    const path = 'IK5NJM-11,IW5EIA-12';
+    const msg = parseMeshcomExtUdp(
+      JSON.stringify({ type: 'msg', src: path, dst: '*', msg: 'ping' }),
+    );
+    expect(msg).toMatchObject({ type: 'msg', src: path });
+
+    const pos = parseMeshcomExtUdp(JSON.stringify({ type: 'pos', src: path, lat: 43.7 }));
+    expect(pos).toMatchObject({ type: 'pos', src: path });
+
+    const tele = parseMeshcomExtUdp(JSON.stringify({ type: 'tele', src: path, temp: 20 }));
+    expect(tele).toMatchObject({ type: 'tele', src: path });
   });
 
   it('parses inbound tele', () => {
@@ -98,6 +117,53 @@ describe('meshcomExtUdpCodec', () => {
     });
   });
 
+  it('keeps known tele fields when firmware adds uv and pressure_alt', () => {
+    const tele = parseMeshcomExtUdp(
+      JSON.stringify({
+        type: 'tele',
+        src: 'OE1WX-1',
+        src_type: 'lora',
+        temp1: 18.0,
+        hum: 40,
+        qfe: 990.0,
+        uv: 3.2,
+        pressure_alt: 412,
+      }),
+    );
+    expect(tele).toMatchObject({ type: 'tele', temp: 18.0, hum: 40, press: 990.0 });
+  });
+
+  // A node with `--via on` sends a routed destination (`VIA,...,<dest>`), and the firmware puts
+  // that whole path in `dst`. The addressee is the text after the last comma (firmware
+  // `decodeAPRS`: `msg_destination_call`).
+  it.each([
+    ['DB0XXX-12,262', '262'],
+    ['DB0XXX-12,*', '*'],
+    ['DB0XXX-12,OE1BBB-2', 'OE1BBB-2'],
+    ['DB0XXX-12,DB0YYY-10,262', '262'],
+    ['DB0XXX-12, 262', '262'],
+  ])('reads the addressee of a via-routed dst %s as %s', (dst, addressee) => {
+    const parsed = parseMeshcomExtUdp(
+      JSON.stringify({ type: 'msg', src: 'OE1AAA-1', dst, msg: 'hi' }),
+    );
+    expect(parsed).toMatchObject({ type: 'msg', dst: addressee });
+  });
+
+  it.each(['*', '262', 'OE1BBB-2'])('keeps a dst without a via route as it is: %s', (dst) => {
+    const parsed = parseMeshcomExtUdp(
+      JSON.stringify({ type: 'msg', src: 'OE1AAA-1', dst, msg: 'hi' }),
+    );
+    expect(parsed).toMatchObject({ type: 'msg', dst });
+  });
+
+  it('drops a msg whose via-routed dst names no addressee', () => {
+    expect(
+      parseMeshcomExtUdp(
+        JSON.stringify({ type: 'msg', src: 'OE1AAA-1', dst: 'DB0XXX-12,', msg: 'hi' }),
+      ),
+    ).toBeNull();
+  });
+
   it('clamps oversized msg fields on inbound parse', () => {
     const longMsg = 'x'.repeat(200);
     const parsed = parseMeshcomExtUdp(
@@ -134,5 +200,14 @@ describe('meshcomExtUdpCodec', () => {
   it('returns null for invalid JSON', () => {
     expect(parseMeshcomExtUdp('not-json')).toBeNull();
     expect(parseMeshcomExtUdp('{"type":"msg"}')).toBeNull();
+  });
+
+  it.each([
+    '{"type":"ack","msg_id":"0A1B2C3D","status":1,"from":"OE1ABC-1","via":"udp"}',
+    '{"type":"ack","msg_id":"0A1B2C3D","status":0,"via":"udp"}',
+    '{"type":"msgid","msg_id":"0A1B2C3D","dst":"OE1ABC","ref":"r1"}',
+    '{"type":"reg","q":"SN"}',
+  ])('ignores v4.41a status/register datagrams it does not consume: %s', (raw) => {
+    expect(parseMeshcomExtUdp(raw)).toBeNull();
   });
 });

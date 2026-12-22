@@ -26,7 +26,7 @@ export function subscribeMeshtasticBackendCatchUp(
     reloadRuntime();
     reloadHistories().catch((err: unknown) => {
       console.warn(
-        'mcL1564 [meshtasticBackendCatchUp] history reload failed ' + errLikeToLogString(err),
+        'mcL9053 [meshtasticBackendCatchUp] history reload failed ' + errLikeToLogString(err),
       );
     });
   });

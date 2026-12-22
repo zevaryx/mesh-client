@@ -4,6 +4,8 @@ MeshCore-specific problems. For general connection, Bluetooth, USB serial, MQTT,
 
 ## MeshCore TCP connect stuck or reconnect loop on OpenHop
 
+**Codes:** Analyze `log:meshcore-tcp` — Known solution links from [HTTP / WiFi connection issues](troubleshooting.md#http--wifi-connection-issues).
+
 **Symptoms**: TCP connect stuck on **Connecting**; empty/stale nodes; reconnect thrash on OpenHop / pyMC companions; log lines like `[IPC] meshcore:tcp socket closed … readableEnded=true` during `[useMeshcoreRuntime] initConn getContacts`.
 
 **Cause**: Companion closes TCP mid-handshake or after the contacts dump. Older builds thrashed reconnect before contacts were latched.
@@ -55,7 +57,7 @@ Startup maintenance can delete stale MeshCore contacts by age. Important details
 - **`last_advert` is Unix seconds**, not milliseconds. Invalid retention day counts are ignored (they previously caused mass deletes).
 - **Favorited contacts are exempt** from age-based deletion.
 - **Room contacts that hold posts are exempt** from every automatic prune (age, never advertised, contact cap). Pruning a Room contact deletes its posts, so a room whose adverts look old (for example, a room server with a wrong clock) used to lose its history at the next prune. Deleting the contact yourself still removes them. Posts that older builds stored as DMs with the room count too: they show under Rooms only while the Room contact exists.
-- **Retention & limits > Cap stored messages, keep newest** (on by default, 4,000) keeps that many channel and DM messages and, separately, that many room posts, so a busy channel no longer pushes room posts out. Posts that older builds stored as DMs count with the channel and DM messages. These prunes run at launch and every 6 hours. **Clear all contacts** leaves room posts without a room; the next prune deletes them unless the room has been seen again.
+- **Retention & limits > Cap stored messages, keep newest** (on by default, 4,000) keeps that many channel and DM messages and, separately, that many room posts, **per mesh-profile `identity_id`**, so a busy channel no longer pushes room posts out and one profile's traffic cannot erase another's history. Posts that older builds stored as DMs count with the channel and DM messages. These prunes run at launch and every 6 hours. **Clear all contacts** leaves room posts without a room; the next prune deletes them unless the room has been seen again.
 - Contacts with **`NULL last_advert`** are never age-pruned. The separate **never advertised** prune (on by default) removes them, along with the contact cap.
 - If favorite stars stopped working after a store migration, update to a build with identity-scoped favorite toggles (`patchNodeFavorited` on the active connection identity).
 
@@ -107,12 +109,16 @@ The client deduplicates overlapping RF and MQTT hears within **5 minutes** (cros
 
 ## MeshCore: Cannot connect via Bluetooth, USB, or HTTP
 
+<!-- help-topics: log:ble-meshcore-notify-watchdog, log:sdk-meshcore -->
+
+**Codes:** Analyze `log:ble-meshcore-notify-watchdog`, `log:sdk-meshcore`.
+
 **Bluetooth:**
 
 - The device must be **flashed as Companion Bluetooth** (the default BLE flashing mode).
 - The device must be **paired** with your computer before connecting:
   - **Windows**: Do **not** pair in Windows Settings. Select the radio in mesh-client. If Windows has no bond for it, mesh-client asks for the **PIN shown on the radio's screen** (radios without a screen use the firmware's fixed PIN) and pairs it for you, the same way the MeshCore web app does in Chrome. A radio that is already paired connects without a prompt.
-  - **Linux**: Use **`bluetoothctl pair <MAC>`** first, or let the app handle the pairing prompt. See [BLE known issues](troubleshooting.md#ble-known-issues) for detailed steps.
+  - **Linux**: Use **`bluetoothctl pair <MAC>`** first, or let the app handle the pairing prompt (enter the PIN in the Connection panel). See [BLE known issues](troubleshooting.md#ble-known-issues) for detailed steps.
 - **Only one app can be connected at a time.** MeshCore companion firmware accepts a single BLE connection and stops advertising while a phone app (for example the MeshCore iOS/Android app) is connected. The iOS Control Center Bluetooth toggle does not fully turn Bluetooth off, so force-quit the phone app and use **Settings → Bluetooth → Forget This Device** on the phone before pairing with the computer.
 - **Windows shows "Connected" for about 1 second, then "Not connected" (never "Paired")**, or mesh-client logs `connect timed out: Bluetooth stack unresponsive` followed by `scan refused: Bluetooth stack unresponsive (… earlier call(s) still stuck)`: Windows pairing did not finish, and the Bluetooth stack is stuck on the half-paired device. mesh-client refuses further scans and connects until that stuck call returns.
   1. On the phone: force-quit the MeshCore app and forget the radio in Bluetooth settings.
@@ -121,13 +127,14 @@ The client deduplicates overlapping RF and MQTT hears within **5 minutes** (cros
   4. Select the radio in mesh-client and enter the **PIN shown on the radio's screen** when asked. If the connect fails again, press **Remove & Re-pair Device** in the connection panel: mesh-client removes the stale Windows bond, asks for the PIN, pairs, and connects.
   5. A wrong PIN keeps the PIN prompt open so you can retry.
   6. If pairing still fails, clear the radio's stored pairings from the MeshCore app or CLI, or connect over USB serial (Companion USB firmware) to confirm the radio works.
-- **Windows: PIN pairing succeeds, then connect times out** (`Bluetooth connection timed out while opening MeshCore over sidecar GATT` / logs show `gatt connect stage` stuck at `discover_services`, or `Uncached characteristic discovery timed out, falling back to cached mode` → `write characteristic missing`): this is a WinRT GATT discovery failure after a good bond ([btleplug#325](https://github.com/deviceplug/btleplug/issues/325)), not a wrong PIN. mesh-client recovers with an early GATT keep-alive, one disconnect/rediscover, and a UUID-targeted WinRT cache warm-up (see [BLE and serial](development/ble-serial.md#sidecar-gatt-btleplug)). Still try **Remove & Re-pair Device**, toggle Windows Bluetooth, and power-cycle the radio; MeshCore desktop (Chrome Web Bluetooth) working on the same PC does not rule this out.
+- **Windows: PIN pairing succeeds, then connect times out** (`Bluetooth connection timed out while opening MeshCore over sidecar GATT` / logs show `gatt connect stage` stuck at `discover_services`, or `Uncached characteristic discovery timed out, falling back to cached mode` → `write characteristic missing` / `Bluetooth stack unresponsive`): this is a WinRT GATT discovery failure after a good bond ([btleplug#325](https://github.com/deviceplug/btleplug/issues/325), [#1528](https://github.com/Colorado-Mesh/mesh-client/issues/1528), [#1571](https://github.com/Colorado-Mesh/mesh-client/issues/1571)), not a wrong PIN. mesh-client recovers with an early GATT keep-alive, a **pre-discover** UUID cache warm-up (`uuid_probe_pre`), a short first discovery budget, one disconnect/rediscover, and a follow-up UUID probe if chars are still missing (see [BLE and serial](development/ble-serial.md#sidecar-gatt-btleplug)). Still try **Remove & Re-pair Device**, toggle Windows Bluetooth, and power-cycle the radio; avoid rapid re-clicks while a connect is in flight. MeshCore desktop (Chrome Web Bluetooth) working on the same PC does not rule this out.
 - **Try in the official MeshCore app first**: success there confirms the radio and companion firmware are healthy, but it does **not** guarantee Mesh Client will connect (Windows GATT discovery can still fail after a good bond — see the PIN-then-timeout bullet above).
 - If Bluetooth fails, try serial (USB) or HTTP as alternatives.
 
 **USB (Serial):**
 
 - The device must be **flashed as Companion USB** (not BLE-only firmware).
+- **"The radio did not answer over USB."** The connect failed without any error detail, most often because the companion handshake got no usable reply (the radio did not answer, or returned an error frame). MeshCore companion firmware comes in separate Bluetooth and USB builds. A radio running the Bluetooth companion build does not answer over USB; connect it over Bluetooth, or flash the **Companion USB** build to use a cable. Repeater and room server firmware does not answer here either, and flashing **Companion USB** replaces that role.
 - If the serial port is not detected, see [Serial port not detected](troubleshooting.md#serial-port-not-detected).
 
 **HTTP (WiFi):**
@@ -135,9 +142,25 @@ The client deduplicates overlapping RF and MQTT hears within **5 minutes** (cros
 - The device must be **flashed as Companion HTTP** (not BLE-only firmware).
 - If `meshtastic.local` is not resolved, see [HTTP / WiFi connection issues](troubleshooting.md#http--wifi-connection-issues).
 
+## MeshCore: Companion or remote CLI failures
+
+<!-- help-topics: log:meshcore-cli -->
+
+**Codes:** Analyze `log:meshcore-cli`.
+
+**Cause**: A MeshCore **companion CLI** (local radio) or **remote CLI** (admin over the mesh) action failed—often permissions, firmware too old, or the radio not answering while disconnected.
+
+**Fix**:
+
+- Confirm the radio is connected on the **Connection** panel before running companion CLI.
+- Companion CLI needs MeshCore companion firmware **v1.18 or newer** (`requiresCliFirmware` in-app when the build is too old).
+- For **remote CLI**, log in with the node’s **admin** password (Repeaters / room admin ACL), and confirm remote CLI is allowed on that node.
+- If a command times out after multi-hop path issues, run **Ping trace** once so a route exists (see [Trace Route or Ping trace times out](#meshcore-trace-route-or-ping-trace-times-out)).
+- Re-try after reconnect; export the Log and quote any `mcL####` codes if it keeps failing.
+
 ## MeshCore: Room server login, posts, and Windows 10
 
-**Minimum Windows**: Mesh-Client (Electron 44) supports **Windows 10 version 1809+** and Windows 11. Windows 10 22H2 is supported; issues reported only on Win10 are usually MeshCore protocol or app regressions, not an unsupported OS. See [System requirements](troubleshooting.md#system-requirements) for the full platform table (including **macOS 13 Ventura+**).
+**Minimum Windows**: Mesh-Client (Electron 45) supports **Windows 10 version 1809+** and Windows 11. Windows 10 22H2 is supported; issues reported only on Win10 are usually MeshCore protocol or app regressions, not an unsupported OS. See [System requirements](troubleshooting.md#system-requirements) for the full platform table (including **macOS 13 Ventura+**).
 
 **Rooms vs Chat**: Official MeshCore room clients use the **Rooms** tab BBS login path. Room-server posts appear there (`SignedPlain` / channel `-2`), **not** in Chat channel pills. Admin traffic sent as normal **channel text** shows in **Chat** only.
 

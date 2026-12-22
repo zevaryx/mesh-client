@@ -3,6 +3,11 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { connectionDriver } from '../lib/drivers/ConnectionDriver';
+import {
+  cancelProtocolRfAutoConnect,
+  isProtocolRfAutoConnectCancelled,
+  resetProtocolRfAutoConnectCancel,
+} from '../lib/protocolRfAutoConnectGate';
 import { MESHTASTIC_POST_REBOOT_RECONNECT_DELAY_MS } from '../lib/timeConstants';
 import { useMeshtasticRuntime } from '../runtime/useMeshtasticRuntime';
 
@@ -41,6 +46,7 @@ describe('useMeshtasticRuntime post-reboot recovery', () => {
   let consoleWarnSpy: ReturnType<typeof vi.spyOn>;
   let connectSpy: ReturnType<typeof vi.spyOn>;
   let getHandleSpy: ReturnType<typeof vi.spyOn>;
+  let getSlotSpy: ReturnType<typeof vi.spyOn>;
   let disconnectSpy: ReturnType<typeof vi.spyOn>;
   let stubDevice: MeshDevice & { emitDeviceStatus: (status: number) => void };
 
@@ -48,16 +54,29 @@ describe('useMeshtasticRuntime post-reboot recovery', () => {
     vi.useFakeTimers();
     stubDevice = createStubDevice() as MeshDevice & { emitDeviceStatus: (status: number) => void };
     consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    connectSpy = vi.spyOn(connectionDriver, 'connect').mockResolvedValue('identity-test');
+    connectSpy = vi
+      .spyOn(connectionDriver, 'connect')
+      .mockResolvedValue({ identityId: 'identity-test', transportId: 't-test' });
     getHandleSpy = vi.spyOn(connectionDriver, 'getHandle').mockReturnValue(stubDevice);
+    getSlotSpy = vi
+      .spyOn(connectionDriver, 'getSlot')
+      .mockImplementation((transportId) =>
+        transportId === 't-test'
+          ? ({ transportId, handle: stubDevice } as unknown as ReturnType<
+              typeof connectionDriver.getSlot
+            >)
+          : undefined,
+      );
     disconnectSpy = vi.spyOn(connectionDriver, 'disconnect').mockResolvedValue(undefined);
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    resetProtocolRfAutoConnectCancel('meshtastic');
     consoleWarnSpy.mockRestore();
     connectSpy.mockRestore();
     getHandleSpy.mockRestore();
+    getSlotSpy.mockRestore();
     disconnectSpy.mockRestore();
   });
 
@@ -135,7 +154,7 @@ describe('useMeshtasticRuntime post-reboot recovery', () => {
   it('connectAutomatic retries serial open once after failure', async () => {
     connectSpy
       .mockRejectedValueOnce(new Error('serial busy'))
-      .mockResolvedValueOnce('identity-test');
+      .mockResolvedValueOnce({ identityId: 'identity-test', transportId: 't-test' });
     const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
     const { result } = renderHook(() => useMeshtasticRuntime());
 
@@ -149,6 +168,25 @@ describe('useMeshtasticRuntime post-reboot recovery', () => {
     expect(debugSpy).toHaveBeenCalledWith(
       '[useMeshtasticRuntime] connectAutomatic serial open failed — retrying once',
     );
+    debugSpy.mockRestore();
+  });
+
+  it('fresh connectAutomatic serial resets a prior manual cancel latch and retries once', async () => {
+    cancelProtocolRfAutoConnect('meshtastic');
+    connectSpy
+      .mockRejectedValueOnce(new Error('serial busy'))
+      .mockResolvedValueOnce({ identityId: 'identity-test', transportId: 't-test' });
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const { result } = renderHook(() => useMeshtasticRuntime());
+
+    const connectPromise = act(async () => {
+      await result.current.connectAutomatic('serial', undefined, 'port-abc');
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await connectPromise;
+
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+    expect(isProtocolRfAutoConnectCancelled('meshtastic')).toBe(false);
     debugSpy.mockRestore();
   });
 });

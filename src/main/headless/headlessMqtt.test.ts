@@ -19,6 +19,8 @@ const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry
 const { registerMqttIpcHandlers } = await import('../ipc/mqtt-handlers');
 const { MQTTManager } = await import('../mqtt-manager');
 const { MeshcoreMqttAdapter } = await import('../meshcore-mqtt-adapter');
+const { MeshcoreMqttPool } = await import('../meshcore-mqtt-pool');
+const { MeshtasticFeedPool } = await import('../meshtastic-mqtt-feed-pool');
 
 const event = {
   senderFrame: { url: HEADLESS_SENDER_URL },
@@ -56,7 +58,7 @@ describe('MQTT on the headless shim', () => {
   const published: string[] = [];
   const pushes: { channel: string; args: unknown[] }[] = [];
   const mqttManager = new MQTTManager();
-  const meshcoreMqttAdapter = new MeshcoreMqttAdapter();
+  const meshcoreMqttPool = new MeshcoreMqttPool();
   const background = { message: vi.fn(), nodeUpdate: vi.fn() };
 
   beforeAll(async () => {
@@ -100,8 +102,9 @@ describe('MQTT on the headless shim', () => {
     });
     registerMqttIpcHandlers({
       mqttManager,
-      meshcoreMqttAdapter,
-      meshcomMqttAdapter: new MeshcoreMqttAdapter(),
+      meshtasticFeedPool: new MeshtasticFeedPool(),
+      meshcoreMqttPool,
+      meshcomMqttAdapter: new MeshcoreMqttAdapter('meshcom'),
       getMainWindow: () => window,
       getTakServerManager: () => null,
       meshtasticBackground: background,
@@ -110,7 +113,7 @@ describe('MQTT on the headless shim', () => {
 
   afterAll(async () => {
     mqttManager.disconnect();
-    meshcoreMqttAdapter.disconnect();
+    meshcoreMqttPool.disconnect();
     await new Promise<void>((resolve) => {
       broker.close(() => {
         resolve();

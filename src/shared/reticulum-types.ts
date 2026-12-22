@@ -87,6 +87,12 @@ export interface ReticulumInterfaceIssueAlert {
    * passkey (TX-char read / SMP) after connect.
    */
   blePairingTimedOut: string[];
+  /**
+   * BLE RNode interface names where connect dropped while the OS PIN dialog
+   * was open (`BLE pairing in progress`). A stack restart is enough; the
+   * interface and OS bond should stay.
+   */
+  blePairingInterrupted?: string[];
   /** Incremented when LXMF path requests fail with transport channel full. */
   transportSaturatedCount: number;
   slowTransportQueryCount: number;
@@ -110,12 +116,7 @@ export interface ReticulumConfigValidateIssue {
   interface_name?: string | null;
   message: string;
   repair_kind?: string | null;
-}
-
-/** Alias — prefer this name when mapping audit/validate issues in shared code. */
-export type ReticulumConfigAuditIssueDto = ReticulumConfigValidateIssue;
-
-/** Result of `reticulum:validateConfig` (bundled sidecar one-shot). */
+} /** Result of `reticulum:validateConfig` (bundled sidecar one-shot). */
 export interface ReticulumConfigValidateResult {
   ok: boolean;
   issues: ReticulumConfigValidateIssue[];
@@ -171,34 +172,19 @@ export function hasReticulumHistory(peer: ReticulumPeer | undefined): peer is Re
   return typeof heard === 'number' && Number.isFinite(heard) && heard > 0;
 }
 
-/**
- * @deprecated Use {@link hasReticulumHistory}. Name historically meant “has last_heard”.
- */
-export const isReticulumContact = hasReticulumHistory;
-
-/** Saved contact for Contacts tab (`is_contact === true`). */
-export function isReticulumSavedContact(peer: ReticulumPeer | undefined): boolean {
-  return peer != null && 'is_contact' in peer && (peer as ReticulumContact).is_contact === true;
-}
-
 /** Sidecar wire row for GET /api/v1/peers */
 export interface ReticulumPeerWireRow {
   destination_hash: string;
   display_name?: string | null;
   hops?: number | null;
   last_seen?: number | null;
+  /** Announcer emission time in Unix seconds (announce.received rows). */
+  emitted?: number | null;
   interface?: string | null;
   path_hash?: string | null;
   via_hash?: string | null;
   public_key?: string | null;
-}
-
-export interface ReticulumTopologyEdge {
-  source: string;
-  target: string;
-}
-
-/** Sidecar wire row for GET /api/v1/packets and WS wire_packet events. */
+} /** Sidecar wire row for GET /api/v1/packets and WS wire_packet events. */
 export interface ReticulumWirePacketRow {
   ts: number;
   direction: string;

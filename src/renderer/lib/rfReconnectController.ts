@@ -10,15 +10,21 @@
  * scheduled attempt N+1 (~30ms later).
  */
 
+import type { MeshProtocol } from '@/shared/meshProtocol';
+
+import { setReconnectProgress } from '../stores/connectionDiagnosticsStore';
+
 export type RfReconnectPhase = 'idle' | 'backoff' | 'opening';
-
-export type RfReconnectDelayResult = 'done' | 'aborted' | 'suspended';
-
 export interface RfReconnectControllerOptions {
   /** Prefix for console.debug lines (e.g. useMeshcoreRuntime). */
   logTag: string;
   /** Optional inject for tests (default queueMicrotask). */
   scheduleMicrotask?: (fn: () => void) => void;
+  /**
+   * Clears this protocol's reconnect progress in the diagnostics store when the cycle ends by
+   * success or cancel. Exhaustion keeps it (the "gave up" badge reads it).
+   */
+  protocol?: MeshProtocol;
 }
 
 export interface RfReconnectLinkLostResult {
@@ -56,7 +62,7 @@ export interface RfReconnectController {
    * Begin an owner attempt (caller increments UI attempt / starts delay).
    * Sets phase=backoff and attemptActive until {@link endAttempt}.
    */
-  beginAttempt(attemptNumber: number): { generation: number };
+  beginAttempt(attemptNumber: number): { generation: number; attemptToken: number };
 
   /** Transition backoff → opening after delay completes. */
   beginOpening(): void;
@@ -64,8 +70,10 @@ export interface RfReconnectController {
   /**
    * End the current owner attempt. If dirty and still reconnecting, returns shouldSchedule
    * so the caller runs exactly one follow-up (Neal flush path).
+   * When `attemptToken` is supplied, stale attempts whose token no longer matches the active
+   * attempt are ignored so they cannot clear a newer attempt's `attemptActive` flag.
    */
-  endAttempt(opts?: { keepReconnecting?: boolean }): {
+  endAttempt(opts?: { keepReconnecting?: boolean; attemptToken?: number }): {
     shouldSchedule: boolean;
     generation: number;
   };
@@ -85,6 +93,9 @@ export function createRfReconnectController(
 ): RfReconnectController {
   const logTag = options.logTag;
   const scheduleMicrotask = options.scheduleMicrotask ?? queueMicrotask;
+  const clearProgress = (): void => {
+    if (options.protocol) setReconnectProgress(options.protocol, null);
+  };
 
   let phase: RfReconnectPhase = 'idle';
   let generation = 0;
@@ -92,7 +103,10 @@ export function createRfReconnectController(
   let isReconnecting = false;
   let dirty = false;
   let attemptActive = false;
+  let attemptTokenSeq = 0;
+  let activeAttemptToken: number | null = null;
   let schedulePending = false;
+  let scheduleToken = 0;
 
   const self: RfReconnectController = {
     get phase() {
@@ -134,43 +148,55 @@ export function createRfReconnectController(
       isReconnecting = false;
       dirty = false;
       attemptActive = false;
+      activeAttemptToken = null;
       attempt = 0;
       phase = 'idle';
       schedulePending = false;
+      scheduleToken += 1;
+      clearProgress();
     },
 
     markSuccess(): void {
       isReconnecting = false;
       dirty = false;
       attemptActive = false;
+      activeAttemptToken = null;
       attempt = 0;
       phase = 'idle';
+      clearProgress();
     },
 
     markExhausted(): void {
       isReconnecting = false;
       dirty = false;
       attemptActive = false;
+      activeAttemptToken = null;
       phase = 'idle';
     },
 
-    beginAttempt(attemptNumber: number): { generation: number } {
+    beginAttempt(attemptNumber: number): { generation: number; attemptToken: number } {
       attempt = attemptNumber;
       attemptActive = true;
+      attemptTokenSeq += 1;
+      activeAttemptToken = attemptTokenSeq;
       phase = 'backoff';
-      return { generation };
+      return { generation, attemptToken: activeAttemptToken };
     },
 
     beginOpening(): void {
       phase = 'opening';
     },
 
-    endAttempt(opts?: { keepReconnecting?: boolean }): {
+    endAttempt(opts?: { keepReconnecting?: boolean; attemptToken?: number }): {
       shouldSchedule: boolean;
       generation: number;
     } {
+      if (opts?.attemptToken !== undefined && opts.attemptToken !== activeAttemptToken) {
+        return { shouldSchedule: false, generation };
+      }
       attemptActive = false;
-      phase = isReconnecting || opts?.keepReconnecting ? 'idle' : 'idle';
+      activeAttemptToken = null;
+      phase = 'idle';
       const keep = opts?.keepReconnecting ?? isReconnecting;
       if (!keep) {
         dirty = false;
@@ -190,7 +216,9 @@ export function createRfReconnectController(
     scheduleOwner(run: () => void): void {
       if (schedulePending) return;
       schedulePending = true;
+      const myScheduleToken = ++scheduleToken;
       scheduleMicrotask(() => {
+        if (myScheduleToken !== scheduleToken) return;
         schedulePending = false;
         if (!isReconnecting) return;
         if (attemptActive) {

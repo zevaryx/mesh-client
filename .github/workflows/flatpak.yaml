@@ -48,6 +48,10 @@ jobs:
 
   # Sidecar is built on bare Ubuntu runners (apt). The flathub-infra Flatpak container is a
   # minimal freedesktopsdk/sdk rootfs with no apt/dnf — host cargo builds cannot install deps there.
+  # Build with cargo-zigbuild pinned to the glibc 2.35 ABI floor: the Flatpak runtime
+  # org.freedesktop.Platform 26.08 ships glibc 2.44, and a plain `cargo build` on the floating
+  # runner links the runner's newer glibc (6.9.0 AppImage regression, GLIBC_2.43). See
+  # docs/ci-cd.md#linux-sidecar-glibc.
   reticulum-sidecar:
     name: Reticulum sidecar (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -75,13 +79,29 @@ jobs:
         with:
           targets: ${{ matrix.cargo_target }}
 
+      # Zig + cargo-zigbuild: glibc ABI floor (docs/ci-cd.md#linux-sidecar-glibc).
+      # Pin exact reviewed versions (do not float `latest`) so Flatpak payloads cannot
+      # silently pull an unreviewed toolchain. Bump both deliberately after review.
+      - name: Setup Zig
+        # mlugg/setup-zig v2.2.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.15.1
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --version 0.24.1 --locked
+
       - name: Install Reticulum sidecar Linux build deps
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: bash scripts/ci-apt-install.sh libdbus-1-dev pkg-config
 
       - name: Build Reticulum sidecar for Flatpak payload
         working-directory: reticulum-sidecar
         run: |
-          cargo build --release --target "${{ matrix.cargo_target }}" \
+          set -euo pipefail
+          zig_target="$(
+            node "${GITHUB_WORKSPACE}/scripts/check-reticulum-sidecar-glibc.mjs" \
+              --zig-target "${{ matrix.cargo_target }}"
+          )"
+          cargo zigbuild --release --target "${zig_target}" \
             --features rns-stack,rns-ble,rns-rnode-tcp
           install -Dm755 \
             "target/${{ matrix.cargo_target }}/release/mesh-client-reticulum" \
@@ -89,6 +109,12 @@ jobs:
           # tar preserves Unix execute bits that raw artifact uploads discard.
           tar -cf "${GITHUB_WORKSPACE}/mesh-client-reticulum-${{ matrix.arch }}.tar" \
             -C "${GITHUB_WORKSPACE}/resources/reticulum-sidecar" mesh-client-reticulum
+
+      # Fail closed if zigbuild/plain cargo raised the glibc ABI above the shared floor.
+      - name: Assert Linux sidecar glibc floor
+        run: >
+          node scripts/check-reticulum-sidecar-glibc.mjs
+          resources/reticulum-sidecar/mesh-client-reticulum
 
       # actions/upload-artifact v7.0.2
 
@@ -111,8 +137,8 @@ jobs:
       contents: read
     env:
       FLATPAK_BUILDER_IMAGE:
-        "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08@sha256:\
-        66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc"
+        "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:\
+        4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60"
     strategy:
       fail-fast: false
       matrix:
@@ -122,8 +148,8 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     container:
-      image: "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08@sha256:\
-        66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc"
+      image: "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:\
+        4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60"
       options: --privileged
 
     steps:
@@ -261,25 +287,27 @@ jobs:
 
           flatpak run --branch=stable --command=sh org.coloradomesh.MeshClient -c \
             'test -x /app/lib/mesh-client/electron/electron;
-            test -x /app/lib/mesh-client/resources/reticulum-sidecar/mesh-client-reticulum'
+            test -x /app/lib/mesh-client/resources/reticulum-sidecar/mesh-client-reticulum;
+            /app/lib/mesh-client/resources/reticulum-sidecar/mesh-client-reticulum --help >/dev/null'
 
+          smoke_log="$(mktemp "${RUNNER_TEMP:-/tmp}/flatpak-smoke.XXXXXX")"
+          trap 'rm -f "$smoke_log"' EXIT
           set +e
-          out=$(dbus-run-session xvfb-run -a timeout 20s flatpak run --branch=stable org.coloradomesh.MeshClient 2>&1)
+          # The flathub-infra builder container runs as uid 0, and the wrapper refuses a
+          # root launch instead of silently dropping Chromium's sandbox. This smoke is the
+          # one place that opts in explicitly (same switch users have in troubleshooting).
+          dbus-run-session xvfb-run -a timeout 20s \
+            flatpak run --env=MESH_CLIENT_NO_SANDBOX=1 --branch=stable \
+            org.coloradomesh.MeshClient >"$smoke_log" 2>&1
           code=$?
           set -e
-          printf '%s\n' "$out"
-          echo "$out" | grep -q 'mesh-client: missing' && exit 1
-          echo "$out" | grep -qi 'No usable sandbox' && exit 1
-          echo "$out" | grep -qi 'zypak-wrapper: line' && exit 1
-          # 124 = timeout (app stayed alive long enough); other exits may occur on teardown
-          if [ "$code" -eq 124 ]; then
-            exit 0
-          fi
-          # Immediate wrapper/zypak failure usually exits in under 2s with code 1
-          if [ "$code" -eq 1 ] && [ "$(printf '%s' "$out" | wc -c)" -lt 200 ]; then
-            echo "Flatpak launch failed immediately (exit $code)" >&2
-            exit 1
-          fi
+          cat "$smoke_log"
+          # Pass/fail rule lives in scripts/flatpak-smoke-verdict.mjs so pre-commit can
+          # unit-test it. 124 = the app stayed alive for the full 20s window; any other
+          # exit code (0 from an early exit, 1, or signal deaths like 133/139) or a known
+          # fatal in the output (root-without-no-sandbox, unusable sandbox, missing files)
+          # fails closed.
+          node scripts/flatpak-smoke-verdict.mjs --exit-code "$code" --log "$smoke_log"
 
       # Test (dispatch) only: stamp downloadable basename with -run{N}. Tag releases stay clean.
       - name: Rename test Flatpak bundle with run number
@@ -367,8 +395,8 @@ jobs:
       id-token: write
     env:
       FLATPAK_BUILDER_IMAGE:
-        "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08@sha256:\
-        66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc"
+        "ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:\
+        4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60"
 
     steps:
       - name: Require exact semver release tag

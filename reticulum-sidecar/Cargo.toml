@@ -4,18 +4,20 @@ version = "0.1.0"
 edition = "2024"
 description = "Headless Reticulum/LXMF daemon for mesh-client"
 license = "AGPL-3.0-or-later"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [[bin]]
 name = "mesh-client-reticulum"
 path = "src/main.rs"
 
+# Optional rngit embedding is enabled by rns-stack so stub builds stay light.
 [features]
 default = []
 # Full stack: requires the repo-local overlay workspace at ../.rsstack/rsReticulum,
 # ../.rsstack/rsLXMF, ../.rsstack/rsNomad, ../.rsstack/rsLXST, and ../.rsstack/lrgp-rs
 # (provisioned by scripts/clone-ratspeak-stack.sh).
 rns-stack = [
+    "dep:rngit",
     "dep:rns-runtime",
     "dep:lxmf-core",
     "dep:nomad-core",
@@ -37,7 +39,10 @@ rns-serial = ["rns-runtime/serial"]
 rns-ble = ["rns-runtime/ble", "dep:rns-interface", "rns-interface/ble", "gatt-ble"]
 rns-rnode-tcp = ["rns-runtime/rnode-tcp"]
 # App-wide Meshtastic/MeshCore GATT via btleplug (also pulled in by rns-ble).
-gatt-ble = ["dep:btleplug", "dep:btleplug_win"]
+gatt-ble = ["dep:btleplug", "dep:btleplug_win", "gatt-bluez"]
+# Compile-only feature for the Linux BlueZ pairing module. Used by the cross-target pre-commit
+# check so `linux_pairing.rs` type-checks on non-Linux hosts without btleplug's libdbus dependency.
+gatt-bluez = ["dep:bluer"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -74,6 +79,20 @@ zeroize = { version = "1", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
+
+[dependencies.rngit]
+git = "https://github.com/rettui-dev/rngit-rs"
+tag = "v0.5.0"
+default-features = false
+features = ["reticulum"]
+optional = true
+
+# rngit v0.5.0 pins official ratspeak/rsReticulum; map its git source onto our
+# overlay workspace (RS_RETICULUM_PIN v1.6.1) so one rns-runtime/rns-identity
+# instance serves both client and host.
+[patch."https://github.com/ratspeak/rsReticulum"]
+rns-runtime = { path = "../.rsstack/rsReticulum/crates/rns-runtime" }
+rns-identity = { path = "../.rsstack/rsReticulum/crates/rns-identity" }
 
 [dependencies.rns-runtime]
 package = "rns-runtime"
@@ -144,9 +163,15 @@ path = "../.rsstack/rsReticulum/crates/rns-crypto"
 optional = true
 
 [dependencies.rusqlite]
-version = "0.32"
+# Match lrgp-rs so both crates share one libsqlite3-sys (links = "sqlite3").
+version = "0.43"
 features = ["bundled"]
 optional = true
+
+# Faster local `cargo test` / clippy compile; release profile stays default.
+[profile.dev]
+incremental = true
+split-debuginfo = "unpacked"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -176,7 +201,16 @@ case_sensitive_file_extension_comparisons = "allow"
 btleplug = { version = "0.11", optional = true }
 libc = "0.2"
 
+# Linux in-app pairing + unbond over BlueZ D-Bus (Flatpak-safe; no bluetoothctl). Same
+# version/features rns-interface already uses for `rns-ble`; only built with `gatt-ble`, so the
+# stub build (no libdbus-1-dev) never links it.
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd"], optional = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-btleplug_win = { package = "btleplug", version = "0.13.5", optional = true }
+btleplug_win = { package = "btleplug", version = "0.13.6", optional = true }
 windows = { version = "0.58", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# COM port enumeration for the Pick device dialog. `serialport` is already in the
+# dependency graph via `rns-interface/serial`; wiring it here adds no new crates.
+serialport = { version = "4", default-features = false }

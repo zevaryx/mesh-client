@@ -5,7 +5,8 @@
 # Tests: staged-only related Vitest via scripts/precommit-tests.mjs.
 # Full Vitest suite runs on PRs (tests.yaml). Green pre-commit ≠ green CI.
 
-# Ensure locally installed tooling (e.g. `actionlint`) is on PATH.
+# Ensure legacy locally installed tooling is on PATH. actionlint now comes from
+# `pnpm install` (github-actionlint), so this is only for leftover local binaries.
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ -d "$REPO_ROOT/.githooks/bin" ]; then
   export PATH="$REPO_ROOT/.githooks/bin:$PATH"
@@ -19,18 +20,38 @@ fail() {
 # Capture paths already staged so we only re-stage those after format. Using
 # git add -u would stage every tracked modification and sweep in unstaged WIP.
 STAGED_LIST=$(mktemp)
-trap 'rm -f "$STAGED_LIST"' EXIT
+# Deletion-aware list for gates whose inputs can be removed (e.g. Semgrep rules).
+STAGED_ALL_LIST=$(mktemp)
+cleanup() {
+  if [ -n "${STAGED_LIST:-}" ]; then rm -f "$STAGED_LIST"; fi
+  if [ -n "${STAGED_ALL_LIST:-}" ]; then rm -f "$STAGED_ALL_LIST"; fi
+  if [ -n "${PRETTIER_LIST:-}" ]; then rm -f "$PRETTIER_LIST"; fi
+  if [ -n "${MARKDOWN_LIST:-}" ]; then rm -f "$MARKDOWN_LIST"; fi
+  if [ -n "${ESLINT_LIST:-}" ]; then rm -f "$ESLINT_LIST"; fi
+  if [ -n "${OXLINT_LIST:-}" ]; then rm -f "$OXLINT_LIST"; fi
+  if [ -n "${SEMGREP_LIST:-}" ]; then rm -f "$SEMGREP_LIST"; fi
+}
+trap cleanup EXIT
 git diff --cached --name-only --diff-filter=ACM > "$STAGED_LIST" || fail 'git diff --cached (staged file list)'
+git diff --cached --no-renames --name-only --diff-filter=ACMRD > "$STAGED_ALL_LIST" || fail 'git diff --cached (staged+deleted file list)'
 
 # Amend with an empty index still rewrites HEAD — lint/format the commit's files.
-if [ ! -s "$STAGED_LIST" ]; then
+# Only fall back when both lists are empty; a deletion-only index has an empty
+# formatting list but a non-empty deletion-aware list that must survive.
+if [ ! -s "$STAGED_LIST" ] && [ ! -s "$STAGED_ALL_LIST" ]; then
   if git rev-parse --verify HEAD > /dev/null 2>&1; then
     git diff-tree --no-commit-id --name-only -r HEAD > "$STAGED_LIST" 2> /dev/null || true
+    cp "$STAGED_LIST" "$STAGED_ALL_LIST"
   fi
 fi
 
 staged_match() {
   grep -qE "$1" "$STAGED_LIST" 2> /dev/null
+}
+
+# Matches added, modified, renamed, or deleted staged paths.
+staged_all_match() {
+  grep -qE "$1" "$STAGED_ALL_LIST" 2> /dev/null
 }
 
 # If dependency manifests changed, ensure local node_modules matches lockfile
@@ -74,7 +95,6 @@ skip_manifest_only() {
 if [ -s "$STAGED_LIST" ]; then
   # Format staged files in one Prettier process (avoids per-file node SIGKILL under memory pressure).
   PRETTIER_LIST=$(mktemp)
-  trap 'rm -f "$STAGED_LIST" "$PRETTIER_LIST"' EXIT
   while IFS= read -r f || [ -n "$f" ]; do
     [ -n "$f" ] || continue
     [ -e "$f" ] || continue
@@ -88,7 +108,6 @@ if [ -s "$STAGED_LIST" ]; then
 
   # Lint only staged .md files
   MARKDOWN_LIST=$(mktemp)
-  trap 'rm -f "$STAGED_LIST" "$PRETTIER_LIST" "$MARKDOWN_LIST"' EXIT
   while IFS= read -r f || [ -n "$f" ]; do
     case "$f" in
       *.md)
@@ -100,6 +119,12 @@ if [ -s "$STAGED_LIST" ]; then
 
   if [ -s "$MARKDOWN_LIST" ]; then
     xargs -0 pnpm exec markdownlint-cli2 < "$MARKDOWN_LIST" || fail 'markdownlint-cli2'
+  fi
+
+  # `format:check` in CI runs sort-package-json --check; run it here too so a
+  # manifest ordering failure is not discovered only after push.
+  if staged_match '^package\.json$'; then
+    pnpm exec sort-package-json --check package.json || fail 'sort-package-json --check'
   fi
 
   if [ "$deps_changed" -eq 1 ]; then
@@ -122,7 +147,6 @@ fi
 
 # ESLint: staged JS/TS only with cache (CI still runs full `pnpm run lint`).
 ESLINT_LIST=$(mktemp)
-trap 'rm -f "$STAGED_LIST" "$MARKDOWN_LIST" "$ESLINT_LIST"' EXIT
 : > "$ESLINT_LIST"
 if [ -s "$STAGED_LIST" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
@@ -135,20 +159,57 @@ if [ -s "$STAGED_LIST" ]; then
   done < "$STAGED_LIST"
 fi
 if [ -s "$ESLINT_LIST" ]; then
-  # Batch argv safely (preserve spaces/quotes; `--` blocks option-like paths).
+  # One ESLint process over the full staged list (type-aware program loads once).
+  # Concurrency 2 + 8GB heap matches CI/release local lint memory policy.
   (
     set --
     while IFS= read -r f || [ -n "$f" ]; do
       set -- "$@" "$f"
-      if [ "$#" -eq 50 ]; then
-        pnpm exec eslint --cache --max-warnings 0 --no-warn-ignored -- "$@" || exit 1
-        set --
-      fi
     done < "$ESLINT_LIST"
-    [ "$#" -eq 0 ] || pnpm exec eslint --cache --max-warnings 0 --no-warn-ignored -- "$@"
+    [ "$#" -eq 0 ] || NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=8192}" \
+      pnpm exec eslint --cache --concurrency 2 --max-warnings 0 --no-warn-ignored -- "$@"
   ) || fail 'eslint (staged)'
 else
   printf 'pre-commit: skip eslint (no staged JS/TS)\n' >&2
+fi
+
+# Lint toolchain/dependency changes can surface new errors in untouched files; lint the whole
+# repo with the CI config when manifests, lockfile, or TS/ESLint config are staged.
+if staged_match '^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|eslint\.config\.mjs|eslint\.ci\.config\.mjs|tsconfig[^/]*\.json)$'; then
+  (
+    NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=8192}" \
+      pnpm exec eslint . --max-warnings 0 --config eslint.ci.config.mjs --no-warn-ignored --concurrency 2
+  ) || fail 'eslint (full repo after lint toolchain change)'
+else
+  printf 'pre-commit: skip full-repo eslint (no lint toolchain paths staged)\n' >&2
+fi
+
+# Oxlint: fast second pass on staged JS/TS. Rule severities (correctness +
+# suspicious as errors) and vendor ignores live in .oxlintrc.json.
+if [ "$manifest_only" -eq 0 ] && [ -s "$STAGED_LIST" ]; then
+  OXLINT_LIST=$(mktemp)
+  : > "$OXLINT_LIST"
+  while IFS= read -r f || [ -n "$f" ]; do
+    case "$f" in
+      *.js | *.jsx | *.mjs | *.cjs | *.ts | *.tsx | *.mts | *.cts)
+        [ -e "$f" ] || continue
+        printf '%s\n' "$f" >> "$OXLINT_LIST"
+        ;;
+    esac
+  done < "$STAGED_LIST"
+  if [ -s "$OXLINT_LIST" ]; then
+    (
+      set --
+      while IFS= read -r f || [ -n "$f" ]; do
+        set -- "$@" "$f"
+      done < "$OXLINT_LIST"
+      [ "$#" -eq 0 ] || pnpm exec oxlint --quiet -- "$@"
+    ) || fail 'oxlint (staged)'
+  else
+    printf 'pre-commit: skip oxlint (no staged JS/TS)\n' >&2
+  fi
+else
+  skip_manifest_only 'oxlint'
 fi
 
 pnpm run typecheck || fail 'pnpm run typecheck'
@@ -159,13 +220,25 @@ else
   printf 'pre-commit: skip typecheck:strict-shared (no src/shared or tsconfig.strict.json staged)\n' >&2
 fi
 
+# Always-on independent scanners in a bounded parallel wave (after typecheck;
+# not overlapped with type-aware ESLint / fallow). Manifest-only keeps licenses.
 if [ "$manifest_only" -eq 0 ]; then
-  pnpm run check:electron-security || fail 'pnpm run check:electron-security'
+  node "$REPO_ROOT/scripts/run-precommit-checks.mjs" || fail 'precommit-checks (always-on scanners)'
 else
-  skip_manifest_only 'check:electron-security'
+  skip_manifest_only 'always-on scanners (electron-security, log-*, xss, …)'
+  pnpm run check:licenses || fail 'pnpm run check:licenses'
 fi
 
-if staged_match '^(flatpak/|org\.coloradomesh\.MeshClient\.yml|package\.json|scripts/check-flatpak\.mjs|scripts/sync-flatpak-electron)'; then
+# CI apt bootstrap: catch format/path regressions in the official-Ubuntu-only
+# helper before pushes; GitHub-hosted workflow failures are otherwise only
+# visible after the PR is opened.
+if staged_match '^(scripts/ci-apt-install\.(sh|test\.mjs)|\.github/actions/setup-release-toolchain/action\.yaml|\.github/workflows/(e2e[^/]*|tests|reticulum-sidecar|flatpak|cut-release)\.ya?ml)$'; then
+  pnpm run check:ci-apt-install || fail 'pnpm run check:ci-apt-install'
+else
+  printf 'pre-commit: skip check:ci-apt-install (no CI apt/install workflow paths staged)\n' >&2
+fi
+
+if staged_match '^(flatpak/|org\.coloradomesh\.MeshClient\.yml|\.github/workflows/flatpak\.yaml|package\.json|scripts/check-flatpak\.mjs|scripts/sync-flatpak-electron)'; then
   # Bumping packageManager without the vendored pnpm pin fails the offline Flatpak
   # build, so re-pin from package.json and re-stage before verifying.
   if staged_match '^package\.json$'; then
@@ -177,15 +250,6 @@ if staged_match '^(flatpak/|org\.coloradomesh\.MeshClient\.yml|package\.json|scr
   pnpm run check:flatpak || fail 'pnpm run check:flatpak'
 else
   printf 'pre-commit: skip check:flatpak (no flatpak-related paths staged)\n' >&2
-fi
-
-if [ "$manifest_only" -eq 0 ]; then
-  pnpm run check:log-injection || fail 'pnpm run check:log-injection'
-  pnpm run check:log-service-sinks || fail 'pnpm run check:log-service-sinks'
-  pnpm run check:codeql-extensions || fail 'pnpm run check:codeql-extensions'
-  pnpm run check:insecure-temp-files || fail 'pnpm run check:insecure-temp-files'
-else
-  skip_manifest_only 'check:log-injection, check:log-service-sinks, check:codeql-extensions, check:insecure-temp-files'
 fi
 
 if staged_match '^(src/main/database\.ts|src/main/db-schema-sync\.ts|src/main/db-compat\.ts|scripts/check-db-migrations\.mjs)'; then
@@ -206,6 +270,18 @@ if staged_match '^(src/shared/electron-api\.types\.ts|src/preload/|src/main/inde
   pnpm run check:ipc-contract || fail 'pnpm run check:ipc-contract'
 else
   printf 'pre-commit: skip check:ipc-contract (no IPC contract paths staged)\n' >&2
+fi
+
+if staged_all_match '^(docs/troubleshooting|docs/log-analysis\.md|src/shared/helpTopics|scripts/generate-help-topics)'; then
+  pnpm run check:help-topics || fail 'pnpm run check:help-topics'
+else
+  printf 'pre-commit: skip check:help-topics (no help-topic or troubleshooting docs paths staged)\n' >&2
+fi
+
+if staged_match '^(docs/log-message-codes\.md|src/shared/logMessageIds\.ts|src/shared/logMessageHelpMap\.ts|scripts/generate-log-message-codes)'; then
+  pnpm run check:log-message-codes || fail 'pnpm run check:log-message-codes'
+else
+  printf 'pre-commit: skip check:log-message-codes (no log-message-codes paths staged)\n' >&2
 fi
 
 if staged_match '^(reticulum-sidecar/src/stack/config\.rs|src/renderer/lib/reticulum/reticulumInterfaceMode\.ts|scripts/check-reticulum-interface-modes\.mjs)'; then
@@ -234,10 +310,18 @@ else
 fi
 
 if command -v cargo > /dev/null 2>&1; then
-  if staged_match '^(reticulum-sidecar/|scripts/check-reticulum-sidecar\.sh|scripts/clone-ratspeak-stack\.sh|scripts/check-rsnomad\.sh)'; then
+  if staged_match '^(reticulum-sidecar/|scripts/check-reticulum-sidecar\.sh|scripts/check-ratspeak-overlays\.sh|scripts/clone-ratspeak-stack\.sh|scripts/check-rsnomad\.sh)'; then
     pnpm run check:reticulum-sidecar || fail 'pnpm run check:reticulum-sidecar'
+    pnpm run check:ratspeak-overlays || fail 'pnpm run check:ratspeak-overlays'
   else
     printf 'pre-commit: skip check:reticulum-sidecar (no sidecar paths staged)\n' >&2
+  fi
+  # `linux_pairing.rs` is Linux-only, so the macOS sidecar check above never compiles it.
+  # Cross-target type-check it (and its tests) when the module or its feature set changes.
+  if staged_match '^(reticulum-sidecar/src/gatt/linux_pairing\.rs|reticulum-sidecar/Cargo\.toml|scripts/check-linux-pairing-rust\.sh)$'; then
+    pnpm run check:linux-pairing-rust || fail 'pnpm run check:linux-pairing-rust'
+  else
+    printf 'pre-commit: skip check:linux-pairing-rust (no Linux pairing paths staged)\n' >&2
   fi
   if staged_match '^(reticulum-sidecar/Cargo\.(toml|lock)|scripts/check-(rust-)?licenses\.mjs|scripts/clone-ratspeak-stack\.sh)$'; then
     pnpm run check:rust-licenses || fail 'pnpm run check:rust-licenses'
@@ -249,33 +333,41 @@ else
 fi
 
 if [ "$manifest_only" -eq 0 ]; then
-  pnpm run check:console-log || fail 'pnpm run check:console-log'
-  pnpm run check:silent-catches || fail 'pnpm run check:silent-catches'
-  pnpm run check:log-ids || fail 'pnpm run check:log-ids'
+  # Semgrep is a local-only tool by policy (CI and release never install it, see
+  # scripts/requirements-semgrep.txt). Rule-fixture validation and the staged scan
+  # only matter when code or Semgrep inputs are staged, so docs-only automation
+  # commits (e.g. `docs: update third-party licenses` from a workflow) never need it.
+  SEMGREP_RULES_CHANGED=0
+  if staged_all_match '^(\.semgrep\.yml$|scripts/semgrep-tests/|scripts/check-semgrep|scripts/lib/semgrep)'; then
+    SEMGREP_RULES_CHANGED=1
+  fi
   # Semgrep: scan only staged JS/TS/JSX/MJS/CJS/TSX/CTS/MTS files.
-  # Falls back to no-op when no code is staged, so manifest-only commits keep their green.
+  # Falls back to no-op when no code is staged, so docs-only commits keep their green.
   SEMGREP_LIST=$(mktemp)
-  trap 'rm -f "$STAGED_LIST" "$MARKDOWN_LIST" "$ESLINT_LIST" "$SEMGREP_LIST"' EXIT
   : > "$SEMGREP_LIST"
   if [ -s "$STAGED_LIST" ]; then
     while IFS= read -r f || [ -n "$f" ]; do
       case "$f" in
-        *.js | *.jsx | *.mjs | *.cjs | *.ts | *.tsx | *.mts | *.cts)
+        *.js | *.jsx | *.mjs | *.cjs | *.ts | *.tsx | *.mts | *.cts | *.rs)
           [ -e "$f" ] || continue
           printf '%s\n' "$f" >> "$SEMGREP_LIST"
           ;;
       esac
     done < "$STAGED_LIST"
   fi
+  # Validate .semgrep.yml against its annotated fixtures (local-only, like check:semgrep).
+  if [ -s "$SEMGREP_LIST" ] || [ "$SEMGREP_RULES_CHANGED" -eq 1 ]; then
+    pnpm run check:semgrep-rules || fail 'pnpm run check:semgrep-rules'
+  else
+    printf 'pre-commit: skip check:semgrep-rules (no staged code or Semgrep rule changes)\n' >&2
+  fi
+  # One Semgrep invocation over the full staged list (two internal passes stay in
+  # check-semgrep.mjs: custom .semgrep.yml then community packs).
   if [ -s "$SEMGREP_LIST" ]; then
     (
       set --
       while IFS= read -r f || [ -n "$f" ]; do
         set -- "$@" "$f"
-        if [ "$#" -eq 50 ]; then
-          pnpm run check:semgrep -- "$@" || exit 1
-          set --
-        fi
       done < "$SEMGREP_LIST"
       [ "$#" -eq 0 ] || pnpm run check:semgrep -- "$@"
     ) || fail 'semgrep (staged)'
@@ -283,19 +375,33 @@ if [ "$manifest_only" -eq 0 ]; then
     printf 'pre-commit: skip semgrep (no staged JS/TS)\n' >&2
   fi
 
-  pnpm run check:url-hostname-sanitization || fail 'pnpm run check:url-hostname-sanitization'
-  pnpm run check:xss-patterns || fail 'pnpm run check:xss-patterns'
-  pnpm run check:protocol-string-gates || fail 'pnpm run check:protocol-string-gates'
-  pnpm run check:log-panel-filter || fail 'pnpm run check:log-panel-filter'
+  # ast-grep: structural rules under rules/ (pinned devDependency, Rust-fast).
+  # These rules existed but no hook ran them, so regressions went to review bots.
+  if [ -s "$SEMGREP_LIST" ]; then
+    (
+      set --
+      while IFS= read -r f || [ -n "$f" ]; do
+        [ -e "$f" ] || continue
+        set -- "$@" "$f"
+      done < "$SEMGREP_LIST"
+      [ "$#" -eq 0 ] || pnpm exec ast-grep scan "$@"
+    ) || fail 'ast-grep scan (staged)'
+  else
+    printf 'pre-commit: skip ast-grep (no staged JS/TS)\n' >&2
+  fi
+
+  if staged_match 'src/renderer/(lib/(connectionParityMatrix|loraRfReconnect|rfReconnect)|runtime/use(Meshtastic|Meshcore|Meshcom|Reticulum)Runtime|components/ConnectionPanel)'; then
+    pnpm run check:connection-parity || fail 'pnpm run check:connection-parity'
+  fi
   if staged_match 'src/renderer/locales/en/translation\.json'; then
     pnpm run check:i18n || fail 'pnpm run check:i18n'
   else
     pnpm run check:i18n:branch || fail 'pnpm run check:i18n:branch'
   fi
+  pnpm exec fallow audit --type-aware --staged --quiet || fail 'fallow audit'
 else
-  skip_manifest_only 'check:console-log, check:silent-catches, check:log-ids, check:semgrep, check:url-hostname-sanitization, check:xss-patterns, check:protocol-string-gates, check:log-panel-filter, check:i18n:branch'
+  skip_manifest_only 'check:semgrep, ast-grep, check:connection-parity, check:i18n:branch, fallow'
 fi
-pnpm run check:licenses || fail 'pnpm run check:licenses'
 
 # Audit only when dependency manifests change (CI / release still audit as configured).
 if [ "$deps_changed" -eq 1 ]; then
@@ -305,7 +411,7 @@ else
 fi
 
 if staged_match '^\.github/workflows/'; then
-  actionlint || fail 'actionlint'
+  pnpm exec github-actionlint || fail 'github-actionlint'
 fi
 if staged_match '\.(ya?ml)$'; then
   yamllint -f github -s . || fail 'yamllint'

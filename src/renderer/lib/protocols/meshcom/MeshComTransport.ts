@@ -3,22 +3,28 @@
  */
 
 import { formatHostForSocket, parseConnectHostPort } from '@/shared/connectHost';
-import { MESHCOM_KISS_TCP_PORT, MESHCOM_SERIAL_BAUD } from '@/shared/meshcomConstants';
+import {
+  MESHCOM_KISS_TCP_PORT,
+  MESHCOM_NETCONSOLE_PORT,
+  MESHCOM_SERIAL_BAUD,
+} from '@/shared/meshcomConstants';
 
 import { connectGattWithScanBusyRetry } from '../../bleReconnectHelper';
 import { closeSerialPortIfOpen } from '../../connection';
 import { encodeMeshcomBleCommand, MESHCOM_BLE_HELLO } from '../../meshcom/meshcomBleFrame';
+import { encodeMeshcomSerialLine } from '../../meshcom/meshcomSerial';
+import { runMeshcomTcpAuth } from '../../meshcom/meshcomTcpAuth';
 import { createSerializedWritableStream } from '../../meshtastic/meshtasticTransportLossDetection';
 import { noteSerialTransportLoss } from '../../serialDeliveryHealth';
 import {
   logLoraSerialConnectedSnapshot,
-  releaseConflictingSerialSessions,
+  withExclusiveSerialPortClaim,
 } from '../../serialPortClaim';
 import { openSerialPortWithTimeout } from '../../serialPortRecovery';
 import { persistSerialPortIdentity } from '../../serialPortSignature';
 import type { TransportParams } from '../../types';
 
-export type MeshComTransportKind = 'udp' | 'tcp' | 'serial' | 'ble';
+export type MeshComTransportKind = 'udp' | 'tcp' | 'netconsole' | 'serial' | 'ble';
 
 export interface MeshComConnection {
   readonly transport: MeshComTransportKind;
@@ -27,9 +33,32 @@ export interface MeshComConnection {
   onData: ((bytes: Uint8Array) => void) | null;
   /** Invoked when the underlying IPC bridge reports disconnect. */
   onDisconnected: (() => void) | null;
+  /**
+   * Remove this connection's IPC listeners and queued bytes without closing a
+   * socket another open still uses.
+   */
+  releaseLocal?(): void;
   close(): Promise<void>;
   /** Live Web Serial port for this session (serial transport only). */
   getSerialPort?(): SerialPort | null;
+}
+
+/** Thrown when auto serial open cannot use a granted port and must not open the picker. */
+export const MESHCOM_SERIAL_NEEDS_RESELECT = 'MeshCom serial port needs reselect';
+
+/** True when serial auto-open failed because a user must pick the port again. */
+export function isMeshcomSerialNeedsReselectError(err: unknown): boolean {
+  const message =
+    typeof err === 'string'
+      ? err
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String(err.message)
+        : '';
+  return (
+    message.includes(MESHCOM_SERIAL_NEEDS_RESELECT) ||
+    /Must be handling a user gesture/i.test(message) ||
+    /No port selected by the user/i.test(message)
+  );
 }
 
 export interface MeshComConnectionParams {
@@ -38,6 +67,13 @@ export interface MeshComConnectionParams {
   peripheralId?: string;
   /** Gesture-free serial reconnect: Chromium portId or USB signature hint. */
   portSignature?: string | null;
+  /**
+   * When false, do not call `navigator.serial.requestPort()` (auto-reconnect / auto-connect).
+   * Default true (manual Connect may show the picker).
+   */
+  allowPortPicker?: boolean;
+  /** Node `--passwd` for KISS auth / NET Console HMAC (empty = open access). */
+  authPassword?: string;
 }
 
 function toUint8Array(bytes: Uint8Array | number[]): Uint8Array {
@@ -57,73 +93,231 @@ function releaseCleanupFns(fns: (() => void)[]): void {
   fns.length = 0;
 }
 
-class IpcUdpConnection implements MeshComConnection {
-  readonly transport = 'udp' as const;
-  onData: ((bytes: Uint8Array) => void) | null = null;
-  onDisconnected: (() => void) | null = null;
-  private cleanupFns: (() => void)[] = [];
+/** Ceiling on frames buffered before `Protocol.subscribe` attaches `onData`. */
+const MAX_PENDING_INBOUND_FRAMES = 512;
 
-  constructor(private readonly host: string) {}
-
-  async connect(): Promise<void> {
-    const offData = window.electronAPI.meshcom.udp.onData((bytes) => {
-      const frame = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      this.onData?.(frame);
-    });
-    const offDisc = window.electronAPI.meshcom.udp.onDisconnected(() => {
-      this.onDisconnected?.();
-    });
-    this.cleanupFns = [offData, offDisc];
-    await window.electronAPI.meshcom.udp.connect(this.host);
+function pushBoundedPendingFrame(queue: Uint8Array[], frame: Uint8Array): void {
+  if (queue.length >= MAX_PENDING_INBOUND_FRAMES) {
+    queue.shift();
   }
-
-  async write(bytes: Uint8Array | number[]): Promise<void> {
-    await window.electronAPI.meshcom.udp.write(Array.from(toUint8Array(bytes)));
-  }
-
-  async close(): Promise<void> {
-    releaseCleanupFns(this.cleanupFns);
-    await window.electronAPI.meshcom.udp.disconnect();
-  }
+  queue.push(frame);
 }
 
-class IpcKissTcpConnection implements MeshComConnection {
-  readonly transport = 'tcp' as const;
-  onData: ((bytes: Uint8Array) => void) | null = null;
+/** Shared TCP (KISS / NET Console) auth + inbound delivery with pre-onData leftover queue. */
+abstract class IpcMeshcomTcpConnectionBase implements MeshComConnection {
+  abstract readonly transport: 'tcp' | 'netconsole';
+  private _onData: ((bytes: Uint8Array) => void) | null = null;
   onDisconnected: (() => void) | null = null;
-  private cleanupFns: (() => void)[] = [];
+  protected cleanupFns: (() => void)[] = [];
+  protected authGate = false;
+  private authHandler: ((bytes: Uint8Array) => void) | null = null;
+  private authAbort: AbortController | null = null;
+  /** Raw bytes after auth OK, held until the protocol installs `onData`. */
+  private pendingInbound: Uint8Array[] = [];
 
   constructor(
-    private readonly host: string,
-    private readonly port: number,
+    protected readonly host: string,
+    protected readonly port: number,
+    protected readonly authPassword: string,
   ) {}
 
-  async connect(): Promise<void> {
+  get onData(): ((bytes: Uint8Array) => void) | null {
+    return this._onData;
+  }
+
+  set onData(handler: ((bytes: Uint8Array) => void) | null) {
+    this._onData = handler;
+    if (!handler || this.pendingInbound.length === 0) return;
+    const queued = this.pendingInbound;
+    this.pendingInbound = [];
+    for (const chunk of queued) {
+      handler(chunk);
+    }
+  }
+
+  protected deliverInbound(frame: Uint8Array): void {
+    if (this.authGate) {
+      this.authHandler?.(frame);
+      return;
+    }
+    if (this._onData) {
+      this._onData(frame);
+      return;
+    }
+    pushBoundedPendingFrame(this.pendingInbound, frame);
+  }
+
+  protected async runAuthHandshake(label: string): Promise<void> {
     const offData = window.electronAPI.meshcom.tcp.onData((bytes) => {
       const frame = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      this.onData?.(frame);
+      this.deliverInbound(frame);
     });
     const offDisc = window.electronAPI.meshcom.tcp.onDisconnected(() => {
+      if (this.authGate && this.authAbort && !this.authAbort.signal.aborted) {
+        this.authAbort.abort();
+        return;
+      }
       this.onDisconnected?.();
     });
     this.cleanupFns = [offData, offDisc];
-    await window.electronAPI.meshcom.tcp.connect(this.host, this.port);
+    // Own cleanup until auth finishes (incl. tcp.connect failure).
+    try {
+      await window.electronAPI.meshcom.tcp.connect(this.host, this.port);
+
+      this.authAbort = new AbortController();
+      this.authGate = true;
+      const result = await runMeshcomTcpAuth(
+        {
+          write: (b) => window.electronAPI.meshcom.tcp.write(Array.from(b)),
+          onData: (handler) => {
+            this.authHandler = handler;
+            return () => {
+              this.authHandler = null;
+            };
+          },
+        },
+        this.authPassword,
+        { signal: this.authAbort.signal },
+      );
+      if (result.status === 'rejected') {
+        throw new Error(`MeshCom ${label} auth: ${result.reason}`);
+      }
+      // Drop the auth gate before leftover delivery so bytes reach onData / the queue.
+      this.authGate = false;
+      this.authHandler = null;
+      if (result.status === 'ok' && result.leftover.length > 0) {
+        this.deliverInbound(result.leftover);
+      }
+    } catch (err) {
+      await this.close();
+      throw err;
+    } finally {
+      this.authGate = false;
+      this.authHandler = null;
+      this.authAbort = null;
+    }
   }
 
   async write(bytes: Uint8Array | number[]): Promise<void> {
     await window.electronAPI.meshcom.tcp.write(Array.from(toUint8Array(bytes)));
   }
 
-  async close(): Promise<void> {
+  /** Unsubscribe this open only. The shared TCP socket stays up for the live sibling. */
+  releaseLocal(): void {
+    if (this.authAbort && !this.authAbort.signal.aborted) {
+      this.authAbort.abort();
+    }
+    this.pendingInbound = [];
+    this._onData = null;
+    this.onDisconnected = null;
+    this.authHandler = null;
     releaseCleanupFns(this.cleanupFns);
+  }
+
+  async close(): Promise<void> {
+    this.releaseLocal();
     await window.electronAPI.meshcom.tcp.disconnect();
+  }
+}
+
+class IpcUdpConnection implements MeshComConnection {
+  readonly transport = 'udp' as const;
+  onDisconnected: (() => void) | null = null;
+  private cleanupFns: (() => void)[] = [];
+  private _onData: ((bytes: Uint8Array) => void) | null = null;
+  /** Datagrams that arrive after connect but before Protocol.subscribe sets onData. */
+  private pendingInbound: Uint8Array[] = [];
+
+  constructor(private readonly host: string) {}
+
+  get onData(): ((bytes: Uint8Array) => void) | null {
+    return this._onData;
+  }
+
+  set onData(handler: ((bytes: Uint8Array) => void) | null) {
+    this._onData = handler;
+    if (!handler || this.pendingInbound.length === 0) return;
+    const queued = this.pendingInbound;
+    this.pendingInbound = [];
+    for (const chunk of queued) {
+      handler(chunk);
+    }
+  }
+
+  private deliverInbound(frame: Uint8Array): void {
+    if (this._onData) {
+      this._onData(frame);
+      return;
+    }
+    pushBoundedPendingFrame(this.pendingInbound, frame);
+  }
+
+  async connect(): Promise<void> {
+    const offData = window.electronAPI.meshcom.udp.onData((bytes) => {
+      const frame = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      this.deliverInbound(frame);
+    });
+    const offDisc = window.electronAPI.meshcom.udp.onDisconnected(() => {
+      this.onDisconnected?.();
+    });
+    this.cleanupFns = [offData, offDisc];
+    try {
+      await window.electronAPI.meshcom.udp.connect(this.host);
+    } catch (err) {
+      this.releaseLocal();
+      throw err;
+    }
+  }
+
+  async write(bytes: Uint8Array | number[]): Promise<void> {
+    await window.electronAPI.meshcom.udp.write(Array.from(toUint8Array(bytes)));
+  }
+
+  /** Unsubscribe this open only. The shared UDP socket stays up for the live sibling. */
+  releaseLocal(): void {
+    this._onData = null;
+    this.pendingInbound = [];
+    this.onDisconnected = null;
+    releaseCleanupFns(this.cleanupFns);
+  }
+
+  async close(): Promise<void> {
+    this.releaseLocal();
+    await window.electronAPI.meshcom.udp.disconnect();
+  }
+}
+
+class IpcKissTcpConnection extends IpcMeshcomTcpConnectionBase {
+  readonly transport = 'tcp' as const;
+
+  async connect(): Promise<void> {
+    await this.runAuthHandshake('KISS');
+  }
+}
+
+/**
+ * NET Console (:2323) — plaintext console after HMAC; ExtUDP JSON via `--setinfo on`.
+ * Reuses the MeshCom TCP IPC bridge (single socket; mutually exclusive with KISS).
+ */
+class IpcNetConsoleConnection extends IpcMeshcomTcpConnectionBase {
+  readonly transport = 'netconsole' as const;
+
+  async connect(): Promise<void> {
+    await this.runAuthHandshake('NET Console');
+    // Enable ExtUDP-style JSON console output (gomeshcom / firmware NET Console).
+    // Retain cleanup ownership until this write succeeds.
+    try {
+      await this.write(encodeMeshcomSerialLine('--setinfo on'));
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
   }
 }
 
 /** Web Serial console at {@link MESHCOM_SERIAL_BAUD}. */
 class WebSerialMeshComConnection implements MeshComConnection {
   readonly transport = 'serial' as const;
-  onData: ((bytes: Uint8Array) => void) | null = null;
   onDisconnected: (() => void) | null = null;
 
   private port: SerialPort | null = null;
@@ -131,8 +325,36 @@ class WebSerialMeshComConnection implements MeshComConnection {
   private writable: WritableStream<Uint8Array> | null = null;
   private closed = false;
   private disconnectListener: ((event: Event) => void) | null = null;
+  private _onData: ((bytes: Uint8Array) => void) | null = null;
+  /** Chunks that arrive after connect but before Protocol.subscribe sets onData. */
+  private pendingInbound: Uint8Array[] = [];
 
-  constructor(private readonly portSignature?: string | null) {}
+  constructor(
+    private readonly portSignature?: string | null,
+    private readonly allowPortPicker = true,
+  ) {}
+
+  get onData(): ((bytes: Uint8Array) => void) | null {
+    return this._onData;
+  }
+
+  set onData(handler: ((bytes: Uint8Array) => void) | null) {
+    this._onData = handler;
+    if (!handler || this.pendingInbound.length === 0) return;
+    const queued = this.pendingInbound;
+    this.pendingInbound = [];
+    for (const chunk of queued) {
+      handler(chunk);
+    }
+  }
+
+  private deliverInbound(frame: Uint8Array): void {
+    if (this._onData) {
+      this._onData(frame);
+      return;
+    }
+    pushBoundedPendingFrame(this.pendingInbound, frame);
+  }
 
   async connect(): Promise<void> {
     if (!navigator.serial) {
@@ -143,9 +365,12 @@ class WebSerialMeshComConnection implements MeshComConnection {
     if (this.portSignature) {
       const ports = await navigator.serial.getPorts();
       // MeshCom-scoped portId only — never the shared USB signature (that can bind another
-      // protocol's / flasher device). Empty grants or no id match → chooser.
+      // protocol's / flasher device). Empty grants or no id match → chooser (manual only).
       if (ports.length === 0) {
         console.warn('mcL1503 [MeshComTransport] no granted serial ports — opening port picker');
+        if (!this.allowPortPicker) {
+          throw new Error(MESHCOM_SERIAL_NEEDS_RESELECT);
+        }
         port = await navigator.serial.requestPort();
       } else {
         const wantId = this.portSignature;
@@ -156,22 +381,28 @@ class WebSerialMeshComConnection implements MeshComConnection {
           port = match;
         } else {
           console.warn('mcL1502 [MeshComTransport] no matching serial port — opening port picker');
+          if (!this.allowPortPicker) {
+            throw new Error(MESHCOM_SERIAL_NEEDS_RESELECT);
+          }
           port = await navigator.serial.requestPort();
         }
       }
+    } else if (!this.allowPortPicker) {
+      throw new Error(MESHCOM_SERIAL_NEEDS_RESELECT);
     } else {
       port = await navigator.serial.requestPort();
     }
 
-    await releaseConflictingSerialSessions('meshcom', port);
-    await closeSerialPortIfOpen(port);
-    persistSerialPortIdentity(port);
-    try {
-      await openSerialPortWithTimeout(port, MESHCOM_SERIAL_BAUD, 'MeshCom serial open');
-    } catch (err) {
-      logLoraSerialConnectedSnapshot('open failed', 'meshcom');
-      throw err;
-    }
+    await withExclusiveSerialPortClaim('meshcom', port, async () => {
+      await closeSerialPortIfOpen(port);
+      persistSerialPortIdentity(port);
+      try {
+        await openSerialPortWithTimeout(port, MESHCOM_SERIAL_BAUD, 'MeshCom serial open');
+      } catch (err) {
+        logLoraSerialConnectedSnapshot('open failed', 'meshcom');
+        throw err;
+      }
+    });
 
     this.port = port;
     const rawWritable = port.writable;
@@ -207,7 +438,7 @@ class WebSerialMeshComConnection implements MeshComConnection {
         const { value, done } = await reader.read();
         if (done || this.closed) break;
         if (value.byteLength > 0) {
-          this.onData?.(value);
+          this.deliverInbound(value);
         }
       }
     } catch (err) {
@@ -216,7 +447,7 @@ class WebSerialMeshComConnection implements MeshComConnection {
           'mcL0992 [MeshComTransport] serial read ' +
             (err instanceof Error ? err.message : String(err)),
         );
-        noteSerialTransportLoss({ connectionType: 'serial' });
+        noteSerialTransportLoss({ connectionType: 'serial', protocol: 'meshcom' });
       }
     } finally {
       try {
@@ -324,11 +555,12 @@ class IpcBleMeshComConnection implements MeshComConnection {
       this._onData(frame);
       return;
     }
-    this.pendingFromRadio.push(frame.slice());
+    pushBoundedPendingFrame(this.pendingFromRadio, frame.slice());
   }
 
   async connect(): Promise<void> {
     const { sessionId } = this;
+    const connectAbortState: { disconnected: boolean } = { disconnected: false };
     let rejectOnDisconnect: ((err: Error) => void) | undefined;
     const disconnectAborts = new Promise<never>((_, reject) => {
       rejectOnDisconnect = reject;
@@ -344,6 +576,7 @@ class IpcBleMeshComConnection implements MeshComConnection {
     });
     const offDisc = window.electronAPI.onGattDisconnected((sid) => {
       if (sid !== sessionId) return;
+      connectAbortState.disconnected = true;
       releaseCleanupFns(this.cleanupFns);
       this.connected = false;
       this.pendingFromRadio = [];
@@ -354,12 +587,27 @@ class IpcBleMeshComConnection implements MeshComConnection {
     });
     this.cleanupFns = [offData, offDisc];
 
+    const throwIfDisconnected = (): void => {
+      if (connectAbortState.disconnected) {
+        throw new Error('MeshCom BLE peripheral disconnected during connect');
+      }
+    };
+
     try {
-      await connectGattWithScanBusyRetry(sessionId, this.peripheralId);
-      await window.electronAPI.gattToRadio(sessionId, MESHCOM_BLE_HELLO);
+      await Promise.race([
+        connectGattWithScanBusyRetry(sessionId, this.peripheralId),
+        disconnectAborts,
+      ]);
+      throwIfDisconnected();
+      await Promise.race([
+        window.electronAPI.gattToRadio(sessionId, MESHCOM_BLE_HELLO),
+        disconnectAborts,
+      ]);
+      throwIfDisconnected();
       rejectOnDisconnect = undefined;
       this.connected = true;
     } catch (err) {
+      rejectOnDisconnect = undefined;
       try {
         await window.electronAPI.disconnectGatt(sessionId);
       } catch (e: unknown) {
@@ -391,10 +639,17 @@ class IpcBleMeshComConnection implements MeshComConnection {
     await window.electronAPI.gattToRadio(this.sessionId, data);
   }
 
-  async close(): Promise<void> {
+  /** Unsubscribe this open only. The shared GATT session stays up for the live sibling. */
+  releaseLocal(): void {
     releaseCleanupFns(this.cleanupFns);
     this.connected = false;
+    this._onData = null;
+    this.onDisconnected = null;
     this.pendingFromRadio = [];
+  }
+
+  async close(): Promise<void> {
+    this.releaseLocal();
     await window.electronAPI.disconnectGatt(this.sessionId).catch((e: unknown) => {
       console.debug('[MeshComTransport] BLE disconnect ' + String(e));
     });
@@ -418,12 +673,23 @@ export async function createMeshComConnection(
       if (!params.host) throw new Error('MeshCom KISS/TCP requires host');
       const { host, port } = parseConnectHostPort(params.host, MESHCOM_KISS_TCP_PORT);
       const socketHost = formatHostForSocket(host);
-      const conn = new IpcKissTcpConnection(socketHost, port);
+      const conn = new IpcKissTcpConnection(socketHost, port, params.authPassword ?? '');
+      await conn.connect();
+      return conn;
+    }
+    case 'netconsole': {
+      if (!params.host) throw new Error('MeshCom NET Console requires host');
+      const { host, port } = parseConnectHostPort(params.host, MESHCOM_NETCONSOLE_PORT);
+      const socketHost = formatHostForSocket(host);
+      const conn = new IpcNetConsoleConnection(socketHost, port, params.authPassword ?? '');
       await conn.connect();
       return conn;
     }
     case 'serial': {
-      const conn = new WebSerialMeshComConnection(params.portSignature);
+      const conn = new WebSerialMeshComConnection(
+        params.portSignature,
+        params.allowPortPicker !== false,
+      );
       await conn.connect();
       return conn;
     }
@@ -441,20 +707,32 @@ export async function createMeshComConnection(
 }
 
 /** Map ConnectionDriver {@link TransportParams} onto MeshCom transport params. */
-export function transportParamsToMeshCom(params: TransportParams): MeshComConnectionParams {
+export function transportParamsToMeshCom(
+  params: TransportParams,
+  opts?: { authPassword?: string },
+): MeshComConnectionParams {
+  const authPassword = opts?.authPassword ?? '';
   switch (params.type) {
     case 'udp':
       return { transport: 'udp', host: params.host };
     case 'tcp':
-      return { transport: 'tcp', host: params.host };
+      return { transport: 'tcp', host: params.host, authPassword };
     case 'http':
       // KISS UI uses `'http'` like MeshCore companion TCP.
-      return { transport: 'tcp', host: params.host };
+      return { transport: 'tcp', host: params.host, authPassword };
+    case 'netconsole':
+      return { transport: 'netconsole', host: params.host, authPassword };
     case 'serial':
-      return { transport: 'serial', portSignature: params.portSignature };
+      return {
+        transport: 'serial',
+        portSignature: params.portSignature,
+        ...(params.allowPortPicker === false ? { allowPortPicker: false } : {}),
+      };
     case 'ble':
       return { transport: 'ble', peripheralId: params.peripheralId };
     default:
-      throw new Error(`MeshCom unsupported TransportParams type: ${params.type}`);
+      throw new Error(
+        `MeshCom unsupported TransportParams type: ${(params as { type: string }).type}`,
+      );
   }
 }

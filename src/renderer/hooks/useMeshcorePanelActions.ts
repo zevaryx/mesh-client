@@ -19,6 +19,7 @@ export function useMeshcorePanelActions(runtime: MeshcoreRuntime) {
       sendPositionToDevice: runtime.sendPositionToDevice,
       setOwner: runtime.setOwner,
       traceRoute: runtime.traceRoute,
+      traceRouteOutcome: runtime.traceRouteOutcome,
       refreshOurPosition: runtime.refreshOurPosition,
       sendWaypoint: runtime.sendWaypoint,
       deleteWaypoint: runtime.deleteWaypoint,
@@ -70,6 +71,8 @@ export function useMeshcorePanelActions(runtime: MeshcoreRuntime) {
       signData: runtime.signData,
       exportPrivateKey: runtime.exportPrivateKey,
       importPrivateKey: runtime.importPrivateKey,
+      exportDeviceBackup: runtime.exportDeviceBackup,
+      importDeviceBackup: runtime.importDeviceBackup,
     }),
     [runtime],
   );

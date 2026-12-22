@@ -8,18 +8,19 @@
 
 import { isGlobalIpLiteral } from '../ipLiteral';
 
-export type CustomMapSourceKind = 'xyz' | 'mbtiles';
+export type CustomMapSourceKind = 'xyz' | 'mbtiles' | 'pmtiles';
 
-/** `xyz-<12 hex>` / `mbtiles-<12 hex>`; valid as a URL hostname and safe as a directory name. */
-export type CustomMapSourceId = `xyz-${string}` | `mbtiles-${string}`;
+/** `xyz-<12 hex>` / `mbtiles-<12 hex>` / `pmtiles-<12 hex>`; valid as a URL hostname and safe as a directory name. */
+export type CustomMapSourceId = `xyz-${string}` | `mbtiles-${string}` | `pmtiles-${string}`;
 
-const CUSTOM_SOURCE_ID_RE = /^(xyz|mbtiles)-[a-f0-9]{12}$/;
+const CUSTOM_SOURCE_ID_RE = /^(xyz|mbtiles|pmtiles)-[a-f0-9]{12}$/;
 
 export function isCustomMapSourceId(value: unknown): value is CustomMapSourceId {
   return typeof value === 'string' && CUSTOM_SOURCE_ID_RE.test(value);
 }
 
 export function customMapSourceKind(id: CustomMapSourceId): CustomMapSourceKind {
+  if (id.startsWith('pmtiles-')) return 'pmtiles';
   return id.startsWith('mbtiles-') ? 'mbtiles' : 'xyz';
 }
 
@@ -39,6 +40,30 @@ export interface CustomMapSourceInfo {
   minZoom?: number;
   /** MBTiles only: size of the imported package on disk. */
   fileBytes?: number;
+  /** PMTiles only: archive bounds (WGS84) used to fit the map when selected. */
+  bounds?: CustomMapSourceBounds;
+  /** PMTiles only: archive centre and default zoom. */
+  center?: CustomMapSourceCenter;
+  /** Package sources only: the registered file could not be opened on the last check. */
+  unavailable?: boolean;
+  /**
+   * XYZ only: user attested they have permission to cache tiles for offline / region download.
+   * Never inferred — set only after an explicit confirm control.
+   */
+  allowOfflineDownload?: boolean;
+}
+
+export interface CustomMapSourceBounds {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+export interface CustomMapSourceCenter {
+  lat: number;
+  lon: number;
+  zoom: number;
 }
 
 export type CustomMapSourceErrorCode =
@@ -52,6 +77,10 @@ export type CustomMapSourceErrorCode =
   | 'mbtiles_invalid'
   | 'mbtiles_vector'
   | 'mbtiles_too_large'
+  | 'pmtiles_invalid'
+  | 'pmtiles_vector'
+  | 'pmtiles_unsupported_compression'
+  | 'pmtiles_too_large'
   | 'io';
 
 export type CustomMapSourceResult =
@@ -70,12 +99,45 @@ export type MbtilesPickResult =
     }
   | { ok: false; code: 'cancelled' | CustomMapSourceErrorCode };
 
+/** PMTiles preview returned by `pickPmtiles`; the archive stays where the user selected it. */
+export type PmtilesPickResult =
+  | {
+      ok: true;
+      inspectId: string;
+      name: string;
+      attribution: string;
+      format: 'png' | 'jpg' | 'webp';
+      minZoom: number;
+      maxZoom: number;
+      fileBytes: number;
+      bounds?: CustomMapSourceBounds;
+      center?: CustomMapSourceCenter;
+    }
+  | { ok: false; code: 'cancelled' | CustomMapSourceErrorCode };
+
 export interface AddXyzSourceRequest {
   name: string;
   urlTemplate: string;
   attribution: string;
   maxNativeZoom?: number;
   /** Must be `true`: the user confirmed they may use this server and attribution is accurate. */
+  confirmed: boolean;
+  /**
+   * When `true` with `confirmed`, enables USGS-style region download / auto-cache for this source.
+   * Requires a separate UI attestation that the user may cache these tiles offline.
+   */
+  allowOfflineDownload?: boolean;
+}
+
+/** Toggle offline region-download attestation for an existing XYZ source. */
+export interface SetAllowOfflineDownloadRequest {
+  id: string;
+  /** Must be `true` when enabling; disabling may pass `false` without re-confirm. */
+  allowOfflineDownload: boolean;
+  /**
+   * Required when enabling (`allowOfflineDownload: true`): user confirmed they may cache tiles
+   * offline. Ignored when disabling.
+   */
   confirmed: boolean;
 }
 
@@ -86,17 +148,32 @@ export interface ImportMbtilesRequest {
   confirmed: boolean;
 }
 
+export interface ImportPmtilesRequest {
+  inspectId: string;
+  name: string;
+  attribution: string;
+  confirmed: boolean;
+}
+
 export const CUSTOM_MAP_SOURCES_MAX = 16;
 export const CUSTOM_SOURCE_NAME_MAX = 60;
 export const CUSTOM_SOURCE_ATTRIBUTION_MAX = 200;
-export const CUSTOM_XYZ_TEMPLATE_MAX = 2048;
+const CUSTOM_XYZ_TEMPLATE_MAX = 2048;
 export const CUSTOM_MAP_MAX_ZOOM = 22;
+/** Highest zoom the map itself renders; a package with a higher minZoom cannot be used. */
+export const CUSTOM_MAP_UI_MAX_ZOOM = 18;
 /** Per XYZ source view-cache cap (oldest tiles evicted first); the global cache cap still applies. */
 export const CUSTOM_SOURCE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Largest single tile accepted from a custom XYZ server. */
 export const CUSTOM_TILE_MAX_BYTES = 2 * 1024 * 1024;
 /** Largest MBTiles package that can be imported (copied into userData). */
 export const MBTILES_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/** Largest PMTiles archive accepted (referenced in place, never copied). */
+export const PMTILES_MAX_BYTES = 64 * 1024 * 1024 * 1024;
+/** Largest single range read from a PMTiles archive (header, directory, or leaf). */
+export const PMTILES_READ_MAX_BYTES = 16 * 1024 * 1024;
+/** Largest decompressed PMTiles directory or tile body. */
+export const PMTILES_DECOMPRESS_MAX_BYTES = 64 * 1024 * 1024;
 
 // ── Text sanitizing ──────────────────────────────────────────────────────────
 
@@ -125,7 +202,7 @@ export function sanitizeCustomSourceAttribution(value: unknown): string | null {
   return sanitizeLabel(value, CUSTOM_SOURCE_ATTRIBUTION_MAX);
 }
 
-export function escapeHtmlText(value: string): string {
+function escapeHtmlText(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

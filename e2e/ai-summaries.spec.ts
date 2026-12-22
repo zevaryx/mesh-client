@@ -3,10 +3,11 @@ import { createServer } from 'node:http';
 import { expect, test } from '@playwright/test';
 
 import type { ElectronAPI } from '../src/shared/electron-api.types';
-import { launchApp, type LaunchedApp, openAppTab, teardownApp } from './electronApp';
+import { OFFLINE_MESHTASTIC_IDENTITY_ID } from '../src/shared/offlineProtocolIdentityIds';
+import { launchApp, type LaunchedApp, openAppTab, openPanel, teardownApp } from './electronApp';
 
 async function seed(launched: LaunchedApp) {
-  await launched.page.evaluate(async () => {
+  await launched.page.evaluate(async (identityId) => {
     const now = Date.now();
     for (const [sender, payload] of [
       [1, 'Alice will bring batteries at 18:00.'],
@@ -14,6 +15,7 @@ async function seed(launched: LaunchedApp) {
       [1, 'Please confirm who has the spare radio.'],
     ] as const)
       await (window as unknown as { electronAPI: ElectronAPI }).electronAPI.db.saveMessage({
+        identity_id: identityId,
         sender_id: sender,
         sender_name: sender === 1 ? 'Alice' : 'Bob',
         payload,
@@ -21,6 +23,7 @@ async function seed(launched: LaunchedApp) {
         timestamp: now,
       });
     await (window as unknown as { electronAPI: ElectronAPI }).electronAPI.db.saveMessage({
+      identity_id: identityId,
       sender_id: 99,
       sender_name: 'Other peer',
       payload: 'PRIVATE UNRELATED DM',
@@ -28,7 +31,7 @@ async function seed(launched: LaunchedApp) {
       timestamp: now,
       to: 100,
     });
-  });
+  }, OFFLINE_MESHTASTIC_IDENTITY_ID);
 }
 async function openAiSettings(launched: LaunchedApp) {
   await openAppTab(launched.page);
@@ -39,7 +42,8 @@ async function openAiSettings(launched: LaunchedApp) {
   return section;
 }
 async function openChat(launched: LaunchedApp) {
-  await launched.page.getByRole('button', { name: 'Chat', exact: true }).first().click();
+  // Badge-aware: unread/notice suffixes change the accessible name (see navName / phone-layout).
+  await openPanel(launched.page, 'Chat');
   await expect(launched.page.getByRole('button', { name: 'Catch up', exact: true })).toBeVisible();
 }
 
@@ -98,6 +102,11 @@ test.describe('AI conversation summaries', () => {
       await section.getByRole('button', { name: 'Save configuration', exact: true }).click();
       await expect(section.getByRole('status')).toContainText('Configuration saved');
       await openChat(launched);
+      // Opening Chat near the bottom marks the seeded lines read, so "All unread" is empty.
+      // Use a fixed hour window so Catch up still collects the SQLite-seeded channel messages.
+      await launched.page
+        .getByRole('combobox', { name: 'Summary range', exact: true })
+        .selectOption('1');
       await launched.page.getByRole('button', { name: 'Catch up', exact: true }).click();
       const card = launched.page.getByRole('region', { name: 'Catch up', exact: true });
       await expect(card).toContainText('Alice brings batteries');
@@ -107,7 +116,7 @@ test.describe('AI conversation summaries', () => {
       await launched.page.screenshot({ path: 'test-results/ai-summary.png' });
       await openAppTab(launched.page);
       await section.getByRole('checkbox', { name: 'Enable AI summaries', exact: true }).uncheck();
-      await launched.page.getByRole('button', { name: 'Chat', exact: true }).first().click();
+      await openPanel(launched.page, 'Chat');
       await expect(
         launched.page.getByRole('button', { name: 'Catch up', exact: true }),
       ).toHaveCount(0);
@@ -131,11 +140,12 @@ test.describe('AI conversation summaries', () => {
     );
     test.setTimeout(780000);
     launched = await launchApp();
-    await launched.page.evaluate(async () => {
+    await launched.page.evaluate(async (identityId) => {
       const api = (window as unknown as { electronAPI: ElectronAPI }).electronAPI;
       const now = Date.now();
       for (let index = 0; index < 98; index++) {
         await api.db.saveMessage({
+          identity_id: identityId,
           sender_id: (index % 3) + 1,
           sender_name: ['Alice', 'Bob', 'Charlie'][index % 3],
           payload: [
@@ -147,7 +157,7 @@ test.describe('AI conversation summaries', () => {
           timestamp: now - (98 - index) * 1000,
         });
       }
-    });
+    }, OFFLINE_MESHTASTIC_IDENTITY_ID);
     const section = await openAiSettings(launched);
     await section.getByRole('combobox', { name: 'Engine', exact: true }).selectOption('bundled');
     for (const modelId of ['llama3.2-3b-instruct-q4', 'qwen2.5-1.5b-instruct-q4']) {

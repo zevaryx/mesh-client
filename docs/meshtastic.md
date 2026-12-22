@@ -1,6 +1,6 @@
 # Meshtastic in mesh-client
 
-Meshtastic is one of three protocols in mesh-client (green **MT** on the rail protocol switcher), alongside MeshCore and Reticulum. All three stay connected at the same time, so you can switch tabs without dropping a radio. This guide is the operator view of the Meshtastic tab set: how to connect a radio, set up channels, message other nodes, manage the node list, configure modules, and use the advanced tools under **Radio**, **Modules**, **Administration**, and **Telemetry**.
+Meshtastic is one of four protocols in mesh-client (green **MT** on the rail protocol switcher), alongside MeshCore, Reticulum, and opt-in MeshCom. Enabled protocols can stay connected at the same time, so you can switch tabs without dropping a radio. This guide is the operator view of the Meshtastic tab set: how to connect a radio, set up channels, message other nodes, manage the node list, configure modules, and use the advanced tools under **Radio**, **Modules**, **Administration**, and **Telemetry**.
 
 Panels are grouped into rail sections: **Chat**, **Network**, **Map**, **Monitor**, **Device**, then **Incident** and **App**. Every panel is also in the Ctrl/Cmd+K launcher, which can search individual settings as well. Meshtastic uses **Nodes** (where MeshCore uses **Contacts**), **Modules** (where MeshCore uses **Repeaters**), and has **Security** and **Administration** tabs with Meshtastic-specific content.
 
@@ -310,7 +310,7 @@ A connected local radio is required; MQTT-only sessions cannot administer remote
 
 ### Security tab
 
-**Device → Security** manages keys on the local radio: DM keys with **Regenerate Keys**, **Admin Keys** with **Apply Admin Keys**, **Administration Settings** (managed device, serial console, debug log API, legacy admin channel), and **Key Backup / Restore**. **Backup Keys** stores the connected radio's public and private keys per node in an encrypted local archive; **Restore Keys** and **Restore from backup…** apply them. Backing up one radio never overwrites another's archive. See [Key backup and cryptography](key-backup-and-crypto.md).
+**Device → Security** shows DM keys with **Regenerate Keys**. **Admin** holds **Admin Keys**, **Administration Settings** (managed device, serial console, debug log API, legacy admin channel), **Key Backup / Restore**, and **Full device backup**. **Backup Keys** stores the connected radio's public and private keys per node in an encrypted local archive; **Restore Keys** and **Restore from backup…** apply them. Backing up one radio never overwrites another's archive. See [Key backup and cryptography](key-backup-and-crypto.md).
 
 ---
 

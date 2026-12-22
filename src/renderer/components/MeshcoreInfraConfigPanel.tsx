@@ -21,7 +21,10 @@ import {
 import { useTranslation } from 'react-i18next';
 
 import { DetailsChevron } from '@/renderer/lib/icons/detailsChevron';
+import { sanitizeMeshcoreOutgoingText } from '@/shared/utf8Text';
 
+import { errLikeToLogString } from '../lib/errLikeToLogString';
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { translateMeshcoreUserMessage } from '../lib/meshcore/meshcoreMessageI18n';
 import {
   applyInfraConfig,
@@ -45,6 +48,10 @@ import {
   meshcoreRoomAclLevelLabel,
   parseMeshcoreRoomAclResponse,
 } from '../lib/meshcoreRoomAclParser';
+import {
+  MESHCORE_ROOM_POST_MAX_TEXT_BYTES,
+  meshcoreRoomPostTextFits,
+} from '../lib/meshcoreRoomPostRpc';
 import type { MeshNode } from '../lib/types';
 import { MeshcoreRoomAclControls } from './MeshcoreRoomAclControls';
 import { Button } from './ui/Button';
@@ -57,7 +64,7 @@ import {
 } from './ui/formClasses';
 import { StatusDot } from './ui/StatusDot';
 
-interface Props {
+export interface Props {
   node: MeshNode;
   isConnected: boolean;
   onSend: InfraConfigSend;
@@ -77,6 +84,8 @@ const SECTION_LABELS: Record<InfraConfigSection, string> = {
   radio: 'infraConfig.radio',
   routing: 'infraConfig.routing',
   scope: 'infraConfig.scope',
+  security: 'infraConfig.security',
+  gps: 'infraConfig.gps',
   room: 'infraConfig.room',
 };
 
@@ -85,6 +94,8 @@ const SECTION_ICONS = {
   radio: RadioTower,
   routing: Network,
   scope: Network,
+  security: ShieldCheck,
+  gps: SlidersHorizontal,
   room: MessageSquare,
 };
 const SECTION_DESCRIPTIONS: Record<InfraConfigSection, string> = {
@@ -92,8 +103,97 @@ const SECTION_DESCRIPTIONS: Record<InfraConfigSection, string> = {
   radio: 'infraConfig.radioSummary',
   routing: 'infraConfig.routingSummary',
   scope: 'infraConfig.scopeSummary',
+  security: 'infraConfig.securitySummary',
+  gps: 'infraConfig.gpsSummary',
   room: 'infraConfig.roomSummary',
 };
+
+/** v1.19 room server: post as the room itself (`room.post <message>`). */
+function RoomPostForm({
+  send,
+  isCurrent,
+  disabled,
+}: {
+  send: InfraConfigSend;
+  isCurrent: InfraConfigIsCurrent;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
+  const sanitized = sanitizeMeshcoreOutgoingText(text).trim();
+  const tooLong = !meshcoreRoomPostTextFits(text);
+
+  const submit = async (): Promise<void> => {
+    if (!sanitized || tooLong) return;
+    setBusy(true);
+    setStatus(null);
+    try {
+      const reply = await send(`room.post ${sanitized}`, isCurrent);
+      if (!/^\(?OK\b/i.test(reply.trim())) throw new Error(reply || 'room post rejected');
+      setText('');
+      setStatus({ kind: 'success', message: t('infraConfig.roomPostSent') });
+    } catch (e: unknown) {
+      console.debug(
+        '[renderer/components/MeshcoreInfraConfigPanel] room post failed ' + errLikeToLogString(e),
+      );
+      setStatus({ kind: 'error', message: t('infraConfig.roomPostFailed') });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="border-ink-800 space-y-2 border-t pt-4">
+      <h4 className="text-ink-200 text-sm font-medium">{t('infraConfig.roomPostHeading')}</h4>
+      <p className="text-muted text-xs">{t('infraConfig.roomPostHint')}</p>
+      <label htmlFor="infra-room-post" className="text-muted text-xs">
+        {t('infraConfig.roomPostLabel')}
+      </label>
+      <p className="text-muted text-xs">
+        {t('infraConfig.roomPostLimit', { max: MESHCORE_ROOM_POST_MAX_TEXT_BYTES })}
+      </p>
+      <textarea
+        id="infra-room-post"
+        rows={2}
+        value={text}
+        disabled={disabled || busy}
+        onChange={(e) => {
+          // Repeater CLI commands are single-line; collapse newlines from typing/paste.
+          setText(e.target.value.replace(/\r\n?|\n/g, ' '));
+          setStatus(null);
+        }}
+        aria-invalid={tooLong ? true : undefined}
+        className="bg-secondary-dark border-ink-600 text-ink-200 rounded-control w-full border px-3 py-2 text-sm"
+      />
+      {tooLong && (
+        <p className="text-xs text-red-400">
+          {t('infraConfig.roomPostTooLong', { max: MESHCORE_ROOM_POST_MAX_TEXT_BYTES })}
+        </p>
+      )}
+      <div className="flex items-center gap-2">
+        <Button
+          disabled={disabled || busy || !sanitized || tooLong}
+          aria-label={t('infraConfig.roomPostSend')}
+          onClick={() => void submit()}
+        >
+          {t('infraConfig.roomPostSend')}
+        </Button>
+        {status && (
+          <p
+            role="status"
+            className={
+              status.kind === 'success' ? 'text-xs text-green-400' : 'text-xs text-red-400'
+            }
+          >
+            {status.message}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function SectionHeading({
   title,
@@ -152,7 +252,7 @@ function ConfigField({
   onChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
-  const label = t(field.label);
+  const label = t(asAppTranslationKey(field.label));
   return (
     <label className="space-y-1.5">
       <span className={`${FIELD_LABEL_CLASS} flex items-center justify-between gap-2`}>
@@ -244,7 +344,9 @@ function ConfigSection({
   const [rebootRequired, setRebootRequired] = useState(false);
   const [regions, setRegions] = useState<MeshcoreRepeaterRegions | null>(null);
   const [regionsError, setRegionsError] = useState<string | null>(null);
-  const title = t(showRegions ? 'infraConfig.regionsAndScope' : SECTION_LABELS[section]);
+  const title = t(
+    asAppTranslationKey(showRegions ? 'infraConfig.regionsAndScope' : SECTION_LABELS[section]),
+  );
   const fields = INFRA_CONFIG_FIELDS[section];
   const changedCount =
     snapshot == null ? 0 : fields.filter(({ key }) => edited[key] !== snapshot.values[key]).length;
@@ -348,7 +450,11 @@ function ConfigSection({
     >
       <SectionHeading
         title={title}
-        description={t(showRegions ? 'infraConfig.regionsSummary' : SECTION_DESCRIPTIONS[section])}
+        description={t(
+          asAppTranslationKey(
+            showRegions ? 'infraConfig.regionsSummary' : SECTION_DESCRIPTIONS[section],
+          ),
+        )}
         icon={<SectionIcon aria-hidden size={20} />}
         badge={
           dirty ? (
@@ -430,6 +536,9 @@ function ConfigSection({
           <p className="text-muted text-xs">{t('infraConfig.advertHint')}</p>
         )}
         {section === 'room' && <p className="text-muted text-xs">{t('infraConfig.guestHint')}</p>}
+        {section === 'room' && (
+          <RoomPostForm send={send} isCurrent={isCurrent} disabled={!connected || busy} />
+        )}
         {section === 'scope' && <p className="text-muted text-xs">{t('infraConfig.scopeHint')}</p>}
         <div className="border-ink-800 flex flex-wrap items-center gap-2 border-t pt-4">
           <Button
@@ -510,7 +619,10 @@ function RoomPermissions({
       try {
         const successKey = await operation();
         if (!isCurrent()) return;
-        setStatus({ kind: 'success', message: t(successKey ?? 'infraConfig.aclUpdated') });
+        setStatus({
+          kind: 'success',
+          message: t(asAppTranslationKey(successKey ?? 'infraConfig.aclUpdated')),
+        });
         succeeded = true;
       } catch (error) {
         console.debug('[renderer/components/MeshcoreInfraConfigPanel] catch:', error);
@@ -658,7 +770,8 @@ export function MeshcoreInfraConfigPanel({ node, isConnected, onSend, onBack, on
           'radio',
           'routing',
           'scope',
-          ...(node.hw_model === 'Room' ? ['room'] : []),
+          ...(node.hw_model === 'Room' ? ['room'] : ['security']),
+          'gps',
         ] as InfraConfigSection[]
       ).map((section) => (
         <ConfigSection

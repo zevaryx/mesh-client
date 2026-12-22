@@ -1,7 +1,7 @@
-import type { TFunction } from 'i18next';
-
+import { asAppTranslationKey } from './i18nKeys';
 import type { ProtocolCapabilities } from './radio/BaseRadioProvider';
 import { TAB_SLOT_IDS, type TabIconSlotId } from './tabSlotIds';
+import type { Translate } from './translateTypes';
 import type { MeshProtocol } from './types';
 
 export const CHAT_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Chat');
@@ -9,8 +9,11 @@ export const FRIENDS_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Friends');
 export const INCIDENT_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Incident');
 export const GAMES_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Games');
 export const RRC_PANEL_INDEX = TAB_SLOT_IDS.indexOf('RRC');
+export const RRC_HUB_PANEL_INDEX = TAB_SLOT_IDS.indexOf('RrcHub');
 export const REMOTE_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Remote');
 export const NOMAD_NETWORK_PANEL_INDEX = TAB_SLOT_IDS.indexOf('NomadNetwork');
+export const RNGIT_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Rngit');
+export const RNGIT_HOST_PANEL_INDEX = TAB_SLOT_IDS.indexOf('RngitHost');
 export const TOPOLOGY_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Topology');
 export const NODES_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Nodes');
 export const MAP_TAB_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Map');
@@ -31,8 +34,11 @@ export const GRAPH_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Graph');
 export const SCHEDULED_BROADCASTS_PANEL_INDEX = TAB_SLOT_IDS.indexOf('ScheduledBroadcasts');
 export const TEAM_CONTACTS_PANEL_INDEX = TAB_SLOT_IDS.indexOf('TeamContacts');
 export const TEAM_ROSTER_PANEL_INDEX = TAB_SLOT_IDS.indexOf('TeamRoster');
+export const TERMINAL_PANEL_INDEX = TAB_SLOT_IDS.indexOf('Terminal');
+export const CHANNEL_DATA_PANEL_INDEX = TAB_SLOT_IDS.indexOf('ChannelData');
 
-type TabCapabilityRequirement = keyof ProtocolCapabilities | { or: (keyof ProtocolCapabilities)[] };
+export type TabCapabilityRequirement =
+  keyof ProtocolCapabilities | { or: (keyof ProtocolCapabilities)[] };
 
 /** Parallel to `TAB_SLOT_IDS`; `undefined` = always visible. */
 export const TAB_CAPABILITY_REQUIREMENTS: (TabCapabilityRequirement | undefined)[] = [
@@ -40,8 +46,11 @@ export const TAB_CAPABILITY_REQUIREMENTS: (TabCapabilityRequirement | undefined)
   undefined, // Chat
   undefined, // Friends
   'hasLrgpGames', // Games
-  'hasRrcPanel', // RRC
+  'hasRrcPanel', // RRC Chat
+  'hasRrcHubPanel', // RRC Hub
   'hasNomadNetworkPanel', // Nomad Network
+  'hasRngit', // rngit Repositories
+  'hasRngit', // rngit Hosting
   'hasReticulumRemotePanel', // Remote
   undefined, // Nodes/Contacts
   { or: ['hasFullPositionConfig', 'nodeListTabUsesContactsLabel', 'hasReticulumDiscoveryMap'] }, // Map
@@ -71,6 +80,8 @@ export const TAB_CAPABILITY_REQUIREMENTS: (TabCapabilityRequirement | undefined)
   undefined, // ScheduledBroadcasts
   undefined, // TeamContacts
   undefined, // TeamRoster
+  'hasCompanionCli', // Terminal
+  'hasChannelData', // ChannelData
 ];
 
 function tabVisible(
@@ -85,6 +96,8 @@ function tabVisible(
 
 function tabLabelKey(capabilities: ProtocolCapabilities, panelIndex: number): `tabs.${string}` {
   if (panelIndex === NOMAD_NETWORK_PANEL_INDEX) return 'tabs.nomadnetwork';
+  if (panelIndex === RRC_HUB_PANEL_INDEX) return 'tabs.rrcHub';
+  if (panelIndex === RNGIT_HOST_PANEL_INDEX) return 'tabs.rngitHost';
   if (panelIndex === NODES_PANEL_INDEX && capabilities.nodeListTabUsesContactsLabel) {
     return 'tabs.contacts';
   }
@@ -117,7 +130,7 @@ export interface ProtocolTabMappings {
 }
 
 export function computeTabMappings(
-  translate: TFunction,
+  translate: Translate,
   _targetProtocol: MeshProtocol,
   targetCapabilities: ProtocolCapabilities,
 ): ProtocolTabMappings {
@@ -126,7 +139,7 @@ export function computeTabMappings(
     const requiredCap = TAB_CAPABILITY_REQUIREMENTS[panelIndex];
     if (requiredCap !== undefined && !tabVisible(targetCapabilities, requiredCap)) return;
     filtered.push({
-      label: translate(tabLabelKey(targetCapabilities, panelIndex)),
+      label: translate(asAppTranslationKey(tabLabelKey(targetCapabilities, panelIndex))),
       slotId: tabIconSlotId(targetCapabilities, panelIndex),
       panelIndex,
     });

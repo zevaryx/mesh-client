@@ -8,12 +8,15 @@ import {
   writeReticulumPropagationMode,
 } from '@/renderer/lib/reticulum/reticulumPropagationMode';
 import {
-  clearPropagationSyncStallWatchdog,
   isPropagationSyncSoftDeferError,
+  isPropagationSyncStillEstablishing,
   mapPropagationSyncError,
+  PROPAGATION_LOCAL_STORE_LOADING,
+  RETICULUM_PROPAGATION_SYNC_CEILING_MS,
   RETICULUM_PROPAGATION_SYNC_IDLE,
-  schedulePropagationSyncStallWatchdog,
-} from '@/renderer/lib/reticulum/reticulumPropagationSync';
+  RETICULUM_PROPAGATION_SYNC_STALL_MS,
+  SYNC_TIMED_OUT_KEY,
+} from '@/renderer/lib/reticulum/reticulumPropagationSyncShared';
 import {
   isReticulumSidecarExpectedProxyError,
   isReticulumSidecarRunning,
@@ -93,13 +96,13 @@ export interface DiscoveredPropagationRow {
   medium?: 'rf' | 'network' | null;
 }
 
-interface PropagationSyncState {
+export interface PropagationSyncState {
   active: boolean;
   progress: number;
   message?: string | null;
 }
 
-interface ReticulumPropagationStoreState {
+export interface ReticulumPropagationStoreState {
   nodes: PropagationNodeRow[];
   discovered: DiscoveredPropagationRow[];
   /** Destination hashes Auto must never sync or deposit on (sidecar-persisted). */
@@ -449,6 +452,15 @@ export const useReticulumPropagationStore = create<ReticulumPropagationStoreStat
             sync: { ...RETICULUM_PROPAGATION_SYNC_IDLE },
             lastSyncError: null,
             activePropagationSyncAttemptAt: null,
+            // The sidecar knows the local messagestore is still loading before the next
+            // list refresh does; show it now so the cascade reports loading, not busy.
+            ...(res.error === PROPAGATION_LOCAL_STORE_LOADING
+              ? {
+                  nodes: get().nodes.map((n) =>
+                    n.id === 'local-prop' ? { ...n, status: 'loading' } : n,
+                  ),
+                }
+              : {}),
           });
           return 'deferred';
         }
@@ -638,3 +650,39 @@ export const useReticulumPropagationStore = create<ReticulumPropagationStoreStat
     return false;
   },
 }));
+
+let syncStallTimer: ReturnType<typeof setTimeout> | null = null;
+let syncCeilingTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function clearPropagationSyncStallWatchdog(): void {
+  if (syncStallTimer) {
+    clearTimeout(syncStallTimer);
+    syncStallTimer = null;
+  }
+  if (syncCeilingTimer) {
+    clearTimeout(syncCeilingTimer);
+    syncCeilingTimer = null;
+  }
+}
+
+export function schedulePropagationSyncStallWatchdog(): void {
+  clearPropagationSyncStallWatchdog();
+  syncStallTimer = setTimeout(() => {
+    syncStallTimer = null;
+    const { sync } = useReticulumPropagationStore.getState();
+    if (!sync.active) return;
+    // Progress past Establishing means link+offer are in flight; lxmf-core owns the
+    // remaining timeout (120s). Canceling here aborts healthy multi-hop syncs.
+    if (!isPropagationSyncStillEstablishing(sync.progress)) {
+      return;
+    }
+    void useReticulumPropagationStore.getState().cancelSync({ reasonKey: SYNC_TIMED_OUT_KEY });
+  }, RETICULUM_PROPAGATION_SYNC_STALL_MS);
+
+  syncCeilingTimer = setTimeout(() => {
+    syncCeilingTimer = null;
+    const { sync } = useReticulumPropagationStore.getState();
+    if (!sync.active) return;
+    void useReticulumPropagationStore.getState().cancelSync({ reasonKey: SYNC_TIMED_OUT_KEY });
+  }, RETICULUM_PROPAGATION_SYNC_CEILING_MS);
+}

@@ -29,6 +29,7 @@ import {
   sanitizeMeshcoreWireName,
 } from './meshcoreChannelText';
 import { MESHCORE_LAST_SELF_NODE_LS_KEY } from './meshcoreLastSelfNodeId';
+import { meshcoreOneHash } from './meshcoreOneReaction';
 import { computeMeshcoreOpenReactionHash } from './meshcoreOpenReaction';
 import {
   MESHCORE_UNKNOWN_SENDER_STUB_ID,
@@ -73,6 +74,16 @@ describe('resolveMeshcoreChannelMessageSender', () => {
     });
     expect(r.senderId).toBe(0x12345678);
     expect(r.displayName).toBe('RF Name');
+  });
+
+  it('keeps the Unknown fallback label out of sender resolution', () => {
+    const r = resolveMeshcoreChannelMessageSender({
+      rawText: 'Unknown: Re: hello',
+      recordSenderName: 'Unknown',
+    });
+    expect(r.senderId).toBe(0);
+    expect(r.displayName).toBe('Unknown');
+    expect(r.payload).toBe('Re: hello');
   });
 });
 
@@ -402,6 +413,21 @@ describe('buildMeshcoreChannelIncomingMessage', () => {
     expect(msg.payload).toBe(String.fromCodePoint(0x1f44d));
   });
 
+  it('builds a MeshCore One channel reaction before bracket-reply parsing', () => {
+    const hash = meshcoreOneHash(Math.floor(baseTime / 1000), 'parent text');
+    const msg = buildMeshcoreChannelIncomingMessage(parents, {
+      rawText: `Someone: @[Target]${String.fromCodePoint(0x1f44d)}\n${hash}`,
+      senderId: 20,
+      displayName: 'Someone',
+      channel: 0,
+      timestamp: baseTime + 1500,
+      receivedVia: 'rf',
+    });
+    expect(msg.payload).toBe(String.fromCodePoint(0x1f44d));
+    expect(msg.emoji).toBe(0x1f44d);
+    expect(msg.replyId).toBe(99);
+  });
+
   it('builds reaction message when keyed bracket tapback matches explicit wire reply key', () => {
     const wireReplyKey = 1_780_235_760_847;
     const msg1: ChatMessage = {
@@ -582,6 +608,67 @@ describe('meshcoreChannelRepairRawText', () => {
     });
     expect(raw).toBe('TB-Dek: @[W0STR mobl] agreed');
   });
+
+  it('preserves a usable wire sender prefix when the stored sender name is empty', () => {
+    const raw = meshcoreChannelRepairRawText({
+      sender_id: 0,
+      sender_name: '',
+      payload: 'Alice: hello',
+      channel: 8,
+      timestamp: 3_000_001,
+      status: 'acked',
+    });
+    expect(raw).toBe('Alice: hello');
+  });
+
+  it('does not treat a bracket-reply body as a sender prefix when the sender name is empty', () => {
+    const raw = meshcoreChannelRepairRawText({
+      sender_id: 0,
+      sender_name: '',
+      payload: '@[Ann] Re: agreed',
+      channel: 8,
+      timestamp: 3_000_001,
+      status: 'acked',
+    });
+    expect(raw).toBe('Unknown: @[Ann] Re: agreed');
+  });
+
+  it('does not treat a colon inside a bracket-reply body as a sender prefix', () => {
+    const raw = meshcoreChannelRepairRawText({
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: '@[Ann] Re: agreed',
+      channel: 8,
+      timestamp: 3_000_001,
+      status: 'acked',
+    });
+    expect(raw).toBe('Bob: @[Ann] Re: agreed');
+  });
+
+  it('keeps the reply link and body colon when repairing a bracket-reply row', () => {
+    const parent: ChatMessage = {
+      sender_id: 1,
+      sender_name: 'Ann',
+      payload: 'morning',
+      channel: 8,
+      timestamp: 3_000_000,
+      status: 'acked',
+      packetId: 77,
+    };
+    const broken: ChatMessage = {
+      sender_id: 2,
+      sender_name: 'Bob',
+      payload: '@[Ann] Re: agreed',
+      channel: 8,
+      timestamp: 3_000_001,
+      status: 'acked',
+    };
+    const out = meshcoreChatMessagesForDisplay([parent, broken]);
+    expect(out[1]?.payload).toBe('Re: agreed');
+    expect(out[1]?.replyId).toBe(77);
+    expect(out[1]?.replyPreviewSender).toBe('Ann');
+    expect(out[1]?.sender_name).toBe('Bob');
+  });
 });
 
 describe('sanitizeMeshcoreWireName', () => {
@@ -589,6 +676,13 @@ describe('sanitizeMeshcoreWireName', () => {
     expect(sanitizeMeshcoreWireName('  🛩️   NV0N 01  ')).toBe('🛩️ NV0N 01');
     expect(sanitizeMeshcoreWireName('👩‍💻 Operator')).toBe('👩‍💻 Operator');
     expect(sanitizeMeshcoreWireName('NV0N 01')).toBe('NV0N 01');
+  });
+
+  it('strips control characters before validating the bracket name', () => {
+    expect(sanitizeMeshcoreWireName('Ali\u0001ce')).toBe('Alice');
+    expect(formatMeshcoreWireTapbackPrefix('Ali\u0001ce')).toBe('@[Alice]');
+    expect(sanitizeMeshcoreWireName('\u0001\u0002')).toBe('');
+    expect(formatMeshcoreWireTapbackPrefix('\u0001\u0002')).toBe('@[Unknown]');
   });
 
   it('rejects names that cannot be represented safely inside the bracket wire', () => {
@@ -910,6 +1004,38 @@ describe('resolveMeshcoreOutboundWireText', () => {
         openWireCompat: false,
       }),
     ).toEqual({ wireText: 'g:a5viI92PAF89q', displayPayload: 'g:a5viI92PAF89q' });
+  });
+
+  it('strips control characters from the sender name in a reply prefix', () => {
+    const parent: ChatMessage = {
+      sender_id: 10,
+      sender_name: 'Ali\u0001ce',
+      payload: 'parent',
+      channel: 25,
+      timestamp: 1_700_000_000_000,
+      status: 'acked',
+      packetId: 42,
+    };
+    expect(
+      resolveMeshcoreOutboundWireText({
+        text: 'hi',
+        replyTo: '42',
+        channelIndex: 25,
+        myNodeNum: 7,
+        messages: [parent],
+      }),
+    ).toEqual({ wireText: '@[Alice] hi', displayPayload: 'hi' });
+  });
+
+  it('strips C0 controls from both the wire and the stored display copy (v1.19)', () => {
+    expect(
+      resolveMeshcoreOutboundWireText({
+        text: 'hello\u0001\nworld',
+        channelIndex: 0,
+        myNodeNum: 7,
+        messages: [],
+      }),
+    ).toEqual({ wireText: 'hello\nworld', displayPayload: 'hello\nworld' });
   });
 });
 

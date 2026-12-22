@@ -94,7 +94,7 @@ export function ingestMeshcoreChannelMessage(
 }
 
 /** Prefer freshly parsed/repaired reply metadata over stale store rows (RF/MQTT dedup). */
-export function meshcorePreferIncomingReplyFields(
+function meshcorePreferIncomingReplyFields(
   existing: ChatMessage,
   incoming: ChatMessage,
 ): Pick<ChatMessage, 'replyId' | 'replyPreviewText' | 'replyPreviewSender'> | null {
@@ -588,7 +588,26 @@ function upsertMeshcoreMessageWithDedupInStore(
     return applyRoomPostDuplicateMerge(identityId, roomDup, msg, preferredId);
   }
 
-  const canonicalId = preferredId ?? meshcoreMessageStoreId(msg);
+  let canonicalId = preferredId ?? meshcoreMessageStoreId(msg);
+  if (!preferredId) {
+    const storeBucket = useMessageStore.getState().messages[identityId] as
+      Record<string, MessageRecord> | undefined;
+    const existingAtCanonicalId = storeBucket?.[canonicalId];
+    if (existingAtCanonicalId) {
+      const existing = messageRecordToChatMessage(existingAtCanonicalId);
+      const existingBody = existing.meshcoreDedupeKey ?? existing.payload;
+      const incomingBody = msg.meshcoreDedupeKey ?? msg.payload;
+      const sameLogicalUpdate =
+        existing.sender_id === msg.sender_id &&
+        existing.channel === msg.channel &&
+        (existing.to ?? undefined) === (msg.to ?? undefined) &&
+        (existing.emoji ?? undefined) === (msg.emoji ?? undefined) &&
+        (existingBody === incomingBody || existing.payload === msg.payload);
+      if (!sameLogicalUpdate) {
+        canonicalId = `${canonicalId}:${meshcoreCollisionIdSuffix(incomingKey)}`;
+      }
+    }
+  }
   if (msg.channel === -1 && msg.localOrder == null) {
     msg = { ...msg, localOrder: nextMeshcoreMessageLocalOrder() };
   }
@@ -597,6 +616,15 @@ function upsertMeshcoreMessageWithDedupInStore(
   upsertMessage(identityId, record);
   persistMeshcoreDedupeIndex(identityId, msg, canonicalId);
   return { inserted: true, storeUpdated: true, message: msg, canonicalId };
+}
+
+function meshcoreCollisionIdSuffix(key: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
 function meshcoreReplyRepairMatchKey(msg: ChatMessage): string {
@@ -609,7 +637,7 @@ function meshcoreReplyRepairMatchKey(msg: ChatMessage): string {
   return [msg.sender_id, msg.channel, msg.timestamp, msg.payload, msg.to ?? '', roomKey].join('|');
 }
 
-export function meshcoreReplyFieldsDiffer(a: ChatMessage, b: ChatMessage): boolean {
+function meshcoreReplyFieldsDiffer(a: ChatMessage, b: ChatMessage): boolean {
   return (
     (a.replyId ?? undefined) !== (b.replyId ?? undefined) ||
     (a.replyPreviewText ?? undefined) !== (b.replyPreviewText ?? undefined) ||
@@ -649,7 +677,7 @@ export function syncMeshcoreDisplayReplyRepairs(
     record.id = recordId;
     upsertMessage(identityId, record);
     void window.electronAPI.db
-      .saveMeshcoreMessage(messageToDbRow(fixed, getConnection(identityId)?.myNodeNum))
+      .saveMeshcoreMessage(messageToDbRow(fixed, getConnection(identityId)?.myNodeNum, identityId))
       .catch((e: unknown) => {
         console.warn(
           'mcL0940 [meshcoreStoreDedup] syncMeshcoreDisplayReplyRepairs save failed ' +

@@ -10,11 +10,13 @@ import {
 } from '../lib/meshcore/heardRepeatTracker';
 import * as meshtasticMessageLoadLimit from '../lib/meshtasticMessageLoadLimit';
 import type { Protocol } from '../lib/protocols/Protocol';
+import { useReachCheckStore } from '../lib/reachCheck/reachCheckStore';
 import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import { mockConsoleWarn } from '../lib/vitestConsoleMock';
 import { addIdentity, removeIdentity } from './identityStore';
 import {
   addMessage,
+  claimOutboundMessageId,
   mergeMessageRecordsFromDbForIdentity,
   type MessageRecord,
   type MessageStoreEvent,
@@ -67,6 +69,20 @@ describe('messageStore structural sharing', () => {
     addMessage(ID_A, { ...record });
 
     expect(useMessageStore.getState()).toBe(stateBefore);
+  });
+
+  it('updates an existing record when only MeshCore wire/dedupe metadata changes', () => {
+    const base: MessageRecord = {
+      ...sampleRecord('metadata'),
+      meshcoreDedupeKey: 'Alice: hi',
+    };
+    upsertMessage(ID_A, base);
+
+    upsertMessage(ID_A, { ...base, meshcoreWireText: '@[Bob] hi' });
+    expect(useMessageStore.getState().messages[ID_A]?.metadata?.meshcoreWireText).toBe('@[Bob] hi');
+
+    upsertMessage(ID_A, { ...base, meshcoreWireText: '@[Bob] hi', meshcoreDedupeKey: 'new-key' });
+    expect(useMessageStore.getState().messages[ID_A]?.metadata?.meshcoreDedupeKey).toBe('new-key');
   });
 });
 
@@ -161,6 +177,26 @@ describe('messageStore rename / status guards for Reticulum Completes', () => {
     expect(useRelayCoverageStore.getState().coverageFor(ID_A, hash)?.predictedRelayHops).toBe(2);
   });
 
+  it('renameMessageId moves a reach check entry with the message id', () => {
+    useReachCheckStore.setState({ entries: {} });
+    const pending = 'out:1700000000000:abc';
+    const wireId = '305419896';
+    addMessage(ID_A, { ...sampleRecord(pending), status: 'sending' });
+    useReachCheckStore.getState().start(ID_A, pending, {
+      origin: 'https://rangecheck.example.org',
+      sessionId: 's1',
+      code: 'MHC-1A2B3C',
+      session: null,
+      state: 'polling',
+      startedAt: 1,
+    });
+
+    renameMessageId(ID_A, pending, wireId);
+
+    expect(useReachCheckStore.getState().entryFor(ID_A, pending)).toBeUndefined();
+    expect(useReachCheckStore.getState().entryFor(ID_A, wireId)?.sessionId).toBe('s1');
+  });
+
   it('renameMessageId keeps MeshCore heard-repeat window on the new message id', () => {
     const provisional = 'out:meshcore-1';
     const persisted = 'wire-meshcore-1';
@@ -202,6 +238,73 @@ describe('messageStore rename / status guards for Reticulum Completes', () => {
     expect(coverage?.predictedRelayHops).toBe(2);
     expect(coverage?.predictedFirstHop).toBeUndefined();
     expect(useRelayCoverageStore.getState().coverageFor(ID_A, pending)).toBeUndefined();
+  });
+
+  it('claimOutboundMessageId keeps an unrelated occupant and suffixes the new send', () => {
+    addMessage(ID_A, { ...sampleRecord('1'), payload: 'previous session', status: 'acked' });
+
+    const id = claimOutboundMessageId(ID_A, '1', {
+      from: 1,
+      payload: 'new all',
+      timestamp: 1_700_000_001_000,
+    });
+
+    expect(id).toBe('1-2');
+    const bucket = useMessageStore.getState().messages[ID_A] ?? {};
+    expect(bucket['1']?.payload).toBe('previous session');
+    // Suffixed ids still parse back to the wire id for routing-ACK matching.
+    expect(Number.parseInt(id, 10)).toBe(1);
+  });
+
+  it('claimOutboundMessageId reuses the id for the same logical message', () => {
+    addMessage(ID_A, sampleRecord('7'));
+
+    expect(
+      claimOutboundMessageId(ID_A, '7', {
+        from: 1,
+        payload: 'hello',
+        timestamp: 1_700_000_000_000,
+      }),
+    ).toBe('7');
+  });
+
+  it('claimOutboundMessageId finds the next free suffix', () => {
+    addMessage(ID_A, { ...sampleRecord('1'), payload: 'old one' });
+    addMessage(ID_A, { ...sampleRecord('1-2'), payload: 'old two' });
+
+    expect(
+      claimOutboundMessageId(ID_A, '1', {
+        from: 1,
+        payload: 'new all',
+        timestamp: 1_700_000_002_000,
+      }),
+    ).toBe('1-3');
+  });
+
+  it('claimOutboundMessageId keeps the base id when it is free', () => {
+    expect(
+      claimOutboundMessageId(ID_A, '9', {
+        from: 1,
+        payload: 'first send',
+        timestamp: 1_700_000_003_000,
+      }),
+    ).toBe('9');
+  });
+
+  it('claimOutboundMessageId never returns an occupied suffix', () => {
+    addMessage(ID_A, { ...sampleRecord('1'), payload: 'occupant' });
+    for (let n = 2; n <= 10; n++) {
+      addMessage(ID_A, { ...sampleRecord(`1-${n}`), payload: `old ${n}` });
+    }
+
+    const id = claimOutboundMessageId(ID_A, '1', {
+      from: 1,
+      payload: 'new all',
+      timestamp: 1_700_000_002_000,
+    });
+
+    expect(id).toBe('1-11');
+    expect(useMessageStore.getState().messages[ID_A]?.[id]).toBeUndefined();
   });
 
   it('renameMessageId does not clobber an acked Completes target', () => {
@@ -347,6 +450,30 @@ describe('messageStore rename / status guards for Reticulum Completes', () => {
     const bucket = useMessageStore.getState().messages[ID_A] ?? {};
     expect(bucket[pending]).toBeUndefined();
     expect(bucket[hash]).toMatchObject({ id: hash, payload: 'going out', status: 'sending' });
+  });
+
+  it('updateMessageStatus to failed ends the reach check of that message only', () => {
+    useReachCheckStore.setState({ entries: {} });
+    const failedId = 'out:1700000000000:fail';
+    const keptId = 'out:1700000000000:keep';
+    addMessage(ID_A, { ...sampleRecord(failedId), status: 'sending' });
+    addMessage(ID_A, { ...sampleRecord(keptId), status: 'sending' });
+    const entry = {
+      origin: 'https://rangecheck.example.org',
+      code: 'MHC-1A2B3C',
+      session: null,
+      state: 'polling' as const,
+      startedAt: 1,
+    };
+    useReachCheckStore.getState().start(ID_A, failedId, { ...entry, sessionId: 's-fail' });
+    useReachCheckStore.getState().start(ID_A, keptId, { ...entry, sessionId: 's-keep' });
+
+    // No chat row needs to be mounted: the send can fail after the user left the channel.
+    updateMessageStatus(ID_A, failedId, 'failed', 'radio refused');
+    updateMessageStatus(ID_A, keptId, 'acked');
+
+    expect(useReachCheckStore.getState().entryFor(ID_A, failedId)).toBeUndefined();
+    expect(useReachCheckStore.getState().entryFor(ID_A, keptId)?.sessionId).toBe('s-keep');
   });
 
   it('updateMessageStatus refuses acked → sending', () => {
@@ -642,12 +769,64 @@ describe('messageStore live trim keeps sending rows', () => {
   });
 });
 
+describe('messageStore ordered message ids', () => {
+  const ID = 'identity-ordered-ids';
+
+  beforeEach(() => {
+    useMessageStore.setState({ messages: {}, orderedMessageIds: {} });
+  });
+
+  it('inserts new ids in receive order', () => {
+    upsertMessage(ID, { ...sampleRecord('b'), timestamp: 2, receivedAt: 2 });
+    upsertMessage(ID, { ...sampleRecord('a'), timestamp: 1, receivedAt: 1 });
+    expect(useMessageStore.getState().orderedMessageIds[ID]).toEqual(['a', 'b']);
+  });
+
+  it('keeps ordered ids stable when an existing row is updated in place', () => {
+    upsertMessage(ID, { ...sampleRecord('a'), timestamp: 1, receivedAt: 1 });
+    upsertMessage(ID, { ...sampleRecord('b'), timestamp: 2, receivedAt: 2 });
+    const before = useMessageStore.getState().orderedMessageIds[ID];
+    upsertMessage(ID, { ...sampleRecord('a'), timestamp: 1, receivedAt: 1, payload: 'edited' });
+    const after = useMessageStore.getState().orderedMessageIds[ID];
+    expect(after).toEqual(['a', 'b']);
+    expect(after).toBe(before);
+  });
+
+  it('keeps sending rows in ordered ids when live trim runs', () => {
+    const TRIM_ID = 'identity-ordered-trim';
+    useMessageStore.setState({ messages: {}, orderedMessageIds: {} });
+    vi.spyOn(meshtasticMessageLoadLimit, 'getMeshtasticMessageLoadLimit').mockReturnValue(2);
+    addIdentity({
+      id: TRIM_ID,
+      protocol: { type: 'meshtastic' } as unknown as Protocol,
+      signature: '',
+      transports: [],
+      createdAt: 0,
+      lastSeenAt: 0,
+    });
+    try {
+      addMessage(TRIM_ID, {
+        ...sampleRecord('old'),
+        timestamp: 1,
+        status: 'sending',
+        receivedAt: 1,
+      });
+      addMessage(TRIM_ID, { ...sampleRecord('mid'), timestamp: 2, receivedAt: 2 });
+      addMessage(TRIM_ID, { ...sampleRecord('new'), timestamp: 3, receivedAt: 3 });
+      expect(useMessageStore.getState().orderedMessageIds[TRIM_ID]).toEqual(['old', 'new']);
+    } finally {
+      removeIdentity(TRIM_ID);
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe('messageStore receipt times', () => {
   const ID = 'identity-receipts';
   const stored = (id: string) => useMessageStore.getState().messages[ID]?.[id];
 
   beforeEach(() => {
-    useMessageStore.setState({ messages: {} });
+    useMessageStore.setState({ messages: {}, orderedMessageIds: {} });
   });
 
   it('stamps a first sighting and keeps that receipt when the message arrives again', () => {

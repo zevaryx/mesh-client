@@ -1,4 +1,3 @@
-import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
 import { computeTabMappings } from './appTabMappings';
@@ -11,9 +10,10 @@ import {
   MESHTASTIC_CAPABILITIES,
   RETICULUM_CAPABILITIES,
 } from './radio/BaseRadioProvider';
+import type { Translate } from './translateTypes';
 import type { MeshProtocol } from './types';
 
-const identityT = ((key: string) => key) as TFunction;
+const identityT = ((key: string) => key) as unknown as Translate;
 const CAPS = {
   meshtastic: MESHTASTIC_CAPABILITIES,
   meshcore: MESHCORE_CAPABILITIES,
@@ -27,7 +27,7 @@ function sectionsFor(protocol: MeshProtocol) {
 }
 
 describe('splitBottomNavSections', () => {
-  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+  it.each(['meshtastic', 'meshcore', 'reticulum', 'meshcom'] as const)(
     'keeps every %s section reachable: bottom bar plus More',
     (protocol) => {
       const sections = sectionsFor(protocol);

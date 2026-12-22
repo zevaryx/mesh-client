@@ -30,7 +30,7 @@ const ingest = new MeshtasticBackendIngest({
 port.on('message', (e) => {
   const cmd: unknown = e.data;
   if (!isMeshtasticBackendCommand(cmd)) {
-    console.warn('mcL1551 [meshtastic-backend] dropped malformed command');
+    console.warn('mcL9044 [meshtastic-backend] dropped malformed command');
     return;
   }
   applyMeshtasticBackendCommand(ingest, cmd);

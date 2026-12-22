@@ -14,6 +14,7 @@ describe('reconnectRfFromLastConnection', () => {
     connectHttp: vi.fn().mockResolvedValue(undefined),
     connectTcp: vi.fn().mockResolvedValue(undefined),
     connectUdp: vi.fn().mockResolvedValue(undefined),
+    connectNetconsole: vi.fn().mockResolvedValue(undefined),
   };
 
   beforeEach(() => {
@@ -83,6 +84,23 @@ describe('reconnectRfFromLastConnection', () => {
     );
   });
 
+  it('reconnects MeshCom NET Console using stored address without routing to UDP', async () => {
+    localStorage.setItem(
+      STORAGE_KEY('meshcom'),
+      JSON.stringify({ type: 'netconsole', httpAddress: '192.168.1.20:2323' }),
+    );
+    await reconnectRfFromLastConnection('meshcom', 'netconsole', handlers);
+    expect(handlers.connectNetconsole).toHaveBeenCalledWith('192.168.1.20:2323');
+    expect(handlers.connectUdp).not.toHaveBeenCalled();
+  });
+
+  it('throws when reconnecting MeshCom NET Console with no stored address', async () => {
+    localStorage.setItem(STORAGE_KEY('meshcom'), JSON.stringify({ type: 'netconsole' }));
+    await expect(reconnectRfFromLastConnection('meshcom', 'netconsole', handlers)).rejects.toThrow(
+      /missing NET Console address/,
+    );
+  });
+
   it('on Linux uses direct native sidecar GATT reconnect', async () => {
     vi.mocked(window.electronAPI.getPlatform).mockReturnValue('linux');
     localStorage.setItem(
@@ -92,5 +110,22 @@ describe('reconnectRfFromLastConnection', () => {
     await reconnectRfFromLastConnection('meshtastic', 'ble', handlers);
     expect(handlers.connectBleDirect).toHaveBeenCalledWith('ble-1');
     expect(handlers.connectBleAutomatic).not.toHaveBeenCalled();
+  });
+
+  it('reconnects MeshCom BLE using stored peripheral id', async () => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue('win32');
+    localStorage.setItem(
+      STORAGE_KEY('meshcom'),
+      JSON.stringify({ type: 'ble', bleDeviceId: '70af09d3a5bd' }),
+    );
+    await reconnectRfFromLastConnection('meshcom', 'ble', handlers);
+    expect(handlers.connectBleAutomatic).toHaveBeenCalled();
+    expect(handlers.connectBleDirect).not.toHaveBeenCalled();
+  });
+
+  it('throws when MeshCom BLE reconnect has no peripheral id', async () => {
+    await expect(reconnectRfFromLastConnection('meshcom', 'ble', handlers)).rejects.toThrow(
+      /missing BLE peripheral ID for meshcom/,
+    );
   });
 });

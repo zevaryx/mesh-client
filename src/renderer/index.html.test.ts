@@ -17,6 +17,19 @@ describe('index.html CSP', () => {
     expect(csp).not.toContain('http://*');
   });
 
+  it.each(['index.html', 'live-map.html', 'satellite-panel.html'])(
+    '%s connect-src does not grant scheme-wide plain ws:',
+    (file) => {
+      const html = readFileSync(join(__dirname, file), 'utf-8');
+      const match = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i.exec(html);
+      expect(match).toBeTruthy();
+      const csp = match![1];
+      expect(csp).toMatch(/connect-src/i);
+      expect(csp).not.toMatch(/(?:^|\s)ws:(?:\s|;)/);
+      expect(csp).toContain('wss://*');
+    },
+  );
+
   it('img-src allows HTTPS link preview thumbnails', () => {
     const csp = readCspContent();
     expect(csp).toMatch(/img-src[^;]*\bhttps:/);
@@ -32,7 +45,7 @@ describe('index.html CSP', () => {
     expect(csp).toMatch(/img-src[^;]*\bmesh-weather:/);
   });
 
-  it('worker-src allows zip.js blob workers for RNode flasher', () => {
+  it('worker-src allows blob: workers (bundled local workers)', () => {
     const csp = readCspContent();
     expect(csp).toMatch(/worker-src[^;]*\bblob:/);
   });

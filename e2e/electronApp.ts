@@ -48,7 +48,7 @@ export interface LaunchedApp {
   didFailLoad: boolean;
 }
 
-type ResolveLocalElectronBin = (
+export type ResolveLocalElectronBin = (
   platform?: NodeJS.Platform,
   fileExists?: (p: string) => boolean,
 ) => string;
@@ -63,7 +63,7 @@ export async function loadResolveLocalElectronBin(): Promise<ResolveLocalElectro
 }
 
 /** Throw if the production main bundle under `dist-electron/` is missing. */
-export function assertProductionBuildPresent(): void {
+function assertProductionBuildPresent(): void {
   if (!existsSync(MAIN_ENTRY)) {
     throw new Error(
       `Missing ${MAIN_ENTRY}. Run \`pnpm run test:e2e:build\` (or \`pnpm run build\` first).`,
@@ -374,7 +374,7 @@ export async function stubSaveDialogCanceled(
 }
 
 /** Known-benign renderer console noise for window-lifecycle allow-list (expand after CI pilot). */
-export const RENDERER_CONSOLE_ERROR_ALLOWLIST: RegExp[] = [
+const RENDERER_CONSOLE_ERROR_ALLOWLIST: RegExp[] = [
   /Download the React DevTools/i,
   /Autofill\.(enable|disable)/i,
   // Chromium reports failed map-tile/CDN/subresource fetches as console errors; not app regressions.
@@ -469,4 +469,47 @@ export async function revealSettingInPage(page: Page, anchorId: string): Promise
 /** Visible tabpanel, named by its sub-tab (or by the section title for single-panel sections). */
 export async function expectPanelOpen(page: Page, name: string): Promise<void> {
   await expect(page.getByRole('tabpanel', { name: navName(name) })).toBeVisible();
+}
+
+/** Dismiss control on the startup location strip (`locationPrompt.dismiss`). */
+const LOCATION_PROMPT_DISMISS = 'Dismiss location prompt for this session';
+
+/**
+ * After RF reaches `configured`, every non-trusted strip waits this long so a live device fix
+ * can arrive. Keep in sync with `LOCATION_PROMPT_DEVICE_GRACE_MS` in renderer time constants.
+ */
+const LOCATION_PROMPT_DEVICE_GRACE_MS = 30_000;
+/** Grace plus Playwright's default expect budget, for specs that connect before the strip. */
+const LOCATION_PROMPT_AFTER_CONNECT_TIMEOUT_MS = LOCATION_PROMPT_DEVICE_GRACE_MS + 15_000;
+
+/**
+ * Seed app static GPS, then reload so the first position resolve reads it.
+ *
+ * A static position with no saved location resolves to `needsConfirm`. That strip renders
+ * immediately while disconnected. After a radio connect it waits out
+ * `LOCATION_PROMPT_DEVICE_GRACE_MS`, so a spec that connects first must call
+ * {@link waitForStartupLocationPrompt} before dismissing or asserting the strip.
+ *
+ * Safe for radio fixtures: `canTransmitLocation` requires share-my-location, which is off in every
+ * E2E profile, so no position RPC reaches the fake radio.
+ */
+export async function seedStaticGps(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'mesh-client:gpsSettings',
+      JSON.stringify({ staticLat: 39.7392, staticLon: -104.9903, refreshInterval: 0 }),
+    );
+  });
+  await page.reload();
+  await expect(page.getByRole('radiogroup', { name: 'Protocol switcher' })).toBeVisible();
+}
+
+/**
+ * Wait until the startup location strip is on screen. Use after a radio connect: `needsConfirm`
+ * is hidden for the device-GPS grace, which outlasts Playwright's default 15 s expect timeout.
+ */
+export async function waitForStartupLocationPrompt(page: Page): Promise<void> {
+  await expect(page.getByRole('button', { name: LOCATION_PROMPT_DISMISS })).toBeVisible({
+    timeout: LOCATION_PROMPT_AFTER_CONNECT_TIMEOUT_MS,
+  });
 }

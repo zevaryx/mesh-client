@@ -1,13 +1,15 @@
+import { asAppTranslationKey } from '../i18nKeys';
+import type { Translate } from '../translateTypes';
 import { humanizeEnumName, MODEM_PRESET_OPTIONS, REGION_OPTIONS } from './protobufEnumOptions';
 
-type Translate = (key: string, options?: Record<string, unknown>) => string;
+export type { Translate } from '../translateTypes';
 
 /** Display label for a `Config.LoRaConfig.RegionCode` wire value. */
 export function meshtasticRegionLabel(value: number, t: Translate): string {
   const option = REGION_OPTIONS.find((o) => o.value === value);
   if (!option) return String(value);
   return (
-    t(`radioPanel.regions.${option.enumName}.label`, { defaultValue: '' }) ||
+    t(asAppTranslationKey(`radioPanel.regions.${option.enumName}.label`), { defaultValue: '' }) ||
     humanizeEnumName(option.enumName)
   );
 }
@@ -17,8 +19,9 @@ export function meshtasticModemPresetLabel(value: number, t: Translate): string 
   const option = MODEM_PRESET_OPTIONS.find((o) => o.value === value);
   if (!option) return String(value);
   return (
-    t(`radioPanel.modemPresets.${option.enumName}.label`, { defaultValue: '' }) ||
-    humanizeEnumName(option.enumName)
+    t(asAppTranslationKey(`radioPanel.modemPresets.${option.enumName}.label`), {
+      defaultValue: '',
+    }) || humanizeEnumName(option.enumName)
   );
 }
 

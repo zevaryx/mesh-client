@@ -33,6 +33,11 @@ describe.each([
     expect(body).toContain('publishOurPositionReference(pos)');
     expect(body).not.toContain('setOurPositionSource');
   });
+
+  it('suppresses radioSelf only when preferOverDevice is set', () => {
+    expect(body).toContain('shouldPreferStaticOverDeviceGps()');
+    expect(body).not.toMatch(/storedStatic != null \? null : readRadioSelfPosition/);
+  });
 });
 
 describe('useMeshtasticRuntime radio self position', () => {
@@ -82,14 +87,41 @@ describe('useMeshcoreRuntime radio self position', () => {
     );
   });
 
-  it('records device GPS only from self telemetry LPP, not advert lat/lon', () => {
+  it('records self-info advert as advert origin when no live fix exists yet', () => {
     const source = loadRuntimeSource('useMeshcoreRuntime.ts');
     expect(source).toContain("recordRadioSelfPosition('meshcore'");
-    const advertIdx = source.indexOf('meshcoreScaledAdvLatLonToDeg');
-    expect(advertIdx).toBeGreaterThan(-1);
-    const recordNearAdvert = source.slice(Math.max(0, advertIdx - 400), advertIdx + 800);
-    expect(recordNearAdvert).not.toContain('recordRadioSelfPosition');
+    const applySelfIdx = source.indexOf('function applyMeshcoreSelfNodeToMap');
+    expect(applySelfIdx).toBeGreaterThan(-1);
+    const applySelfBlock = source.slice(applySelfIdx, applySelfIdx + 1200);
+    expect(applySelfBlock).toContain('meshcoreScaledAdvLatLonToDeg');
+    expect(applySelfBlock).toContain(
+      "recordRadioSelfPosition('meshcore', adv.lat, adv.lon, null, 'advert')",
+    );
+    expect(applySelfBlock).toContain("readRadioSelfPosition('meshcore') == null");
     expect(source).toMatch(/applyMeshcoreTelemetryLpp[\s\S]*?recordRadioSelfPosition\('meshcore'/);
+  });
+
+  it('records a position just written with setAdvertLatLong as advert origin', () => {
+    const source = loadRuntimeSource('useMeshcoreRuntime.ts');
+    const start = source.indexOf('const sendPositionToDeviceMeshCore = useCallback');
+    expect(start).toBeGreaterThan(-1);
+    const block = source.slice(start, start + 2400);
+    const writeAt = block.indexOf('setAdvertLatLong');
+    const recordAt = block.indexOf("recordRadioSelfPosition('meshcore'");
+    expect(writeAt).toBeGreaterThan(-1);
+    expect(recordAt).toBeGreaterThan(writeAt);
+    expect(block.slice(recordAt, recordAt + 80)).toContain("'advert'");
+    expect(block).toContain('meshcoreSetupGenerationRef.current');
+    expect(block).toContain("clearRadioSelfPosition('meshcore')");
+  });
+
+  it('passes only live radio fixes as device GPS and advert coords as the static-below fallback', () => {
+    const source = loadRuntimeSource('useMeshcoreRuntime.ts');
+    const body = refreshBody(source, 'const refreshOurPositionNoop = useCallback');
+    expect(body).toContain("radioSelf?.origin === 'live'");
+    expect(body).toContain("radioSelf?.origin === 'advert'");
+    expect(body).toContain('advertRadio?.lat');
+    expect(body).toContain('advertRadio?.lon');
   });
 });
 

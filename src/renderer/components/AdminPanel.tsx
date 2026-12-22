@@ -4,14 +4,19 @@ import { useTranslation } from 'react-i18next';
 import type { DetectedFlashDevice } from '@/renderer/lib/flasher/deviceFirmwareBoards';
 import { DetailsChevron } from '@/renderer/lib/icons/detailsChevron';
 import type { ProtocolCapabilities } from '@/renderer/lib/radio/BaseRadioProvider';
-import type { ConfigTargetContext } from '@/renderer/lib/types';
+import type { ConfigTargetContext, MeshProtocol } from '@/renderer/lib/types';
+import type { DeviceBackupApplySummary } from '@/shared/deviceBackupTypes';
+import { panelDocsUrl } from '@/shared/docsSite';
 
+import { AdminPanelDeviceSecuritySections } from './AdminPanelDeviceSecuritySections';
 import CapabilityUnavailableHint from './CapabilityUnavailableHint';
 import { ConfirmModal } from './ConfirmModal';
 import { DeviceFirmwareFlashSection } from './flasher/DeviceFirmwareFlashSection';
 import MeshtasticRemoteShellSection from './MeshtasticRemoteShellSection';
+import type { SecurityConfig } from './SecurityPanel';
 import { useToast } from './Toast';
 import { buttonClassName } from './ui/Button';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 
 interface PendingAction {
   name: string;
@@ -25,7 +30,7 @@ interface PendingAction {
 
 // ─── AdminPanel ───────────────────────────────────────────────────────────────
 
-interface Props {
+export interface Props {
   configTarget?: ConfigTargetContext;
   capabilities?: ProtocolCapabilities;
   isConnected: boolean;
@@ -38,6 +43,21 @@ interface Props {
   onFactoryResetConfig?: () => Promise<void>;
   /** Radio identity for the USB firmware flasher (board detection, battery, connection type). */
   firmwareFlashDevice?: DetectedFlashDevice;
+  protocol?: MeshProtocol;
+  onSetConfig?: (config: unknown) => Promise<void>;
+  onCommit?: () => Promise<void>;
+  securityConfig?: SecurityConfig | null;
+  onExportPrivateKey?: () => Promise<Uint8Array | null>;
+  onImportPrivateKey?: (privateKey: Uint8Array) => Promise<boolean>;
+  localNodeNum?: number | null;
+  localNodeLabel?: string;
+  meshcorePublicKey?: Uint8Array | null;
+  meshcoreNodeId?: number | null;
+  onExportDeviceBackup?: () => Promise<string | null>;
+  onImportDeviceBackup?: (
+    raw: string,
+    mode: 'replace' | 'merge',
+  ) => Promise<DeviceBackupApplySummary | undefined>;
 }
 
 export default function AdminPanel({
@@ -52,6 +72,18 @@ export default function AdminPanel({
   onEnterDfu,
   onFactoryResetConfig,
   firmwareFlashDevice,
+  protocol,
+  onSetConfig,
+  onCommit,
+  securityConfig,
+  onExportPrivateKey,
+  onImportPrivateKey,
+  localNodeNum,
+  localNodeLabel,
+  meshcorePublicKey,
+  meshcoreNodeId,
+  onExportDeviceBackup,
+  onImportDeviceBackup,
 }: Props) {
   const { t } = useTranslation();
   const { addToast } = useToast();
@@ -91,13 +123,36 @@ export default function AdminPanel({
 
   return (
     <div data-panel-anchor="Admin" className="w-full space-y-4">
-      <h2 className="text-xl font-semibold text-red-400">{t('tabs.admin')}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-xl font-semibold text-red-400">{t('tabs.admin')}</h2>
+        <DocsSiteLink href={panelDocsUrl('admin', protocol ?? 'meshtastic')} />
+      </div>
 
       {!isConnected && (
         <div className="rounded-lg border border-orange-700 bg-orange-900/30 px-4 py-2 text-sm text-orange-300">
           {t('radioPanel.connectToConfigure')}
         </div>
       )}
+
+      {/* Backup / admin (A→Z) first; amber device commands + firmware and red danger last. */}
+      {onSetConfig && onCommit ? (
+        <AdminPanelDeviceSecuritySections
+          configTarget={configTarget}
+          onSetConfig={onSetConfig}
+          onCommit={onCommit}
+          isConnected={isConnected}
+          securityConfig={securityConfig ?? null}
+          protocol={protocol}
+          onExportPrivateKey={onExportPrivateKey}
+          onImportPrivateKey={onImportPrivateKey}
+          localNodeNum={localNodeNum}
+          localNodeLabel={localNodeLabel}
+          meshcorePublicKey={meshcorePublicKey}
+          meshcoreNodeId={meshcoreNodeId}
+          onExportDeviceBackup={onExportDeviceBackup}
+          onImportDeviceBackup={onImportDeviceBackup}
+        />
+      ) : null}
 
       {/* ═══ Device Commands ═══ */}
       <div className="space-y-3">

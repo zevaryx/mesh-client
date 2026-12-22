@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useToast } from '@/renderer/components/Toast';
 import { buttonClassName } from '@/renderer/components/ui/Button';
+import { DocsSiteLink } from '@/renderer/components/ui/DocsSiteLink';
 import type { ChatNotificationTarget } from '@/renderer/lib/chatDesktopNotifications';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { useParentIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
@@ -14,10 +15,12 @@ import {
   refreshTeamRosterStoreFromDb,
   useTeamRosterStore,
 } from '@/renderer/stores/teamRosterStore';
+import { TEAM_ROSTER_DOCS_URL } from '@/shared/docsSite';
 import type { MeshProtocol } from '@/shared/meshProtocol';
 import type { TeamMember, TeamMemberLink } from '@/shared/teamRosterTypes';
 import { rosterLinksOf } from '@/shared/teamRosterTypes';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
 import { TeamContactDetailDialog } from './TeamContactDetailDialog';
 import { TeamContactEditorDialog } from './TeamContactEditorDialog';
 import { TeamPresenceDot } from './TeamPresenceDot';
@@ -142,9 +145,12 @@ export default function TeamContactsPanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex max-w-prose flex-col gap-1">
-          <h2 id="team-contacts-title" className="text-ink-100 text-base font-semibold">
-            {t('teamRoster.contactsTitle')}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 id="team-contacts-title" className="text-ink-100 text-base font-semibold">
+              {t('teamRoster.contactsTitle')}
+            </h2>
+            <DocsSiteLink href={TEAM_ROSTER_DOCS_URL} />
+          </div>
           <p className="text-ink-300 text-label">{t('teamRoster.contactsIntro')}</p>
         </div>
         <button
@@ -213,7 +219,11 @@ export default function TeamContactsPanel({
                       ) : null}
                       {presence?.lastActive ? (
                         <span className="text-ink-400 text-label">
-                          {t(TEAM_PROTOCOL_LABEL_KEYS[presence.lastActive.link.protocol])}
+                          {t(
+                            asAppTranslationKey(
+                              TEAM_PROTOCOL_LABEL_KEYS[presence.lastActive.link.protocol],
+                            ),
+                          )}
                         </span>
                       ) : null}
                     </div>
@@ -306,7 +316,9 @@ export default function TeamContactsPanel({
                           type="button"
                           className={buttonClassName('secondary', 'sm')}
                           aria-label={t('teamRoster.unlinkAria', {
-                            protocol: t(TEAM_PROTOCOL_LABEL_KEYS[link.protocol]),
+                            protocol: t(
+                              asAppTranslationKey(TEAM_PROTOCOL_LABEL_KEYS[link.protocol]),
+                            ),
                             name: link.longName?.trim() || link.durableKey,
                           })}
                           onClick={() => {
@@ -314,7 +326,9 @@ export default function TeamContactsPanel({
                           }}
                         >
                           {t('teamRoster.unlink', {
-                            protocol: t(TEAM_PROTOCOL_LABEL_KEYS[link.protocol]),
+                            protocol: t(
+                              asAppTranslationKey(TEAM_PROTOCOL_LABEL_KEYS[link.protocol]),
+                            ),
                           })}
                           {link.longName ? ` · ${link.longName}` : ''}
                         </button>

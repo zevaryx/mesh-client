@@ -31,7 +31,7 @@ export const SERIAL_PORT_SELECTED_CHANNEL = 'serial-port-selected';
 export const SERIAL_PORT_CANCELLED_CHANNEL = 'serial-port-cancelled';
 export const GRANTED_SERIAL_PORTS_KEY = 'mesh-client.headless.serialPorts';
 
-type IpcListener = (event: unknown, ...args: unknown[]) => void;
+export type IpcListener = (event: unknown, ...args: unknown[]) => void;
 
 /** The bridge calls the polyfill needs (`WebIpcRenderer`). */
 export interface WebSerialIpc {

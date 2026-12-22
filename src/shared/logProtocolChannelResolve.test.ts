@@ -56,4 +56,41 @@ describe('resolveLogProtocolFromChannel', () => {
       'meshtastic',
     );
   });
+
+  it('resolves explicit protocol= tags on serialDeliveryHealth lines', () => {
+    expect(
+      resolveLogProtocolFromChannel({
+        source: 'renderer',
+        message: 'mcL1131 [serialDeliveryHealth] transport-loss protocol=meshcore',
+      }),
+    ).toBe('meshcore');
+    expect(
+      resolveLogProtocolFromChannel({
+        source: 'renderer',
+        message: 'mcL1131 [serialDeliveryHealth] transport-loss protocol=meshtastic',
+      }),
+    ).toBe('meshtastic');
+    expect(
+      resolveLogProtocolFromChannel({
+        source: 'renderer',
+        message: 'mcL1131 [serialDeliveryHealth] transport-loss',
+      }),
+    ).toBeUndefined();
+  });
+
+  it('prefers IPC invoke channel tokens over protocol-named Vite chunk sources', () => {
+    expect(
+      resolveLogProtocolFromChannel({
+        source: 'renderer:meshcom-runtime-DP4Ql4pn.js:5',
+        message:
+          "mcL0994 [IpcTcpConnection] connect/onConnected error Error: Error invoking remote method 'meshcore:tcp-connect': Error: meshcore:tcp-connect: connection timeout",
+      }),
+    ).toBe('meshcore');
+    expect(
+      resolveLogProtocolFromChannel({
+        source: 'renderer:connection-runtime-abc.js:1',
+        message: "Error invoking remote method 'meshtastic:tcp-connect': getaddrinfo ENOTFOUND",
+      }),
+    ).toBe('meshtastic');
+  });
 });

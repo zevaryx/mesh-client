@@ -9,7 +9,8 @@ const showsRadioPanel = (ctx: SettingsSearchContext) => !ctx.capabilities.hasRet
 // RadioPanel picks its MeshCore vs Meshtastic blocks by the companion contact-management props.
 const isCompanion = (ctx: SettingsSearchContext) =>
   ctx.capabilities.hasCompanionContactManagementConfig;
-const hasMeshtasticLora = (ctx: SettingsSearchContext) => showsRadioPanel(ctx) && !isCompanion(ctx);
+const hasMeshtasticLora = (ctx: SettingsSearchContext) =>
+  showsRadioPanel(ctx) && !isCompanion(ctx) && ctx.capabilities.hasChannelConfig;
 const hasChannelConfig = (ctx: SettingsSearchContext) => ctx.capabilities.hasChannelConfig;
 const hasDeviceRole = (ctx: SettingsSearchContext) => ctx.capabilities.hasDeviceRoleConfig;
 const hasFullPosition = (ctx: SettingsSearchContext) => ctx.capabilities.hasFullPositionConfig;
@@ -471,6 +472,14 @@ const radioEntries: readonly SettingSearchEntry[] = [
     visible: isCompanion,
   },
   {
+    id: 'radio.contacts.contactsFullAlarmDismiss',
+    slot: 'Radio',
+    labelKey: 'meshcoreContactSettings.contactsFullAlarmDismissLabel',
+    sectionKey: CONTACTS_APP,
+    keywords: ['dismiss', 'remind', 'full', 'contacts', 'alarm', 'toast', 'offload'],
+    visible: isCompanion,
+  },
+  {
     id: 'radio.contacts.showRefresh',
     slot: 'Radio',
     labelKey: 'meshcoreContactSettings.showRefreshLabel',
@@ -820,19 +829,43 @@ const radioEntries: readonly SettingSearchEntry[] = [
     visible: hasCompanionCli,
   },
   {
+    id: 'radio.companionCli.ui',
+    slot: 'Radio',
+    labelKey: 'meshcoreCompanionCli.groups.ui',
+    sectionKey: COMPANION_CLI,
+    keywords: ['display', 'screen', 'backlight', 'clock', 'auto off', 'e-ink', 'brightness'],
+    visible: hasCompanionCli,
+  },
+  {
+    id: 'radio.companionCli.gps',
+    slot: 'Radio',
+    labelKey: 'meshcoreCompanionCli.groups.gps',
+    sectionKey: COMPANION_CLI,
+    keywords: ['gps', 'location', 'fix', 'period', 'advert', 'fence'],
+    visible: hasCompanionCli,
+  },
+  {
+    id: 'radio.companionCli.wadamesh',
+    slot: 'Radio',
+    labelKey: 'meshcoreCompanionCli.wadamesh.heading',
+    sectionKey: COMPANION_CLI,
+    keywords: [
+      'wadamesh',
+      'meshcomod',
+      'device settings',
+      'display',
+      'gps',
+      'notifications',
+      'retries',
+    ],
+    visible: hasCompanionCli,
+  },
+  {
     id: 'radio.companionCli.power',
     slot: 'Radio',
     labelKey: 'meshcoreCompanionCli.groups.power',
     sectionKey: COMPANION_CLI,
     keywords: ['reboot', 'restart', 'power off', 'shutdown'],
-    visible: hasCompanionCli,
-  },
-  {
-    id: 'radio.companionCli.console',
-    slot: 'Radio',
-    labelKey: 'meshcoreCompanionCli.groups.console',
-    sectionKey: COMPANION_CLI,
-    keywords: ['cli', 'console', 'terminal', 'command'],
     visible: hasCompanionCli,
   },
 
@@ -1206,6 +1239,14 @@ const radioEntries: readonly SettingSearchEntry[] = [
     visible: isCompanion,
   },
   {
+    id: 'radio.experimental.reactionWire',
+    slot: 'Radio',
+    labelKey: 'appPanel.meshcoreReactionWireLabel',
+    sectionKey: 'appPanel.meshcoreOpenWireExperimentalTitle',
+    keywords: ['reaction', 'emoji', 'tapback', 'wire', 'meshcore'],
+    visible: isCompanion,
+  },
+  {
     id: 'radio.experimental.pathHashMode',
     slot: 'Radio',
     labelKey: 'appPanel.meshcorePathHashModeLabel',
@@ -1223,6 +1264,7 @@ export const radioSurface: SettingsSearchSurface = {
     { path: 'src/renderer/components/MeshcoreContactSettingsSection.tsx', sweepAllKeys: true },
     { path: 'src/renderer/components/MeshcoreTelemetryPrivacySection.tsx', sweepAllKeys: true },
     { path: 'src/renderer/components/MeshcoreCompanionCliSection.tsx', sweepAllKeys: true },
+    { path: 'src/renderer/components/WadameshWebSettings.tsx', sweepAllKeys: true },
     { path: 'src/renderer/components/MeshComDeviceCommandsSection.tsx', sweepAllKeys: true },
     { path: 'src/renderer/components/LockdownSection.tsx', sweepAllKeys: true },
   ],
@@ -1245,6 +1287,7 @@ export const radioSurface: SettingsSearchSurface = {
     'radioPanel.keySize*': 'per-channel edit form, shown only after selecting a channel',
     'radioPanel.mqtt*': 'per-channel MQTT toggles, shown only after selecting a channel',
     'radioPanel.validation*': 'per-channel PSK validation errors, not a control',
+    'radioPanel.frequencyRangeError': 'validation message under the indexed frequency field',
     'radioPanel.channelUrl.apply*': 'import confirm button and result, shown after a link parses',
     'radioPanel.channelUrl.confirm*': 'confirmation dialog copy for the indexed link import',
     'radioPanel.channelUrl.cop*': 'copy buttons and toasts inside the indexed share row',
@@ -1335,6 +1378,8 @@ export const radioSurface: SettingsSearchSurface = {
     'radioPanel.lockdown.lockNow': 'action button inside the indexed Lockdown card',
     'radioPanel.lockdown.disable': 'action button inside the indexed Lockdown card',
     'appPanel.meshcoreOpenWireCompatHint': 'help text for the indexed open-wire toggle',
+    'appPanel.meshcoreReactionWireHint': 'help text for the indexed reaction-wire select',
+    'appPanel.meshcoreReactionWire*': 'option labels of the indexed reaction-wire select',
     'appPanel.meshcorePathHashModeHint': 'help text for the indexed path hash mode',
     'appPanel.meshcorePathHashApplyFailed': 'error toast, not a control',
     'appPanel.meshcorePathHashMode*Byte': 'option values of the indexed path hash mode',
@@ -1372,6 +1417,8 @@ export const radioSurface: SettingsSearchSurface = {
     'meshcoreTelemetryPrivacy.deny*': 'option description inside an indexed telemetry row',
     'meshcoreTelemetryPrivacy.*SpecificContacts': 'option label inside an indexed telemetry row',
     'meshcoreCompanionCli.description': 'intro text of the indexed companion CLI section',
+    'meshcoreCompanionCli.wadamesh.*':
+      'device-provided WADAMESH settings browser controls and status text; pages come from the device',
     'meshcoreCompanionCli.requiresFirmware': 'firmware notice inside the indexed section',
     'meshcoreCompanionCli.load*': 'settings read status text, not a control',
     'meshcoreCompanionCli.refresh': 're-read button inside the indexed section',
@@ -1387,13 +1434,17 @@ export const radioSurface: SettingsSearchSurface = {
     'meshcoreCompanionCli.clearWifi': 'clear-credentials button inside the indexed WiFi group',
     'meshcoreCompanionCli.copyIp': 'copy-IP button inside the indexed WiFi group',
     'meshcoreCompanionCli.ipCopied': 'copy-IP toast, not a control',
-    'meshcoreCompanionCli.console*': 'console log, input and send inside the indexed Console group',
     'meshcomDeviceCommands.loadingConfig': 'Suspense fallback while MeshCom config chunks load',
     'meshcomDeviceCommands.description': 'intro text above MeshCom device configuration sections',
     'meshcomDeviceCommands.autoSettime': 'switch label inside the indexed clock section',
     'meshcomDeviceCommands.autoSettimeHint': 'help text of the indexed auto-settime switch',
     'meshcomDeviceCommands.settimeNow': 'one-shot button inside the indexed clock section',
     'meshcomDeviceCommands.requiresSerialBle': 'transport notice above MeshCom config sections',
+    'meshcomDeviceCommands.serialHeldByOtherProtocol':
+      'USB port-contention notice when another protocol holds MeshCom serial',
+    'meshcomDeviceCommands.settingsNotLoaded':
+      'status when MeshCom device config has not been pulled yet',
+    'meshcomDeviceCommands.refreshSettings': 'button to re-pull MeshCom device configuration',
     'meshcomDeviceCommands.filterPlaceholder': 'placeholder of the indexed filter field',
     'meshcomDeviceCommands.serialOnly': 'badge text on serial-only command rows',
     'meshcomDeviceCommands.run': 'run button label on command rows',

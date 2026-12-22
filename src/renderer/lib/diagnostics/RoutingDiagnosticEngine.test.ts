@@ -114,6 +114,8 @@ describe('detectImpossibleHop', () => {
     expect(a).not.toBeNull();
     expect(a!.type).toBe('impossible_hop');
     expect(a!.severity).toBe('error');
+    expect(a!.descriptionI18n?.key).toBe('diagnosticsPanel.routingDesc.impossibleHopMi');
+    expect(a!.descriptionI18n?.keyKm).toBe('diagnosticsPanel.routingDesc.impossibleHopKm');
   });
 });
 
@@ -145,6 +147,8 @@ describe('detectBadRoute', () => {
     expect(w).not.toBeNull();
     expect(w!.severity).toBe('warning');
     expect(w!.description).toContain('hops');
+    expect(w!.descriptionI18n?.key).toBe('diagnosticsPanel.routingDesc.badRouteSuboptimalMi');
+    expect(w!.descriptionI18n?.keyKm).toBe('diagnosticsPanel.routingDesc.badRouteSuboptimalKm');
     // hopsThreshold 4 => maxHopsCloseIn 6 => 5 hops does not trigger same branch
     const w2 = detectBadRoute(node, undefined, home, false, 1, 0, 4);
     expect(w2).toBeNull();
@@ -154,8 +158,13 @@ describe('detectBadRoute', () => {
 describe('detectNoisyNode', () => {
   const HOUR_MS = 3_600_000;
 
-  function makeStats(counts: Record<number, number>): NoiseStats {
-    return { nodeId: 1, counts, windowMs: HOUR_MS };
+  function makeStats(counts: Record<number, number>, saturatedPorts?: number[]): NoiseStats {
+    return {
+      nodeId: 1,
+      counts,
+      ...(saturatedPorts ? { saturatedPorts } : {}),
+      windowMs: HOUR_MS,
+    };
   }
 
   it('returns null for null stats', () => {
@@ -219,6 +228,30 @@ describe('detectNoisyNode', () => {
     const error = detectNoisyNode(makeStats({ 1002: 10 }));
     expect(error).not.toBeNull();
     expect(error!.severity).toBe('error');
+  });
+
+  it('MeshCore FloodRequest (1003) warns at 6/hr and errors at 20/hr', () => {
+    const below = detectNoisyNode(makeStats({ 1003: 5 }));
+    expect(below).toBeNull();
+
+    const warn = detectNoisyNode(makeStats({ 1003: 6 }));
+    expect(warn).not.toBeNull();
+    expect(warn!.severity).toBe('warning');
+    expect(warn!.description).toContain('FloodRequest');
+
+    const error = detectNoisyNode(makeStats({ 1003: 20 }));
+    expect(error).not.toBeNull();
+    expect(error!.severity).toBe('error');
+  });
+
+  it('displays saturated noisy-port counts as a lower bound while keeping error severity reachable', () => {
+    const result = detectNoisyNode(
+      makeStats({ [NOISY_PORTNUMS.POSITION_APP]: 500 }, [NOISY_PORTNUMS.POSITION_APP]),
+    );
+    expect(result).not.toBeNull();
+    expect(result!.severity).toBe('error');
+    expect(result!.description).toContain('≥500/hr');
+    expect(result!.descriptionI18n?.params?.ratePerHour).toBe('≥500');
   });
 });
 

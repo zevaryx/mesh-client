@@ -18,6 +18,7 @@ const ALL_ON: ProtocolVisitFlags = {
   rooms: true,
   games: true,
   rrc: true,
+  rrcHub: true,
   remote: true,
   nomad: true,
   peers: true,
@@ -28,6 +29,7 @@ const ALL_OFF: ProtocolVisitFlags = {
   rooms: false,
   games: false,
   rrc: false,
+  rrcHub: false,
   remote: false,
   nomad: false,
   peers: false,
@@ -45,20 +47,41 @@ describe('protocol switch commit', () => {
     expect(isCurrentProtocolSwitch(later)).toBe(false);
   });
 
-  it('clears keep-alive flags on a protocol change and arms only the destination', () => {
-    expect(visitFlagsForProtocolCommit(ALL_ON, GAMES_PANEL_INDEX, true, false)).toEqual({
+  it('preserves visited keep-alive flags across a protocol change and arms the destination', () => {
+    expect(visitFlagsForProtocolCommit(ALL_ON, GAMES_PANEL_INDEX, true, false)).toEqual(ALL_ON);
+    expect(visitFlagsForProtocolCommit(ALL_OFF, GAMES_PANEL_INDEX, true, false)).toEqual({
       ...ALL_OFF,
       games: true,
     });
-    expect(visitFlagsForProtocolCommit(ALL_ON, APP_PANEL_INDEX, true, true)).toEqual({
+    expect(
+      visitFlagsForProtocolCommit(
+        { ...ALL_OFF, peers: true, rrc: true, rrcHub: true, rooms: true },
+        APP_PANEL_INDEX,
+        true,
+        false,
+      ),
+    ).toEqual({
       ...ALL_OFF,
+      rooms: true,
+      rrc: true,
+      rrcHub: true,
+      peers: true,
       app: true,
     });
   });
 
-  it('arms the peers list only when the destination protocol has one', () => {
+  it('keeps the MeshCore Rooms panel visited across a protocol switch', () => {
+    expect(visitFlagsForProtocolCommit(ALL_ON, CHAT_PANEL_INDEX, true, false).rooms).toBe(true);
+    expect(visitFlagsForProtocolCommit(ALL_OFF, CHAT_PANEL_INDEX, true, false).rooms).toBe(false);
+  });
+
+  it('arms the peers list only when the destination protocol has one, without clearing prior visits', () => {
     expect(visitFlagsForProtocolCommit(ALL_OFF, NODES_PANEL_INDEX, true, false).peers).toBe(false);
     expect(visitFlagsForProtocolCommit(ALL_OFF, NODES_PANEL_INDEX, true, true).peers).toBe(true);
+    expect(
+      visitFlagsForProtocolCommit({ ...ALL_OFF, peers: true }, NODES_PANEL_INDEX, true, false)
+        .peers,
+    ).toBe(true);
   });
 
   it('keeps existing flags when the protocol does not change, including a cancel', () => {
@@ -71,7 +94,7 @@ describe('protocol switch commit', () => {
   });
 
   it('does not track chat keep-alive (Chat uses per-protocol visited set in App)', () => {
-    expect(visitFlagsForProtocolCommit(ALL_ON, CHAT_PANEL_INDEX, true, false)).toEqual(ALL_OFF);
+    expect(visitFlagsForProtocolCommit(ALL_ON, CHAT_PANEL_INDEX, true, false)).toEqual(ALL_ON);
     expect(visitFlagsForProtocolCommit(ALL_OFF, CHAT_PANEL_INDEX, false, false)).toEqual(ALL_OFF);
   });
 });

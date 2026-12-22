@@ -10,7 +10,7 @@ import { errLikeToLogString } from './errLikeToLogString';
 import { isBleScanBusyErrorMessage } from './reticulum/reticulumBleAdapterLease';
 import type { MeshProtocol } from './types';
 
-export const BLE_RECONNECT_SCAN_TIMEOUT_MS = 60_000;
+const BLE_RECONNECT_SCAN_TIMEOUT_MS = 60_000;
 
 /** Poll interval while waiting for Reticulum/external BLE scan to release the adapter. */
 export const BLE_SCAN_BUSY_RETRY_INTERVAL_MS = 250;
@@ -24,8 +24,6 @@ export const BLE_SCAN_BUSY_RETRY_INTERVAL_MS = 250;
 export const BLE_SCAN_BUSY_MAX_WAIT_MS = 60_000;
 
 /** GATT wait-for-peripheral + scan fallback; ConnectionPanel must not use a shorter UI timeout. */
-export const BLE_GATT_AUTO_CONNECT_MAX_MS = 30_000 + BLE_RECONNECT_SCAN_TIMEOUT_MS + 15_000;
-
 function isGattStartScanBusyResult(
   result: GattBleStartScanResult,
 ): result is Extract<GattBleStartScanResult, { ok: false; code: 'scan_busy' }> {
@@ -36,16 +34,51 @@ function gattStartScanBusyMessage(owner: string): string {
   return `Bluetooth scan in progress (${owner})`;
 }
 
-function sleep(ms: number): Promise<void> {
+/**
+ * Wait out a scan_busy retry interval, but return as soon as the main process reports the adapter
+ * was released (`bleCoexistence:released`). Subscribes only for the duration of this wait. The
+ * caller re-checks its own state after waking, so an early wake is harmless.
+ */
+function waitForBleAdapterRetry(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+    let unsubscribe: (() => void) | undefined;
+    const finish = (): void => {
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    // Partial: some non-Electron harnesses (and older test mocks) do not expose the push API.
+    const subscribe = (window as Partial<Window>).electronAPI?.onBleCoexistenceReleased;
+    if (typeof subscribe === 'function') {
+      unsubscribe = subscribe(() => {
+        finish();
+      });
+    }
   });
+}
+
+/** Thrown when the caller cancelled an in-flight GATT scan (Cancel / protocol switch). */
+export class GattScanCancelledError extends Error {
+  constructor(message = 'GATT BLE scan cancelled') {
+    super(message);
+    this.name = 'GattScanCancelledError';
+  }
+}
+
+export function isGattScanCancelledError(err: unknown): boolean {
+  return err instanceof GattScanCancelledError;
 }
 
 /** Start sidecar GATT scan; retry when Reticulum or another owner holds the scan mutex. */
 export async function startGattScanningWithRetry(
   sessionId: GattBleSessionId,
-  opts?: { maxWaitMs?: number; retryIntervalMs?: number; timeoutSecs?: number },
+  opts?: {
+    maxWaitMs?: number;
+    retryIntervalMs?: number;
+    timeoutSecs?: number;
+    shouldAbort?: () => boolean;
+  },
 ): Promise<void> {
   const maxWaitMs = opts?.maxWaitMs ?? BLE_SCAN_BUSY_MAX_WAIT_MS;
   const retryIntervalMs = opts?.retryIntervalMs ?? BLE_SCAN_BUSY_RETRY_INTERVAL_MS;
@@ -54,6 +87,9 @@ export async function startGattScanningWithRetry(
   const scanOpts = opts?.timeoutSecs != null ? { timeoutSecs: opts.timeoutSecs } : undefined;
 
   while (Date.now() < deadline) {
+    if (opts?.shouldAbort?.()) {
+      throw new GattScanCancelledError();
+    }
     const result = scanOpts
       ? await window.electronAPI.startGattScanning(sessionId, scanOpts)
       : await window.electronAPI.startGattScanning(sessionId);
@@ -65,7 +101,7 @@ export async function startGattScanningWithRetry(
       console.debug(
         `[bleReconnectHelper] scan busy (owner=${result.owner}) — retrying in ${retryIntervalMs}ms`,
       );
-      await sleep(retryIntervalMs);
+      await waitForBleAdapterRetry(retryIntervalMs);
       continue;
     }
     if ('error' in result) {
@@ -112,7 +148,7 @@ export async function connectGattWithScanBusyRetry(
     console.debug(
       `[bleReconnectHelper] connect scan busy — retrying in ${retryIntervalMs}ms (${message})`,
     );
-    await sleep(retryIntervalMs);
+    await waitForBleAdapterRetry(retryIntervalMs);
   }
 
   throw new Error(lastError);
@@ -167,7 +203,7 @@ function shouldScanAfterConnectFailure(message: string): boolean {
 }
 
 /** Short discovery pass before reconnect so CoreBluetooth scan RSSI seeds the host meter. */
-export const BLE_RECONNECT_DISCOVERY_TIMEOUT_SECS = 4;
+const BLE_RECONNECT_DISCOVERY_TIMEOUT_SECS = 4;
 
 /**
  * Discover then connect. CoreBluetooth only exposes host RSSI in advertisements — connecting
@@ -291,8 +327,21 @@ export async function reconnectBleWithScan(
       });
     }, remainingDiscoveryMs);
 
-    void startGattScanningWithRetry(sessionId, { maxWaitMs: scanBusyMaxWaitMs }).catch(
-      (err: unknown) => {
+    void startGattScanningWithRetry(sessionId, { maxWaitMs: scanBusyMaxWaitMs })
+      .then(() => {
+        // The fallback scan finished. Yield once so discovery IPC already in flight can match;
+        // then fail promptly instead of waiting out the 60s budget for a scan that ended.
+        setTimeout(() => {
+          finish(() => {
+            reject(
+              new Error(
+                `BLE auto-reconnect failed: no matching BLE device found for ${peripheralId}`,
+              ),
+            );
+          });
+        }, 0);
+      })
+      .catch((err: unknown) => {
         finish(() => {
           const message = err instanceof Error ? err.message : String(err);
           if (isBleScanBusyErrorMessage(message)) {
@@ -301,7 +350,6 @@ export async function reconnectBleWithScan(
           }
           reject(err instanceof Error ? err : new Error(String(err)));
         });
-      },
-    );
+      });
   });
 }

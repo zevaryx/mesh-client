@@ -7,10 +7,18 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('fs', () => ({
-  default: { writeFileSync: vi.fn(), renameSync: vi.fn(), rmSync: vi.fn() },
+  default: {
+    writeFileSync: vi.fn(),
+    renameSync: vi.fn(),
+    rmSync: vi.fn(),
+    chmodSync: vi.fn(),
+    statSync: vi.fn(() => ({ mode: 0o100600 })),
+  },
   writeFileSync: vi.fn(),
   renameSync: vi.fn(),
   rmSync: vi.fn(),
+  chmodSync: vi.fn(),
+  statSync: vi.fn(() => ({ mode: 0o100600 })),
 }));
 
 vi.mock('os', () => ({
@@ -35,28 +43,27 @@ vi.mock('node-forge', () => {
   };
 });
 
-const { mockZipInstance, fileCallArgs } = vi.hoisted(() => {
-  const fileCallArgs: [string, unknown][] = [];
-  const mockFolder = () => ({
-    file: (name: string, content: unknown) => {
-      fileCallArgs.push([name, content]);
-    },
+const { zipEntriesToBuffer, entryRecords } = vi.hoisted(() => {
+  const entryRecords: Record<string, unknown>[] = [];
+  const zipEntriesToBuffer = vi.fn((entries: Record<string, unknown>) => {
+    entryRecords.push(entries);
+    return Promise.resolve(Buffer.from('zip-content'));
   });
-  const mockZipInstance = {
-    folder: vi.fn(mockFolder),
-    file: vi.fn((name: string, content: unknown) => {
-      fileCallArgs.push([name, content]);
-    }),
-    generateAsync: vi.fn().mockResolvedValue(Buffer.from('zip-content')),
-  };
-  return { mockZipInstance, fileCallArgs };
+  return { zipEntriesToBuffer, entryRecords };
 });
 
-vi.mock('jszip', () => ({
-  default: vi.fn().mockImplementation(function (this: any) {
-    return mockZipInstance;
-  }),
-}));
+vi.mock('../zip-async', () => ({ zipEntriesToBuffer }));
+
+/** Entries passed to the zip writer on the latest call, as [name, content] pairs. */
+function zippedEntries(): [string, Uint8Array][] {
+  const last = entryRecords.at(-1) ?? {};
+  return Object.entries(last) as [string, Uint8Array][];
+}
+
+function zippedText(name: string): string {
+  const entry = zippedEntries().find(([n]) => n === name);
+  return Buffer.from(entry![1]).toString('utf8');
+}
 
 import { shell } from 'electron';
 import fs from 'fs';
@@ -83,28 +90,63 @@ const STUB_SETTINGS = {
 
 describe('generateDataPackage', () => {
   beforeEach(() => {
-    fileCallArgs.length = 0;
+    entryRecords.length = 0;
     vi.mocked(fs.writeFileSync).mockClear();
     vi.mocked(fs.renameSync).mockClear();
     vi.mocked(fs.rmSync).mockClear();
     vi.mocked(shell.showItemInFolder).mockClear();
-    mockZipInstance.folder.mockClear();
-    mockZipInstance.file.mockClear();
-    mockZipInstance.generateAsync.mockClear();
-    mockZipInstance.generateAsync.mockResolvedValue(Buffer.from('zip-content'));
+    zipEntriesToBuffer.mockClear();
   });
 
   it('writes the zip to {userData}/tak-package.zip and returns the path', async () => {
     const result = await generateDataPackage(STUB_CERTS, STUB_SETTINGS);
     expect(result).toBe('/tmp/test-tak/tak-package.zip');
+    expect(vi.mocked(fs.rmSync)).toHaveBeenCalledWith('/tmp/test-tak/tak-package.zip.tmp', {
+      force: true,
+    });
     expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledWith(
       '/tmp/test-tak/tak-package.zip.tmp',
       expect.any(Buffer),
+      { mode: 0o600, flag: 'wx' },
+    );
+    expect(vi.mocked(fs.chmodSync)).toHaveBeenCalledWith(
+      '/tmp/test-tak/tak-package.zip.tmp',
+      0o600,
     );
     expect(vi.mocked(fs.renameSync)).toHaveBeenCalledWith(
       '/tmp/test-tak/tak-package.zip.tmp',
       '/tmp/test-tak/tak-package.zip',
     );
+    const chmodOrder = vi.mocked(fs.chmodSync).mock.invocationCallOrder[0] ?? 0;
+    const renameOrder = vi.mocked(fs.renameSync).mock.invocationCallOrder[0] ?? 0;
+    expect(chmodOrder).toBeLessThan(renameOrder);
+  });
+
+  it('renames a Windows temp file reported as mode 0o100666', async () => {
+    const previous = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    vi.mocked(fs.statSync).mockReturnValueOnce({ mode: 0o100666 } as ReturnType<
+      typeof fs.statSync
+    >);
+    try {
+      await expect(generateDataPackage(STUB_CERTS, STUB_SETTINGS)).resolves.toBe(
+        '/tmp/test-tak/tak-package.zip',
+      );
+      expect(vi.mocked(fs.renameSync)).toHaveBeenCalledWith(
+        '/tmp/test-tak/tak-package.zip.tmp',
+        '/tmp/test-tak/tak-package.zip',
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', { value: previous });
+    }
+  });
+
+  it('leaves the current package in place when chmod of the temp file fails', async () => {
+    vi.mocked(fs.chmodSync).mockImplementationOnce(() => {
+      throw new Error('chmod denied');
+    });
+    await expect(generateDataPackage(STUB_CERTS, STUB_SETTINGS)).rejects.toThrow(/chmod denied/);
+    expect(vi.mocked(fs.renameSync)).not.toHaveBeenCalled();
   });
 
   it('calls shell.showItemInFolder with the output path', async () => {
@@ -131,34 +173,31 @@ describe('generateDataPackage', () => {
 
   it('ships the CA as a PKCS#12 truststore, not a PEM file', async () => {
     await generateDataPackage(STUB_CERTS, STUB_SETTINGS);
-    const names = fileCallArgs.map(([name]) => name);
-    expect(names).toContain('truststore.p12');
-    expect(names).toContain('client.p12');
-    expect(names).not.toContain('ca.pem');
-    const truststore = fileCallArgs.find(([name]) => name === 'truststore.p12');
-    expect(Buffer.isBuffer(truststore![1])).toBe(true);
+    const names = zippedEntries().map(([name]) => name);
+    expect(names).toContain('certs/truststore.p12');
+    expect(names).toContain('certs/client.p12');
+    expect(names).toContain('MANIFEST/manifest.xml');
+    expect(names).not.toContain('certs/ca.pem');
+    const truststore = zippedEntries().find(([name]) => name === 'certs/truststore.p12');
+    expect(truststore![1]).toBeInstanceOf(Uint8Array);
   });
 
   it('connection.pref points caLocation at the truststore', async () => {
     await generateDataPackage(STUB_CERTS, STUB_SETTINGS);
-    const prefEntry = fileCallArgs.find(([name]) => name === 'connection.pref');
-    expect(prefEntry![1]).toContain(
+    const pref = zippedText('connection.pref');
+    expect(pref).toContain(
       '<entry key="caLocation0" class="class java.lang.String">cert/truststore.p12</entry>',
     );
-    expect(prefEntry![1]).not.toContain('ca.pem');
+    expect(pref).not.toContain('ca.pem');
   });
 
   it('connection.pref contains the correct port', async () => {
     await generateDataPackage(STUB_CERTS, { ...STUB_SETTINGS, port: 9999 });
-    const prefEntry = fileCallArgs.find(([name]) => name === 'connection.pref');
-    expect(prefEntry).toBeDefined();
-    expect(prefEntry![1]).toContain('9999');
+    expect(zippedText('connection.pref')).toContain('9999');
   });
 
   it('connection.pref connectString uses the LAN IP from networkInterfaces', async () => {
     await generateDataPackage(STUB_CERTS, STUB_SETTINGS);
-    const prefEntry = fileCallArgs.find(([name]) => name === 'connection.pref');
-    expect(prefEntry).toBeDefined();
-    expect(prefEntry![1]).toContain('192.168.1.10:8089:ssl');
+    expect(zippedText('connection.pref')).toContain('192.168.1.10:8089:ssl');
   });
 });

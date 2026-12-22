@@ -68,7 +68,7 @@ describe('headless app handlers', () => {
     expect(console.warn).not.toHaveBeenCalled();
     headlessIpcRegistry.emit('set-tray-unread', untrusted, [1]);
     expect(console.warn).toHaveBeenCalledWith(
-      'mcL1514 [headless] set-tray-unread: unauthorized sender',
+      'mcL9007 [headless] set-tray-unread: unauthorized sender',
     );
     await expect(headlessIpcRegistry.invoke('app:getLoginItem', untrusted, [])).rejects.toThrow();
   });

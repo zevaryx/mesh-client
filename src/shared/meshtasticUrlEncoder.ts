@@ -2,7 +2,7 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 
 import {
   MESHTASTIC_DEFAULT_PUBLIC_PSK_BYTES,
-  normalizeMeshtasticPskTo16Bytes,
+  normalizeMeshtasticChannelPsk,
 } from './meshtasticDefaultPublicPsk';
 import {
   meshtasticChannelSetSchema,
@@ -40,6 +40,11 @@ export interface MeshtasticChannelSettingsInput {
   uplinkEnabled: boolean;
   downlinkEnabled: boolean;
   positionPrecision: number;
+  /**
+   * Radio slot when restoring a device backup (Replace). Channel-URL imports omit this and
+   * pack settings into consecutive slots starting at 0.
+   */
+  index?: number;
 }
 
 /** Channel row used when building export URLs (includes slot index and role). */
@@ -132,7 +137,7 @@ function channelSettingsFromProtobuf(settings: {
         : typeof pskRaw === 'string'
           ? base64ToBytes(pskRaw)
           : MESHTASTIC_DEFAULT_PUBLIC_PSK_BYTES;
-  const psk = normalizeMeshtasticPskTo16Bytes(pskBytes);
+  const psk = normalizeMeshtasticChannelPsk(pskBytes);
   return {
     name: settings.name ?? '',
     psk,

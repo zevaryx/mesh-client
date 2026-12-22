@@ -20,7 +20,7 @@ import type { IdentityId, MeshProtocol } from '../types';
 import { autoResendDelayMs, REGULAR_MESSAGE_MAX_AUTO_RESENDS } from './autoResendPolicy';
 
 /** A scheduled automatic resend of one failed bubble. */
-export interface AutoResendEntry {
+interface AutoResendEntry {
   identityId: IdentityId;
   protocol: MeshProtocol;
   messageId: string;
@@ -62,7 +62,7 @@ export type AutoResendSendFn = (
     replyTo?: string;
     retryOfStoreId?: string;
   },
-) => string | undefined;
+) => string | null | undefined;
 
 interface TrackedOutbound {
   identityId: IdentityId;
@@ -199,7 +199,7 @@ function removeSupersededBubble(protocol: MeshProtocol, identityId: IdentityId, 
   if (!Number.isInteger(packetId) || packetId < 0) return;
   if (protocol !== 'meshtastic' && protocol !== 'meshcore') return;
   void window.electronAPI.db
-    .deleteFailedOutboundMessage(protocol, packetId >>> 0)
+    .deleteFailedOutboundMessage(protocol, identityId, packetId >>> 0)
     .catch((err: unknown) => {
       console.warn('mcL0783 [autoResend] delete superseded failed row ' + errLikeToLogString(err));
     });
@@ -232,7 +232,7 @@ function fireResend(key: string): void {
     resendsUsed: entry.attempt,
     originId: info.originId,
   };
-  let newId: string | undefined;
+  let newId: string | null | undefined;
   pendingResendLineage = nextLineage;
   try {
     newId = sendFn(entry.protocol, resendArgsFor(record));
@@ -285,7 +285,7 @@ function schedule(key: string, info: TrackedOutbound, messageId: string, now: nu
 }
 
 /** Re-check tracked session sends (O(tracked), not O(messages)). */
-export function evaluateTrackedOutbound(now: number = Date.now()): void {
+function evaluateTrackedOutbound(now: number = Date.now()): void {
   const entries = useAutoResendStore.getState().entries;
   for (const [key, info] of [...tracked]) {
     const messageId = key.slice(info.protocol.length + 1);
@@ -351,6 +351,7 @@ export function startAutoResend(
       onRenamed(event.identityId, event.fromId, event.toId);
       return;
     }
+    if (event.type !== 'added') return;
     const record = event.record;
     if (record.status !== 'sending') return;
     const protocol = protocolOf(event.identityId);

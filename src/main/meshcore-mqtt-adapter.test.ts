@@ -12,7 +12,7 @@ import {
 } from './mqtt-packet-limits';
 
 vi.mock('mqtt', () => {
-  const mockClient = {
+  const makeClient = () => ({
     on: vi.fn(),
     end: vi.fn(),
     removeAllListeners: vi.fn(),
@@ -20,8 +20,9 @@ vi.mock('mqtt', () => {
     publish: vi.fn(),
     subscribe: vi.fn(),
     reschedulePing: vi.fn(),
-  };
-  return { connect: vi.fn(() => mockClient) };
+    options: {},
+  });
+  return { connect: vi.fn(() => makeClient()) };
 });
 
 const BASE_SETTINGS: MQTTSettings = {
@@ -38,6 +39,8 @@ interface AdapterPrivate {
   status: string;
   lastSettings: MQTTSettings | null;
   pendingReconnect: boolean;
+  retryCount: number;
+  lastConnected: number | null;
   _doConnect: (s: MQTTSettings) => void;
 }
 
@@ -145,6 +148,20 @@ describe('MeshcoreMqttAdapter — PING logging', () => {
     const reqLogs = debugSpy.mock.calls.filter((c) => String(c[0]).includes('PINGREQ'));
     expect(reqLogs).toHaveLength(2);
   });
+
+  it('uses the MeshCom MQTT log prefix when constructed for MeshCom', () => {
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const meshcomAdapter = new MeshcoreMqttAdapter('meshcom');
+    meshcomAdapter.on('error', () => {});
+    try {
+      meshcomAdapter.connect({ ...BASE_SETTINGS });
+      const prefixes = debugSpy.mock.calls.map((c) => String(c[0]));
+      expect(prefixes.some((line) => line.startsWith('[MeshCom MQTT] connect start'))).toBe(true);
+      expect(prefixes.some((line) => line.startsWith('[MeshCore MQTT]'))).toBe(false);
+    } finally {
+      meshcomAdapter.disconnect();
+    }
+  });
 });
 
 describe('MeshcoreMqttAdapter — stale client isolation', () => {
@@ -225,6 +242,11 @@ describe('MeshcoreMqttAdapter — clientId', () => {
     const mqtt = await import('mqtt');
     vi.mocked(mqtt.connect).mockClear();
     adapter = new MeshcoreMqttAdapter();
+    adapter.on('error', () => {});
+  });
+
+  afterEach(() => {
+    adapter.disconnect();
   });
 
   it('uses username as clientId if it matches v1_ pattern', async () => {
@@ -265,6 +287,65 @@ describe('MeshcoreMqttAdapter — clientId', () => {
     };
     expect(opts.maximumPacketSize).toBe(MQTT_MAX_PACKET_BYTES);
     expect(opts.wsOptions.maxPayload).toBe(MQTT_MAX_PACKET_BYTES);
+  });
+
+  it('honors tlsInsecure on WebSocket port 443', async () => {
+    const mqtt = await import('mqtt');
+    adapter.connect({ ...BASE_SETTINGS, useWebSocket: true, port: 443, tlsInsecure: true });
+    const opts = vi.mocked(mqtt.connect).mock.calls.at(-1)![0] as mqtt.IClientOptions;
+    expect(opts.rejectUnauthorized).toBe(false);
+  });
+});
+
+describe('MeshcoreMqttAdapter — subscribe timer session guard', () => {
+  let adapter: MeshcoreMqttAdapter;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    const mqtt = await import('mqtt');
+    vi.mocked(mqtt.connect).mockClear();
+    adapter = new MeshcoreMqttAdapter();
+    adapter.on('error', () => {});
+  });
+
+  afterEach(() => {
+    adapter.disconnect();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const lastHandler = (
+    client: { on: ReturnType<typeof vi.fn> },
+    event: string,
+  ): ((...args: unknown[]) => void) => {
+    const hits = client.on.mock.calls.filter((c: unknown[]) => c[0] === event);
+    const handler = hits[hits.length - 1]?.[1];
+    if (typeof handler !== 'function') throw new Error(`no ${event} handler`);
+    return handler as (...args: unknown[]) => void;
+  };
+
+  it('does not subscribe a replacement broker session with the stale prefix', async () => {
+    const mqttMod = await import('mqtt');
+    adapter.connect({ ...BASE_SETTINGS, topicPrefix: 'old' });
+    const first = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+      on: ReturnType<typeof vi.fn>;
+      subscribe: ReturnType<typeof vi.fn>;
+    };
+    lastHandler(first, 'connect')();
+
+    adapter.connect({ ...BASE_SETTINGS, topicPrefix: 'new' });
+    const second = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+      on: ReturnType<typeof vi.fn>;
+      subscribe: ReturnType<typeof vi.fn>;
+    };
+    lastHandler(second, 'connect')();
+
+    vi.advanceTimersByTime(500);
+
+    expect(first.subscribe).not.toHaveBeenCalled();
+    expect(second.subscribe).toHaveBeenCalledTimes(1);
+    expect(second.subscribe).toHaveBeenCalledWith('new/#', expect.any(Function));
+    expect(second.subscribe).not.toHaveBeenCalledWith('old/#', expect.any(Function));
   });
 });
 
@@ -353,7 +434,19 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
   });
 
   describe('scheduleTokenRefresh via updateToken', () => {
-    it('emits EVENT_PROACTIVE_TOKEN_REFRESH after the grace-period offset', () => {
+    async function connackAfterProactiveUpdate(expiresAt: number): Promise<void> {
+      const mqttMod = await import('mqtt');
+      seedConnected(adapter, expiresAt);
+      adapter.updateToken('new-token', expiresAt);
+      const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+        on: ReturnType<typeof vi.fn>;
+      };
+      const connectHits = client.on.mock.calls.filter((c: unknown[]) => c[0] === 'connect');
+      const connectFn = connectHits[connectHits.length - 1]?.[1] as () => void;
+      connectFn();
+    }
+
+    it('emits EVENT_PROACTIVE_TOKEN_REFRESH after the grace-period offset', async () => {
       // Use 30-min expiry so grace-period logic is the binding constraint,
       // not the 54-min PROACTIVE_REFRESH_MS cap.
       const TOKEN_GRACE_PERIOD_MS = 5 * 60 * 1000;
@@ -361,12 +454,9 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
       const scheduleMs = expiresInMs - TOKEN_GRACE_PERIOD_MS; // 25 min
       const expiresAt = Date.now() + expiresInMs;
 
-      seedConnected(adapter, expiresAt);
-
       const handler = vi.fn();
       adapter.on(MeshcoreMqttAdapter.EVENT_PROACTIVE_TOKEN_REFRESH, handler);
-
-      adapter.updateToken('new-token', expiresAt);
+      await connackAfterProactiveUpdate(expiresAt);
 
       expect(handler).not.toHaveBeenCalled();
 
@@ -378,15 +468,13 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
       expect(handler).toHaveBeenCalledWith(BASE_SETTINGS.server);
     });
 
-    it('caps schedule at PROACTIVE_REFRESH_MS (54 min) for long-lived tokens', () => {
+    it('caps schedule at PROACTIVE_REFRESH_MS (54 min) for long-lived tokens', async () => {
       const PROACTIVE_REFRESH_MS = 54 * 60 * 1000;
       const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 h from now
 
-      seedConnected(adapter, expiresAt);
-
       const handler = vi.fn();
       adapter.on(MeshcoreMqttAdapter.EVENT_PROACTIVE_TOKEN_REFRESH, handler);
-      adapter.updateToken('new-token', expiresAt);
+      await connackAfterProactiveUpdate(expiresAt);
 
       vi.advanceTimersByTime(PROACTIVE_REFRESH_MS - 1);
       expect(handler).not.toHaveBeenCalled();
@@ -395,17 +483,27 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
       expect(handler).toHaveBeenCalledOnce();
     });
 
-    it('does not schedule when token is already within grace period', () => {
+    it('does not schedule when token is already within grace period', async () => {
       const expiresAt = Date.now() + 4 * 60 * 1000; // 4 min — inside 5-min grace
-
-      seedConnected(adapter, expiresAt);
 
       const handler = vi.fn();
       adapter.on(MeshcoreMqttAdapter.EVENT_PROACTIVE_TOKEN_REFRESH, handler);
-      adapter.updateToken('new-token', expiresAt);
+      await connackAfterProactiveUpdate(expiresAt);
 
       vi.advanceTimersByTime(10 * 60 * 1000);
       expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('ignores a refresh aimed at a different broker', () => {
+      const expiresAt = Date.now() + 30 * 60 * 1000;
+      seedConnected(adapter, expiresAt);
+
+      adapter.updateToken('wrong-broker-token', expiresAt, 'other.example.com');
+      expect(adapter.getSettings()?.password).toBe(BASE_SETTINGS.password);
+      expect(adapter.getSettings()?.tokenExpiresAt).toBe(expiresAt);
+
+      adapter.updateToken('right-broker-token', expiresAt, BASE_SETTINGS.server);
+      expect(adapter.getSettings()?.password).toBe('right-broker-token');
     });
 
     it('does not schedule when not connected', () => {
@@ -421,14 +519,19 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
   });
 
   describe('disconnect() clears pending token timer', () => {
-    it('cancels the refresh timer so the event never fires', () => {
+    it('cancels the refresh timer so the event never fires', async () => {
       const expiresAt = Date.now() + 60 * 60 * 1000;
-
-      seedConnected(adapter, expiresAt);
-
+      const mqttMod = await import('mqtt');
       const handler = vi.fn();
       adapter.on(MeshcoreMqttAdapter.EVENT_PROACTIVE_TOKEN_REFRESH, handler);
+
+      seedConnected(adapter, expiresAt);
       adapter.updateToken('token', expiresAt);
+      const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+        on: ReturnType<typeof vi.fn>;
+      };
+      const connectHits = client.on.mock.calls.filter((c: unknown[]) => c[0] === 'connect');
+      (connectHits[connectHits.length - 1]?.[1] as () => void)();
 
       adapter.disconnect();
 
@@ -487,10 +590,10 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
         tokenExpiresAt: expiresAt,
         maxRetries,
       });
-      const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
-        on: ReturnType<typeof vi.fn>;
-      };
       const lastHandler = (event: string) => {
+        const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+          on: ReturnType<typeof vi.fn>;
+        };
         const hits = client.on.mock.calls.filter((c: unknown[]) => c[0] === event);
         return hits[hits.length - 1]?.[1] as () => void;
       };
@@ -549,6 +652,73 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
         .filter((line) => line.startsWith('[MeshCore MQTT] close:'))
         .map((line) => /attempt=(\d+)\//.exec(line)?.[1]);
       expect(attempts).toEqual(['1', '2', '1']);
+    });
+  });
+
+  describe('transient client errors', () => {
+    async function emitClientError(message: string, code?: string) {
+      const mqttMod = await import('mqtt');
+      const onError = vi.fn();
+      adapter.on('error', onError);
+      adapter.connect({ ...BASE_SETTINGS, tokenExpiresAt: Date.now() + 60 * 60 * 1000 });
+      const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+        on: ReturnType<typeof vi.fn>;
+      };
+      const errorHits = client.on.mock.calls.filter((c: unknown[]) => c[0] === 'error');
+      const errorFn = errorHits[errorHits.length - 1]?.[1] as (
+        err: Error & { code?: string },
+      ) => void;
+      const err = Object.assign(new Error(message), code ? { code } : {});
+      errorFn(err);
+      return onError;
+    }
+
+    it('demotes Keepalive timeout to warn (mcL1518), not error', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onError = await emitClientError('Keepalive timeout');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'mcL1518 [MeshCore MQTT] Connection timeout (will reconnect):',
+        'Keepalive timeout',
+      );
+      expect(errorSpy.mock.calls.some((c) => String(c[0]).includes('mcL0234'))).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('demotes connack timeout to warn (mcL1518)', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onError = await emitClientError('connack timeout');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'mcL1518 [MeshCore MQTT] Connection timeout (will reconnect):',
+        'connack timeout',
+      );
+      expect(errorSpy.mock.calls.some((c) => String(c[0]).includes('mcL0234'))).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('demotes coded network errors to warn (mcL1519)', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onError = await emitClientError('read ETIMEDOUT', 'ETIMEDOUT');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'mcL1519 [MeshCore MQTT] Network error (will reconnect):',
+        'read ETIMEDOUT',
+      );
+      expect(errorSpy.mock.calls.some((c) => String(c[0]).includes('mcL0234'))).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('keeps non-transient failures as error (mcL0234)', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onError = await emitClientError('Not authorized');
+      expect(onError).toHaveBeenCalledWith('Not authorized');
+      expect(errorSpy).toHaveBeenCalledWith(
+        'mcL0234 [MeshCore MQTT] client error',
+        'Not authorized',
+      );
+      expect(warnSpy.mock.calls.some((c) => /mcL151[89]/.test(String(c[0])))).toBe(false);
     });
   });
 
@@ -627,7 +797,7 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
       expect(doConnectSpy).toHaveBeenCalledOnce();
     });
 
-    it('does not call _doConnect when pendingReconnect is false', () => {
+    it('does not call _doConnect when disconnected and pendingReconnect is false', () => {
       const expiresAt = Date.now() + 60 * 60 * 1000;
       const a = adapter as unknown as AdapterPrivate;
       a.lastSettings = { ...BASE_SETTINGS, tokenExpiresAt: expiresAt };
@@ -638,6 +808,144 @@ describe('MeshcoreMqttAdapter — token refresh', () => {
 
       expect(doConnectSpy).not.toHaveBeenCalled();
     });
+
+    it('reconnects a connected session so the new JWT is sent at CONNECT', async () => {
+      const mqttMod = await import('mqtt');
+      const expiresAt = Date.now() + 60 * 60 * 1000;
+      seedConnected(adapter, expiresAt);
+      vi.mocked(mqttMod.connect).mockClear();
+
+      adapter.updateToken('fresh-jwt', expiresAt + 60_000);
+
+      expect(adapter.getSettings()?.password).toBe('fresh-jwt');
+      expect(adapter.getStatus()).toBe('connecting');
+      expect(mqttMod.connect).toHaveBeenCalledOnce();
+      const opts = vi.mocked(mqttMod.connect).mock.calls.at(-1)?.[0] as { password?: string };
+      expect(opts.password).toBe('fresh-jwt');
+    });
+
+    async function connectAndConnack(expiresAt: number) {
+      const mqttMod = await import('mqtt');
+      adapter.connect({
+        ...BASE_SETTINGS,
+        username: `v1_${'A'.repeat(64)}`,
+        tokenExpiresAt: expiresAt,
+      });
+      const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+        on: ReturnType<typeof vi.fn>;
+      };
+      const connectHits = client.on.mock.calls.filter((c: unknown[]) => c[0] === 'connect');
+      (connectHits[connectHits.length - 1]?.[1] as () => void)();
+      return mqttMod;
+    }
+
+    it('resets retryCount on JWT reconnect after a stable session and clears lastConnected', async () => {
+      const expiresAt = Date.now() + 60 * 60 * 1000;
+      const mqttMod = await connectAndConnack(expiresAt);
+      const priv = adapter as unknown as AdapterPrivate;
+      priv.retryCount = 2;
+      expect(priv.lastConnected).not.toBeNull();
+
+      vi.advanceTimersByTime(30_000);
+      vi.mocked(mqttMod.connect).mockClear();
+      adapter.updateToken('fresh-jwt', expiresAt + 60_000);
+
+      expect(priv.retryCount).toBe(0);
+      expect(priv.lastConnected).toBeNull();
+      expect(adapter.getStatus()).toBe('connecting');
+      expect(mqttMod.connect).toHaveBeenCalledOnce();
+    });
+
+    it('preserves retryCount on JWT reconnect when the prior session was unstable', async () => {
+      const expiresAt = Date.now() + 60 * 60 * 1000;
+      const mqttMod = await connectAndConnack(expiresAt);
+      const priv = adapter as unknown as AdapterPrivate;
+      priv.retryCount = 2;
+
+      vi.advanceTimersByTime(29_000);
+      vi.mocked(mqttMod.connect).mockClear();
+      adapter.updateToken('fresh-jwt', expiresAt + 60_000);
+
+      expect(priv.retryCount).toBe(2);
+      expect(priv.lastConnected).toBeNull();
+      expect(mqttMod.connect).toHaveBeenCalledOnce();
+    });
+  });
+});
+
+describe('MeshcoreMqttAdapter connectAck timeout keeps the close-handler retry', () => {
+  let adapter: MeshcoreMqttAdapter;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    adapter = new MeshcoreMqttAdapter();
+    adapter.on('error', () => {});
+  });
+
+  afterEach(() => {
+    adapter.disconnect();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('updateToken on a connected JWT session retries one blackholed connect and then stops', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const mqttMod = await import('mqtt');
+    vi.mocked(mqttMod.connect).mockImplementation(() => {
+      const handlers = new Map<string, (() => void)[]>();
+      const client = {
+        on: vi.fn((event: string, fn: () => void) => {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+          return client;
+        }),
+        end: vi.fn(() => {
+          queueMicrotask(() => {
+            for (const fn of handlers.get('close') ?? []) fn();
+          });
+        }),
+        removeAllListeners: vi.fn(),
+        connected: false,
+        publish: vi.fn(),
+        subscribe: vi.fn(),
+        reschedulePing: vi.fn(),
+        options: { clientId: 'jwt-test' },
+      };
+      return client as never;
+    });
+
+    const expiresAt = Date.now() + 60 * 60 * 1000;
+    const session = adapter as unknown as AdapterPrivate;
+    session.status = 'connected';
+    session.lastSettings = {
+      ...BASE_SETTINGS,
+      username: `v1_${'a'.repeat(64)}`,
+      tokenExpiresAt: expiresAt,
+      maxRetries: 1,
+    };
+    adapter.on(MeshcoreMqttAdapter.EVENT_TOKEN_REFRESH_NEEDED, () => {
+      adapter.updateToken('fresh-token', expiresAt);
+    });
+
+    vi.mocked(mqttMod.connect).mockClear();
+    adapter.updateToken('rotated-token', expiresAt);
+    expect(vi.mocked(mqttMod.connect)).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.resolve();
+    expect(vi.mocked(mqttMod.connect)).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await Promise.resolve();
+    expect(vi.mocked(mqttMod.connect)).toHaveBeenCalledTimes(2);
+    expect(adapter.getStatus()).toBe('error');
   });
 });
 
@@ -673,5 +981,58 @@ describe('MeshcoreMqttAdapter power resume after a hidden-protocol disconnect', 
     adapter.handlePowerResume();
     expect(adapter.getStatus()).toBe('disconnected');
     expect(mqtt.connect).not.toHaveBeenCalled();
+  });
+});
+
+describe('MeshcoreMqttAdapter link stats (Connection panel counters)', () => {
+  let adapter: MeshcoreMqttAdapter;
+
+  beforeEach(async () => {
+    const mqtt = await import('mqtt');
+    vi.mocked(mqtt.connect).mockClear();
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    adapter = new MeshcoreMqttAdapter();
+  });
+
+  afterEach(() => {
+    adapter.disconnect();
+    vi.restoreAllMocks();
+  });
+
+  const emitAll = (client: { on: ReturnType<typeof vi.fn> }, name: string, ...args: unknown[]) => {
+    for (const call of client.on.mock.calls) {
+      if (call[0] === name) (call[1] as (...a: unknown[]) => void)(...args);
+    }
+  };
+
+  it('counts PUBLISH packets for the session and resets on a new connect', async () => {
+    const mqttMod = await import('mqtt');
+    adapter.connect({ ...BASE_SETTINGS });
+    const client = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+      on: ReturnType<typeof vi.fn>;
+    };
+    emitAll(client, 'connect');
+    emitAll(client, 'packetreceive', { cmd: 'publish' });
+    emitAll(client, 'packetreceive', { cmd: 'pingresp' });
+    emitAll(client, 'packetsend', { cmd: 'publish' });
+    emitAll(client, 'packetsend', { cmd: 'publish' });
+    expect(adapter.getLinkStats()).toMatchObject({ rxPublishes: 1, txPublishes: 2 });
+    expect(adapter.getLinkStats().connectedAt).not.toBeNull();
+
+    adapter.disconnect();
+    expect(adapter.getLinkStats()).toMatchObject({ txPublishes: 2, connectedAt: null });
+    adapter.connect({ ...BASE_SETTINGS });
+    expect(adapter.getLinkStats()).toMatchObject({ rxPublishes: 0, txPublishes: 0 });
+  });
+
+  it('ignores packets from a replaced client', async () => {
+    const mqttMod = await import('mqtt');
+    adapter.connect({ ...BASE_SETTINGS });
+    const stale = vi.mocked(mqttMod.connect).mock.results.at(-1)!.value as {
+      on: ReturnType<typeof vi.fn>;
+    };
+    adapter.connect({ ...BASE_SETTINGS });
+    emitAll(stale, 'packetreceive', { cmd: 'publish' });
+    expect(adapter.getLinkStats().rxPublishes).toBe(0);
   });
 });

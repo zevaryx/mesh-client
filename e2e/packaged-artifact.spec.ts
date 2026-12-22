@@ -16,8 +16,10 @@ import { build } from 'esbuild';
 
 import type { ElectronAPI } from '../src/shared/electron-api.types';
 import type { EmergencyIncident } from '../src/shared/incidentTypes';
+import { OFFLINE_MESHTASTIC_IDENTITY_ID } from '../src/shared/offlineProtocolIdentityIds';
 import type { RendererStorageDeletionState } from '../src/shared/rendererStorageIntent';
 import { closeElectronApplication, openAppTab, openPanel, repoRoot } from './electronApp';
+import { startMeshtasticTcpRadio } from './fixtures/meshtastic-tcp-radio';
 import reportedPreferences from './fixtures/renderer-preferences.json';
 
 const executablePath = process.env.MESH_PACKAGED_EXECUTABLE;
@@ -67,9 +69,12 @@ test.describe('actual packaged renderer artifact', () => {
     ])
       Reflect.deleteProperty(env, key);
     Object.assign(env, extraEnv);
+    const args = [`--user-data-dir=${profile}`];
+    // OS-specific: Chromium setuid sandbox is unreliable in headless/CI Linux; match launchApp.
+    if (process.platform === 'linux') args.push('--disable-setuid-sandbox');
     app = await electron.launch({
       executablePath: executablePath!,
-      args: [`--user-data-dir=${profile}`],
+      args,
       cwd: repoRoot,
       env: env as Record<string, string>,
     });
@@ -266,40 +271,45 @@ test.describe('actual packaged renderer artifact', () => {
       }),
     };
     let page = await launch({ MESH_CLIENT_FORCE_FILE_ORIGIN: '1' });
-    await page.evaluate(async (timestamp) => {
-      const api = (window as unknown as { electronAPI: ElectronAPI }).electronAPI;
-      for (const protocol of ['meshcore', 'meshtastic'] as const) {
-        const id = protocol === 'meshcore' ? 41 : 42;
-        await api.secureSecrets.set(
-          `backup:${protocol}:${id}`,
-          JSON.stringify({
-            protocol,
-            [protocol === 'meshcore' ? 'nodeId' : 'nodeNum']: id,
-            publicKey: btoa(String.fromCharCode(...new Uint8Array(32).fill(1))),
-            privateKey: btoa(
-              String.fromCharCode(...new Uint8Array(protocol === 'meshcore' ? 64 : 32).fill(2)),
-            ),
-            backedUpAt: timestamp,
-            nodeLabel: `Upgrade ${protocol} backup`,
-          }),
-          true,
-        );
-      }
-      await api.db.saveMessage({
-        sender_id: 1001,
-        sender_name: 'Upgrade read sender',
-        payload: 'Previously read upgrade message',
-        channel: 0,
-        timestamp,
-      });
-      await api.db.saveMessage({
-        sender_id: 1002,
-        sender_name: 'Upgrade unread sender',
-        payload: 'One unread upgrade message',
-        channel: 0,
-        timestamp: timestamp + 1000,
-      });
-    }, at);
+    await page.evaluate(
+      async ([timestamp, identityId]: readonly [number, string]) => {
+        const api = (window as unknown as { electronAPI: ElectronAPI }).electronAPI;
+        for (const protocol of ['meshcore', 'meshtastic'] as const) {
+          const id = protocol === 'meshcore' ? 41 : 42;
+          await api.secureSecrets.set(
+            `backup:${protocol}:${id}`,
+            JSON.stringify({
+              protocol,
+              [protocol === 'meshcore' ? 'nodeId' : 'nodeNum']: id,
+              publicKey: btoa(String.fromCharCode(...new Uint8Array(32).fill(1))),
+              privateKey: btoa(
+                String.fromCharCode(...new Uint8Array(protocol === 'meshcore' ? 64 : 32).fill(2)),
+              ),
+              backedUpAt: timestamp,
+              nodeLabel: `Upgrade ${protocol} backup`,
+            }),
+            true,
+          );
+        }
+        await api.db.saveMessage({
+          identity_id: identityId,
+          sender_id: 1001,
+          sender_name: 'Upgrade read sender',
+          payload: 'Previously read upgrade message',
+          channel: 0,
+          timestamp,
+        });
+        await api.db.saveMessage({
+          identity_id: identityId,
+          sender_id: 1002,
+          sender_name: 'Upgrade unread sender',
+          payload: 'One unread upgrade message',
+          channel: 0,
+          timestamp: timestamp + 1000,
+        });
+      },
+      [at, OFFLINE_MESHTASTIC_IDENTITY_ID] as const,
+    );
     await seedLegacyStorage(page, entries);
     await stop();
 
@@ -758,7 +768,9 @@ test.describe('actual packaged renderer artifact', () => {
     await memory.locator('summary').click();
     await memory.getByRole('button', { name: 'Sample now' }).click();
     await expect(memory).toContainText('Latest estimate:');
-    await expect(memory).toContainText('Renderer process memory (physical RAM)');
+    await expect(memory).toContainText(
+      'Renderer process memory (physical RAM, or committed private bytes on Windows when higher)',
+    );
     await memory.getByRole('button', { name: 'Sample now' }).click();
     await memory.getByText('Recent samples', { exact: true }).click();
     await expect(memory.locator('li')).toHaveCount(2);
@@ -799,5 +811,35 @@ test.describe('actual packaged renderer artifact', () => {
     const memoryFileOrigin = page.locator('[data-setting-anchor="app.support.rendererMemory"]');
     await memoryFileOrigin.locator('summary').click();
     await expect(memoryFileOrigin.getByRole('button', { name: 'Sample now' })).toBeDisabled();
+  });
+
+  test('packaged app connects to a fake TCP radio and reconnects after a same-port restart', async () => {
+    test.setTimeout(240_000);
+    const radio = await startMeshtasticTcpRadio();
+    try {
+      const page = await launch();
+      await page.getByRole('radio', { name: 'Switch to Meshtastic' }).click();
+      await openPanel(page, 'Device', 'Connection');
+      await page.getByRole('radio', { name: 'WiFi/TCP (fast)', exact: true }).click();
+      await page.locator('#connection-meshtastic-tcp-host').fill(radio.address);
+      await page.locator('[data-setting-anchor="connection.radio.connect"]').click();
+      await expect(page.getByRole('heading', { name: 'Radio Connection' })).toBeVisible({
+        timeout: 60_000,
+      });
+      const connectionsBeforeDrop = radio.acceptedConnections;
+      await radio.stopListening();
+      await expect(
+        page.getByText(/Reconnecting.*attempt \d+\s*(of|\/)\s*\d+/i).first(),
+      ).toBeVisible({ timeout: 90_000 });
+      await radio.resumeListening();
+      await expect
+        .poll(() => radio.acceptedConnections, { timeout: 120_000 })
+        .toBeGreaterThan(connectionsBeforeDrop);
+      await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toBeVisible({
+        timeout: 60_000,
+      });
+    } finally {
+      await radio.close();
+    }
   });
 });

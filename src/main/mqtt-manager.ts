@@ -1,4 +1,4 @@
-import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { fromBinary } from '@bufbuild/protobuf';
 import {
   Mesh,
   Mqtt,
@@ -7,7 +7,7 @@ import {
   Portnums,
   Telemetry,
 } from '@meshtastic/protobufs';
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'crypto';
+import { createDecipheriv, createHash, randomBytes, randomInt } from 'crypto';
 import { EventEmitter } from 'events';
 import * as mqtt from 'mqtt';
 
@@ -18,14 +18,11 @@ import {
   environmentReadingFromSnakeCase,
   sanitizeEnvironmentReading,
 } from '../shared/environmentTelemetry';
-import { computeMeshtasticChannelHash } from '../shared/meshtasticChannelHash';
 import { splitChannelPskLine } from '../shared/meshtasticChannelPskLine';
 import {
   expandMeshtasticPskAlias,
   isMeshtasticDefaultPublicPsk,
-  MESHTASTIC_DEFAULT_PUBLIC_PSK_BYTES,
 } from '../shared/meshtasticDefaultPublicPsk';
-import { truncateMeshtasticLongName } from '../shared/meshtasticLongNameLimits';
 import {
   MQTT_DEFAULT_RECONNECT_ATTEMPTS,
   MQTT_MAX_RECONNECT_ATTEMPTS,
@@ -34,6 +31,7 @@ import {
   isLikelyReadableChatText,
   resolveMeshtasticTextMessagePayload,
 } from '../shared/meshtasticTextMessagePayload';
+import type { MqttLinkStatsSnapshot } from '../shared/mqttLinkStats';
 import { computeMqttReconnectDelayMs } from '../shared/mqttReconnectSchedule';
 import { mqttUsesTls } from '../shared/mqttTls';
 import { isTransientNetworkError } from '../shared/networkTransientErrors';
@@ -43,7 +41,21 @@ import {
 } from '../shared/nodeNameUtils';
 import { MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } from '../shared/reactionEmoji';
 import { sanitizeLogMessage } from './log-service';
+import {
+  buildDecodedJsonMirror,
+  buildEncryptedEnvelope,
+  buildNodeInfoDataBytes,
+  buildPositionDataBytes,
+  buildTextDataBytes,
+  buildWaypointDataBytes,
+  cipherForKey,
+  MESHTASTIC_DEFAULT_PSK,
+  MESHTASTIC_MQTT_BROADCAST_ID,
+  type MeshtasticWaypointInput,
+  portNumEnumToProtoName,
+} from './meshtastic-mqtt-envelope';
 import { forceEndMqttClient } from './mqtt-client-teardown';
+import { attachMqttLinkStats, createMqttLinkStats } from './mqtt-link-stats';
 import {
   isMqttPacketTooLargeError,
   MQTT_MAX_PACKET_BYTES,
@@ -53,23 +65,8 @@ import {
 } from './mqtt-packet-limits';
 
 const { ServiceEnvelopeSchema } = MqttProto;
-const {
-  UserSchema,
-  PositionSchema,
-  DataSchema,
-  MeshPacketSchema,
-  RoutingSchema,
-  RouteDiscoverySchema,
-  WaypointSchema,
-} = Mesh;
+const { UserSchema, PositionSchema, DataSchema, RoutingSchema, RouteDiscoverySchema } = Mesh;
 const { PortNum } = Portnums;
-
-/** Static PortNum enum name lookup (built once; used for JSON mirror publishes). */
-const PORT_NUM_TO_PROTO_NAME = new Map<number, string>(
-  (Object.entries(PortNum).filter(([, v]) => typeof v === 'number') as [string, number][]).map(
-    ([name, value]) => [value, name],
-  ),
-);
 
 // Extended schema constants for additional portnum decoding
 const TelemetrySchema =
@@ -87,7 +84,27 @@ interface MqttDeviceMetrics {
 
 // Default PSK for meshtastic: firmware Channels.h `defaultpsk` (shorthand alias 0x01 expands to
 // this — see expandMeshtasticPskAlias). NOT a zero-padded literal of the alias byte itself.
-const DEFAULT_PSK = Buffer.from(MESHTASTIC_DEFAULT_PUBLIC_PSK_BYTES);
+/** Portnums whose decrypted payload must decode with a known protobuf schema. */
+const CANDIDATE_PORTNUM_SCHEMAS: Partial<Record<number, Parameters<typeof fromBinary>[0]>> = {
+  [PortNum.TELEMETRY_APP]: TelemetrySchema as Parameters<typeof fromBinary>[0],
+  [PortNum.PAXCOUNTER_APP]: PaxcountSchema as Parameters<typeof fromBinary>[0],
+  [PortNum.TRACEROUTE_APP]: RouteDiscoverySchema,
+  [PortNum.MAP_REPORT_APP]: MapReportSchema as Parameters<typeof fromBinary>[0],
+  [PortNum.ROUTING_APP]: RoutingSchema,
+};
+
+/** Portnums whose empty payload is still a valid (default) protobuf message. */
+const CANDIDATE_EMPTY_OK_SCHEMAS: Partial<Record<number, Parameters<typeof fromBinary>[0]>> = {
+  [PortNum.NODEINFO_APP]: UserSchema,
+  [PortNum.POSITION_APP]: PositionSchema,
+};
+
+/** Payload-only checks for portnums without a strict protobuf schema. */
+const CANDIDATE_PORTNUM_PREDICATES: Partial<Record<number, (payload: Uint8Array) => boolean>> = {
+  [PortNum.DETECTION_SENSOR_APP]: (payload) => isLikelyReadableChatText(payload),
+};
+
+const DEFAULT_PSK = MESHTASTIC_DEFAULT_PSK;
 
 /**
  * Parse a base64-encoded PSK for Meshtastic MQTT (AES-128-CTR or AES-256-CTR).
@@ -97,7 +114,7 @@ const DEFAULT_PSK = Buffer.from(MESHTASTIC_DEFAULT_PUBLIC_PSK_BYTES);
  * Other lengths are rejected (returns null).
  */
 export function parsePsk(b64: string): Buffer | null {
-  if (!b64.trim()) return null;
+  if (typeof b64 !== 'string' || !b64.trim()) return null;
   let raw: Buffer;
   try {
     raw = Buffer.from(b64, 'base64');
@@ -123,12 +140,7 @@ export function parsePsk(b64: string): Buffer | null {
   return null;
 }
 
-/** Meshtastic firmware: 16-byte PSK → AES-128-CTR, 32-byte → AES-256-CTR. */
-export function cipherForKey(key: Buffer): 'aes-128-ctr' | 'aes-256-ctr' {
-  if (key.length === 16) return 'aes-128-ctr';
-  if (key.length === 32) return 'aes-256-ctr';
-  throw new Error(`Invalid PSK length: ${key.length}`);
-}
+export { cipherForKey, portNumEnumToProtoName };
 
 /** Parse `ChannelName=base64`, `ChannelName@index=base64`, or bare base64 for manual MQTT channel PSK lines. */
 export function parseChannelPskLine(
@@ -183,11 +195,6 @@ export function parseMeshtasticMqttEncryptedTopicGatewayId(topic: string): strin
   return gatewayId.length > 0 ? gatewayId : undefined;
 }
 
-/** Map numeric PortNum to protobuf enum name string (e.g. TEXT_MESSAGE_APP). */
-export function portNumEnumToProtoName(portnum: number): string {
-  return PORT_NUM_TO_PROTO_NAME.get(portnum) ?? 'UNKNOWN_APP';
-}
-
 /** True when `keys` already contains `key` (constant-time Buffer compare). */
 export function bufferListIncludesKey(keys: readonly Buffer[], key: Buffer): boolean {
   return keys.some((k) => k.equals(key));
@@ -227,6 +234,81 @@ export function enforceBadEnvelopeSignatureCap(
  * Do not strip trailing 0x00 here — a valid ServiceEnvelope can end with a literal 0x00
  * on the wire; trailing padding is removed only after a decode failure (see onMessage).
  */
+interface ParsedJsonTextFields {
+  text: string;
+  emoji: number | undefined;
+  replyId: number | undefined;
+}
+
+function parseJsonTextFields(json: Record<string, unknown>): ParsedJsonTextFields {
+  const jsonPayload = json.payload as Record<string, unknown> | undefined;
+  const payloadText = jsonPayload?.text ?? json.text ?? '';
+  const text = typeof payloadText === 'string' ? payloadText : '';
+  const emojiRaw = jsonPayload?.emoji ?? json.emoji;
+  const emoji = typeof emojiRaw === 'number' && emojiRaw !== 0 ? emojiRaw : undefined;
+  const replyIdRaw = jsonPayload?.replyId ?? json.replyId;
+  const replyId = typeof replyIdRaw === 'number' && replyIdRaw !== 0 ? replyIdRaw : undefined;
+  return { text, emoji, replyId };
+}
+
+interface JsonNodeInfoFields {
+  longName: string;
+  shortName: string;
+  hwModel: number;
+  role: number | undefined;
+}
+
+function resolveJsonNodeInfoFields(json: Record<string, unknown>): JsonNodeInfoFields {
+  const user = json.user as Record<string, unknown> | undefined;
+  const payload = json.payload as Record<string, unknown> | undefined;
+  // Fall back to the root JSON object when node info fields are at the top level
+  // (no "user" or "payload" wrapper) — some firmware versions omit the wrapper.
+  const userData = user ?? payload ?? json;
+  const longName = (userData.longName ?? userData.long_name ?? userData.longname ?? '') as string;
+  const shortName = (userData.shortName ??
+    userData.short_name ??
+    userData.shortname ??
+    '') as string;
+  const hwModelNum = userData.hwModel ?? userData.hw_model ?? userData.hardware ?? 0;
+  return {
+    longName,
+    shortName,
+    hwModel: typeof hwModelNum === 'number' ? hwModelNum : 0,
+    role: userData.role as number | undefined,
+  };
+}
+
+interface JsonPositionCoords {
+  lat: number | undefined;
+  lon: number | undefined;
+  altitude: number | undefined;
+}
+
+function resolveJsonPositionCoords(json: Record<string, unknown>): JsonPositionCoords {
+  const data = (json.payload as Record<string, unknown> | undefined) ?? json;
+  const latitudeI = (data.latitudeI ?? data.latitude_i) as number | undefined;
+  const longitudeI = (data.longitudeI ?? data.longitude_i) as number | undefined;
+  const altitude = data.altitude as number | undefined;
+  const latRaw = (data.latitude ?? data.lat) as number | undefined;
+  const lonRaw = (data.longitude ?? data.lon) as number | undefined;
+  if (latitudeI !== undefined && longitudeI !== undefined) {
+    return { lat: latitudeI / 1e7, lon: longitudeI / 1e7, altitude };
+  }
+  if (latRaw !== undefined && lonRaw !== undefined) {
+    return { lat: latRaw, lon: lonRaw, altitude };
+  }
+  return { lat: undefined, lon: undefined, altitude };
+}
+
+function looksLikeBareJsonNodeInfo(json: Record<string, unknown>): boolean {
+  return (
+    json.longName !== undefined ||
+    json.long_name !== undefined ||
+    json.shortName !== undefined ||
+    json.short_name !== undefined
+  );
+}
+
 function trimLeadingNullRun(bytes: Uint8Array): Uint8Array {
   let start = 0;
   while (start < bytes.length && bytes[start] === 0) start++;
@@ -271,7 +353,7 @@ export interface CachedNode {
   altitude?: number | null;
 }
 
-interface MqttPublishOptions {
+export interface MqttPublishOptions {
   text: string;
   from: number;
   channel: number;
@@ -281,6 +363,8 @@ interface MqttPublishOptions {
   pskBase64?: string;
   emoji?: number;
   replyId?: number;
+  /** Optional RF wire packet id to preserve when relaying an existing packet. */
+  packetId?: number;
   /** When true, also publish firmware-style JSON on `/2/json/...` (cleartext); only for default public PSK channel. */
   publishJsonMirror: boolean;
 }
@@ -310,7 +394,102 @@ function coordWarning(lat: number, lon: number): string | null {
   return null;
 }
 
-const BROADCAST_ID = 0xffffffff >>> 0;
+const BROADCAST_ID = MESHTASTIC_MQTT_BROADCAST_ID;
+
+/**
+ * Walk top-level protobuf wire fields of a ServiceEnvelope until the first illegal
+ * field-number-0 tag (`0x00`), verifying every remaining byte is `0x00`.
+ * Returns the exact unpadded prefix length in O(N) time without truncating valid
+ * binary fields (such as a zero-filled 32-byte User.public_key) that end in `0x00`.
+ */
+function findProtobufTrailingNullBoundary(bytes: Uint8Array): number | null {
+  let pos = 0;
+  const len = bytes.length;
+  while (pos < len) {
+    if (bytes[pos] === 0) {
+      if (pos === 0) return null;
+      for (let i = pos + 1; i < len; i++) {
+        if (bytes[i] !== 0) return null;
+      }
+      return pos;
+    }
+    let tag = 0;
+    let shift = 0;
+    let tagByte: number;
+    let tagBytes = 0;
+    do {
+      if (pos >= len || tagBytes >= 5) return null;
+      tagByte = bytes[pos++];
+      if (tagBytes === 4 && (tagByte & 0xf0) !== 0) return null;
+      tag |= (tagByte & 0x7f) << shift;
+      shift += 7;
+      tagBytes += 1;
+    } while ((tagByte & 0x80) !== 0);
+    const fieldNumber = tag >>> 3;
+    const wireType = tag & 0x07;
+    if (fieldNumber === 0) return null;
+
+    if (wireType === 0) {
+      let varintBytes = 0;
+      let b: number;
+      do {
+        if (pos >= len || varintBytes >= 10) return null;
+        b = bytes[pos++];
+        varintBytes += 1;
+      } while ((b & 0x80) !== 0);
+    } else if (wireType === 1) {
+      if (pos + 8 > len) return null;
+      pos += 8;
+    } else if (wireType === 2) {
+      let fieldLen = 0;
+      let lenShift = 0;
+      let lenByte: number;
+      let lenBytes = 0;
+      do {
+        if (pos >= len || lenBytes >= 5) return null;
+        lenByte = bytes[pos++];
+        if (lenBytes === 4 && (lenByte & 0xf0) !== 0) return null;
+        fieldLen += (lenByte & 0x7f) * 2 ** lenShift;
+        lenShift += 7;
+        lenBytes += 1;
+      } while ((lenByte & 0x80) !== 0);
+      if (!Number.isSafeInteger(fieldLen) || fieldLen < 0 || pos + fieldLen > len) return null;
+      pos += fieldLen;
+    } else if (wireType === 5) {
+      if (pos + 4 > len) return null;
+      pos += 4;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseOptionalToNodeId(raw: unknown): number | undefined {
+  if (raw == null) return undefined;
+  let parsed: number;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return undefined;
+    parsed = raw >>> 0;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith('!')) {
+      const hex = trimmed.slice(1);
+      if (!/^[0-9a-f]{1,8}$/i.test(hex)) return undefined;
+      parsed = parseInt(hex, 16) >>> 0;
+    } else if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isSafeInteger(n)) return undefined;
+      parsed = n >>> 0;
+    } else {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+  return parsed !== 0 && parsed !== BROADCAST_ID ? parsed : undefined;
+}
 
 /** TCP/TLS/WSS + MQTT CONNACK window — shorter than MeshCore so bad brokers fail fast in UI. */
 const MESHTASTIC_MQTT_CONNECT_ACK_MS = 12_000;
@@ -321,6 +500,14 @@ const MESHTASTIC_MQTT_WSS_PING_MS = 25_000;
  * on proxied WSS paths (LetsMesh broker).
  */
 const MESHTASTIC_MQTT_RESCHEDULE_MS = 30_000;
+/** MQTT keepalive we request from the broker (seconds). The liveness watchdog keys off it. */
+const MESHTASTIC_MQTT_KEEPALIVE_SEC = 60;
+/**
+ * Half-open detection: no inbound broker packet for 1.5x keepalive means the path is silently dead
+ * (NAT / carrier drop with no FIN). Mirrors the MeshCore adapter's connection watchdog.
+ */
+const MESHTASTIC_MQTT_LIVENESS_MULTIPLIER = 1.5;
+const MESHTASTIC_MQTT_LIVENESS_CHECK_MS = 15_000;
 const NOISY_DEBUG_LOG_INTERVAL_MS = 60_000;
 const BAD_ENVELOPE_SIGNATURE_TTL_MS = 10 * 60 * 1000;
 
@@ -332,6 +519,8 @@ interface SampledDebugLogState {
 export class MQTTManager extends EventEmitter {
   private client: mqtt.MqttClient | null = null;
   private status: MQTTStatus = 'disconnected';
+  /** RX/TX publish counters for the Connection panel (display-only). */
+  private readonly linkStats = createMqttLinkStats();
   private seenPacketIds = new Map<number, number>(); // packetId → expiry timestamp
   private nodeCache = new Map<number, CachedNode>();
   private retryCount = 0;
@@ -367,6 +556,9 @@ export class MQTTManager extends EventEmitter {
   private allDecryptKeys: Buffer[] = [DEFAULT_PSK];
   private wssPingTimer: ReturnType<typeof setInterval> | null = null;
   private keepaliveRescheduleTimer: ReturnType<typeof setInterval> | null = null;
+  private brokerLivenessTimer: ReturnType<typeof setInterval> | null = null;
+  /** Last inbound broker packet (any packet, including PINGRESP) on the current client. */
+  private lastBrokerPacketAt = 0;
   private sampledDebugLogs = new Map<string, SampledDebugLogState>();
   private badEnvelopeSignatures = new Map<string, number>(); // signature -> expiry timestamp
   /** Last wildcard topic subscribed (`{prefix}#`); cleared on disconnect. */
@@ -389,6 +581,7 @@ export class MQTTManager extends EventEmitter {
     // Disconnect any existing connection first
     this.disconnect();
 
+    this.linkStats.beginSession(mqttUsesTls(settings));
     this.currentSettings = settings;
     this.channelKeysByName.clear();
     this.channelNameToIndex.clear();
@@ -439,49 +632,13 @@ export class MQTTManager extends EventEmitter {
       this.radioChannelSessionId = sessionId;
     }
 
-    const radioTopicIndices = new Map<string, number>();
-    const radioPskByName = new Map<string, Buffer>();
-    for (const entry of entries) {
-      const name = entry.name.trim();
-      const psk = parsePsk(entry.pskBase64);
-      if (!name || !psk) continue;
-      if (entry.index !== undefined && Number.isInteger(entry.index)) {
-        const idx = entry.index >>> 0;
-        if (idx <= 7) {
-          radioTopicIndices.set(name, idx);
-        }
-      }
-      if (this.manualChannelKeyNames.has(name)) continue;
-      const existing = this.channelKeysByName.get(name);
-      if (
-        existing &&
-        isMeshtasticDefaultPublicPsk(psk) &&
-        !isMeshtasticDefaultPublicPsk(existing)
-      ) {
-        continue;
-      }
-      radioPskByName.set(name, psk);
-    }
+    const { radioTopicIndices, radioPskByName } = this.buildRadioChannelMaps(entries);
 
     const priorRadio = new Map(this.radioTopicIndexByName);
     const priorIndexes = new Set(priorRadio.values());
     const newIndexes = new Set(radioTopicIndices.values());
 
-    for (const [name, idx] of radioTopicIndices) {
-      // Slot takeover: another name must not keep this local RF slot for attribution.
-      for (const [otherName, otherIdx] of [...this.channelNameToIndex.entries()]) {
-        if (otherIdx === idx && otherName !== name) {
-          this.evictRadioChannelName(otherName);
-        }
-      }
-      for (const [otherName, otherIdx] of [...this.radioTopicIndexByName.entries()]) {
-        if (otherIdx === idx && otherName !== name) {
-          this.evictRadioChannelName(otherName);
-        }
-      }
-      this.radioTopicIndexByName.set(name, idx);
-      this.channelNameToIndex.set(name, idx);
-    }
+    this.applyRadioChannelSlots(radioTopicIndices);
 
     for (const [name, psk] of radioPskByName) {
       this.channelKeysByName.set(name, psk);
@@ -490,14 +647,7 @@ export class MQTTManager extends EventEmitter {
 
     // Evict radio names absent from this push only when every prior radio slot is covered
     // (full replace). Partial streams (OnTrail only) keep LongFast@1 / private PSKs.
-    const coversPrior = priorIndexes.size > 0 && [...priorIndexes].every((i) => newIndexes.has(i));
-    if (coversPrior) {
-      for (const oldName of priorRadio.keys()) {
-        if (!radioTopicIndices.has(oldName)) {
-          this.evictRadioChannelName(oldName);
-        }
-      }
-    }
+    this.evictChannelsAbsentFromPush(priorRadio, priorIndexes, newIndexes, radioTopicIndices);
 
     this.applyManualChannelPskLines(this.manualChannelPskLines);
     // Manual lines may reset LongFast→0 (bare LongFast= or LongFast@0=). Re-apply the
@@ -512,6 +662,61 @@ export class MQTTManager extends EventEmitter {
     console.debug(
       `[Meshtastic MQTT] channelNameToIndex updated (${this.channelNameToIndex.size}): ${mapSummary || '(empty)'}`,
     ); // log-filter-ok Meshtastic MQTT logs → App log panel
+  }
+
+  private buildRadioChannelMaps(entries: MqttChannelKeyEntry[]): {
+    radioTopicIndices: Map<string, number>;
+    radioPskByName: Map<string, Buffer>;
+  } {
+    const radioTopicIndices = new Map<string, number>();
+    const radioPskByName = new Map<string, Buffer>();
+    for (const entry of entries) {
+      const name = entry.name.trim();
+      const psk = typeof entry.pskBase64 === 'string' ? parsePsk(entry.pskBase64) : null;
+      if (!name || !psk) continue;
+      if (entry.index !== undefined && Number.isInteger(entry.index)) {
+        const idx = entry.index >>> 0;
+        if (idx <= 7) radioTopicIndices.set(name, idx);
+      }
+      if (this.manualChannelKeyNames.has(name)) continue;
+      const existing = this.channelKeysByName.get(name);
+      if (
+        existing &&
+        isMeshtasticDefaultPublicPsk(psk) &&
+        !isMeshtasticDefaultPublicPsk(existing)
+      ) {
+        continue;
+      }
+      radioPskByName.set(name, psk);
+    }
+    return { radioTopicIndices, radioPskByName };
+  }
+
+  private applyRadioChannelSlots(radioTopicIndices: Map<string, number>): void {
+    for (const [name, idx] of radioTopicIndices) {
+      // Slot takeover: another name must not keep this local RF slot for attribution.
+      for (const [otherName, otherIdx] of [...this.channelNameToIndex.entries()]) {
+        if (otherIdx === idx && otherName !== name) this.evictRadioChannelName(otherName);
+      }
+      for (const [otherName, otherIdx] of [...this.radioTopicIndexByName.entries()]) {
+        if (otherIdx === idx && otherName !== name) this.evictRadioChannelName(otherName);
+      }
+      this.radioTopicIndexByName.set(name, idx);
+      this.channelNameToIndex.set(name, idx);
+    }
+  }
+
+  private evictChannelsAbsentFromPush(
+    priorRadio: Map<string, number>,
+    priorIndexes: Set<number>,
+    newIndexes: Set<number>,
+    radioTopicIndices: Map<string, number>,
+  ): void {
+    const coversPrior = priorIndexes.size > 0 && [...priorIndexes].every((i) => newIndexes.has(i));
+    if (!coversPrior) return;
+    for (const oldName of priorRadio.keys()) {
+      if (!radioTopicIndices.has(oldName)) this.evictRadioChannelName(oldName);
+    }
   }
 
   /** Idempotent: Connection panel manual lines win over prior radio entries for the same name. */
@@ -566,6 +771,16 @@ export class MQTTManager extends EventEmitter {
     this.allDecryptKeys = keys;
   }
 
+  /**
+   * PSK for publish-only feed fan-out: the explicit publish PSK, else the radio/manual channel map,
+   * else the default key. Works while the primary broker is disconnected (maps persist until the
+   * next primary `connect`).
+   */
+  resolveUplinkPsk(channelName: string, pskBase64?: string): Buffer {
+    const explicit = pskBase64 ? parsePsk(pskBase64) : null;
+    return this.resolvePskForChannel(channelName, explicit ?? undefined);
+  }
+
   private resolvePskForChannel(channelName: string, explicit?: Buffer): Buffer {
     if (explicit) return explicit;
     return this.channelKeysByName.get(channelName) ?? DEFAULT_PSK;
@@ -616,14 +831,19 @@ export class MQTTManager extends EventEmitter {
   }
 
   private subscribeWildcardTopic(topic: string): void {
-    if (!this.client?.connected) return;
+    const targetClient = this.client;
+    if (!targetClient?.connected) return;
     if (this.subscribedWildcardTopic === topic) return;
     const previous = this.subscribedWildcardTopic;
     this.subscribedWildcardTopic = topic;
     const doSubscribe = () => {
-      if (!this.client?.connected) return;
-      this.client.subscribe(topic, (err) => {
+      if (this.client !== targetClient || !targetClient.connected) return;
+      if (this.subscribedWildcardTopic !== topic) return;
+      targetClient.subscribe(topic, (err) => {
         if (err) {
+          if (this.client === targetClient && this.subscribedWildcardTopic === topic) {
+            this.subscribedWildcardTopic = null;
+          }
           const isCascade =
             err.message.toLowerCase().includes('connection closed') ||
             err.message.toLowerCase().includes('connection reset');
@@ -646,7 +866,7 @@ export class MQTTManager extends EventEmitter {
       });
     };
     if (previous && previous !== topic) {
-      this.client.unsubscribe(previous, (err) => {
+      targetClient.unsubscribe(previous, (err) => {
         if (err) {
           console.warn(
             'mcL0245 [Meshtastic MQTT] Unsubscribe failed before resubscribe:',
@@ -690,6 +910,9 @@ export class MQTTManager extends EventEmitter {
 
   private _doConnect(settings: MQTTSettings): void {
     this.clearConnectAckTimer();
+    // Every _doConnect opens a fresh `clean: true` MQTT session; clear prior subscription cache
+    // so CONNACK always re-issues client.subscribe() after reconnect or sleep/wake.
+    this.subscribedWildcardTopic = null;
     this.setStatus('connecting');
     if (this.client) {
       forceEndMqttClient(this.client);
@@ -726,7 +949,7 @@ export class MQTTManager extends EventEmitter {
         username: settings.username || undefined,
         password: settings.password || undefined,
         clean: true,
-        keepalive: 60,
+        keepalive: MESHTASTIC_MQTT_KEEPALIVE_SEC,
         connectTimeout: MESHTASTIC_MQTT_CONNECT_ACK_MS,
         reconnectPeriod: 0,
         protocolVersion: 4, // force MQTT 3.1.1; avoids v5 negotiation issues
@@ -746,7 +969,7 @@ export class MQTTManager extends EventEmitter {
         username: settings.username || undefined,
         password: settings.password || undefined,
         clean: true,
-        keepalive: 60,
+        keepalive: MESHTASTIC_MQTT_KEEPALIVE_SEC,
         connectTimeout: MESHTASTIC_MQTT_CONNECT_ACK_MS,
         reconnectPeriod: 0,
         rejectUnauthorized,
@@ -762,6 +985,7 @@ export class MQTTManager extends EventEmitter {
     // on an error sink surviving end(true).
     const client = this.client;
     const isCurrentClient = () => this.client === client;
+    attachMqttLinkStats(client, this.linkStats, isCurrentClient);
 
     client.on('error', (err: Error & { code?: string | number }) => {
       if (!isCurrentClient()) return;
@@ -819,12 +1043,16 @@ export class MQTTManager extends EventEmitter {
         `${Date.now() - this.meshtasticConnectT0}ms`,
       ); // log-filter-ok Meshtastic MQTT logs → App log panel
       this.setStatus('connected');
+      // WebSocket mode reschedules mqtt.js keepalive (below), so no PINGREQ/PINGRESP flows and a
+      // quiet topic would look dead. Liveness there is left to the WSS ping frames and the socket.
+      if (!settings.useWebSocket) this.startBrokerLivenessWatchdog();
       this.emit('clientId', this.clientId);
 
       // Guard: only subscribe if still connected
       if (!this.client?.connected) return;
 
-      const topic = this.wildcardSubscribeTopicForPrefix(settings.topicPrefix);
+      const activePrefix = this.currentSettings?.topicPrefix ?? settings.topicPrefix;
+      const topic = this.wildcardSubscribeTopicForPrefix(activePrefix);
       this.subscribeWildcardTopic(topic);
 
       if (settings.useWebSocket) {
@@ -849,11 +1077,19 @@ export class MQTTManager extends EventEmitter {
       this.onMessage(topic, payload, packet);
     });
 
+    // Every inbound packet (PUBLISH, PINGRESP, SUBACK, ...) counts as broker liveness.
+    client.on('packetreceive', () => {
+      if (!isCurrentClient()) return;
+      this.lastBrokerPacketAt = Date.now();
+    });
+
     client.on('close', () => {
       if (!isCurrentClient()) return;
+      this.subscribedWildcardTopic = null;
       this.clearConnectAckTimer();
       this.clearWssPing();
       this.clearKeepaliveReschedule();
+      this.clearBrokerLivenessWatchdog();
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -899,6 +1135,7 @@ export class MQTTManager extends EventEmitter {
 
     client.on('offline', () => {
       if (!isCurrentClient()) return;
+      this.subscribedWildcardTopic = null;
       if (this.status === 'disconnected' || this.status === 'error') return;
       if (this.client) {
         this.setStatus('connecting');
@@ -918,6 +1155,33 @@ export class MQTTManager extends EventEmitter {
       clearInterval(this.keepaliveRescheduleTimer);
       this.keepaliveRescheduleTimer = null;
     }
+  }
+
+  private clearBrokerLivenessWatchdog(): void {
+    if (this.brokerLivenessTimer) {
+      clearInterval(this.brokerLivenessTimer);
+      this.brokerLivenessTimer = null;
+    }
+  }
+
+  /**
+   * Force a reconnect when the broker goes silent for 1.5x keepalive while connected. Ending the
+   * client routes through the normal `close` handler, so the existing retry budget applies. A user
+   * disconnect sets status to `disconnected` first, so the watchdog never revives it.
+   */
+  private startBrokerLivenessWatchdog(): void {
+    this.clearBrokerLivenessWatchdog();
+    this.lastBrokerPacketAt = Date.now();
+    const timeoutMs = MESHTASTIC_MQTT_KEEPALIVE_SEC * MESHTASTIC_MQTT_LIVENESS_MULTIPLIER * 1000;
+    this.brokerLivenessTimer = setInterval(() => {
+      if (this.status !== 'connected' || !this.client) return;
+      const silentMs = Date.now() - this.lastBrokerPacketAt;
+      if (silentMs <= timeoutMs) return;
+      console.warn(
+        `mcL1574 [Meshtastic MQTT] liveness watchdog: no broker packets for ${Math.round(silentMs / 1000)}s, forcing reconnect`,
+      );
+      this.client.end(true);
+    }, MESHTASTIC_MQTT_LIVENESS_CHECK_MS);
   }
 
   private startKeepaliveReschedule(): void {
@@ -947,60 +1211,43 @@ export class MQTTManager extends EventEmitter {
     dataBytes: Uint8Array,
     publishJsonMirror: boolean,
     explicitPsk?: Buffer,
+    explicitPacketId?: number,
   ): number {
     if (!this.client?.connected || !this.currentSettings) {
       throw new Error('MQTT not connected');
     }
     if (explicitPsk) this.ensureDecryptKey(explicitPsk);
 
-    const packetId = randomInt(0, 0x100000000);
+    const explicitNormalized =
+      explicitPacketId != null && Number.isFinite(explicitPacketId) ? explicitPacketId >>> 0 : 0;
+    const packetId = explicitNormalized !== 0 ? explicitNormalized : randomInt(0, 0x100000000);
     this.seenPacketIds.set(packetId, Date.now() + DEDUP_TTL_MS);
 
-    const fromId = from >>> 0;
-    const toId = to >>> 0;
     const channelId = channel >>> 0;
-
-    const nonce = Buffer.alloc(16, 0);
-    nonce.writeUInt32LE(packetId >>> 0, 0);
-    nonce.writeUInt32LE(fromId >>> 0, 8); // firmware: fromNode at byte offset 8 (after 64-bit packetId)
     const psk = this.resolvePskForChannel(channelName, explicitPsk);
-    const cipher = createCipheriv(cipherForKey(psk), psk, nonce);
-    const encrypted = Buffer.concat([cipher.update(Buffer.from(dataBytes)), cipher.final()]);
-    const channelHash = computeMeshtasticChannelHash(channelName, psk);
-
-    const packet = create(MeshPacketSchema, {
-      from: fromId,
-      to: toId,
-      id: packetId,
-      channel: channelHash,
-      hopLimit: 3,
-      payloadVariant: { case: 'encrypted', value: encrypted },
+    const built = buildEncryptedEnvelope({
+      from,
+      to,
+      channelName,
+      psk,
+      dataBytes,
+      topicPrefix: this.currentSettings.topicPrefix,
+      packetId,
     });
-    const gatewayId = formatMeshtasticNodeId(fromId);
-    const envelope = create(ServiceEnvelopeSchema, {
-      packet,
-      channelId: channelName,
-      gatewayId,
-    });
-    const prefix = this.currentSettings.topicPrefix.endsWith('/')
-      ? this.currentSettings.topicPrefix
-      : `${this.currentSettings.topicPrefix}/`;
-    const publishTopic = `${prefix}2/e/${channelName}/${gatewayId}`;
-    const publishPayload = Buffer.from(toBinary(ServiceEnvelopeSchema, envelope));
     this.logSampledDebug(
       `mqtt-publish:${channelName}`,
-      `[Meshtastic MQTT] Publish channel="${sanitizeLogMessage(channelName)}" localSlot=${channelId} hash=${channelHash} pskBytes=${psk.length} dataBytes=${dataBytes.length} jsonMirror=${publishJsonMirror} encryptedBytes=${encrypted.length} topic="${sanitizeLogMessage(publishTopic)}"`,
+      `[Meshtastic MQTT] Publish channel="${sanitizeLogMessage(channelName)}" localSlot=${channelId} hash=${built.channelHash} pskBytes=${built.pskBytes} dataBytes=${dataBytes.length} jsonMirror=${publishJsonMirror} encryptedBytes=${built.encryptedBytes} topic="${sanitizeLogMessage(built.topic)}"`,
     );
-    this.client.publish(publishTopic, publishPayload);
+    this.client.publish(built.topic, built.payload);
 
     if (publishJsonMirror) {
       try {
         this.publishDecodedJsonMirror(
-          fromId,
-          toId,
-          channelHash,
+          from >>> 0,
+          to >>> 0,
+          built.channelHash,
           channelName,
-          gatewayId,
+          built.gatewayId,
           packetId,
           dataBytes,
         );
@@ -1029,101 +1276,19 @@ export class MQTTManager extends EventEmitter {
     dataBytes: Uint8Array,
   ): void {
     if (!this.client?.connected || !this.currentSettings) return;
-
-    let rawData;
     try {
-      rawData = fromBinary(DataSchema, dataBytes);
-    } catch (e: unknown) {
-      console.debug(
-        '[main/mqtt-manager] catch:',
-        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-      );
-
-      return;
-    }
-
-    const portnum = rawData.portnum ?? PortNum.UNKNOWN_APP;
-    const prefix = this.currentSettings.topicPrefix.endsWith('/')
-      ? this.currentSettings.topicPrefix
-      : `${this.currentSettings.topicPrefix}/`;
-    const topicJson = `${prefix}2/json/${channelName}/${gatewayId}`;
-    const ts = Math.floor(Date.now() / 1000);
-
-    const body: Record<string, unknown> = {
-      id: packetId >>> 0,
-      timestamp: ts,
-      to: toId >>> 0,
-      from: fromId >>> 0,
-      channel: channelHash >>> 0,
-      sender: gatewayId,
-      portnum: portNumEnumToProtoName(portnum),
-    };
-
-    try {
-      if (portnum === PortNum.TEXT_MESSAGE_APP || portnum === PortNum.ALERT_APP) {
-        body.type = portnum === PortNum.ALERT_APP ? 'alert' : 'text';
-        const textBytes = rawData.payload ?? new Uint8Array();
-        const textStr = new TextDecoder().decode(textBytes);
-        let payloadVal: unknown;
-        try {
-          const parsed: unknown = JSON.parse(textStr);
-          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            payloadVal = parsed;
-          } else {
-            payloadVal = { text: textStr };
-          }
-        } catch (e: unknown) {
-          console.debug(
-            '[main/mqtt-manager] catch:',
-            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-          );
-
-          payloadVal = { text: textStr };
-        }
-        body.payload = payloadVal;
-        if (rawData.emoji != null && rawData.emoji !== 0) {
-          body.emoji = rawData.emoji;
-        }
-        if (rawData.replyId != null && rawData.replyId !== 0) {
-          body.replyId = rawData.replyId;
-        }
-      } else if (portnum === PortNum.NODEINFO_APP && rawData.payload?.length) {
-        body.type = 'nodeinfo';
-        const user = fromBinary(UserSchema, rawData.payload);
-        body.payload = {
-          id: user.id ?? '',
-          longname: user.longName ?? '',
-          shortname: user.shortName ?? '',
-          hardware: user.hwModel ?? 0,
-          role: user.role ?? 0,
-        };
-      } else if (portnum === PortNum.POSITION_APP && rawData.payload?.length) {
-        body.type = 'position';
-        const pos = fromBinary(PositionSchema, rawData.payload);
-        const p: Record<string, unknown> = {
-          latitude_i: pos.latitudeI ?? 0,
-          longitude_i: pos.longitudeI ?? 0,
-        };
-        if (pos.altitude != null) p.altitude = pos.altitude;
-        if (pos.time != null) p.time = pos.time;
-        body.payload = p;
-      } else if (portnum === PortNum.WAYPOINT_APP && rawData.payload?.length) {
-        body.type = 'waypoint';
-        const wp = fromBinary(WaypointSchema, rawData.payload);
-        body.payload = {
-          id: wp.id ?? 0,
-          name: wp.name ?? '',
-          description: wp.description ?? '',
-          expire: wp.expire ?? 0,
-          locked_to: wp.lockedTo ?? 0,
-          latitude_i: wp.latitudeI ?? 0,
-          longitude_i: wp.longitudeI ?? 0,
-        };
-      } else {
-        return;
-      }
-
-      this.client.publish(topicJson, JSON.stringify(body), { qos: 0 });
+      const mirror = buildDecodedJsonMirror({
+        fromId,
+        toId,
+        channelHash,
+        channelName,
+        gatewayId,
+        packetId,
+        dataBytes,
+        topicPrefix: this.currentSettings.topicPrefix,
+      });
+      if (!mirror) return;
+      this.client.publish(mirror.topic, mirror.payload, { qos: 0 });
     } catch (e) {
       console.warn(
         'mcL0252 [Meshtastic MQTT] JSON mirror encode failed:',
@@ -1142,6 +1307,7 @@ export class MQTTManager extends EventEmitter {
       pskBase64,
       emoji,
       replyId,
+      packetId,
       publishJsonMirror,
     } = options;
     const explicitPsk = pskBase64 ? parsePsk(pskBase64) : undefined;
@@ -1155,22 +1321,16 @@ export class MQTTManager extends EventEmitter {
     const destId = destination >>> 0;
     const channelId = channel >>> 0;
 
-    const hasTapback = replyId != null && emoji != null && emoji !== 0;
-    const payloadText = hasTapback && text.trim().length === 0 ? String.fromCodePoint(emoji) : text;
-    const data = create(DataSchema, {
-      portnum: PortNum.TEXT_MESSAGE_APP,
-      payload: new TextEncoder().encode(payloadText),
-      ...(hasTapback ? { emoji: MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG } : {}),
-      ...(replyId ? { replyId } : {}),
-    });
+    const dataBytes = buildTextDataBytes({ text, emoji, replyId });
     return this.publishEncryptedData(
       fromId,
       destId,
       channelId,
       channelName,
-      toBinary(DataSchema, data),
+      dataBytes,
       publishJsonMirror,
       explicitPsk ?? undefined,
+      packetId,
     );
   }
 
@@ -1188,23 +1348,13 @@ export class MQTTManager extends EventEmitter {
     pskBase64?: string,
   ): number {
     const explicitPsk = pskBase64 ? parsePsk(pskBase64) : undefined;
-    const user = create(UserSchema, {
-      id: formatMeshtasticNodeId(from),
-      longName: truncateMeshtasticLongName(longName),
-      shortName,
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- proto3 enums are open; hardware models newer than our protobufs must pass through
-      ...(hwModel !== undefined ? { hwModel } : {}),
-    });
-    const data = create(DataSchema, {
-      portnum: PortNum.NODEINFO_APP,
-      payload: toBinary(UserSchema, user),
-    });
+    const dataBytes = buildNodeInfoDataBytes({ from, longName, shortName, hwModel });
     return this.publishEncryptedData(
       from,
       BROADCAST_ID,
       0,
       channelName,
-      toBinary(DataSchema, data),
+      dataBytes,
       publishJsonMirror,
       explicitPsk ?? undefined,
     );
@@ -1252,21 +1402,13 @@ export class MQTTManager extends EventEmitter {
     pskBase64?: string,
   ): number {
     const explicitPsk = pskBase64 ? parsePsk(pskBase64) : undefined;
-    const position = create(PositionSchema, {
-      latitudeI,
-      longitudeI,
-      ...(altitude !== undefined ? { altitude } : {}),
-    });
-    const data = create(DataSchema, {
-      portnum: PortNum.POSITION_APP,
-      payload: toBinary(PositionSchema, position),
-    });
+    const dataBytes = buildPositionDataBytes({ latitudeI, longitudeI, altitude });
     return this.publishEncryptedData(
       from,
       BROADCAST_ID,
       channel,
       channelName,
-      toBinary(DataSchema, data),
+      dataBytes,
       publishJsonMirror,
       explicitPsk ?? undefined,
     );
@@ -1280,56 +1422,18 @@ export class MQTTManager extends EventEmitter {
     to: number,
     channel: number,
     channelName: string,
-    waypoint: {
-      id: number;
-      latitudeI: number;
-      longitudeI: number;
-      name: string;
-      description?: string;
-      icon?: number;
-      lockedTo?: number;
-      expire?: number;
-      geofenceRadius?: number;
-      boundingBox?: {
-        longitudeWestI: number;
-        latitudeSouthI: number;
-        longitudeEastI: number;
-        latitudeNorthI: number;
-      };
-      notifyOnEnter?: boolean;
-      notifyOnExit?: boolean;
-      notifyFavoritesOnly?: boolean;
-    },
+    waypoint: MeshtasticWaypointInput,
     publishJsonMirror: boolean,
     pskBase64?: string,
   ): number {
     const explicitPsk = pskBase64 ? parsePsk(pskBase64) : undefined;
-    const wp = create(WaypointSchema, {
-      id: waypoint.id,
-      latitudeI: waypoint.latitudeI,
-      longitudeI: waypoint.longitudeI,
-      name: waypoint.name,
-      description: waypoint.description ?? '',
-      icon: waypoint.icon ?? 0,
-      lockedTo: waypoint.lockedTo ?? 0,
-      expire: waypoint.expire ?? 0,
-      geofenceRadius: waypoint.geofenceRadius ?? 0,
-      // Nested MessageInit — avoid importing BoundingBoxSchema into the main bundle.
-      ...(waypoint.boundingBox ? { boundingBox: waypoint.boundingBox } : {}),
-      notifyOnEnter: waypoint.notifyOnEnter === true,
-      notifyOnExit: waypoint.notifyOnExit === true,
-      notifyFavoritesOnly: waypoint.notifyFavoritesOnly === true,
-    });
-    const data = create(DataSchema, {
-      portnum: PortNum.WAYPOINT_APP,
-      payload: toBinary(WaypointSchema, wp),
-    });
+    const dataBytes = buildWaypointDataBytes(waypoint);
     return this.publishEncryptedData(
       from >>> 0,
       to >>> 0,
       channel >>> 0,
       channelName,
-      toBinary(DataSchema, data),
+      dataBytes,
       publishJsonMirror,
       explicitPsk ?? undefined,
     );
@@ -1344,6 +1448,7 @@ export class MQTTManager extends EventEmitter {
     }
     this.clearWssPing();
     this.clearKeepaliveReschedule();
+    this.clearBrokerLivenessWatchdog();
     this.subscribedWildcardTopic = null;
     this.currentSettings = null;
     this.retryCount = 0;
@@ -1356,6 +1461,10 @@ export class MQTTManager extends EventEmitter {
 
   getStatus(): MQTTStatus {
     return this.status;
+  }
+
+  getLinkStats(): MqttLinkStatsSnapshot {
+    return this.linkStats.snapshot();
   }
 
   /** Sanitized topic channel name → local slot (0–7) for debug triage — no PSKs. */
@@ -1380,6 +1489,8 @@ export class MQTTManager extends EventEmitter {
     this.clearConnectAckTimer();
     this.clearWssPing();
     this.clearKeepaliveReschedule();
+    this.clearBrokerLivenessWatchdog();
+    this.subscribedWildcardTopic = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1405,15 +1516,18 @@ export class MQTTManager extends EventEmitter {
     }
     this.clearWssPing();
     this.clearKeepaliveReschedule();
+    this.clearBrokerLivenessWatchdog();
   }
 
   private setStatus(s: MQTTStatus): void {
     this.status = s;
+    if (s !== 'connected') this.linkStats.noteDisconnected();
     this.emit('status', s);
   }
 
   private setError(message: string): void {
     this.status = 'error';
+    this.linkStats.noteDisconnected();
     this.emit('status', 'error');
     this.emit('error', message);
   }
@@ -1462,6 +1576,19 @@ export class MQTTManager extends EventEmitter {
     for (const [id, node] of this.nodeCache) {
       if (node.last_heard < cutoff) this.nodeCache.delete(id);
     }
+    // Hard cap: evict the oldest last_heard entries until within NODE_CACHE_MAX_SIZE.
+    while (this.nodeCache.size > NODE_CACHE_MAX_SIZE) {
+      let oldestId: number | undefined;
+      let oldestHeard = Infinity;
+      for (const [id, node] of this.nodeCache) {
+        if (oldestId === undefined || node.last_heard < oldestHeard) {
+          oldestHeard = node.last_heard;
+          oldestId = id;
+        }
+      }
+      if (oldestId === undefined) break;
+      this.nodeCache.delete(oldestId);
+    }
   }
 
   private signatureFromPayload(topic: string, bytes: Uint8Array): string {
@@ -1471,7 +1598,9 @@ export class MQTTManager extends EventEmitter {
     const tail = Array.from(bytes.subarray(Math.max(0, bytes.length - 8)))
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
-    return `${topic}|${bytes.length}|${head}|${tail}`;
+    return createHash('sha256')
+      .update(`${topic}|${bytes.length}|${head}|${tail}`, 'utf8')
+      .digest('hex');
   }
 
   private shouldSkipKnownBadEnvelope(topic: string, bytes: Uint8Array): boolean {
@@ -1486,8 +1615,8 @@ export class MQTTManager extends EventEmitter {
   /** Sampled debug key so unrelated decode failures do not share one suppression bucket. */
   private serviceEnvelopeDecodeFailureLogKey(topic: string, bytes: Uint8Array): string {
     const sig = this.signatureFromPayload(topic, bytes);
-    const digest8 = createHash('sha256').update(sig, 'utf8').digest('hex').slice(0, 8);
-    return `service-envelope-decode-failed|${topic}|${bytes.length}|${digest8}`;
+    const digest8 = sig.slice(0, 8);
+    return `service-envelope-decode-failed|${bytes.length}|${digest8}`;
   }
 
   private rememberBadEnvelope(topic: string, bytes: Uint8Array): void {
@@ -1569,33 +1698,52 @@ export class MQTTManager extends EventEmitter {
   private decodeServiceEnvelopeWithTrailingNullRetry(bytes: Uint8Array, topic: string): void {
     try {
       this.decodeAndHandleServiceEnvelope(bytes, topic);
+      return;
     } catch (err) {
-      let decodeErr: unknown = err;
-      let msg = err instanceof Error ? err.message : String(err);
-      if (isIllegalTagFieldZero(msg) && bytes.length > 0 && bytes[bytes.length - 1] === 0) {
-        let currentBytes = bytes;
-        while (currentBytes.length > 0 && currentBytes[currentBytes.length - 1] === 0) {
-          currentBytes = currentBytes.subarray(0, currentBytes.length - 1);
-          try {
-            this.decodeAndHandleServiceEnvelope(currentBytes, topic);
-            return;
-          } catch (retryErr) {
-            console.debug('[main/mqtt-manager] catch:', retryErr);
-
-            decodeErr = retryErr;
-            msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-            if (!isIllegalTagFieldZero(msg)) break;
-          }
-        }
+      // catch-no-log-ok delegated to reportBadServiceEnvelope and the retry loop debug log.
+      const msg = err instanceof Error ? err.message : String(err);
+      const hasTrailingNull = bytes.length > 0 && bytes[bytes.length - 1] === 0;
+      if (!isIllegalTagFieldZero(msg) || !hasTrailingNull) {
+        this.reportBadServiceEnvelope(topic, bytes, err);
+        return;
       }
-
-      const finalMsg = decodeErr instanceof Error ? decodeErr.message : String(decodeErr);
-      this.rememberBadEnvelope(topic, bytes);
-      this.logSampledDebug(
-        this.serviceEnvelopeDecodeFailureLogKey(topic, bytes),
-        `[Meshtastic MQTT] ServiceEnvelope decode failed: ${sanitizeLogMessage(finalMsg)} | Topic: ${sanitizeLogMessage(topic)}`,
-      );
+      const retry = this.retryEnvelopeWithoutTrailingNulls(bytes, topic);
+      if (retry.ok) return;
+      this.reportBadServiceEnvelope(topic, bytes, retry.error ?? err);
     }
+  }
+
+  private retryEnvelopeWithoutTrailingNulls(
+    bytes: Uint8Array,
+    topic: string,
+  ): { ok: boolean; error: unknown } {
+    // O(N) top-level protobuf wire walk locates the exact boundary before trailing 0x00 padding,
+    // preserving legitimate binary fields ending in zero bytes (e.g. a 32-byte all-zero
+    // User.public_key) while performing at most one retry decode even on large null-padded inputs.
+    const boundary = findProtobufTrailingNullBoundary(bytes);
+    if (boundary === null) {
+      return { ok: false, error: null };
+    }
+    try {
+      this.decodeAndHandleServiceEnvelope(bytes.subarray(0, boundary), topic);
+      return { ok: true, error: null };
+    } catch (retryErr) {
+      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      console.debug(
+        '[main/mqtt-manager] trailing-null retry failed:',
+        sanitizeLogMessage(retryMsg),
+      );
+      return { ok: false, error: retryErr };
+    }
+  }
+
+  private reportBadServiceEnvelope(topic: string, bytes: Uint8Array, err: unknown): void {
+    const finalMsg = err instanceof Error ? err.message : String(err);
+    this.rememberBadEnvelope(topic, bytes);
+    this.logSampledDebug(
+      this.serviceEnvelopeDecodeFailureLogKey(topic, bytes),
+      `[Meshtastic MQTT] ServiceEnvelope decode failed: ${sanitizeLogMessage(finalMsg)} | Topic: ${sanitizeLogMessage(topic)}`,
+    );
   }
 
   private decodeAndHandleServiceEnvelope(bytes: Uint8Array, topic: string): void {
@@ -1609,6 +1757,7 @@ export class MQTTManager extends EventEmitter {
     }
 
     const nodeId = packet.from;
+    const toNode = parseOptionalToNodeId(packet.to);
     const packetId = packet.id;
 
     if (packetId && this.isDuplicate(packetId)) return;
@@ -1625,12 +1774,12 @@ export class MQTTManager extends EventEmitter {
         portnum?: (typeof PortNum)[keyof typeof PortNum];
         payload?: Uint8Array;
       };
-      this.handleDecoded(nodeId, packetId, decoded, hopsAway, rfChannel, topic);
+      this.handleDecoded(nodeId, packetId, decoded, hopsAway, rfChannel, topic, toNode);
     } else if (payloadCase === 'encrypted') {
       const encrypted = packet.payloadVariant.value;
       const decodedData = this.tryDecryptAllKeys(encrypted, packetId, nodeId);
       if (decodedData) {
-        this.handleDecoded(nodeId, packetId, decodedData, hopsAway, rfChannel, topic);
+        this.handleDecoded(nodeId, packetId, decodedData, hopsAway, rfChannel, topic, toNode);
       }
     }
   }
@@ -1641,12 +1790,7 @@ export class MQTTManager extends EventEmitter {
     const json = parsed as Record<string, unknown>;
 
     // Bare nodeinfo-like objects (some gateways): handle before Meshtastic-shape guard.
-    if (
-      json.longName !== undefined ||
-      json.long_name !== undefined ||
-      json.shortName !== undefined ||
-      json.short_name !== undefined
-    ) {
+    if (looksLikeBareJsonNodeInfo(json)) {
       this.handleJsonNodeInfo(json, topic);
       return;
     }
@@ -1657,46 +1801,40 @@ export class MQTTManager extends EventEmitter {
 
     const portnumRaw = json.portnum;
     const hasMeshtasticShape = typeLower.length > 0 || typeof portnumRaw === 'number';
-    if (!hasMeshtasticShape) {
-      return;
-    }
+    if (!hasMeshtasticShape) return;
 
-    if (typeLower === 'nodeinfo' || typeLower === 'user') {
-      this.handleJsonNodeInfo(json, topic);
-      return;
-    }
-
-    if (typeLower === 'position') {
-      this.handleJsonPosition(json, topic);
-      return;
-    }
-
-    if (typeLower === 'telemetry') {
-      this.handleJsonTelemetry(json, topic);
-      return;
-    }
-
-    if (typeLower === 'neighborinfo') {
-      this.handleJsonNeighborInfo(json, topic);
-      return;
-    }
-
-    if (typeLower === 'text' || typeLower === 'alert') {
-      this.handleJsonText(json, topic);
-      return;
-    }
-
-    if (typeLower === 'traceroute') {
-      return;
+    switch (typeLower) {
+      case 'nodeinfo':
+      case 'user':
+        this.handleJsonNodeInfo(json, topic);
+        return;
+      case 'position':
+        this.handleJsonPosition(json, topic);
+        return;
+      case 'telemetry':
+        this.handleJsonTelemetry(json, topic);
+        return;
+      case 'neighborinfo':
+        this.handleJsonNeighborInfo(json, topic);
+        return;
+      case 'text':
+      case 'alert':
+        this.handleJsonText(json, topic);
+        return;
+      case 'traceroute':
+        return;
+      default:
+        break;
     }
     if (portnumRaw === PortNum.NODEINFO_APP) {
       this.handleJsonNodeInfo(json, topic);
       return;
     }
 
+    const safePortnum = sanitizeLogMessage(String(portnumRaw));
     this.logSampledDebug(
-      `json-unhandled:${typeLower || 'empty'}:${String(portnumRaw)}`,
-      `[Meshtastic MQTT] JSON message unhandled: type="${sanitizeLogMessage(type || '<empty>')}" portnum=${String(portnumRaw)} topic=${sanitizeLogMessage(topic)}`,
+      `json-unhandled:${typeLower || 'empty'}:${safePortnum}`,
+      `[Meshtastic MQTT] JSON message unhandled: type="${sanitizeLogMessage(type || '<empty>')}" portnum=${safePortnum} topic=${sanitizeLogMessage(topic)}`,
     );
   }
 
@@ -1748,21 +1886,7 @@ export class MQTTManager extends EventEmitter {
     const nodeId = this.parseFromNodeId(json.from, `nodeinfo topic=${topic}`);
     if (nodeId === null) return;
 
-    const user = json.user as Record<string, unknown> | undefined;
-    const payload = json.payload as Record<string, unknown> | undefined;
-    // Fall back to the root JSON object when node info fields are at the top level
-    // (no "user" or "payload" wrapper) — some firmware versions omit the wrapper.
-    const userData = user ?? payload ?? json;
-
-    const longName = (userData.longName ?? userData.long_name ?? userData.longname ?? '') as string;
-    const shortName = (userData.shortName ??
-      userData.short_name ??
-      userData.shortname ??
-      '') as string;
-    const hwModelNum = userData.hwModel ?? userData.hw_model ?? userData.hardware ?? 0;
-    const hwModel = typeof hwModelNum === 'number' ? hwModelNum : 0;
-    const role = userData.role as number | undefined;
-
+    const { longName, shortName, hwModel, role } = resolveJsonNodeInfoFields(json);
     const now = Date.now();
     const processedShortName = meshtasticShortNameAfterClearingDefault(longName, shortName, nodeId);
 
@@ -1791,25 +1915,28 @@ export class MQTTManager extends EventEmitter {
     const nodeId = this.parseFromNodeId(json.from, `text topic=${topic}`);
     if (nodeId === null) return;
 
-    const jsonPayload = json.payload as Record<string, unknown> | undefined;
-    const payloadText = jsonPayload?.text ?? json.text ?? '';
-    const text = typeof payloadText === 'string' ? payloadText : '';
-    const emojiRaw = jsonPayload?.emoji ?? json.emoji;
-    const emoji = typeof emojiRaw === 'number' && emojiRaw !== 0 ? emojiRaw : undefined;
-    const replyIdRaw = jsonPayload?.replyId ?? json.replyId;
-    const replyId = typeof replyIdRaw === 'number' && replyIdRaw !== 0 ? replyIdRaw : undefined;
-
+    const { text, emoji, replyId } = parseJsonTextFields(json);
     if (!text && !emoji) return;
-
-    if (text) {
-      const textBytes = new TextEncoder().encode(text);
-      if (!isLikelyReadableChatText(textBytes)) return;
-    }
+    if (text && !isLikelyReadableChatText(new TextEncoder().encode(text))) return;
 
     const packetId = typeof json.id === 'number' ? json.id >>> 0 : 0;
     if (packetId !== 0 && this.isDuplicate(packetId)) return;
 
-    const msg: Omit<ChatMessage, 'id'> & { from_mqtt: boolean } = {
+    const msg = this.buildJsonTextMessage(nodeId, json, topic, { text, emoji, replyId, packetId });
+    this.emit('message', msg);
+    this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
+    this.emitMinimalNodeUpdate(nodeId, undefined, PortNum.TEXT_MESSAGE_APP);
+  }
+
+  private buildJsonTextMessage(
+    nodeId: number,
+    json: Record<string, unknown>,
+    topic: string,
+    fields: ParsedJsonTextFields & { packetId: number },
+  ): Omit<ChatMessage, 'id'> & { from_mqtt: boolean } {
+    const { text, emoji, replyId, packetId } = fields;
+    const toNode = parseOptionalToNodeId(json.to);
+    return {
       sender_id: nodeId,
       sender_name: formatMeshtasticNodeId(nodeId),
       payload: text,
@@ -1817,41 +1944,23 @@ export class MQTTManager extends EventEmitter {
         typeof json.channel === 'number' ? json.channel : 0,
         topic,
       ),
-      timestamp: typeof json.timestamp === 'number' ? json.timestamp * 1000 : Date.now(),
+      timestamp:
+        typeof json.timestamp === 'number' && Number.isFinite(json.timestamp)
+          ? json.timestamp * 1000
+          : Date.now(),
       packetId,
       from_mqtt: true,
       emoji,
       replyId,
+      ...(toNode !== undefined ? { to: toNode } : {}),
     };
-    this.emit('message', msg);
-    this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-    this.emitMinimalNodeUpdate(nodeId, undefined, PortNum.TEXT_MESSAGE_APP);
   }
 
   private handleJsonPosition(json: Record<string, unknown>, topic: string): void {
     const nodeId = this.parseFromNodeId(json.from, `position topic=${topic}`);
     if (nodeId === null) return;
 
-    const jsonPayload = json.payload as Record<string, unknown> | undefined;
-    const data = jsonPayload ?? json;
-
-    const latitudeI = (data.latitudeI ?? data.latitude_i) as number | undefined;
-    const longitudeI = (data.longitudeI ?? data.longitude_i) as number | undefined;
-    const altitude = data.altitude as number | undefined;
-
-    const latRaw = (data.latitude ?? data.lat) as number | undefined;
-    const lonRaw = (data.longitude ?? data.lon) as number | undefined;
-
-    let lat: number | undefined;
-    let lon: number | undefined;
-
-    if (latitudeI !== undefined && longitudeI !== undefined) {
-      lat = latitudeI / 1e7;
-      lon = longitudeI / 1e7;
-    } else if (latRaw !== undefined && lonRaw !== undefined) {
-      lat = latRaw;
-      lon = lonRaw;
-    }
+    const { lat, lon, altitude } = resolveJsonPositionCoords(json);
 
     if (lat === undefined || lon === undefined) {
       this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
@@ -1978,291 +2087,409 @@ export class MQTTManager extends EventEmitter {
     hopsAway: number | undefined,
     rfChannel: number,
     topic?: string,
+    toNode?: number,
   ): void {
     const portnum = data.portnum ?? PortNum.UNKNOWN_APP;
     const payload = data.payload;
 
-    if (portnum === PortNum.NODEINFO_APP && payload) {
-      try {
-        const user = fromBinary(UserSchema, payload);
-        const now = Date.now();
-        const long_name = user.longName || '';
-        const short_name = meshtasticShortNameAfterClearingDefault(
-          long_name,
-          user.shortName || '',
-          nodeId,
-        );
-        const nodeUpdate: Partial<MeshNode> & { node_id: number; from_mqtt: boolean } = {
-          node_id: nodeId,
-          long_name,
-          short_name,
-          hw_model: String(user.hwModel ?? ''),
-          role: user.role,
-          last_heard: now,
-          from_mqtt: true,
-          ...(hopsAway !== undefined && { hops_away: hopsAway }),
-        };
-        this.upsertNodeCache({
-          node_id: nodeId,
-          long_name: nodeUpdate.long_name,
-          short_name: nodeUpdate.short_name,
-          hw_model: nodeUpdate.hw_model,
-          last_heard: now,
-        });
-        this.emit('nodeUpdate', nodeUpdate);
-      } catch (e) {
-        console.warn(
-          'mcL0256 [Meshtastic MQTT] NodeInfo parse failed for node',
-          nodeId,
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      }
-    } else if (portnum === PortNum.POSITION_APP && payload) {
-      try {
-        const pos = fromBinary(PositionSchema, payload);
-        const lat = (pos.latitudeI ?? 0) / 1e7;
-        const lon = (pos.longitudeI ?? 0) / 1e7;
-        const warning = coordWarning(lat, lon);
-
-        if (warning) {
-          this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-          this.emit('nodeUpdate', {
-            node_id: nodeId,
-            positionWarning: warning,
-            last_heard: Date.now(),
-            from_mqtt: true,
-            portnum: PortNum.POSITION_APP,
-            ...(hopsAway !== undefined && { hops_away: hopsAway }),
-          });
-        } else if (pos.latitudeI || pos.longitudeI) {
-          const now = Date.now();
-          this.upsertNodeCache({
-            node_id: nodeId,
-            last_heard: now,
-            latitude: lat,
-            longitude: lon,
-            altitude: pos.altitude ?? undefined,
-          });
-          const nodeUpdate: Partial<MeshNode> & {
-            node_id: number;
-            from_mqtt: boolean;
-            positionWarning: null;
-            portnum?: number;
-          } = {
-            node_id: nodeId,
-            latitude: lat,
-            longitude: lon,
-            altitude: pos.altitude ?? undefined,
-            last_heard: now,
-            from_mqtt: true,
-            positionWarning: null,
-            portnum: PortNum.POSITION_APP,
-            ...(hopsAway !== undefined && { hops_away: hopsAway }),
-          };
-          this.emit('nodeUpdate', nodeUpdate);
-        } else {
-          this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-          this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-        }
-      } catch (e) {
-        console.warn(
-          'mcL0257 [Meshtastic MQTT] Position parse failed for node',
-          nodeId,
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      }
-    } else if (
-      (portnum === PortNum.TEXT_MESSAGE_APP || portnum === PortNum.ALERT_APP) &&
-      (payload?.length || data.emoji)
-    ) {
-      try {
-        const payloadBytes = payload ?? new Uint8Array();
-        const resolved = resolveMeshtasticTextMessagePayload(payloadBytes);
-        if (!resolved) {
-          console.debug(
-            `[Meshtastic MQTT] Dropped non-readable ${portnum === PortNum.ALERT_APP ? 'ALERT_APP' : 'TEXT_MESSAGE'} from node ${nodeId} len=${payloadBytes.length}`,
-          ); // log-filter-ok Meshtastic MQTT logs → App log panel
-          this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-          this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
+    switch (portnum) {
+      case PortNum.NODEINFO_APP:
+        if (payload) {
+          this.handleMqttNodeInfo(nodeId, payload, hopsAway);
           return;
         }
-        const emoji = data.emoji || undefined;
-        const replyId = data.replyId || undefined;
-        const msg: Omit<ChatMessage, 'id'> & { from_mqtt: boolean } = {
-          sender_id: nodeId,
-          sender_name: formatMeshtasticNodeId(nodeId),
-          payload: resolved.text,
-          channel: this.resolveMqttInboundTextChannelIndex(rfChannel, topic),
-          timestamp: Date.now(),
-          packetId,
-          from_mqtt: true,
-          emoji,
-          replyId,
-          ...(resolved.viaStoreForward ? { viaStoreForward: true } : {}),
-        };
-        this.emit('message', msg);
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      } catch (e) {
-        console.warn(
-          'mcL0258 [Meshtastic MQTT] TextMessage parse failed for node',
-          nodeId,
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      }
-    } else if (portnum === PortNum.TELEMETRY_APP && payload) {
-      try {
-        const telemetry = fromBinary(
-          TelemetrySchema as Parameters<typeof fromBinary>[0],
-          payload,
-        ) as {
-          variant?: {
-            case?: string;
-            value?: unknown;
-            deviceMetrics?: MqttDeviceMetrics;
-          };
-        };
-        // protobuf-es v2 decodes the oneof as { case, value }; keep the flat shape for older fixtures.
-        const variantCase = telemetry.variant?.case;
-        const device =
-          variantCase === 'deviceMetrics'
-            ? (telemetry.variant?.value as MqttDeviceMetrics | undefined)
-            : telemetry.variant?.deviceMetrics;
-        const environment =
-          variantCase === 'environmentMetrics' || variantCase === 'airQualityMetrics'
-            ? sanitizeEnvironmentReading(telemetry.variant?.value)
-            : null;
-        if (environment) {
-          const now = Date.now();
-          this.emit('nodeUpdate', {
-            node_id: nodeId,
-            ...environmentNodePatchFromReading(environment),
-            [ENVIRONMENT_NODE_UPDATE_MARKER]: now,
-            last_heard: now,
-            from_mqtt: true,
-          });
-        } else if (device) {
-          this.emit('nodeUpdate', {
-            node_id: nodeId,
-            battery: device.batteryLevel,
-            voltage: device.voltage,
-            channel_utilization: device.channelUtilization,
-            air_util_tx: device.airUtilTx,
-            uptime_seconds: device.uptimeSeconds,
-            last_heard: Date.now(),
-            from_mqtt: true,
-          });
+        break;
+      case PortNum.POSITION_APP:
+        if (payload) {
+          this.handleMqttPosition(nodeId, payload, hopsAway);
+          return;
         }
-      } catch (e) {
-        console.warn(
-          'mcL0259 [Meshtastic MQTT] Telemetry parse failed',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-      }
-    } else if (portnum === PortNum.PAXCOUNTER_APP && payload) {
-      try {
-        const pax = fromBinary(PaxcountSchema as Parameters<typeof fromBinary>[0], payload) as {
-          wifi?: number;
-          ble?: number;
-        };
-        const wifiCount = typeof pax.wifi === 'number' ? pax.wifi : 0;
-        const bleCount = typeof pax.ble === 'number' ? pax.ble : 0;
+        break;
+      case PortNum.TEXT_MESSAGE_APP:
+      case PortNum.ALERT_APP:
+        if (payload?.length || data.emoji) {
+          this.handleMqttText(nodeId, packetId, data, hopsAway, rfChannel, topic, portnum, toNode);
+          return;
+        }
+        break;
+      case PortNum.TELEMETRY_APP:
+        if (payload) {
+          this.handleMqttTelemetry(nodeId, payload);
+          return;
+        }
+        break;
+      case PortNum.PAXCOUNTER_APP:
+      case PortNum.DETECTION_SENSOR_APP:
+      case PortNum.MAP_REPORT_APP:
+        if (payload) {
+          this.handleMqttSensorPayload(nodeId, payload, portnum);
+          return;
+        }
+        break;
+      case PortNum.ROUTING_APP:
+      case PortNum.TRACEROUTE_APP:
+        if (payload) {
+          this.handleMqttRoutePayload(nodeId, payload, hopsAway, portnum);
+          return;
+        }
+        break;
+      default:
+        break;
+    }
+    // Unknown portnum (or missing payload) — at least track the node as seen.
+    this.markMqttNodeSeen(nodeId, hopsAway, portnum);
+  }
+
+  private markMqttNodeSeen(nodeId: number, hopsAway: number | undefined, portnum: number): void {
+    this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
+    this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
+  }
+
+  private handleMqttNodeInfo(
+    nodeId: number,
+    payload: Uint8Array,
+    hopsAway: number | undefined,
+  ): void {
+    try {
+      const user = fromBinary(UserSchema, payload);
+      const now = Date.now();
+      const long_name = user.longName || '';
+      const short_name = meshtasticShortNameAfterClearingDefault(
+        long_name,
+        user.shortName || '',
+        nodeId,
+      );
+      const nodeUpdate: Partial<MeshNode> & { node_id: number; from_mqtt: boolean } = {
+        node_id: nodeId,
+        long_name,
+        short_name,
+        hw_model: String(user.hwModel ?? ''),
+        role: user.role,
+        last_heard: now,
+        from_mqtt: true,
+        ...(hopsAway !== undefined && { hops_away: hopsAway }),
+      };
+      this.upsertNodeCache({
+        node_id: nodeId,
+        long_name: nodeUpdate.long_name,
+        short_name: nodeUpdate.short_name,
+        hw_model: nodeUpdate.hw_model,
+        last_heard: now,
+      });
+      this.emit('nodeUpdate', nodeUpdate);
+    } catch (e) {
+      console.warn(
+        'mcL0256 [Meshtastic MQTT] NodeInfo parse failed for node',
+        nodeId,
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
+      this.emitMinimalNodeUpdate(nodeId, hopsAway, PortNum.NODEINFO_APP);
+    }
+  }
+
+  private handleMqttPosition(
+    nodeId: number,
+    payload: Uint8Array,
+    hopsAway: number | undefined,
+  ): void {
+    try {
+      const pos = fromBinary(PositionSchema, payload);
+      const lat = (pos.latitudeI ?? 0) / 1e7;
+      const lon = (pos.longitudeI ?? 0) / 1e7;
+      const warning = coordWarning(lat, lon);
+
+      if (warning) {
+        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
         this.emit('nodeUpdate', {
           node_id: nodeId,
-          pax_count: wifiCount + bleCount,
+          positionWarning: warning,
+          last_heard: Date.now(),
+          from_mqtt: true,
+          portnum: PortNum.POSITION_APP,
+          ...(hopsAway !== undefined && { hops_away: hopsAway }),
+        });
+      } else if (pos.latitudeI || pos.longitudeI) {
+        const now = Date.now();
+        this.upsertNodeCache({
+          node_id: nodeId,
+          last_heard: now,
+          latitude: lat,
+          longitude: lon,
+          altitude: pos.altitude ?? undefined,
+        });
+        const nodeUpdate: Partial<MeshNode> & {
+          node_id: number;
+          from_mqtt: boolean;
+          positionWarning: null;
+          portnum?: number;
+        } = {
+          node_id: nodeId,
+          latitude: lat,
+          longitude: lon,
+          altitude: pos.altitude ?? undefined,
+          last_heard: now,
+          from_mqtt: true,
+          positionWarning: null,
+          portnum: PortNum.POSITION_APP,
+          ...(hopsAway !== undefined && { hops_away: hopsAway }),
+        };
+        this.emit('nodeUpdate', nodeUpdate);
+      } else {
+        this.markMqttNodeSeen(nodeId, hopsAway, PortNum.POSITION_APP);
+      }
+    } catch (e) {
+      console.warn(
+        'mcL0257 [Meshtastic MQTT] Position parse failed for node',
+        nodeId,
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      this.markMqttNodeSeen(nodeId, hopsAway, PortNum.POSITION_APP);
+    }
+  }
+
+  private handleMqttText(
+    nodeId: number,
+    packetId: number,
+    data: {
+      portnum?: (typeof PortNum)[keyof typeof PortNum];
+      payload?: Uint8Array;
+      emoji?: number;
+      replyId?: number;
+    },
+    hopsAway: number | undefined,
+    rfChannel: number,
+    topic: string | undefined,
+    portnum: (typeof PortNum)[keyof typeof PortNum],
+    toNode?: number,
+  ): void {
+    try {
+      const payloadBytes = data.payload ?? new Uint8Array();
+      const resolved = resolveMeshtasticTextMessagePayload(payloadBytes);
+      if (!resolved) {
+        console.debug(
+          `[Meshtastic MQTT] Dropped non-readable ${portnum === PortNum.ALERT_APP ? 'ALERT_APP' : 'TEXT_MESSAGE'} from node ${nodeId} len=${payloadBytes.length}`,
+        ); // log-filter-ok Meshtastic MQTT logs → App log panel
+        this.markMqttNodeSeen(nodeId, hopsAway, portnum);
+        return;
+      }
+      const emoji = data.emoji || undefined;
+      const replyId = data.replyId || undefined;
+      const msg: Omit<ChatMessage, 'id'> & { from_mqtt: boolean } = {
+        sender_id: nodeId,
+        sender_name: formatMeshtasticNodeId(nodeId),
+        payload: resolved.text,
+        channel: this.resolveMqttInboundTextChannelIndex(rfChannel, topic),
+        timestamp: Date.now(),
+        packetId,
+        from_mqtt: true,
+        emoji,
+        replyId,
+        ...(toNode !== undefined ? { to: toNode } : {}),
+        ...(resolved.viaStoreForward ? { viaStoreForward: true } : {}),
+      };
+      this.emit('message', msg);
+      this.markMqttNodeSeen(nodeId, hopsAway, portnum);
+    } catch (e) {
+      console.warn(
+        'mcL0258 [Meshtastic MQTT] TextMessage parse failed for node',
+        nodeId,
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      this.markMqttNodeSeen(nodeId, hopsAway, portnum);
+    }
+  }
+
+  private handleMqttTelemetry(nodeId: number, payload: Uint8Array): void {
+    try {
+      const telemetry = fromBinary(
+        TelemetrySchema as Parameters<typeof fromBinary>[0],
+        payload,
+      ) as {
+        variant?: {
+          case?: string;
+          value?: unknown;
+          deviceMetrics?: MqttDeviceMetrics;
+        };
+      };
+      // protobuf-es v2 decodes the oneof as { case, value }; keep the flat shape for older fixtures.
+      const variantCase = telemetry.variant?.case;
+      const device =
+        variantCase === 'deviceMetrics'
+          ? (telemetry.variant?.value as MqttDeviceMetrics | undefined)
+          : telemetry.variant?.deviceMetrics;
+      const environment =
+        variantCase === 'environmentMetrics' || variantCase === 'airQualityMetrics'
+          ? sanitizeEnvironmentReading(telemetry.variant?.value)
+          : null;
+      if (environment) {
+        const now = Date.now();
+        this.emit('nodeUpdate', {
+          node_id: nodeId,
+          ...environmentNodePatchFromReading(environment),
+          [ENVIRONMENT_NODE_UPDATE_MARKER]: now,
+          last_heard: now,
+          from_mqtt: true,
+        });
+      } else if (device) {
+        this.emit('nodeUpdate', {
+          node_id: nodeId,
+          battery: device.batteryLevel,
+          voltage: device.voltage,
+          channel_utilization: device.channelUtilization,
+          air_util_tx: device.airUtilTx,
+          uptime_seconds: device.uptimeSeconds,
           last_heard: Date.now(),
           from_mqtt: true,
         });
-      } catch (e) {
-        console.warn(
-          'mcL0260 [Meshtastic MQTT] PaxCount parse failed',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
       }
-    } else if (portnum === PortNum.DETECTION_SENSOR_APP && payload) {
-      const text = new TextDecoder().decode(payload);
+    } catch (e) {
+      console.warn(
+        'mcL0259 [Meshtastic MQTT] Telemetry parse failed',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
+  }
+
+  private handleMqttSensorPayload(
+    nodeId: number,
+    payload: Uint8Array,
+    portnum: (typeof PortNum)[keyof typeof PortNum],
+  ): void {
+    if (portnum === PortNum.PAXCOUNTER_APP) {
+      this.handleMqttPaxCount(nodeId, payload);
+      return;
+    }
+    if (portnum === PortNum.DETECTION_SENSOR_APP) {
+      this.handleMqttDetectionSensor(nodeId, payload);
+      return;
+    }
+    this.handleMqttMapReport(nodeId, payload);
+  }
+
+  private handleMqttRoutePayload(
+    nodeId: number,
+    payload: Uint8Array,
+    hopsAway: number | undefined,
+    portnum: (typeof PortNum)[keyof typeof PortNum],
+  ): void {
+    if (portnum === PortNum.ROUTING_APP) {
+      this.handleMqttRouting(nodeId, payload, hopsAway, portnum);
+      return;
+    }
+    this.handleMqttTraceRoute(nodeId, payload, hopsAway, portnum);
+  }
+
+  private handleMqttPaxCount(nodeId: number, payload: Uint8Array): void {
+    try {
+      const pax = fromBinary(PaxcountSchema as Parameters<typeof fromBinary>[0], payload) as {
+        wifi?: number;
+        ble?: number;
+      };
+      const wifiCount = typeof pax.wifi === 'number' ? pax.wifi : 0;
+      const bleCount = typeof pax.ble === 'number' ? pax.ble : 0;
       this.emit('nodeUpdate', {
         node_id: nodeId,
-        detection_text: text,
+        pax_count: wifiCount + bleCount,
         last_heard: Date.now(),
         from_mqtt: true,
       });
-    } else if (portnum === PortNum.MAP_REPORT_APP && payload) {
-      try {
-        const report = fromBinary(MapReportSchema as Parameters<typeof fromBinary>[0], payload) as {
-          longName?: string;
-          shortName?: string;
-          hwModel?: unknown;
-          role?: unknown;
-          latitudeI?: number;
-          longitudeI?: number;
-        };
-        this.emit('nodeUpdate', {
-          node_id: nodeId,
-          long_name: report.longName ?? undefined,
-          short_name: report.shortName ?? undefined,
-          // eslint-disable-next-line @typescript-eslint/no-base-to-string
-          hw_model: report.hwModel != null ? String(report.hwModel) : undefined,
-          role: report.role,
-          latitude: report.latitudeI ? report.latitudeI / 1e7 : undefined,
-          longitude: report.longitudeI ? report.longitudeI / 1e7 : undefined,
-          last_heard: Date.now(),
-          from_mqtt: true,
-        });
-      } catch (e) {
-        console.warn(
-          'mcL0261 [Meshtastic MQTT] MapReport parse failed',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-      }
-    } else if (portnum === PortNum.ROUTING_APP && payload) {
-      try {
-        const routing = fromBinary(RoutingSchema as Parameters<typeof fromBinary>[0], payload) as {
-          errorReason?: number;
-        };
-        if (routing.errorReason && routing.errorReason !== 0) {
-          console.debug(
-            `[Meshtastic MQTT] ROUTING error: nodeId=0x${nodeId.toString(16)} reason=${routing.errorReason}`,
-          );
-        }
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
+    } catch (e) {
+      console.warn(
+        'mcL0260 [Meshtastic MQTT] PaxCount parse failed',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
+  }
 
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      }
-    } else if (portnum === PortNum.TRACEROUTE_APP && payload) {
-      try {
-        const rd = fromBinary(RouteDiscoverySchema, payload) as {
-          route?: readonly number[];
-          routeBack?: readonly number[];
-        };
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emit('traceRouteReply', {
-          meshFrom: nodeId,
-          route: rd.route != null ? [...rd.route] : [],
-          routeBack: rd.routeBack != null ? [...rd.routeBack] : [],
-        });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
-      } catch (e) {
-        console.warn(
-          'mcL0262 [Meshtastic MQTT] TRACEROUTE RouteDiscovery parse failed',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+  private handleMqttDetectionSensor(nodeId: number, payload: Uint8Array): void {
+    const text = new TextDecoder().decode(payload);
+    this.emit('nodeUpdate', {
+      node_id: nodeId,
+      detection_text: text,
+      last_heard: Date.now(),
+      from_mqtt: true,
+    });
+  }
+
+  private handleMqttMapReport(nodeId: number, payload: Uint8Array): void {
+    try {
+      const report = fromBinary(MapReportSchema as Parameters<typeof fromBinary>[0], payload) as {
+        longName?: string;
+        shortName?: string;
+        hwModel?: unknown;
+        role?: unknown;
+        latitudeI?: number;
+        longitudeI?: number;
+      };
+      this.emit('nodeUpdate', {
+        node_id: nodeId,
+        long_name: report.longName ?? undefined,
+        short_name: report.shortName ?? undefined,
+        // eslint-disable-next-line @typescript-eslint/no-base-to-string
+        hw_model: report.hwModel != null ? String(report.hwModel) : undefined,
+        role: report.role,
+        latitude: report.latitudeI ? report.latitudeI / 1e7 : undefined,
+        longitude: report.longitudeI ? report.longitudeI / 1e7 : undefined,
+        last_heard: Date.now(),
+        from_mqtt: true,
+      });
+    } catch (e) {
+      console.warn(
+        'mcL0261 [Meshtastic MQTT] MapReport parse failed',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
+  }
+
+  private handleMqttRouting(
+    nodeId: number,
+    payload: Uint8Array,
+    hopsAway: number | undefined,
+    portnum: number,
+  ): void {
+    try {
+      const routing = fromBinary(RoutingSchema as Parameters<typeof fromBinary>[0], payload) as {
+        errorReason?: number;
+      };
+      if (routing.errorReason && routing.errorReason !== 0) {
+        console.debug(
+          `[Meshtastic MQTT] ROUTING error: nodeId=0x${nodeId.toString(16)} reason=${routing.errorReason}`,
         );
-        this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
-        this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
       }
-    } else {
-      // Unknown portnum — at least track the node as seen
+      this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
+    } catch (e: unknown) {
+      console.debug(
+        '[main/mqtt-manager] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
+    }
+  }
+
+  private handleMqttTraceRoute(
+    nodeId: number,
+    payload: Uint8Array,
+    hopsAway: number | undefined,
+    portnum: number,
+  ): void {
+    try {
+      const rd = fromBinary(RouteDiscoverySchema, payload) as {
+        route?: readonly number[];
+        routeBack?: readonly number[];
+      };
+      this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
+      this.emit('traceRouteReply', {
+        meshFrom: nodeId,
+        route: rd.route != null ? [...rd.route] : [],
+        routeBack: rd.routeBack != null ? [...rd.routeBack] : [],
+      });
+      this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
+    } catch (e) {
+      console.warn(
+        'mcL0262 [Meshtastic MQTT] TRACEROUTE RouteDiscovery parse failed',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
       this.upsertNodeCache({ node_id: nodeId, last_heard: Date.now() });
       this.emitMinimalNodeUpdate(nodeId, hopsAway, portnum);
     }
@@ -2315,6 +2542,22 @@ export class MQTTManager extends EventEmitter {
    * Reject those candidates so tryDecryptAllKeys keeps searching for a key whose nested payload
    * matches the port (same bar as handleDecoded before emitting chat/node updates).
    */
+  private decodesCandidatePayload(
+    schema: Parameters<typeof fromBinary>[0],
+    payload: Uint8Array,
+  ): boolean {
+    try {
+      fromBinary(schema, payload);
+      return true;
+    } catch (e: unknown) {
+      console.debug(
+        '[main/mqtt-manager] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      return false;
+    }
+  }
+
   private acceptsDecryptedDataCandidate(data: {
     portnum?: (typeof PortNum)[keyof typeof PortNum];
     payload?: Uint8Array;
@@ -2323,124 +2566,24 @@ export class MQTTManager extends EventEmitter {
     const portnum = data.portnum ?? PortNum.UNKNOWN_APP;
     const payload = data.payload;
 
-    if (portnum === PortNum.UNKNOWN_APP) {
-      return false;
-    }
+    if (portnum === PortNum.UNKNOWN_APP) return false;
 
     if (portnum === PortNum.TEXT_MESSAGE_APP || portnum === PortNum.ALERT_APP) {
       if (data.emoji === MESHTASTIC_TAPBACK_DATA_EMOJI_FLAG) return true;
       if (!payload?.length && !data.emoji) return false;
       return resolveMeshtasticTextMessagePayload(payload ?? new Uint8Array()) !== null;
     }
-
-    if (portnum === PortNum.NODEINFO_APP) {
-      try {
-        fromBinary(UserSchema, payload ?? new Uint8Array());
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
+    const emptyOkSchema = CANDIDATE_EMPTY_OK_SCHEMAS[portnum];
+    if (emptyOkSchema) {
+      return this.decodesCandidatePayload(emptyOkSchema, payload ?? new Uint8Array());
     }
+    const predicate = CANDIDATE_PORTNUM_PREDICATES[portnum];
+    if (predicate) return Boolean(payload?.length && predicate(payload));
 
-    if (portnum === PortNum.POSITION_APP) {
-      try {
-        fromBinary(PositionSchema, payload ?? new Uint8Array());
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.TELEMETRY_APP) {
-      if (!payload?.length) return false;
-      try {
-        fromBinary(TelemetrySchema as Parameters<typeof fromBinary>[0], payload);
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.PAXCOUNTER_APP) {
-      if (!payload?.length) return false;
-      try {
-        fromBinary(PaxcountSchema as Parameters<typeof fromBinary>[0], payload);
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.TRACEROUTE_APP) {
-      if (!payload?.length) return false;
-      try {
-        fromBinary(RouteDiscoverySchema, payload);
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.MAP_REPORT_APP) {
-      if (!payload?.length) return false;
-      try {
-        fromBinary(MapReportSchema as Parameters<typeof fromBinary>[0], payload);
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.ROUTING_APP) {
-      if (!payload?.length) return false;
-      try {
-        fromBinary(RoutingSchema as Parameters<typeof fromBinary>[0], payload);
-        return true;
-      } catch (e: unknown) {
-        console.debug(
-          '[main/mqtt-manager] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-
-        return false;
-      }
-    }
-
-    if (portnum === PortNum.DETECTION_SENSOR_APP) {
-      return Boolean(payload?.length && isLikelyReadableChatText(payload));
-    }
-
-    return Boolean(payload?.length);
+    const schema = CANDIDATE_PORTNUM_SCHEMAS[portnum];
+    if (!schema) return Boolean(payload?.length);
+    if (!payload?.length) return false;
+    return this.decodesCandidatePayload(schema, payload);
   }
 
   /**
@@ -2484,10 +2627,12 @@ export class MQTTManager extends EventEmitter {
     intervalMs = NOISY_DEBUG_LOG_INTERVAL_MS,
   ): void {
     const now = Date.now();
-    const state = this.sampledDebugLogs.get(key);
+    // Hash caller-supplied (often broker-derived) keys so retained Map keys are fixed-size.
+    const boundedKey = createHash('sha256').update(key, 'utf8').digest('hex');
+    const state = this.sampledDebugLogs.get(boundedKey);
     if (!state) {
       this.pruneSampledLogs();
-      this.sampledDebugLogs.set(key, { lastLoggedAt: now, suppressedCount: 0 });
+      this.sampledDebugLogs.set(boundedKey, { lastLoggedAt: now, suppressedCount: 0 });
       console.debug(message); // log-filter-ok Meshtastic MQTT logs → App log panel
       return;
     }

@@ -141,12 +141,14 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const meshtastic = createTcpBridge({
       protocol: 'meshtastic',
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
 
     await expect(meshcore.write(event, [1])).rejects.toThrow(
@@ -166,12 +168,14 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const meshtastic = createTcpBridge({
       protocol: 'meshtastic',
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
 
     const meshcoreConnect = meshcore.connect(event, '10.0.0.1', 5000);
@@ -198,6 +202,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
 
     const first = bridge.connect(event, '192.168.1.8', 5000);
@@ -225,6 +230,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
 
     const first = bridge.connect(event, '192.168.1.8', 5000);
@@ -246,6 +252,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const connected = bridge.connect(event, '192.168.1.5', 4403);
     const sock = latestSocket();
@@ -264,6 +271,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const connected = bridge.connect(event, '192.168.1.5', 5000);
     const sock = latestSocket();
@@ -282,6 +290,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
       tap,
     });
     const first = bridge.connect(event, '192.168.1.5', 4403);
@@ -318,6 +327,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const pending = bridge.connect(event, '192.168.1.5', 4403);
     const sock = latestSocket();
@@ -337,6 +347,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const connected = bridge.connect(event, '192.168.1.5', 4403);
     const sock = latestSocket();
@@ -366,6 +377,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const connected = bridge.connect(event, '192.168.1.5', 5000);
     const sock = latestSocket();
@@ -388,6 +400,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     await expect(bridge.connect(event, '192.168.1.5', 0)).rejects.toThrow('Invalid port');
     await expect(bridge.connect(event, '', 5000)).rejects.toThrow('Invalid host');
@@ -406,6 +419,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const connected = bridge.connect(event, '192.168.1.5', 5000);
     const sock = latestSocket();
@@ -424,6 +438,7 @@ describe('createTcpBridge', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     const pending = bridge.connect(event, '192.168.1.5', 5000);
     const sock = latestSocket();
@@ -445,6 +460,7 @@ describe('registerTcpBridgeIpcHandlers', () => {
     registerTcpBridgeIpcHandlers({
       getMainWindow: () => null,
       validateHost,
+      assertIpcSender,
     });
     const channels = vi.mocked(ipcMain.handle).mock.calls.map((call) => call[0]);
     expect(channels).toEqual([
@@ -457,13 +473,16 @@ describe('registerTcpBridgeIpcHandlers', () => {
       'meshcom:tcp-connect',
       'meshcom:tcp-write',
       'meshcom:tcp-disconnect',
+      'meshcore:ws-connect',
+      'meshcore:ws-write',
+      'meshcore:ws-disconnect',
     ]);
     // The background link keepers open either protocol's link from the main process.
     void connectTcpFromMain('meshcore', '10.0.0.7', 5000).catch(() => undefined);
     expect(latestSocket().connectHost).toBe('10.0.0.7');
     expect(latestSocket().connectPort).toBe(5000);
-    expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'reject'");
-    expect(TCP_BRIDGE_SOURCE).toContain("writeMissing: 'no-socket'");
+    expect(TCP_BRIDGE_SOURCE.match(/writeMissing: 'no-socket'/g)).toHaveLength(3);
+    expect(TCP_BRIDGE_SOURCE).not.toContain("writeMissing: 'reject'");
     expect(TCP_BRIDGE_SOURCE).toContain("protocol: 'meshcom'");
     expect(TCP_BRIDGE_SOURCE).toContain('assertIpcSender(event, connectChannel)');
     expect(TCP_BRIDGE_SOURCE).toContain('assertIpcSender(event, writeChannel)');
@@ -502,6 +521,7 @@ describe('createTcpBridge shared viewing (headless tabs)', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
       tap: createSharedLinkTap({
         protocol: 'meshtastic',
         transport: 'tcp',
@@ -597,6 +617,7 @@ describe('createTcpBridge shared viewing (headless tabs)', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
       tap,
     });
     expect(tap.current()).toBeNull();
@@ -633,6 +654,7 @@ describe('createTcpBridge shared viewing (headless tabs)', () => {
       writeMissing: 'reject',
       getMainWindow,
       validateHost,
+      assertIpcSender,
       tap: createSharedLinkTap({
         protocol: 'meshcore',
         transport: 'tcp',
@@ -681,6 +703,7 @@ describe('createTcpBridge shared viewing (headless tabs)', () => {
       writeMissing: 'no-socket',
       getMainWindow,
       validateHost,
+      assertIpcSender,
     });
     for (const id of [1, 2]) {
       const pending = bridge.connect(tab(id).ev, '10.0.0.5', 4403);

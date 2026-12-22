@@ -187,6 +187,17 @@ describe('always-on bundle workflow', () => {
               '',
             ].join('\n'),
           );
+          // Sibling Catch-up / log prompt prepare chunk (esbuild-main-build entry).
+          const summarizePreparePad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ai/summarizePromptPrepare.ts'),
+            [
+              'export function prepareSummarizePrompt() {',
+              `  return '${summarizePreparePad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
           const identityHydrationPad = 'x'.repeat(600);
           fs.writeFileSync(
             path.join(fixture, 'src/main/identityHydrationSnapshot.ts'),
@@ -198,6 +209,20 @@ describe('always-on bundle workflow', () => {
             ].join('\n'),
           );
           fs.mkdirSync(path.join(fixture, 'src/main/ipc'), { recursive: true });
+          const wardrivePad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/wardrive-handlers.ts'),
+            [
+              'export function registerWardriveHandlers() {',
+              `  return '${wardrivePad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/wardrive-handlers-fallback.ts'),
+            ['export function registerWardriveIpcFallbackHandlers() {}', ''].join('\n'),
+          );
           const teamRosterPad = 'x'.repeat(600);
           fs.writeFileSync(
             path.join(fixture, 'src/main/ipc/team-roster-handlers.ts'),
@@ -218,6 +243,26 @@ describe('always-on bundle workflow', () => {
               '',
             ].join('\n'),
           );
+          const meshProfilePad = 'x'.repeat(400);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/mesh-profile-handlers.ts'),
+            [
+              'export function registerMeshProfileHandlers() {',
+              `  return '${meshProfilePad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const localApiPad = 'x'.repeat(400);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/local-api-handlers.ts'),
+            [
+              'export function registerLocalApiIpcHandlers() {',
+              `  return () => '${localApiPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
           const environmentTelemetryPad = 'x'.repeat(600);
           fs.writeFileSync(
             path.join(fixture, 'src/main/ipc/environment-telemetry-handlers.ts'),
@@ -231,6 +276,100 @@ describe('always-on bundle workflow', () => {
           fs.writeFileSync(
             path.join(fixture, 'src/main/ipc/environment-telemetry-handlers-fallback.ts'),
             ['export function registerEnvironmentTelemetryIpcFallbackHandlers() {}', ''].join('\n'),
+          );
+          const beaconPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/beacon-handlers.ts'),
+            [
+              'export function registerBeaconIpcHandlers() {',
+              // Keep the measured-index exclusion assertion happy (the feed lives here, not index.js).
+              `  return 'beacon:connect [main/beacon-feed] ${beaconPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          fs.mkdirSync(path.join(fixture, 'src/main/offline-maps'), { recursive: true });
+          fs.mkdirSync(path.join(fixture, 'src/main/geo'), { recursive: true });
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/offline-maps/pmtiles-service.ts'),
+            [
+              'export async function inspectPmtilesFile() { return null; }',
+              'export async function readPmtilesTile() { return null; }',
+              'export async function closePmtilesFile() {}',
+              'export async function disposePmtilesReader() {}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/geo/boundary-service.ts'),
+            [
+              'export function configureBoundaryPacks() {}',
+              'export async function inspectBoundaryPack() { return null; }',
+              'export async function installBoundaryPack() { return null; }',
+              'export async function listBoundaryPacks() { return []; }',
+              'export async function removeBoundaryPack() { return false; }',
+              'export async function locatePoint() { return null; }',
+              'export function disposeBoundaryPacks() {}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/geo-boundary-handlers.ts'),
+            ['export function registerGeoBoundaryIpcHandlers() {}', ''].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/geo-handlers.ts'),
+            ['export function registerGeoIpcHandlers() {}', ''].join('\n'),
+          );
+          const reachCheckPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/reach-check-handlers.ts'),
+            [
+              'export function registerReachCheckIpcHandlers() {',
+              `  return 'reachCheck:bootstrap ${reachCheckPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const connectionPreflightPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/connection-preflight-handlers.ts'),
+            [
+              'export function registerConnectionPreflightIpcHandlers() {',
+              `  return 'connDiag:bootstrap ${connectionPreflightPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const heapSnapshotPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/heap-snapshot-handlers.ts'),
+            [
+              'export function registerHeapSnapshotIpcHandlers() {',
+              `  return 'app:captureRendererHeapSnapshot ${heapSnapshotPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const appDataCleanupPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/app-data-cleanup-handlers.ts'),
+            [
+              'export function registerAppDataCleanupIpcHandlers() {',
+              `  return 'appData:cleanupSummary ${appDataCleanupPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const satellitePanelPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/satellite-panel-handlers.ts'),
+            [
+              'export function registerSatellitePanelHandlers() {',
+              `  return 'satellitePanel:open ${satellitePanelPad}';`,
+              '}',
+              '',
+            ].join('\n'),
           );
           const trayUnreadPad = 'x'.repeat(200);
           fs.writeFileSync(
@@ -289,6 +428,19 @@ describe('always-on bundle workflow', () => {
               '',
             ].join('\n'),
           );
+          const mqttNodeUpdateCoalescePad = 'x'.repeat(200);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/mqttNodeUpdateCoalesce.ts'),
+            [
+              'export const MQTT_NODE_UPDATE_COALESCE_MS = 75;',
+              'export function isMqttLastHeardOnlyCoalescable() { return false; }',
+              'export function forwardMqttNodeUpdateCoalesced() {}',
+              'export function flushMqttNodeUpdateCoalesce() {',
+              `  return 'mqtt-node-update-coalesce ${mqttNodeUpdateCoalescePad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
           // Mozilla translation CDN pins sibling — keep measured-index exclusion assertion happy.
           const translationManifestPad = 'x'.repeat(12_000);
           fs.writeFileSync(
@@ -314,6 +466,46 @@ describe('always-on bundle workflow', () => {
           fs.writeFileSync(
             path.join(fixture, 'src/main/ipc/meshcom-db-handlers-fallback.ts'),
             ['export function registerMeshcomDbIpcFallbackHandlers() {}', ''].join('\n'),
+          );
+          const reticulumDbPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/reticulum-db-handlers.ts'),
+            [
+              'export function registerReticulumDbIpcHandlers() {',
+              // Marker asserted by esbuild-main-build.test.mjs (sibling chunk ownership).
+              `  return 'db:markStaleReticulumOutbound ${reticulumDbPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/reticulum-db-handlers-fallback.ts'),
+            ['export function registerReticulumDbIpcFallbackHandlers() {}', ''].join('\n'),
+          );
+          const tcpBridgePad = 'x'.repeat(200);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/tcp-bridge.ts'),
+            [
+              'export function registerTcpBridgeIpcHandlers() {',
+              `  return 'meshcore:tcp-connect ${tcpBridgePad}';`,
+              '}',
+              'export function destroyRegisteredTcpBridgeSockets() {}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/tcp-bridge-fallback.ts'),
+            ['export function registerTcpBridgeIpcFallbackHandlers() {}', ''].join('\n'),
+          );
+          const loadTcpPad = 'x'.repeat(200);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/ipc/loadTcpBridge.ts'),
+            [
+              'export async function loadTcpBridge() {',
+              `  return 'loadTcpBridge ${loadTcpPad}';`,
+              '}',
+              '',
+            ].join('\n'),
           );
           const udpBridgePad = 'x'.repeat(200);
           fs.writeFileSync(
@@ -351,6 +543,67 @@ describe('always-on bundle workflow', () => {
               `export const MESHTASTIC_BACKEND_STUB = '${marker}';\n`,
             );
           }
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/reticulum-sidecar-dev-ensure.ts'),
+            ['export async function ensureDevSidecarBinaryImpl() {}', ''].join('\n'),
+          );
+          const meshcoreAdapterPad = 'x'.repeat(400);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/meshcore-mqtt-adapter.ts'),
+            [
+              'export class MeshcoreMqttAdapter {',
+              '  connect() {',
+              `    return 'MeshcoreMqttAdapter ${meshcoreAdapterPad}';`,
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+          );
+          const meshcorePoolPad = 'x'.repeat(600);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/meshcore-mqtt-pool.ts'),
+            [
+              // Pull adapter into the sibling metafile (esbuild-main-build.test asserts this).
+              "import { MeshcoreMqttAdapter } from './meshcore-mqtt-adapter';",
+              'export { MeshcoreMqttAdapter };',
+              'export class MeshcoreMqttPool {',
+              '  publishPacketPayload() {',
+              `    return 'MeshcoreMqttPool publishPacketPayload ${meshcorePoolPad}';`,
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/meshtastic-mqtt-feed-pool.ts'),
+            [
+              'export class MeshtasticFeedPool {',
+              '  publish() {',
+              "    return 'MeshtasticFeedPool publish';",
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+          );
+          // Updater manifest/client sibling entries emitted by esbuild-main-build.
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/updateManifest.ts'),
+            ['export function verifySignedUpdateManifest() {}', ''].join('\n'),
+          );
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/updater.ts'),
+            ['export function initUpdater() {}', ''].join('\n'),
+          );
+          const fetchLinkPreviewPad = 'x'.repeat(400);
+          fs.writeFileSync(
+            path.join(fixture, 'src/main/fetchLinkPreview.ts'),
+            [
+              'export async function fetchLinkPreview() {',
+              `  return '${fetchLinkPreviewPad}';`,
+              '}',
+              '',
+            ].join('\n'),
+          );
         }
 
         // Existing shard artifacts must remain untouched, even under CI defaults.

@@ -26,6 +26,7 @@ const FIELD_REPLY_QUOTE: u8 = 0x31;
 const REPLY_QUOTE_MAX_CHARS: usize = 50;
 /// lxmf-core per-field unpack limit — audio above this cannot be received by peers.
 const MAX_LXMF_AUDIO_FIELD_BYTES: usize = 256 * 1024;
+use lxmf_core::peer::LxmPeer;
 use lxmf_core::peer::OutboundOfferPolicy;
 use lxmf_core::router::LxmRouter;
 use nomad_core::{DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PAGE_BYTES, NOMAD_NODE_ASPECT};
@@ -60,6 +61,7 @@ use super::lxmf_delivery::{
     LXMF_APP, PROPAGATION_SYNC_ANNOUNCE_SETTLE, send_lxmf_delivery_announce,
     spawn_lxmf_announce_loop, spawn_lxmf_inbound_receiver, spawn_lxmf_outbound_backchannel,
 };
+use super::lxmf_inbound_log::InboundPushOutcome;
 use super::lxmf_reception::{LxmfReception, refresh_ble_peer_reception_interfaces};
 use super::lxmf_resumable_store::LxmfResumableStore;
 use super::nomad_file::{nomad_file_name_from_metadata_or_path, nomad_file_name_from_path};
@@ -93,14 +95,16 @@ use super::persistence::PersistedState;
 use super::pn_hosting_apply::{apply_pn_hosting_policy_to_node, apply_pn_hosting_policy_to_router};
 use super::pn_hosting_policy::PnHostingPolicy;
 use super::propagation_announce::PropagationAnnounceLoop;
-use super::propagation_bridge::PropagationBridge;
+use super::propagation_bridge::{FailoverRestart, LocalInboxSync, PropagationBridge};
 use super::propagation_download::ClientDownloadPoll;
 use super::propagation_serve::PropagationServeHandle;
 use super::rncp_staging::RncpStaging;
 use super::rncp_transfer::RncpTransferManager;
 use super::rnsh_session::RnshSessionManager;
 use super::rrc_defaults::RRC_HUB_ASPECT;
+use super::rrc_hub::RrcHubHandle;
 use super::rrc_session::RrcSessionManager;
+use super::stamp_activity;
 use super::types::NomadServingStatus;
 use super::types::{ContactRow, InterfaceRow, LxmfReactionRequest, LxmfSendRequest, PeerRow};
 use super::via::{
@@ -199,6 +203,18 @@ pub(crate) fn live_interface_runtime_mode_if_online(online: bool, mode: &str) ->
     }
 }
 
+/// Outcome of a `local-prop` Sync request ([`LiveBridge::sync_local_propagation_inbox`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPropagationSync {
+    /// Our mail was drained from the local store; the count delivered to Chat.
+    Drained(usize),
+    /// The messagestore is still loading; the drain runs once the load finishes.
+    Loading,
+    /// No drain ran: a stop had already closed the drain set (or the drain panicked). Any
+    /// mail the drain did not take stays in the store.
+    Unavailable,
+}
+
 pub struct LiveBridge {
     reception_interfaces: Arc<Mutex<Vec<InterfaceRow>>>,
     config_dir: PathBuf,
@@ -206,6 +222,11 @@ pub struct LiveBridge {
     handle: reticulum::ReticulumHandle,
     _shutdown: LiveRuntimeShutdown,
     background_tasks: LiveTasks,
+    /// `local-prop` drains: each takes our mail out of the store before it reaches Chat. A stop
+    /// waits for a started drain to release the store (up to [`LOCAL_DRAIN_STOP_BUDGET`]), then
+    /// closes the set; the drain still delivers its mail on its blocking thread while the
+    /// process runs.
+    local_drain_tasks: Arc<LiveTasks>,
     router: Arc<tokio::sync::Mutex<LxmRouter>>,
     identity: Identity,
     lxmf_hash_hex: String,
@@ -249,6 +270,7 @@ pub struct LiveBridge {
     nomad_link_generation: Arc<AtomicU64>,
     /// Reused initiator session for sequential Nomad page/media to one dest.
     nomad_link_session: Arc<tokio::sync::Mutex<Option<NomadCachedLink>>>,
+    rrc_hub: Arc<RrcHubHandle>,
     rrc_session: Arc<RrcSessionManager>,
     rnsh_session: Arc<RnshSessionManager>,
     rncp_transfer: Arc<RncpTransferManager>,
@@ -266,6 +288,9 @@ pub struct LiveBridge {
     instance_mode: &'static str,
     /// Shared endpoint owned by another Reticulum app when Share was requested.
     shared_instance_conflict: Option<String>,
+    /// Interfaces that failed to start while the rest of the stack continued
+    /// (`keep_starting_after_interface_failure`).
+    startup_interface_failures: Vec<(String, String)>,
 }
 
 /// Cached Nomad initiator Link for one remote `nomadnetwork.node` dest.
@@ -293,6 +318,11 @@ impl LiveBridge {
         self.shared_instance_conflict.as_deref()
     }
 
+    /// `(interface_name, error)` pairs recorded when init continued past a failed iface.
+    pub fn startup_interface_failures(&self) -> &[(String, String)] {
+        &self.startup_interface_failures
+    }
+
     /// Settings other Reticulum apps need to attach to this process as clients.
     pub fn shared_instance_client_settings(&self) -> serde_json::Value {
         super::instance_policy::client_settings_json(self.instance_mode, &self.handle.config)
@@ -301,30 +331,37 @@ impl LiveBridge {
     /// Stop this generation's services before reusing the process for a new live stack.
     pub async fn prepare_stop(&self) -> Result<(), String> {
         tracing::info!("prepare_stop: shutting down live services and RNS runtime");
+        // Background work first, so no waiter can hand a new drain over; then wait for any
+        // started drain to release the store (the next generation opens it). Its delivery goes
+        // on afterwards on its own blocking thread (see `spawn_local_inbox_drain`).
         self.background_tasks.stop().await;
+        self.local_drain_tasks.finish(LOCAL_DRAIN_STOP_BUDGET).await;
         self.prop_announce.stop();
         self.prop_serve.stop();
         self.cancel_propagation_sync().await;
         let cleanup = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 self.rrc_session.disconnect(None),
+                self.rnsh_session.shutdown_all(),
                 self.voice_session.shutdown(),
                 self.rncp_transfer.stop_listener(),
                 self.nomad_server.stop(),
+                self.rrc_hub.stop(),
                 self.close_nomad_link_session(),
             )
         })
         .await;
-        if let Ok(((), (), (), Err(error), ())) = &cleanup {
+        if let Ok(((), (), (), (), Err(error), _, ())) = &cleanup {
             tracing::warn!(error = %error, "Nomad shutdown failed");
         }
         // Always start the runtime-owned drain, even when an application service stalls.
         tokio::time::timeout(Duration::from_secs(10), self.handle.shutdown_and_wait())
             .await
             .map_err(|_| "RNS shutdown timed out; restart was not applied".to_string())?;
-        let ((), (), (), nomad_stopped, ()) = cleanup
+        let ((), (), (), (), nomad_stopped, rrc_hub_stopped, ()) = cleanup
             .map_err(|_| "live service shutdown timed out; restart was not applied".to_string())?;
         nomad_stopped?;
+        rrc_hub_stopped?;
         Ok(())
     }
 
@@ -415,6 +452,23 @@ impl LiveBridge {
     }
 }
 
+/// Select persisted host peers for router restore: a peer saved as static is
+/// dropped when it is no longer configured static, while dynamic peers always
+/// restore. Every restored peer gets its current static flag.
+fn merge_restored_host_peers(static_peers: &[[u8; 16]], persisted: Vec<LxmPeer>) -> Vec<LxmPeer> {
+    persisted
+        .into_iter()
+        .filter_map(|mut peer| {
+            let now_static = static_peers.contains(&peer.destination_hash);
+            if peer.is_static && !now_static {
+                return None;
+            }
+            peer.is_static = now_static;
+            Some(peer)
+        })
+        .collect()
+}
+
 impl LiveBridge {
     pub async fn spawn(
         config_dir: PathBuf,
@@ -423,6 +477,7 @@ impl LiveBridge {
         packet_log: Arc<PacketLogBuffer>,
         inbound_lxmf: Arc<super::lxmf_inbound_log::LxmfInboundBuffer>,
         inner: Arc<RwLock<PersistedState>>,
+        rrc_hub_store_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Result<Self, String> {
         let config_str = config_dir
             .to_str()
@@ -452,8 +507,38 @@ impl LiveBridge {
         let shutdown = startup.shutdown;
         let shutdown_guard = LiveRuntimeShutdown(shutdown.clone());
         let handle = startup.handle;
+        let enforce_stamps = config::get_stack_settings(&config_dir)
+            .map(|settings| settings.enforce_stamps)
+            .unwrap_or(false);
+        super::instance_policy::apply_stamp_enforcement(&handle, &config_dir, enforce_stamps).await;
         let shared_instance_conflict = startup.shared_instance_conflict;
         let instance_mode = super::instance_policy::instance_mode_label(handle.instance_mode);
+        let startup_interface_failures: Vec<(String, String)> = handle
+            .startup_interface_failures()
+            .iter()
+            .map(|(name, error)| (name.clone(), error.clone()))
+            .collect();
+        for (name, error) in &startup_interface_failures {
+            tracing::warn!(
+                interface = %name,
+                error = %error,
+                "RNS interface failed at startup; continuing (keep_starting_after_interface_failure)"
+            );
+        }
+        if !startup_interface_failures.is_empty() {
+            let _ = event_tx.send(
+                serde_json::json!({
+                    "type": "startup_interface_failures",
+                    "payload": {
+                        "failures": startup_interface_failures
+                            .iter()
+                            .map(|(name, error)| serde_json::json!({ "name": name, "error": error }))
+                            .collect::<Vec<_>>(),
+                    },
+                })
+                .to_string(),
+            );
+        }
 
         handle
             .enable_on_network_discovery(Arc::new(
@@ -590,8 +675,22 @@ impl LiveBridge {
             }
             // Buffer before WS emit so lag/reconnect can catch up via GET /api/v1/lxmf/recent.
             // Stamp `ring_seq` on accepted rows so live watermark and catch-up share a cursor.
-            // Deduped / lock-failed pushes return None — still emit the original payload.
-            let payload = inbound_lxmf_cb.push(payload.clone()).unwrap_or(payload);
+            // Duplicate (redelivery already buffered/emitted): suppress emit + receipt warn.
+            // Unavailable (poisoned lock): still emit the original payload.
+            let payload = match inbound_lxmf_cb.push(payload.clone()) {
+                InboundPushOutcome::Accepted(stamped) => stamped,
+                InboundPushOutcome::Duplicate => {
+                    tracing::debug!(
+                        message_hash = %payload
+                            .get("message_hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        "duplicate inbound LXMF suppressed"
+                    );
+                    return;
+                }
+                InboundPushOutcome::Unavailable => payload,
+            };
             let message_hash = payload
                 .get("message_hash")
                 .and_then(|v| v.as_str())
@@ -680,6 +779,7 @@ impl LiveBridge {
             handle: handle.clone(),
             _shutdown: shutdown_guard,
             background_tasks,
+            local_drain_tasks: Arc::new(LiveTasks::default()),
             router,
             identity: identity.clone(),
             lxmf_hash_hex: lxmf_hash_hex.clone(),
@@ -715,6 +815,14 @@ impl LiveBridge {
             nomad_link_cancel: Arc::new(tokio::sync::Mutex::new(None)),
             nomad_link_generation: Arc::new(AtomicU64::new(0)),
             nomad_link_session: Arc::new(tokio::sync::Mutex::new(None)),
+            rrc_hub: Arc::new(RrcHubHandle::new(
+                config_dir.clone(),
+                storage_dir.clone(),
+                handle.transport_tx.clone(),
+                event_tx.clone(),
+                inner.clone(),
+                rrc_hub_store_lock,
+            )),
             rrc_session: Arc::new(RrcSessionManager::spawn(
                 handle.transport_tx.clone(),
                 identity.clone(),
@@ -747,7 +855,14 @@ impl LiveBridge {
             })),
             instance_mode,
             shared_instance_conflict,
+            startup_interface_failures,
         };
+
+        if let Some(slot) = bridge.propagation.client_link_slot()
+            && let Ok(mut driver) = bridge.outbound.lock()
+        {
+            driver.set_propagation_link_slot(slot);
+        }
 
         // Mode Off keeps Preferred on disk but must not arm an outbound PN at stack start.
         let propagation_mode_off = inner.read().await.propagation_mode.is_off();
@@ -767,6 +882,12 @@ impl LiveBridge {
         };
 
         bridge.restore_resumable_outbound().await;
+        stamp_activity::clear();
+        stamp_activity::spawn_forwarders(
+            &bridge.background_tasks,
+            &bridge.handle,
+            &bridge.event_tx,
+        );
         bridge.spawn_maintenance(event_tx);
         bridge.spawn_background(super::discovery_persistence::run(
             inner.clone(),
@@ -794,7 +915,8 @@ impl LiveBridge {
                 "propagation mode off — no outbound propagation node armed at stack start"
             );
         } else {
-            tracing::warn!(
+            // Normal on a fresh install / before a PN is chosen; not actionable as a warning.
+            tracing::info!(
                 target: "lxmf-outbound",
                 "no preferred propagation destination_hash at stack start — Direct→PN cascade remotes may be empty"
             );
@@ -1052,6 +1174,10 @@ impl LiveBridge {
 
     pub fn nomad_server(&self) -> Arc<NomadServerHandle> {
         self.nomad_server.clone()
+    }
+
+    pub fn rrc_hub_handle(&self) -> Arc<RrcHubHandle> {
+        self.rrc_hub.clone()
     }
 
     /// Emit an LXMF delivery announce now (Network → Announce now / POST /api/v1/announces).
@@ -2678,6 +2804,7 @@ impl LiveBridge {
 
     pub fn register_rrc_announce_handler(&self, inner: Arc<RwLock<PersistedState>>) {
         let transport_tx = self.handle.transport_tx.clone();
+        let handle = self.handle.clone();
         let event_tx = self.event_tx.clone();
         self.background_tasks.spawn(async move {
             let (callback_tx, mut callback_rx) =
@@ -2699,6 +2826,20 @@ impl LiveBridge {
                 let hash_hex = hex::encode(evt.destination_hash);
                 let identity_hash_hex = evt.identity_hash.map(hex::encode);
                 let display_name = parse_rrc_hub_announce_name(evt.app_data.as_deref());
+                let (stamp_query_ok, recalled_stamp) = match handle
+                    .query_control(TransportQuery::RecallStampValue {
+                        dest: evt.destination_hash,
+                    })
+                    .await
+                {
+                    Some(TransportQueryResponse::FloatResult(value)) => (true, value),
+                    _ => (false, None),
+                };
+                let announce_stamped = rrc_hub_callback_announce_stamped(
+                    evt.app_data.as_deref(),
+                    stamp_query_ok,
+                    recalled_stamp,
+                );
                 let hops = Some(evt.hops);
                 let payload = {
                     let mut state = inner.write().await;
@@ -2709,12 +2850,16 @@ impl LiveBridge {
                         hops,
                         "discovered",
                     );
+                    if let Some(stamped) = announce_stamped {
+                        state.set_rrc_hub_announce_stamped(&hash_hex, stamped);
+                    }
                     serde_json::json!({
                         "destination_hash": hash_hex,
                         "identity_hash": identity_hash_hex,
                         "display_name": display_name,
                         "hops": evt.hops,
                         "source": "discovered",
+                        "announce_stamped": announce_stamped,
                     })
                 };
                 let frame = serde_json::json!({ "type": "rrc.hub", "payload": payload });
@@ -2916,6 +3061,22 @@ impl LiveBridge {
         hops: u8,
         nickname: String,
     ) -> serde_json::Value {
+        if let Some(hub_pubkey) = self.rrc_hub_handle().local_hub_public_key(dest_hash).await {
+            return match self
+                .rrc_session
+                .connect_local(dest_hash, dest_hash_hex, hub_pubkey, nickname)
+                .await
+            {
+                Ok(()) => serde_json::json!({
+                    "ok": true,
+                    "hops": 0,
+                    "link_hops": 1,
+                    "path_iface": null,
+                    "egress": "local",
+                }),
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+        }
         let _ = self.refresh_outbound_path_table().await;
         let mut route = self.best_rrc_path_route(&dest_hash_hex).await;
         if route.is_none() {
@@ -3300,6 +3461,15 @@ impl LiveBridge {
         hex::encode(self.identity.hash)
     }
 
+    /// Runtime handle + identity for embedded rngit client/host work.
+    pub fn rngit_runtime(&self) -> reticulum::ReticulumHandle {
+        self.handle.clone()
+    }
+
+    pub fn rngit_identity(&self) -> Identity {
+        self.identity.clone()
+    }
+
     /// Live path-table hops + interface name for a destination (propagation list enrichment).
     pub fn live_path_fields_for_destination(
         &self,
@@ -3364,6 +3534,8 @@ impl LiveBridge {
         let discovered_propagation = self.discovered_propagation.clone();
         let persisted = self.persisted.clone();
         let pn_hosting_policy = self.pn_hosting_policy.clone();
+        let local_drain_tasks = Arc::clone(&self.local_drain_tasks);
+        let inbound_lxmf = Arc::clone(&self.inbound_lxmf);
         self.background_tasks.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             let mut known_path_hashes: HashSet<String> = HashSet::new();
@@ -3699,6 +3871,7 @@ impl LiveBridge {
                     None
                 };
                 let need_inbox_drain = propagation.take_inbox_drain_request();
+                let continue_local_inbox = propagation.take_local_inbox_continuation();
                 let mut start_silent_get: Option<([u8; 16], &'static str)> = None;
                 let mut pending_destination_retains: Vec<[u8; 16]> = Vec::new();
                 {
@@ -3727,6 +3900,7 @@ impl LiveBridge {
                             if propagation.is_local_serving()
                                 && !propagation.sync_active()
                                 && !driver.has_inflight_delivery_to(&peer_hash)
+                                && !driver.has_inflight_propagation_link_deposit()
                                 && driver.propagation_sync_target().is_none()
                             {
                                 driver.set_propagation_sync_target(Some(peer_hash));
@@ -3751,7 +3925,9 @@ impl LiveBridge {
                                 &driver,
                                 &mut host_periodic_get_rr,
                             ) {
-                                if !driver.has_inflight_delivery_to(&peer_hash) {
+                                if !driver.has_inflight_delivery_to(&peer_hash)
+                                    && !driver.has_inflight_propagation_link_deposit()
+                                {
                                     driver.set_propagation_sync_target(Some(peer_hash));
                                     start_silent_get = Some((peer_hash, "get_periodic"));
                                     last_host_periodic_get_at = Some(Instant::now());
@@ -3781,42 +3957,19 @@ impl LiveBridge {
                 if !pending_destination_retains.is_empty() {
                     apply_destination_retains(&handle, pending_destination_retains).await;
                 }
-                // Peer Resource accept → drain our lxmf.delivery mail into Chat.
-                if need_inbox_drain && propagation.is_local_serving() {
-                    let bridge = Arc::clone(&propagation);
-                    let router_for_drain = Arc::clone(&router);
-                    tokio::spawn(async move {
-                        let (messages, listed) =
-                            match tokio::task::spawn_blocking(move || bridge.drain_local_inbox())
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(error) => {
-                                    tracing::error!(
-                                        target: "propagation-retrieve",
-                                        error = %error,
-                                        "local-prop inbox auto-drain join failed"
-                                    );
-                                    (Vec::new(), 0)
-                                }
-                            };
-                        let delivered = messages.len();
-                        if delivered > 0 {
-                            let router = router_for_drain.lock().await;
-                            if let Some(ref cb) = router.delivery_callback {
-                                for msg in &messages {
-                                    cb(msg);
-                                }
-                            }
-                        }
-                        tracing::info!(
-                            target: "propagation-retrieve",
-                            listed,
-                            delivered,
-                            retrieve_mode = "local",
-                            "local-prop inbox auto-drain Completes"
-                        );
-                    });
+                // Peer Resource accept → drain our lxmf.delivery mail into Chat (same unit as
+                // Sync: the mail stays in the store until the app confirms it).
+                // Host-ingress drains stay serving-gated. An ack continuation does not:
+                // withheld local mail must be delivered even when hosting is off.
+                if (need_inbox_drain && propagation.is_local_serving()) || continue_local_inbox {
+                    spawn_local_inbox_drain(
+                        &local_drain_tasks,
+                        Arc::clone(&propagation),
+                        Arc::clone(&router),
+                        Arc::clone(&inbound_lxmf),
+                        "local_auto",
+                        None,
+                    );
                 }
                 if let Some((peer_hash, retrieve_mode)) = start_silent_get {
                     let pn_hex = hex::encode(peer_hash);
@@ -3940,6 +4093,7 @@ impl LiveBridge {
                             hops: evt.hops,
                             aspect: resolve_announce_aspect(&evt.name_hash).map(str::to_string),
                             identity_hash: identity_hash_hex,
+                            emitted: evt.emitted,
                         });
                     }
                     () = async {
@@ -4023,6 +4177,48 @@ impl LiveBridge {
             driver.update_path_table(&path_entries);
         }
         true
+    }
+
+    /// Recent stamp work plus the Reticulum stamp-drop counters for Diagnostics.
+    pub async fn stamp_diagnostics(&self, budget: Duration) -> serde_json::Value {
+        let counters = match self
+            .query_control_timed_for(TransportQuery::GetTrafficTotals, budget)
+            .await
+        {
+            Some(TransportQueryResponse::TrafficTotals(totals)) => serde_json::json!({
+                "announces_dropped_no_stamp": totals.announces_dropped_no_stamp,
+                "announces_dropped_low_stamp": totals.announces_dropped_low_stamp,
+                "path_requests_dropped_no_stamp": totals.path_requests_dropped_no_stamp,
+                "path_requests_dropped_low_stamp": totals.path_requests_dropped_low_stamp,
+                "link_requests_refused_low_stamp": totals.link_requests_refused_low_stamp,
+            }),
+            _ => serde_json::Value::Null,
+        };
+        serde_json::json!({
+            "recent": stamp_activity::snapshot(),
+            "counters": counters,
+        })
+    }
+
+    /// Live transport table sizes (paths / announces / links / reverse / hashlist)
+    /// for Diagnostics. The caller passes the remaining diagnostics budget so the
+    /// endpoint stays inside its overall deadline; zero returns `None`.
+    pub async fn transport_table_sizes(&self, budget: Duration) -> Option<serde_json::Value> {
+        let Some(TransportQueryResponse::TableSizes(sizes)) = self
+            .query_control_timed_for(TransportQuery::GetTableSizes, budget)
+            .await
+        else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "path_table": sizes.path_table,
+            "announce_table": sizes.announce_table,
+            "held_announces": sizes.held_announces,
+            "link_table": sizes.link_table,
+            "reverse_table": sizes.reverse_table,
+            "packet_hashlist": sizes.packet_hashlist,
+            "packet_hashlist_max": sizes.packet_hashlist_max,
+        }))
     }
 
     /// Empty-slot RRC rediscovery under a shared wall-clock budget (ensure +
@@ -4532,7 +4728,10 @@ impl LiveBridge {
             .unwrap_or((false, false));
 
         let preferred_pn_hash = {
-            let router = self.router.lock().await;
+            let mut router = self.router.lock().await;
+            if let Ok(driver) = self.outbound.lock() {
+                driver.ensure_router_pn_for_dispatch(&mut router);
+            }
             router.outbound_propagation_node.map(hex::encode)
         };
         let preferred_pn_set = preferred_pn_hash.is_some();
@@ -4612,6 +4811,15 @@ impl LiveBridge {
 
         let (send_result, game_retains) = {
             let mut router = self.router.lock().await;
+            let msg_id = msg.message_id();
+            if delivery_method == DeliveryMethod::Propagated
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.ensure_router_pn_for_dispatch(&mut router);
+                if let Some(pn_hash) = router.outbound_propagation_node {
+                    let _ = driver.register_initial_propagated_target(msg_id, pn_hash);
+                }
+            }
             let res = router.try_send(msg);
             let mut retains = Vec::new();
             if res.is_ok()
@@ -4619,6 +4827,11 @@ impl LiveBridge {
             {
                 driver.process_tick(&mut router, &self.event_tx);
                 retains = lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router);
+            } else if res.is_err()
+                && delivery_method == DeliveryMethod::Propagated
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.clear_propagated_target(msg_id);
             }
             (res, retains)
         };
@@ -4672,9 +4885,23 @@ impl LiveBridge {
 
         let resend_retains = {
             let mut router = self.router.lock().await;
-            router
-                .try_send(msg)
-                .map_err(|e| format!("lxmf game resend: {e:?}"))?;
+            let msg_id = msg.message_id();
+            if delivery_method == DeliveryMethod::Propagated
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.ensure_router_pn_for_dispatch(&mut router);
+                if let Some(pn_hash) = router.outbound_propagation_node {
+                    let _ = driver.register_initial_propagated_target(msg_id, pn_hash);
+                }
+            }
+            if let Err(e) = router.try_send(msg) {
+                if delivery_method == DeliveryMethod::Propagated
+                    && let Ok(mut driver) = self.outbound.lock()
+                {
+                    driver.clear_propagated_target(msg_id);
+                }
+                return Err(format!("lxmf game resend: {e:?}"));
+            }
             if let Ok(mut driver) = self.outbound.lock() {
                 driver.process_tick(&mut router, &self.event_tx);
                 lxmf_outbound::LxmfOutboundDriver::take_destination_retains(&mut router)
@@ -4717,7 +4944,10 @@ impl LiveBridge {
         let delivery_method = if has_path {
             DeliveryMethod::Direct
         } else {
-            let router = self.router.lock().await;
+            let mut router = self.router.lock().await;
+            if let Ok(driver) = self.outbound.lock() {
+                driver.ensure_router_pn_for_dispatch(&mut router);
+            }
             if router.outbound_propagation_node.is_some() {
                 DeliveryMethod::Propagated
             } else {
@@ -4751,9 +4981,23 @@ impl LiveBridge {
             )?
         };
         let mut router = self.router.lock().await;
-        router
-            .try_send(msg)
-            .map_err(|e| format!("lxmf reaction send: {e:?}"))?;
+        let msg_id = msg.message_id();
+        if delivery_method == DeliveryMethod::Propagated
+            && let Ok(mut driver) = self.outbound.lock()
+        {
+            driver.ensure_router_pn_for_dispatch(&mut router);
+            if let Some(pn_hash) = router.outbound_propagation_node {
+                let _ = driver.register_initial_propagated_target(msg_id, pn_hash);
+            }
+        }
+        if let Err(e) = router.try_send(msg) {
+            if delivery_method == DeliveryMethod::Propagated
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.clear_propagated_target(msg_id);
+            }
+            return Err(format!("lxmf reaction send: {e:?}"));
+        }
 
         let ts_ms = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4831,6 +5075,58 @@ impl LiveBridge {
             if let Ok(mut driver) = self.outbound.lock() {
                 driver.set_local_prop_node(None);
             }
+        }
+    }
+
+    /// Restore hosted propagation-node peer state written by `save_peer`.
+    ///
+    /// rsLXMF 1.5.2 stores peer sync/handled state in `peers.db` and migrates
+    /// pre-1.5.2 per-peer files through `PropagationNode::load_peer_state()`;
+    /// `with_storage_unloaded` only locks the store, so without this the hosted
+    /// PN forgets handled-message lists on every restart and the one-time
+    /// migration never runs. Callers run this after the messagestore loads.
+    pub(crate) async fn restore_propagation_peer_state(&self) {
+        let node = self.propagation.local_node();
+        let loaded = tokio::task::spawn_blocking(move || {
+            node.lock()
+                .map_err(|_| "propagation node lock poisoned".to_string())
+                .and_then(|node| node.load_peer_state().map_err(|e| e.to_string()))
+        })
+        .await;
+        let peers = match loaded {
+            Ok(Ok(peers)) => peers,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    target: "propagation-sync",
+                    error = %e,
+                    "failed to load persisted host peer state"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "propagation-sync",
+                    error = %e,
+                    "host peer state load task failed"
+                );
+                return;
+            }
+        };
+        if peers.is_empty() {
+            return;
+        }
+        let mut router = self.router.lock().await;
+        let restored = merge_restored_host_peers(&router.static_peers, peers);
+        let count = restored.len();
+        for peer in restored {
+            router.peers.insert(peer.destination_hash, peer);
+        }
+        if count > 0 {
+            tracing::info!(
+                target: "propagation-sync",
+                count,
+                "restored persisted host peer state"
+            );
         }
     }
 
@@ -4928,7 +5224,8 @@ impl LiveBridge {
             }
             let progress = self.propagation.sync_progress();
             let peak = self.propagation.last_peak_progress();
-            // Offering / later stages prove /offer was accepted enough to proceed.
+            // `/offer` answer / later stages prove the handler ran. Link
+            // establishment alone stays below this threshold.
             // Peak survives tip's Complete/Failed → Idle collapse (live progress drops to 0).
             if progress >= 25.0 || peak >= 25.0 {
                 self.cancel_propagation_sync().await;
@@ -5011,7 +5308,9 @@ impl LiveBridge {
             if !driver.owns_propagation_sync(token) {
                 return Err("PROPAGATION_SYNC_SUPERSEDED".into());
             }
-            if driver.has_inflight_delivery_to(&hash) {
+            if driver.has_inflight_delivery_to(&hash)
+                || driver.has_inflight_propagation_link_deposit()
+            {
                 driver.release_propagation_sync_owner(token, hash);
                 tracing::info!(
                     target: "propagation-sync",
@@ -5065,7 +5364,7 @@ impl LiveBridge {
         let outbound_busy = self
             .outbound
             .lock()
-            .map(|d| d.has_inflight_delivery_to(&hash))
+            .map(|d| d.has_inflight_delivery_to(&hash) || d.has_inflight_propagation_link_deposit())
             .unwrap_or(false);
         if outbound_busy {
             release_claim();
@@ -5239,31 +5538,81 @@ impl LiveBridge {
     /// `local-prop` Sync has no remote link to `/get` against, so we replay the
     /// local node's own list → serve → purge and deliver each decoded message
     /// through the router callback (same ingest as remote retrieval). Returns the
-    /// number of messages delivered.
-    pub async fn drain_local_propagation_inbox(&self) -> usize {
-        // The drain does blocking file I/O + per-message decryption; run it off
-        // the async worker so it cannot stall the runtime.
-        let bridge = Arc::clone(&self.propagation);
-        let (messages, listed) = tokio::task::spawn_blocking(move || bridge.drain_local_inbox())
-            .await
-            .unwrap_or_else(|_| (Vec::new(), 0));
-        let delivered = messages.len();
-        if delivered > 0 {
-            let router = self.router.lock().await;
-            if let Some(ref cb) = router.delivery_callback {
-                for msg in &messages {
-                    cb(msg);
+    /// number of messages delivered, or `None` when no drain ran (a stop had already
+    /// closed the drain set) or the drain panicked.
+    pub async fn drain_local_propagation_inbox(&self) -> Option<usize> {
+        let (done, delivered) = tokio::sync::oneshot::channel();
+        spawn_local_inbox_drain(
+            &self.local_drain_tasks,
+            Arc::clone(&self.propagation),
+            Arc::clone(&self.router),
+            Arc::clone(&self.inbound_lxmf),
+            "local",
+            Some(done),
+        );
+        // A caller dropped here (an HTTP timeout) leaves the drain running to delivery.
+        // No answer means the stack was already stopping and nothing was drained.
+        delivered.await.ok()
+    }
+
+    /// The app has these inbound messages (stored, or dropped on purpose). Retire any pending
+    /// `local-prop` copies from the local store ([`PropagationBridge::take_local_inbox`]). The
+    /// work runs on the drain task set, so a stop waits for the store; this returns at once.
+    pub fn acknowledge_inbound_lxmf(&self, message_ids: Vec<[u8; 32]>) {
+        if message_ids.is_empty() {
+            return;
+        }
+        let propagation = Arc::clone(&self.propagation);
+        self.local_drain_tasks.spawn(async move {
+            let confirmed = tokio::task::spawn_blocking(move || {
+                propagation.acknowledge_local_inbox(&message_ids)
+            })
+            .await;
+            if let Err(error) = confirmed {
+                tracing::error!(
+                    target: "propagation-retrieve",
+                    error = %error,
+                    "local-prop inbox confirmation failed"
+                );
+            }
+        });
+    }
+
+    /// `local-prop` Sync. While the messagestore load still holds the node, answer
+    /// [`LocalPropagationSync::Loading`] at once (an HTTP caller must not wait out the scan)
+    /// and drain our mail once when the load finishes.
+    pub async fn sync_local_propagation_inbox(&self) -> LocalPropagationSync {
+        match self.propagation.begin_local_inbox_sync() {
+            LocalInboxSync::DrainNow => match self.drain_local_propagation_inbox().await {
+                Some(delivered) => LocalPropagationSync::Drained(delivered),
+                None => LocalPropagationSync::Unavailable,
+            },
+            LocalInboxSync::Loading { queue_drain } => {
+                if queue_drain {
+                    let propagation = Arc::clone(&self.propagation);
+                    let router = Arc::clone(&self.router);
+                    let drains = Arc::clone(&self.local_drain_tasks);
+                    let inbound = Arc::clone(&self.inbound_lxmf);
+                    // Only the wait is a background task: a stop or restart cancels it before
+                    // any mail is touched, instead of keeping this generation's store and
+                    // router alive until the scan ends. The drain is handed to
+                    // `local_drain_tasks`, which a stop lets finish.
+                    self.spawn_background(async move {
+                        if propagation.local_inbox_ready_after_load().await {
+                            spawn_local_inbox_drain(
+                                &drains,
+                                propagation,
+                                router,
+                                inbound,
+                                "local_after_load",
+                                None,
+                            );
+                        }
+                    });
                 }
+                LocalPropagationSync::Loading
             }
         }
-        tracing::info!(
-            target: "propagation-retrieve",
-            listed,
-            delivered,
-            retrieve_mode = "local",
-            "local-prop inbox drain Completes"
-        );
-        delivered
     }
 
     /// Resolve identity hashes + peering stamp for a remote LXMF PN `/offer`.
@@ -5838,7 +6187,10 @@ impl LiveBridge {
             .unwrap_or((false, false));
 
         let preferred_pn_hash = {
-            let router = self.router.lock().await;
+            let mut router = self.router.lock().await;
+            if let Ok(driver) = self.outbound.lock() {
+                driver.ensure_router_pn_for_dispatch(&mut router);
+            }
             router.outbound_propagation_node.map(hex::encode)
         };
         let preferred_pn_set = preferred_pn_hash.is_some();
@@ -5873,7 +6225,7 @@ impl LiveBridge {
                     }));
                 }
             };
-        let delivery_method_str = match delivery_method {
+        let mut delivery_method_str = match delivery_method {
             DeliveryMethod::Direct => "direct",
             DeliveryMethod::Propagated => "propagated",
             DeliveryMethod::Opportunistic => "opportunistic",
@@ -5924,9 +6276,23 @@ impl LiveBridge {
             None
         };
         let mut router = self.router.lock().await;
-        router
-            .try_send(msg)
-            .map_err(|e| format!("lxmf send: {e:?}"))?;
+        let msg_id = msg.message_id();
+        if delivery_method == DeliveryMethod::Propagated
+            && let Ok(mut driver) = self.outbound.lock()
+        {
+            driver.ensure_router_pn_for_dispatch(&mut router);
+            if let Some(pn_hash) = router.outbound_propagation_node {
+                delivery_method_str = driver.register_initial_propagated_target(msg_id, pn_hash);
+            }
+        }
+        if let Err(e) = router.try_send(msg) {
+            if delivery_method == DeliveryMethod::Propagated
+                && let Ok(mut driver) = self.outbound.lock()
+            {
+                driver.clear_propagated_target(msg_id);
+            }
+            return Err(format!("lxmf send: {e:?}"));
+        }
 
         let ts_ms = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6845,9 +7211,58 @@ pub(super) fn emit_lxmf_event(event_tx: &broadcast::Sender<String>, payload: ser
     let _ = event_tx.send(frame.to_string());
 }
 
+/// True when a hub announce carries the RNS 1.6 stamp extension.
+/// Older RRC hubs announce without that extension.
+fn rrc_hub_announce_is_stamped(app_data: Option<&[u8]>) -> bool {
+    let Some(bytes) = app_data else {
+        return false;
+    };
+    matches!(
+        rns_identity::announce::parse_announce_ext(Some(bytes)),
+        rns_identity::announce::AnnounceExtParse::Present(_)
+    ) && bytes.len() >= rns_identity::announce::ANNOUNCE_EXT_LENGTH
+}
+
+/// Stamp status for the announce-handler callback. Validated stamps are
+/// stripped from `app_data` before dispatch, so a recalled stamp value `> 0`
+/// still marks the hub as stamped. A failed query or unknown destination stays
+/// unknown (`None`) unless `app_data` still carries the extension. A successful
+/// recalled value of zero is unstamped. Name parsing stays on `app_data`.
+fn rrc_hub_callback_announce_stamped(
+    app_data: Option<&[u8]>,
+    query_ok: bool,
+    recalled_stamp_value: Option<f64>,
+) -> Option<bool> {
+    if rrc_hub_announce_is_stamped(app_data) {
+        return Some(true);
+    }
+    if !query_ok {
+        return None;
+    }
+    match recalled_stamp_value {
+        Some(value) if value > 0.0 => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    }
+}
+
+/// Strip a trailing RNS 1.6 stamp extension when the runtime left it on
+/// `app_data` (stamp present but not validated). Older unstamped announces
+/// have no extension and pass through unchanged.
+fn rrc_hub_announce_payload(app_data: &[u8]) -> &[u8] {
+    match rns_identity::announce::parse_announce_ext(Some(app_data)) {
+        rns_identity::announce::AnnounceExtParse::Present(_)
+            if app_data.len() >= rns_identity::announce::ANNOUNCE_EXT_LENGTH =>
+        {
+            &app_data[..app_data.len() - rns_identity::announce::ANNOUNCE_EXT_LENGTH]
+        }
+        _ => app_data,
+    }
+}
+
 /// rrcd announces `app_data` as CBOR `{"proto":"rrc","v":1,"hub":"<name>"}`.
 fn parse_rrc_hub_announce_name(app_data: Option<&[u8]>) -> Option<String> {
-    let bytes = app_data?;
+    let bytes = rrc_hub_announce_payload(app_data?);
     if bytes.is_empty() {
         return None;
     }
@@ -6857,7 +7272,7 @@ fn parse_rrc_hub_announce_name(app_data: Option<&[u8]>) -> Option<String> {
         return sanitize_rrc_hub_display_name(&name);
     }
     // Fallback for non-rrcd hubs that use LXMF/Nomad-style announce payloads.
-    parse_announce_display_name(app_data).and_then(|n| sanitize_rrc_hub_display_name(&n))
+    parse_announce_display_name(Some(bytes)).and_then(|n| sanitize_rrc_hub_display_name(&n))
 }
 
 fn rrc_hub_name_from_cbor(value: &ciborium::Value) -> Option<String> {
@@ -7657,6 +8072,138 @@ fn deliver_client_download_messages(
     }
 }
 
+/// Most message hashes one inbound confirmation may carry (the app batches up to this many).
+pub(crate) const MAX_INBOUND_ACK_HASHES: usize = 256;
+
+/// Parse the hex `message_hash`es the app confirms: 32 bytes each, at most
+/// [`MAX_INBOUND_ACK_HASHES`].
+pub(crate) fn parse_inbound_ack_hashes(hashes: &[String]) -> Result<Vec<[u8; 32]>, String> {
+    if hashes.len() > MAX_INBOUND_ACK_HASHES {
+        return Err("TOO_MANY_MESSAGE_HASHES".into());
+    }
+    hashes
+        .iter()
+        .map(|hash| {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(hash, &mut id).map_err(|_| "INVALID_MESSAGE_HASH".to_string())?;
+            Ok(id)
+        })
+        .collect()
+}
+
+/// How long a stop waits for a started `local-prop` drain to finish with the store (the next
+/// generation opens it again). The drain's delivery to Chat is not waited for.
+const LOCAL_DRAIN_STOP_BUDGET: Duration = Duration::from_secs(10);
+
+/// Drain our mail out of the local (`local-prop`) store and hand it to Chat as one unit on
+/// `tasks`. The drain deletes the mail from the store and records it as retrieved before it
+/// returns, so the delivery must not be separable from it: both run in one `spawn_blocking`
+/// closure, which a stop that aborts `tasks` cannot stop once it has started (aborting the
+/// task only drops the wait for it). The closure releases the store before it waits for the
+/// router, and the task on `tasks` ends at that release, so a stop waits for the store and not
+/// for the router. Delivery holds while the sidecar process runs; a process that is killed
+/// mid-drain loses what the drain took. The closure answers `done` itself; when `tasks` is
+/// already stopped nothing runs, `done` is dropped and the mail stays in the store.
+fn spawn_local_inbox_drain(
+    tasks: &Arc<LiveTasks>,
+    propagation: Arc<PropagationBridge>,
+    router: Arc<tokio::sync::Mutex<LxmRouter>>,
+    inbound: Arc<super::lxmf_inbound_log::LxmfInboundBuffer>,
+    retrieve_mode: &'static str,
+    done: Option<tokio::sync::oneshot::Sender<usize>>,
+) {
+    let confirm_tasks = Arc::clone(tasks);
+    tasks.spawn(async move {
+        let (store_released, store_released_rx) = tokio::sync::oneshot::channel::<()>();
+        // Blocking file I/O and per-message decryption: keep it off the async workers.
+        let drain = tokio::task::spawn_blocking(move || {
+            let (messages, listed) = propagation.take_local_inbox();
+            // A restart opens this store again; do not hold it while the router is busy.
+            let store = Arc::downgrade(&propagation);
+            drop(propagation);
+            let _ = store_released.send(());
+            let (delivered, consumed) =
+                deliver_local_inbox_drain(&router, &inbound, &messages, listed, retrieve_mode);
+            // Mail the sidecar consumed itself (a game move, mail that is not incoming) never
+            // reaches the inbound ring, so the app can never confirm it: confirm it here. Mail
+            // in the ring waits for the app. A generation that stopped meanwhile skips this
+            // and the mail stays in the store.
+            if !consumed.is_empty()
+                && let Some(store) = store.upgrade()
+            {
+                confirm_tasks.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store.acknowledge_local_inbox(&consumed)
+                    })
+                    .await;
+                });
+            }
+            if let Some(done) = done {
+                let _ = done.send(delivered);
+            }
+        });
+        // No release means the closure ended before it: report how (a panic in the drain).
+        if store_released_rx.await.is_err()
+            && let Err(error) = drain.await
+        {
+            tracing::error!(
+                target: "propagation-retrieve",
+                error = %error,
+                retrieve_mode,
+                "local-prop inbox drain join failed"
+            );
+        }
+    });
+}
+
+/// Deliver mail drained from the local (`local-prop`) store into Chat and log the drain.
+/// Runs on the drain's blocking thread, so it waits for the router with `blocking_lock`.
+/// Returns how many messages it handed out and the ids the sidecar consumed itself (those
+/// the delivery callback did not put in the inbound ring for the app).
+fn deliver_local_inbox_drain(
+    router: &tokio::sync::Mutex<LxmRouter>,
+    inbound: &super::lxmf_inbound_log::LxmfInboundBuffer,
+    messages: &[lxmf_core::message::LxMessage],
+    listed: usize,
+    retrieve_mode: &'static str,
+) -> (usize, Vec<[u8; 32]>) {
+    let mut consumed = Vec::new();
+    if !messages.is_empty() {
+        let router = router.blocking_lock();
+        if let Some(ref cb) = router.delivery_callback {
+            for msg in messages {
+                cb(msg);
+                // Ask right after this message's own delivery: by the end of a drain longer
+                // than the ring, the earliest messages have left it although the app has them.
+                let id = msg.message_id();
+                if !inbound.contains(&hex::encode(id)) {
+                    consumed.push(id);
+                }
+            }
+        }
+    }
+    tracing::info!(
+        target: "propagation-retrieve",
+        listed,
+        delivered = messages.len(),
+        retrieve_mode,
+        "local-prop inbox drain Completes"
+    );
+    (messages.len(), consumed)
+}
+
+/// Outcome of one establish failover for a client `/get` driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadFailover {
+    /// Restarted on a new route; keep polling.
+    Restarted,
+    /// No failover left, or the idle client refused to restart: fail this run.
+    Exhausted,
+    /// The client was cancelled, superseded or taken over during the path wait.
+    /// It is no longer this run's, so the driver must not touch it.
+    Abandoned,
+}
+
 /// After establish failure, suppress dead iface/via and retry client `/get` on another hub.
 #[allow(clippy::too_many_arguments)] // mirrors Nomad path failover state threaded through driver loop
 async fn propagation_download_attempt_failover(
@@ -7674,11 +8221,13 @@ async fn propagation_download_attempt_failover(
     current_via: &mut Option<String>,
     path_hops: &mut u8,
     active_link_hops: &mut u8,
-) -> bool {
+) -> DownloadFailover {
     if live.is_none() || !should_attempt_propagation_via_failover(*failover_round) {
-        return false;
+        return DownloadFailover::Exhausted;
     }
-    let pending = bridge.cancel_client_download();
+    // Every await below can span a user Cancel or a newer Sync; the epoch from this
+    // abort lets the restart see that and leave the client alone.
+    let (pending, epoch) = bridge.abort_client_download_for_failover();
     if !pending.is_empty() {
         let router = router.lock().await;
         deliver_client_download_messages(&router, &pending);
@@ -7692,7 +8241,7 @@ async fn propagation_download_attempt_failover(
         current_via.as_deref(),
     );
     let Some(live_ref) = live else {
-        return false;
+        return DownloadFailover::Exhausted;
     };
     if let Some(found) = live_ref
         .suppress_via_and_rediscover(pn_hex, blocked_ifaces, blocked_vias, live_ifaces)
@@ -7705,6 +8254,16 @@ async fn propagation_download_attempt_failover(
     let (link_hops, egress, proof_budget_secs) =
         resolve_propagation_link_hops(current_iface.as_deref(), *path_hops);
     *active_link_hops = link_hops;
+    let restart = bridge.restart_client_download_if_unclaimed(pn_hash, link_hops, epoch);
+    if restart == FailoverRestart::Refused {
+        tracing::info!(
+            target: "propagation-sync",
+            pn_hash = %pn_hex,
+            failover_round = *failover_round,
+            "propagation client /get failover skipped: client cancelled or taken over during path rediscovery"
+        );
+        return DownloadFailover::Abandoned;
+    }
     tracing::info!(
         target: "propagation-sync",
         pn_hash = %pn_hex,
@@ -7719,7 +8278,11 @@ async fn propagation_download_attempt_failover(
         tried_interfaces = ?tried_interfaces,
         "propagation client /get establish failover"
     );
-    bridge.start_client_download(pn_hash, link_hops)
+    if restart == FailoverRestart::Restarted {
+        DownloadFailover::Restarted
+    } else {
+        DownloadFailover::Exhausted
+    }
 }
 
 /// Shared client `/get` driver used by user Sync (`emit_ui: true`) and post-peer
@@ -7864,6 +8427,8 @@ fn spawn_client_download_driver_task(
             }
             PropagationBridge::is_current_sync_run(active_run_id.load(Ordering::SeqCst), run_id)
         };
+        // Cancelled or superseded: an abandoned failover then stops without a terminal.
+        let run_ended = || cancel.load(Ordering::SeqCst) || !still_current();
         let run_guarded = |f: &dyn Fn()| {
             if emit_ui {
                 bridge.run_if_current(&active_run_id, run_id, f);
@@ -7936,7 +8501,7 @@ fn spawn_client_download_driver_task(
                         establish_error = ?bridge.last_establish_error(),
                         "client /get stalled while establishing"
                     );
-                    if propagation_download_attempt_failover(
+                    let failover = propagation_download_attempt_failover(
                         live.as_ref(),
                         &bridge,
                         &router,
@@ -7952,9 +8517,12 @@ fn spawn_client_download_driver_task(
                         &mut path_hops,
                         &mut active_link_hops,
                     )
-                    .await
-                    {
+                    .await;
+                    if failover == DownloadFailover::Restarted {
                         continue 'attempt;
+                    }
+                    if failover == DownloadFailover::Abandoned && run_ended() {
+                        break 'attempt;
                     }
                     record_path_failover_attempt(
                         &mut tried_interfaces,
@@ -7963,9 +8531,10 @@ fn spawn_client_download_driver_task(
                         current_iface.as_deref(),
                         current_via.as_deref(),
                     );
-                    let message =
-                        terminal_establish_failure(&bridge, failover_round, &tried_interfaces);
                     run_guarded(&|| {
+                        bridge.note_client_establish_timeout();
+                        let message =
+                            terminal_establish_failure(&bridge, failover_round, &tried_interfaces);
                         emit_progress(false, 0.0, Some(&message));
                     });
                     break 'attempt;
@@ -7977,7 +8546,7 @@ fn spawn_client_download_driver_task(
                         download_watchdog_secs = download_watchdog.as_secs(),
                         "client /get download watchdog timeout"
                     );
-                    if propagation_download_attempt_failover(
+                    let failover = propagation_download_attempt_failover(
                         live.as_ref(),
                         &bridge,
                         &router,
@@ -7993,9 +8562,12 @@ fn spawn_client_download_driver_task(
                         &mut path_hops,
                         &mut active_link_hops,
                     )
-                    .await
-                    {
+                    .await;
+                    if failover == DownloadFailover::Restarted {
                         continue 'attempt;
+                    }
+                    if failover == DownloadFailover::Abandoned && run_ended() {
+                        break 'attempt;
                     }
                     record_path_failover_attempt(
                         &mut tried_interfaces,
@@ -8037,8 +8609,8 @@ fn spawn_client_download_driver_task(
                             establish_error = ?bridge.last_establish_error(),
                             "client /get download failed"
                         );
-                        if progress <= 10.0
-                            && propagation_download_attempt_failover(
+                        let failover = if progress <= 10.0 {
+                            propagation_download_attempt_failover(
                                 live.as_ref(),
                                 &bridge,
                                 &router,
@@ -8055,8 +8627,14 @@ fn spawn_client_download_driver_task(
                                 &mut active_link_hops,
                             )
                             .await
-                        {
+                        } else {
+                            DownloadFailover::Exhausted
+                        };
+                        if failover == DownloadFailover::Restarted {
                             continue 'attempt;
+                        }
+                        if failover == DownloadFailover::Abandoned && run_ended() {
+                            break 'attempt;
                         }
                         record_path_failover_attempt(
                             &mut tried_interfaces,
@@ -8071,10 +8649,14 @@ fn spawn_client_download_driver_task(
                             failover_round,
                             &tried_interfaces,
                         );
-                        let pending = bridge.cancel_client_download();
-                        if !pending.is_empty() {
-                            let router = router.lock().await;
-                            deliver_client_download_messages(&router, &pending);
+                        // An abandoned failover no longer owns the client; aborting it
+                        // here would end the newer download that took it over.
+                        if failover != DownloadFailover::Abandoned {
+                            let pending = bridge.cancel_client_download();
+                            if !pending.is_empty() {
+                                let router = router.lock().await;
+                                deliver_client_download_messages(&router, &pending);
+                            }
                         }
                         run_guarded(&|| {
                             emit_progress(false, 0.0, Some(&message));
@@ -8232,6 +8814,17 @@ fn drive_local_host_peer_sync(
             peer = %hex::encode(peer_hash),
             "local host queued outbound peer inventory sync"
         );
+    } else if propagation.last_establish_error() == Some("LinkCostTooHigh")
+        && let Some(peer) = router.peers.get_mut(&peer_hash)
+    {
+        // Alive peers ignore backoff, so skip this generation instead of
+        // reselecting a destination whose announced link cost we will not grind.
+        peer.mark_offer_generation_processed(offer_generation);
+        tracing::info!(
+            target: "propagation-sync",
+            peer = %hex::encode(peer_hash),
+            "local host skipped peer whose announced link cost is above the sidecar budget"
+        );
     }
 }
 
@@ -8300,6 +8893,565 @@ mod lifecycle_tests {
         assert!(stack.rns_ready().await);
         assert!(stack.lxmf_ready().await);
         stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    /// Attached stack with no interfaces, its first messagestore load already finished.
+    async fn isolated_live_stack(dir: &std::path::Path) -> Arc<StackHandle> {
+        isolated_live_stack_with_events(dir).await.0
+    }
+
+    /// [`isolated_live_stack`] that keeps the event stream, so a test reads what the app gets.
+    async fn isolated_live_stack_with_events(
+        dir: &std::path::Path,
+    ) -> (Arc<StackHandle>, broadcast::Receiver<String>) {
+        let config_dir = dir.join("config");
+        let storage_dir = dir.join("storage");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config"),
+            "[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n",
+        )
+        .expect("isolated config");
+        let (events, events_rx) = broadcast::channel(256);
+        let stack =
+            Arc::new(Box::pin(StackHandle::bootstrap(config_dir, storage_dir, events)).await);
+        stack
+            .identity_generate(None, false)
+            .await
+            .expect("identity");
+        stack.attach_live().await.expect("live stack");
+        stack
+            .live_opt()
+            .expect("attached")
+            .wait_propagation_messagestore_loaded()
+            .await
+            .expect("first messagestore load");
+        (stack, events_rx)
+    }
+
+    /// `(text, message_hash)` of the next `lxmf_message` frame the app would receive, polled.
+    async fn next_app_message(
+        events: &mut broadcast::Receiver<String>,
+    ) -> Option<(String, String)> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        for _ in 0..100 {
+            loop {
+                match events.try_recv() {
+                    Ok(frame) => {
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&frame) else {
+                            continue;
+                        };
+                        if frame["type"] == "lxmf_message" {
+                            let payload = &frame["payload"];
+                            return Some((
+                                payload["text"].as_str().unwrap_or_default().to_string(),
+                                payload["message_hash"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Closed) => return None,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn local_prop_sync_answers_at_once_while_the_messagestore_load_holds_the_node() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        // Stand in for a long load: the result is pending and the scan holds the node.
+        live.propagation.set_messagestore_load_result_for_test(None);
+        let node = live.propagation.local_node();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let load = std::thread::spawn(move || {
+            let _scan = node.lock().expect("node lock");
+            held_tx.send(()).expect("node held");
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().expect("node held");
+
+        let answer = tokio::time::timeout(
+            Duration::from_secs(3),
+            stack.start_propagation_sync("local-prop"),
+        )
+        .await;
+
+        release_tx.send(()).expect("end the load");
+        load.join().expect("load thread");
+        live.propagation
+            .set_messagestore_load_result_for_test(Some(Ok(())));
+        assert_eq!(
+            answer.expect("local-prop Sync waited on the messagestore load"),
+            Err("PROPAGATION_LOCAL_STORE_LOADING".to_string()),
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn soft_restart_with_a_drain_waiting_on_the_load_releases_the_old_stack() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        live.propagation.set_messagestore_load_result_for_test(None);
+        assert_eq!(
+            stack.start_propagation_sync("local-prop").await,
+            Err("PROPAGATION_LOCAL_STORE_LOADING".to_string()),
+        );
+        let old_router = Arc::downgrade(&live.router);
+        let old_propagation = Arc::downgrade(&live.propagation);
+        drop(live);
+
+        stack.soft_restart().await.expect("restart");
+
+        assert!(
+            old_router.upgrade().is_none(),
+            "the drain waiting on the load kept the old router"
+        );
+        assert!(
+            old_propagation.upgrade().is_none(),
+            "the drain waiting on the load kept the old propagation store"
+        );
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    /// Send every message the router hands to Chat into a channel the test reads.
+    async fn capture_deliveries(
+        router: &Arc<tokio::sync::Mutex<LxmRouter>>,
+    ) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        router.lock().await.delivery_callback = Some(Box::new(move |message: &LxMessage| {
+            let _ = tx.send(message.content_text().to_string());
+        }));
+        rx
+    }
+
+    /// Next message handed to Chat, polled so the runtime keeps running the drain task.
+    async fn next_delivery(deliveries: &std::sync::mpsc::Receiver<String>) -> Option<String> {
+        for _ in 0..100 {
+            if let Ok(text) = deliveries.try_recv() {
+                return Some(text);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// How many of our messages the local store lists, waiting out brief holds of the node by
+    /// the live stack's own background work (the hook answers `None` while it is held).
+    async fn own_mail_listed(propagation: &PropagationBridge) -> Option<usize> {
+        for _ in 0..100 {
+            if let Some(listed) = propagation.own_mail_listed_for_test() {
+                return Some(listed);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// True once a drain has taken our mail for Chat (it waits in the store for the app).
+    async fn wait_until_own_mail_taken(propagation: &PropagationBridge) -> bool {
+        for _ in 0..150 {
+            if propagation.local_inbox_pending_for_test() > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// True once none of our mail is left in the local store.
+    async fn wait_until_store_holds_none_of_our_mail(propagation: &PropagationBridge) -> bool {
+        for _ in 0..150 {
+            if propagation.own_mail_listed_for_test() == Some(0) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn soft_restart_after_the_queued_drain_took_the_mail_still_delivers_it() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let router = Arc::clone(&live.router);
+        let deliveries = capture_deliveries(&router).await;
+        live.propagation.set_messagestore_load_result_for_test(None);
+        live.propagation
+            .deposit_own_mail_for_test("queued during the load");
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+        assert_eq!(
+            stack.start_propagation_sync("local-prop").await,
+            Err("PROPAGATION_LOCAL_STORE_LOADING".to_string()),
+        );
+
+        // The load ends and the queued drain takes the mail while delivery waits on the router.
+        let held_router = Arc::clone(&router).lock_owned().await;
+        live.propagation
+            .set_messagestore_load_result_for_test(Some(Ok(())));
+        assert!(
+            wait_until_own_mail_taken(&live.propagation).await,
+            "the queued drain never took the mail"
+        );
+        drop(live);
+
+        let release_router = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held_router);
+        };
+        let (restarted, ()) = tokio::join!(stack.soft_restart(), release_router);
+        restarted.expect("restart");
+
+        assert_eq!(
+            next_delivery(&deliveries).await.as_deref(),
+            Some("queued during the load"),
+            "a restart dropped mail the drain had already taken out of the store"
+        );
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn local_prop_sync_dropped_after_the_drain_took_the_mail_still_delivers_it() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let router = Arc::clone(&live.router);
+        let deliveries = capture_deliveries(&router).await;
+        live.propagation
+            .deposit_own_mail_for_test("drained by a dropped request");
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+
+        // The HTTP request is dropped (a client timeout) while delivery waits on the router.
+        let held_router = Arc::clone(&router).lock_owned().await;
+        let request = tokio::time::timeout(
+            Duration::from_millis(500),
+            stack.start_propagation_sync("local-prop"),
+        )
+        .await;
+        assert!(
+            request.is_err(),
+            "the Sync finished while the router was held"
+        );
+        assert!(
+            wait_until_own_mail_taken(&live.propagation).await,
+            "the drain never took the mail"
+        );
+        drop(held_router);
+
+        assert_eq!(
+            next_delivery(&deliveries).await.as_deref(),
+            Some("drained by a dropped request"),
+            "a dropped Sync request lost mail the drain had already taken out of the store"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn soft_restart_does_not_wait_for_a_started_drain_and_its_mail_still_arrives() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let router = Arc::clone(&live.router);
+        let deliveries = capture_deliveries(&router).await;
+        live.propagation.set_messagestore_load_result_for_test(None);
+        live.propagation
+            .deposit_own_mail_for_test("taken before the restart");
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+        assert_eq!(
+            stack.start_propagation_sync("local-prop").await,
+            Err("PROPAGATION_LOCAL_STORE_LOADING".to_string()),
+        );
+
+        // The load ends and the queued drain takes the mail while delivery waits on the router;
+        // the router stays held through the whole restart (the real `prepare_stop`).
+        let held_router = Arc::clone(&router).lock_owned().await;
+        live.propagation
+            .set_messagestore_load_result_for_test(Some(Ok(())));
+        assert!(
+            wait_until_own_mail_taken(&live.propagation).await,
+            "the queued drain never took the mail"
+        );
+        drop(live);
+        let restarted = tokio::time::timeout(Duration::from_secs(3), stack.soft_restart()).await;
+        assert!(
+            matches!(restarted, Ok(Ok(()))),
+            "the restart waited on, or was blocked by, a drain held on the router: {restarted:?}"
+        );
+        drop(held_router);
+
+        assert_eq!(
+            next_delivery(&deliveries).await.as_deref(),
+            Some("taken before the restart"),
+            "a restart dropped mail the drain had already taken out of the store"
+        );
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn local_prop_sync_after_a_stop_closed_the_drains_reports_not_live_and_keeps_the_mail() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        live.propagation
+            .deposit_own_mail_for_test("left for the next stack");
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+
+        // A stop has closed the drain set while this Sync still reaches the live bridge.
+        live.local_drain_tasks.stop().await;
+        assert_eq!(
+            stack.start_propagation_sync("local-prop").await,
+            Err("PROPAGATION_STACK_NOT_LIVE".to_string()),
+            "a Sync whose drain never ran reported success"
+        );
+        assert_eq!(
+            own_mail_listed(&live.propagation).await,
+            Some(1),
+            "the mail left the store although no drain ran"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn local_prop_sync_drains_our_mail_once_and_answers_ok_after_delivery() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let router = Arc::clone(&live.router);
+        let deliveries = capture_deliveries(&router).await;
+        live.propagation
+            .deposit_own_mail_for_test("drained by a Sync");
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        assert_eq!(
+            deliveries.try_recv().ok().as_deref(),
+            Some("drained by a Sync"),
+            "the Sync answered before its mail reached Chat"
+        );
+        assert!(
+            deliveries.try_recv().is_err(),
+            "the Sync delivered the mail twice"
+        );
+        // This callback never buffers the message for the app, so the drain retires it itself.
+        assert!(wait_until_store_holds_none_of_our_mail(&live.propagation).await);
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn local_prop_sync_hands_our_mail_to_the_app_and_keeps_it_in_the_store() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let (stack, mut events) = isolated_live_stack_with_events(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        live.propagation
+            .deposit_own_mail_for_test("held until the app confirms it");
+
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        let (text, _) = next_app_message(&mut events)
+            .await
+            .expect("the app received our mail");
+        assert_eq!(text, "held until the app confirms it");
+        assert_eq!(
+            own_mail_listed(&live.propagation).await,
+            Some(1),
+            "the Sync deleted our mail before the app confirmed it"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn a_drain_larger_than_the_inbound_ring_keeps_all_of_it_for_the_app() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let count = crate::stack::lxmf_inbound_log::MAX_LXMF_INBOUND_LOG + 1;
+        for n in 0..count {
+            live.propagation
+                .deposit_own_mail_for_test(&format!("message {n} of a long backlog"));
+        }
+
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        // Let every drain task finish, the confirmation of consumed mail included.
+        live.local_drain_tasks.finish(Duration::from_secs(30)).await;
+        assert_eq!(
+            own_mail_listed(&live.propagation).await,
+            Some(count),
+            "mail the app never confirmed left the store"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn a_second_sync_in_the_same_process_keeps_unconfirmed_mail_without_sending_it_again() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let (stack, mut events) = isolated_live_stack_with_events(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        live.propagation
+            .deposit_own_mail_for_test("the app has not confirmed this yet");
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        let (_, first_hash) = next_app_message(&mut events).await.expect("first delivery");
+
+        // The inbound ring still holds the message, so a second take in this process does not
+        // send it again; the app can still read it from the ring (`GET /api/v1/lxmf/recent`).
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        assert_eq!(next_app_message(&mut events).await, None);
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(std::slice::from_ref(&first_hash)),
+            Ok(1)
+        );
+        assert!(wait_until_store_holds_none_of_our_mail(&live.propagation).await);
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn mail_the_app_never_confirmed_survives_a_restart_and_reaches_the_app_again() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let (stack, mut events) = isolated_live_stack_with_events(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        live.propagation
+            .deposit_own_mail_for_test("sent while the app was quitting");
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        let (_, first_hash) = next_app_message(&mut events).await.expect("first delivery");
+        drop(live);
+
+        // No confirmation came (the app quit and the process ended); the next process opens
+        // the same folders with a fresh event stream and inbound ring.
+        stack.detach_live().await.expect("stop the first process");
+        drop(stack);
+        let (stack, mut events) = reopen_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached again");
+        assert_eq!(
+            own_mail_listed(&live.propagation).await,
+            Some(1),
+            "mail the app never confirmed was lost"
+        );
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        let (text, hash) = next_app_message(&mut events)
+            .await
+            .expect("the mail reaches the app again");
+        assert_eq!(
+            (text.as_str(), hash),
+            ("sent while the app was quitting", first_hash)
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    /// A new stack over the folders an earlier one used, as the next process opens them (the
+    /// identity generated before is loaded, not replaced).
+    async fn reopen_live_stack(
+        dir: &std::path::Path,
+    ) -> (Arc<StackHandle>, broadcast::Receiver<String>) {
+        let (events, events_rx) = broadcast::channel(256);
+        let stack = Arc::new(
+            Box::pin(StackHandle::bootstrap(
+                dir.join("config"),
+                dir.join("storage"),
+                events,
+            ))
+            .await,
+        );
+        stack.attach_live().await.expect("live stack");
+        stack
+            .live_opt()
+            .expect("attached")
+            .wait_propagation_messagestore_loaded()
+            .await
+            .expect("messagestore load");
+        (stack, events_rx)
+    }
+
+    #[tokio::test]
+    async fn mail_the_sidecar_consumes_itself_leaves_the_store_without_the_app() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        // A callback that never buffers the message stands for the sidecar consuming it (a game
+        // move, or mail that is not incoming): the app never gets it, so it never confirms it.
+        let deliveries = capture_deliveries(&live.router).await;
+        live.propagation.deposit_own_mail_for_test("a game move");
+
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        assert_eq!(
+            next_delivery(&deliveries).await.as_deref(),
+            Some("a game move")
+        );
+        assert!(
+            wait_until_store_holds_none_of_our_mail(&live.propagation).await,
+            "mail no one will confirm stayed in the store"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn mail_the_app_confirms_leaves_the_store() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let (stack, mut events) = isolated_live_stack_with_events(dir.path()).await;
+        let live = stack.live_opt().expect("attached");
+        let id = live
+            .propagation
+            .deposit_own_mail_for_test("confirmed by the app");
+        assert_eq!(stack.start_propagation_sync("local-prop").await, Ok(()));
+        let (_, hash) = next_app_message(&mut events)
+            .await
+            .expect("the app received our mail");
+        assert_eq!(hash, hex::encode(id));
+        assert_eq!(own_mail_listed(&live.propagation).await, Some(1));
+
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(&[hash.to_uppercase()]),
+            Ok(1)
+        );
+        assert!(
+            wait_until_store_holds_none_of_our_mail(&live.propagation).await,
+            "confirmed mail stayed in the store"
+        );
+        drop(live);
+        stack.detach_live().await.expect("cleanup live stack");
+    }
+
+    #[tokio::test]
+    async fn inbound_confirmation_refuses_bad_input_and_a_stack_that_is_not_live() {
+        let dir = tempfile::tempdir().expect("temp stack");
+        let stack = isolated_live_stack(dir.path()).await;
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(&["zz".repeat(32)]),
+            Err("INVALID_MESSAGE_HASH".to_string())
+        );
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(&["ab".repeat(31)]),
+            Err("INVALID_MESSAGE_HASH".to_string())
+        );
+        let too_many = vec!["ab".repeat(32); MAX_INBOUND_ACK_HASHES + 1];
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(&too_many),
+            Err("TOO_MANY_MESSAGE_HASHES".to_string())
+        );
+        assert_eq!(stack.acknowledge_inbound_lxmf(&[]), Ok(0));
+        stack.detach_live().await.expect("detach");
+        assert_eq!(
+            stack.acknowledge_inbound_lxmf(&["ab".repeat(32)]),
+            Err("PROPAGATION_STACK_NOT_LIVE".to_string())
+        );
     }
 }
 
@@ -8834,6 +9986,54 @@ mod announce_display_name_tests {
         assert_eq!(
             parse_rrc_hub_announce_name(Some(&buf)),
             Some("rnscommunity".into())
+        );
+
+        let mut stamped = buf.clone();
+        stamped.extend_from_slice(&[0xC1, 0x00]);
+        stamped.extend_from_slice(&[0x11; 14]);
+        stamped.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(
+            parse_rrc_hub_announce_name(Some(&stamped)),
+            Some("rnscommunity".into())
+        );
+        assert!(!rrc_hub_announce_is_stamped(Some(&buf)));
+        assert!(rrc_hub_announce_is_stamped(Some(&stamped)));
+        assert!(!rrc_hub_announce_is_stamped(Some(b"Legacy Hub")));
+        assert!(!rrc_hub_announce_is_stamped(None));
+        // Validated stamps are stripped before the handler callback. Name
+        // parsing still uses the normalized payload; stamp status comes from
+        // the recalled stamp value.
+        assert_eq!(
+            parse_rrc_hub_announce_name(Some(&buf)),
+            Some("rnscommunity".into())
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(&buf), true, Some(0.0)),
+            Some(false)
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(&buf), true, Some(8.5)),
+            Some(true)
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(&stamped), false, None),
+            Some(true)
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(&buf), false, None),
+            None
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(b"Legacy Hub"), true, Some(0.0)),
+            Some(false)
+        );
+        assert_eq!(
+            rrc_hub_callback_announce_stamped(Some(b"Legacy Hub"), true, None),
+            None
+        );
+        assert_eq!(
+            parse_rrc_hub_announce_name(Some(b"Legacy Hub")),
+            Some("Legacy Hub".into())
         );
     }
 
@@ -9857,5 +11057,36 @@ mod live_tx_queue_fields_tests {
             live_interface_runtime_mode_if_online(true, "AccessPoint").as_deref(),
             Some("access_point")
         );
+    }
+}
+
+#[cfg(test)]
+mod propagation_peer_restore_tests {
+    use super::merge_restored_host_peers;
+    use lxmf_core::peer::LxmPeer;
+
+    #[test]
+    fn drops_removed_static_peers_and_keeps_dynamic_ones() {
+        let keep_static = [1u8; 16];
+        let removed_static = [2u8; 16];
+        let dynamic = [3u8; 16];
+        let mut kept = LxmPeer::new(keep_static);
+        kept.is_static = true;
+        let mut removed = LxmPeer::new(removed_static);
+        removed.is_static = true;
+        let restored =
+            merge_restored_host_peers(&[keep_static], vec![kept, removed, LxmPeer::new(dynamic)]);
+        let hashes: Vec<[u8; 16]> = restored.iter().map(|peer| peer.destination_hash).collect();
+        assert_eq!(hashes, vec![keep_static, dynamic]);
+        assert!(restored[0].is_static);
+        assert!(!restored[1].is_static);
+    }
+
+    #[test]
+    fn marks_previously_dynamic_configured_peer_static() {
+        let peer = [4u8; 16];
+        let restored = merge_restored_host_peers(&[peer], vec![LxmPeer::new(peer)]);
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].is_static);
     }
 }

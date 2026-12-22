@@ -3,15 +3,22 @@
  * main process and the headless server (which opens the same log file under its data dir).
  */
 import { ipcMain } from 'electron';
+import path from 'path';
+import { pathToFileURL } from 'url';
 
+import { clampConnectionDebugCaptureMs } from '../../shared/connectionDebugCapture';
+import { isMeshProtocol, type MeshProtocol } from '../../shared/meshProtocol';
 import {
   clearLogFile,
+  getConnectionDebugCaptureStatus,
   getLogPath,
   getRecentLines,
   isVerboseLoggingEnabled,
   logDeviceConnection,
   sanitizeLogMessage,
+  startConnectionDebugCapture,
 } from '../log-service';
+import { adjustLogLineInterest } from '../logLineInterest';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 
 /** Register `log:*`. Channel name literals keep check:ipc-contract aligned. */
@@ -19,6 +26,29 @@ export function registerLogIpcHandlers(): void {
   ipcMain.handle('log:isVerboseEnabled', (event) => {
     assertIpcSender(event, 'log:isVerboseEnabled');
     return isVerboseLoggingEnabled();
+  });
+
+  // Connection-only debug window: file-only, auto-reverting, does not change verboseLogging.
+  ipcMain.handle('log:startConnectionDebugCapture', (event, durationMs: unknown) => {
+    assertIpcSender(event, 'log:startConnectionDebugCapture');
+    const ms = clampConnectionDebugCaptureMs(durationMs);
+    if (ms === null)
+      throw new Error('log:startConnectionDebugCapture: durationMs must be a number');
+    startConnectionDebugCapture(ms);
+    return getConnectionDebugCaptureStatus();
+  });
+
+  ipcMain.handle('log:getConnectionDebugCaptureStatus', (event) => {
+    assertIpcSender(event, 'log:getConnectionDebugCaptureStatus');
+    return getConnectionDebugCaptureStatus();
+  });
+
+  ipcMain.handle('log:setLineInterest', (event, delta: unknown) => {
+    assertIpcSender(event, 'log:setLineInterest');
+    if (delta !== 1 && delta !== -1) {
+      throw new Error('log:setLineInterest: delta must be 1 or -1');
+    }
+    return adjustLogLineInterest(delta);
   });
 
   ipcMain.handle('log:getPath', (event) => {
@@ -44,6 +74,29 @@ export function registerLogIpcHandlers(): void {
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;
+    }
+  });
+
+  ipcMain.handle('log:getBackupLogSummary', async (event, protocol: unknown) => {
+    assertIpcSender(event, 'log:getBackupLogSummary');
+    if (typeof protocol !== 'string' || !isMeshProtocol(protocol)) {
+      return { errors: 0, warnings: 0, mcLSamples: [] };
+    }
+    try {
+      const mod = (await import(
+        pathToFileURL(path.join(__dirname, 'reticulum-db-handlers.js')).href
+      )) as {
+        getBackupLogSummary: (
+          protocol: MeshProtocol,
+        ) => Promise<{ errors: number; warnings: number; mcLSamples: string[] }>;
+      };
+      return await mod.getBackupLogSummary(protocol);
+    } catch (err) {
+      console.debug(
+        '[IPC] log:getBackupLogSummary failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
+      return { errors: 0, warnings: 0, mcLSamples: [] };
     }
   });
 

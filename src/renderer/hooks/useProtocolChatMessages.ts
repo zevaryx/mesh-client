@@ -1,10 +1,10 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
+import { MESHCORE_ROOM_STALE_SENDING_MS } from '@/shared/meshcoreContactHwLabels';
+
+import { isChatMessageSenderBlocked } from '../lib/loraBlocklist';
 import { meshcoreChatMessagesForDisplay } from '../lib/meshcoreChannelText';
-import {
-  meshcoreRoomServerIdsFromNodes,
-  repairMeshcoreHydratedMessages,
-} from '../lib/meshcoreDbCacheHydration';
+import { repairMeshcoreHydratedMessages } from '../lib/meshcoreDbCacheHydration';
 import { syncMeshcoreDisplayReplyRepairs } from '../lib/meshcoreStoreDedup';
 import { perfSpanSync } from '../lib/perfTrace';
 import {
@@ -12,9 +12,14 @@ import {
   remapChannelMessagesToLiveSlots,
 } from '../lib/remapChannelMessagesToLiveSlots';
 import { repairMeshtasticReplyPreviews } from '../lib/replyPreview';
-import { messageRecordsToChatMessages, nodeRecordToMeshNode } from '../lib/storeRecordAdapters';
+import { messageRecordsToChatMessages } from '../lib/storeRecordAdapters';
 import type { ChatMessage, IdentityId, MeshProtocol } from '../lib/types';
+import { useBlockStore } from '../stores/blockStore';
+import { getConnection } from '../stores/connectionStore';
 import { useNodeStore } from '../stores/nodeStore';
+import { useReticulumIdentityActivityStore } from '../stores/reticulumIdentityActivityStore';
+import { useReticulumPeerStore } from '../stores/reticulumPeerStore';
+import { isMeshcoreRoomChatMessage } from './meshcore/meshcoreHookPreamble';
 import { useMessages } from './useMessages';
 
 export interface UseProtocolChatMessagesOptions {
@@ -33,25 +38,78 @@ export function useProtocolChatMessages(
   options?: UseProtocolChatMessagesOptions,
 ): ChatMessage[] {
   const storeMessages = useMessages(identityId);
+  // Subscribed for re-render; the filter below reads the store. A block/unblock swaps the Set.
+  const blockedHashes = useBlockStore((s) => s.byProtocol[protocol]?.hashes);
+  // Re-filter when a correlation map arrives after the first render, and only while
+  // the Reticulum blocklist is nonempty (an empty list does not scan those maps).
+  const reticulumPeerRevision = useReticulumPeerStore((s) => {
+    if (protocol !== 'reticulum') return 0;
+    const blocked = useBlockStore.getState().byProtocol.reticulum?.hashes.size ?? 0;
+    return blocked === 0 ? 0 : s.peersRevision;
+  });
+  const reticulumActivity = useReticulumIdentityActivityStore((s) => {
+    if (protocol !== 'reticulum') return 0;
+    const blocked = useBlockStore.getState().byProtocol.reticulum?.hashes.size ?? 0;
+    return blocked === 0 ? 0 : s.byDestination;
+  });
   const remap = options?.remap ?? null;
   const meshcoreSelfNodeId = options?.meshcoreSelfNodeId ?? 0;
-  const meshcoreNodesById = useNodeStore((s) =>
-    protocol === 'meshcore' && identityId ? s.nodes[identityId] : undefined,
-  );
+  // Subscribe only to the sorted set of MeshCore Room node ids (primitive string | null) so
+  // routine non-Room adverts / RSSI updates do not rebuild the full 2k-message display list.
+  const meshcoreRoomIdsKey = useNodeStore((s): string | null => {
+    if (protocol !== 'meshcore' || !identityId) return null;
+    const nodes = s.nodes[identityId];
+    if (!nodes) return '';
+    const ids: number[] = [];
+    for (const record of Object.values(nodes)) {
+      if (record.hwModel === 'Room') ids.push(record.nodeId);
+    }
+    if (ids.length === 0) return '';
+    ids.sort((a, b) => a - b);
+    return ids.join(',');
+  });
+
+  const [staleRoomRepairTick, setStaleRoomRepairTick] = useState(0);
 
   const meshcoreRepaired = useMemo(() => {
-    if (protocol !== 'meshcore') return null;
+    if (protocol !== 'meshcore' || staleRoomRepairTick < 0) return null;
     return perfSpanSync('store->chat:meshcore', () => {
       const mapped = meshcoreChatMessagesForDisplay(messageRecordsToChatMessages(storeMessages), {
         selfNodeId: meshcoreSelfNodeId,
       });
-      if (!meshcoreNodesById) return mapped;
-      const roomIds = meshcoreRoomServerIdsFromNodes(
-        Object.values(meshcoreNodesById).map(nodeRecordToMeshNode),
+      if (meshcoreRoomIdsKey === null) return mapped;
+      const roomIds = new Set<number>(
+        meshcoreRoomIdsKey ? meshcoreRoomIdsKey.split(',').map(Number) : [],
       );
       return repairMeshcoreHydratedMessages(mapped, roomIds, meshcoreSelfNodeId);
     });
-  }, [protocol, storeMessages, meshcoreNodesById, meshcoreSelfNodeId]);
+  }, [protocol, storeMessages, meshcoreRoomIdsKey, meshcoreSelfNodeId, staleRoomRepairTick]);
+
+  // Schedule one targeted expiry tick when a MeshCore room post is still within its 30 s
+  // `sending` window so it ages to `acked` even without another message or Room-node change.
+  useEffect(() => {
+    if (protocol !== 'meshcore' || !meshcoreRepaired) return;
+    const now = Date.now();
+    let earliestTs = Infinity;
+    for (const msg of meshcoreRepaired) {
+      if (
+        msg.status === 'sending' &&
+        isMeshcoreRoomChatMessage(msg) &&
+        now - msg.timestamp <= MESHCORE_ROOM_STALE_SENDING_MS &&
+        msg.timestamp < earliestTs
+      ) {
+        earliestTs = msg.timestamp;
+      }
+    }
+    if (!Number.isFinite(earliestTs)) return;
+    const delayMs = Math.max(1, MESHCORE_ROOM_STALE_SENDING_MS - (now - earliestTs) + 1);
+    const timer = window.setTimeout(() => {
+      setStaleRoomRepairTick((n) => n + 1);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [protocol, meshcoreRepaired]);
 
   useEffect(() => {
     if (protocol !== 'meshcore' || !identityId || !meshcoreRepaired) return;
@@ -63,7 +121,7 @@ export function useProtocolChatMessages(
     };
   }, [protocol, identityId, storeMessages, meshcoreRepaired]);
 
-  return useMemo(() => {
+  const chatMessages = useMemo(() => {
     if (protocol === 'meshtastic') {
       return perfSpanSync('store->chat:meshtastic', () =>
         remapChannelMessagesToLiveSlots(
@@ -77,4 +135,15 @@ export function useProtocolChatMessages(
     }
     return perfSpanSync('store->chat:reticulum', () => messageRecordsToChatMessages(storeMessages));
   }, [protocol, storeMessages, remap, meshcoreRepaired]);
+
+  // Rows from blocked senders are hidden, not deleted, so unblocking brings them back. Own rows
+  // are never hidden, and nothing is filtered while the blocklist is empty or not yet loaded.
+  return useMemo(() => {
+    // Correlation revisions are not read for the predicate; they invalidate this memo
+    // when identity-activity or peer maps change after the first render.
+    if (reticulumPeerRevision < 0 || reticulumActivity === null) return chatMessages;
+    if (!blockedHashes || blockedHashes.size === 0) return chatMessages;
+    const selfNodeId = identityId ? (getConnection(identityId)?.myNodeNum ?? 0) : 0;
+    return chatMessages.filter((m) => !isChatMessageSenderBlocked(protocol, m, selfNodeId));
+  }, [chatMessages, blockedHashes, identityId, protocol, reticulumPeerRevision, reticulumActivity]);
 }

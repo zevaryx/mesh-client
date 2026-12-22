@@ -31,6 +31,7 @@ describe('logProtocolScope registry', () => {
       'meshtastic',
     );
     expect(resolveLogProtocol(line('[meshcoreSerialTransportLoss] link lost'))).toBe('meshcore');
+    expect(resolveLogProtocol(line('[meshcoreSupersededOpen] slot release'))).toBe('meshcore');
     expect(resolveLogProtocol(line('[ReticulumSidecar] WARN decrypt failed'))).toBe('reticulum');
     expect(resolveLogProtocol(line('[MeshCore MQTT] PINGRESP'))).toBe('meshcore');
     expect(resolveLogSurface(line('[MeshCore MQTT] PINGRESP'))).toBe('app');
@@ -43,6 +44,12 @@ describe('logProtocolScope registry', () => {
     expect(resolveLogProtocol(line('[meshtasticBackendCatchUp] history reload failed'))).toBe(
       'meshtastic',
     );
+  });
+
+  it('owns the Reticulum inbound confirmation tag', () => {
+    const confirmLine = line('[reticulumInboundAck] confirmation request failed: x', 'renderer');
+    expect(resolveLogProtocol(confirmLine)).toBe('reticulum');
+    expect(resolveLogSurface(confirmLine)).toBe('app');
   });
 
   it('keeps bare GATT/BLE shared (no Meshtastic guess)', () => {
@@ -65,6 +72,7 @@ describe('logProtocolScope registry', () => {
     expect(resolveLogProtocol(line('[useMeshcomRuntime] connect failed'))).toBe('meshcom');
     expect(resolveLogProtocol(line('[MeshCom MQTT] CONNACK received'))).toBe('meshcom');
     expect(resolveLogProtocol(line('[meshcomGrcLocalChannels] persist failed'))).toBe('meshcom');
+    expect(resolveLogProtocol(line('[meshcomContactImport] JSON.parse failed'))).toBe('meshcom');
   });
 
   it('uses longest-prefix so ReticulumSidecar is not swallowed by Reticulum', () => {

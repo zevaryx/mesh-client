@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 
 import { getAppSettingsRaw, mergeAppSettingsPartial } from '@/renderer/lib/appSettingsStorage';
+import { resolveMemoryProfile } from '@/renderer/lib/memoryProfile';
 import { parseStoredJson } from '@/renderer/lib/parseStoredJson';
 import { translationCacheKey } from '@/renderer/lib/translation/helpers';
 import type { TranslationResult, TranslationStatus } from '@/shared/translation-types';
@@ -45,7 +46,7 @@ function preferences(): TranslationPreferences {
   };
 }
 
-interface TranslationStore {
+export interface TranslationStore {
   preferences: TranslationPreferences;
   status: TranslationStatus | null;
   generation: number;
@@ -123,9 +124,6 @@ export const useTranslationStore = create<TranslationStore>((set, get) => ({
   },
 }));
 
-export function getMessageTranslation(key: string): MessageTranslationState {
-  return useTranslationStore.getState().messages.get(key) ?? IDLE;
-}
 export const IDLE_MESSAGE_TRANSLATION = IDLE;
 export async function refreshTranslationStatus(fresh = false): Promise<void> {
   if (!window.electronAPI?.translation) return;
@@ -176,7 +174,14 @@ export function translateMessage(
       const cached = useTranslationStore.getState().cache.get(cacheKey);
       const result =
         cached ??
-        (await window.electronAPI.translation.translate({ text, target, source, mode, provider }));
+        (await window.electronAPI.translation.translate({
+          text,
+          target,
+          source,
+          mode,
+          provider,
+          memoryConstrained: resolveMemoryProfile() === 'constrained',
+        }));
       const latest = useTranslationStore.getState();
       if (latest.generation !== generation) return;
       if (result.ok) {

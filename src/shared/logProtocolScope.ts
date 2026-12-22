@@ -3,7 +3,7 @@ import {
   type LogLineLike,
   resolveLogProtocolFromChannel,
 } from './logProtocolChannelResolve';
-import { type MeshProtocol, REGISTERED_MESH_PROTOCOLS } from './meshProtocol';
+import { type MeshProtocol } from './meshProtocol';
 
 export type { LogLineLike } from './logProtocolChannelResolve';
 
@@ -38,6 +38,7 @@ export const LOG_TAG_SCOPE: Readonly<Record<string, LogScope>> = Object.freeze({
   '[meshtasticNodeRenumber]': { protocol: 'meshtastic', surface: 'device' },
   '[meshtasticRawPacketSideEffects]': { protocol: 'meshtastic', surface: 'device' },
   '[meshtasticRouterSideEffects]': { protocol: 'meshtastic', surface: 'device' },
+  '[meshtasticFeedPresence]': { protocol: 'meshtastic', surface: 'device' },
   '[meshtasticPhoneApiDisconnect]': { protocol: 'meshtastic', surface: 'device' },
   '[meshtasticStoreForwardPlusPlus]': { protocol: 'meshtastic', surface: 'device' },
   '[meshtasticStoreForwardSideEffects]': { protocol: 'meshtastic', surface: 'device' },
@@ -72,6 +73,7 @@ export const LOG_TAG_SCOPE: Readonly<Record<string, LogScope>> = Object.freeze({
   '[meshcoreQrIngest]': { protocol: 'meshcore', surface: 'app' },
   '[meshcoreRfRxRuntime]': { protocol: 'meshcore', surface: 'device' },
   '[meshcoreSerialTransportLoss]': { protocol: 'meshcore', surface: 'device' },
+  '[meshcoreSupersededOpen]': { protocol: 'meshcore', surface: 'device' },
   '[meshcoreWaitingMessagesSyncState]': { protocol: 'meshcore', surface: 'device' },
   '[resolveMeshcoreNodePubKey]': { protocol: 'meshcore', surface: 'device' },
   '[useMeshcoreCompanionCli]': { protocol: 'meshcore', surface: 'app' },
@@ -92,6 +94,7 @@ export const LOG_TAG_SCOPE: Readonly<Record<string, LogScope>> = Object.freeze({
   '[useMeshcomDeviceCommands]': { protocol: 'meshcom', surface: 'app' },
   '[meshcomSession]': { protocol: 'meshcom', surface: 'device' },
   '[meshcomGrcLocalChannels]': { protocol: 'meshcom', surface: 'app' },
+  '[meshcomContactImport]': { protocol: 'meshcom', surface: 'app' },
   '[BLE:meshcom]': { protocol: 'meshcom', surface: 'device' },
   '[GATT:meshcom]': { protocol: 'meshcom', surface: 'device' },
   '[IpcSidecarGattConnection:meshcom]': { protocol: 'meshcom', surface: 'device' },
@@ -119,6 +122,7 @@ export const LOG_TAG_SCOPE: Readonly<Record<string, LogScope>> = Object.freeze({
   '[reticulumAutoResend]': { protocol: 'reticulum', surface: 'app' },
   '[reticulumDefaultHubPresets]': { protocol: 'reticulum', surface: 'app' },
   '[reticulumGamesSession]': { protocol: 'reticulum', surface: 'app' },
+  '[reticulumInboundAck]': { protocol: 'reticulum', surface: 'app' },
   '[reticulumPhotoEncode]': { protocol: 'reticulum', surface: 'app' },
   '[reticulumPropagationAutoApply]': { protocol: 'reticulum', surface: 'app' },
   '[reticulumProxyRateLimit]': { protocol: 'reticulum', surface: 'app' },
@@ -163,17 +167,6 @@ const SCOPE_KEYS_BY_LENGTH: readonly string[] = Object.freeze(
 );
 
 /** Leading tag or tag-prefix from a log message (`[Foo]` / `[Foo:bar]` / `[meshcoreRoom…`). */
-export function extractLeadingLogTag(message: string): string | undefined {
-  const m = /^\[([^\]]+)\]/.exec(message);
-  if (!m?.[1]) return undefined;
-  const inner = m[1];
-  const colon = inner.indexOf(':');
-  if (colon >= 0) {
-    return `[${inner.slice(0, colon + 1)}`;
-  }
-  return `[${inner}]`;
-}
-
 /**
  * Match `LOG_TAG_SCOPE` against the first `[…]` tag in the message only
  * (longest-prefix wins). Body mentions of other tags must not override.
@@ -232,10 +225,6 @@ export function isOwnedByOther(line: LogLineLike, active: MeshProtocol): boolean
 }
 
 /** True when the line is owned by `protocol` (not shared). */
-export function isOwnedBy(line: LogLineLike, protocol: MeshProtocol): boolean {
-  return resolveLogProtocol(line) === protocol;
-}
-
 /** Device-surface lines for the active tab (shared device lines included). */
 export function isDeviceLogLine(line: LogLineLike, protocol?: MeshProtocol): boolean {
   if (resolveLogSurface(line) !== 'device') return false;
@@ -244,9 +233,6 @@ export function isDeviceLogLine(line: LogLineLike, protocol?: MeshProtocol): boo
 }
 
 /** App-surface exclusive tags owned by `protocol`. */
-export function isProtocolExclusiveAppLogLine(line: LogLineLike, protocol: MeshProtocol): boolean {
-  return resolveLogSurface(line) === 'app' && resolveLogProtocol(line) === protocol;
-}
 
 /** App log lines for the active protocol tab (shared app lines included). */
 export function isAppLogLine(line: LogLineLike, protocol?: MeshProtocol): boolean {
@@ -260,8 +246,4 @@ export function isAppLogLine(line: LogLineLike, protocol?: MeshProtocol): boolea
 /** Registry keys for scanners (frozen copy). */
 export function listLogTagScopeKeys(): readonly string[] {
   return SCOPE_KEYS_BY_LENGTH;
-}
-
-export function registeredProtocols(): readonly MeshProtocol[] {
-  return REGISTERED_MESH_PROTOCOLS;
 }

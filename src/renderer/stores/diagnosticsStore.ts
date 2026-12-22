@@ -12,6 +12,7 @@ import {
   FOREIGN_LORA_RF_CONDITIONS,
   pruneDiagnosticRowsByAge,
   replaceRfRowsForNode,
+  replaceRfRowsForNodes,
   replaceRoutingRowsFromMap,
 } from '../lib/diagnostics/diagnosticRows';
 import { isReticulumDiagnosticRow } from '../lib/diagnostics/ReticulumDiagnosticEngine';
@@ -21,8 +22,12 @@ import {
   hasLocalStatsData,
   resetCuSpikeCooldown,
 } from '../lib/diagnostics/RFDiagnosticEngine';
-import type { NoiseStats } from '../lib/diagnostics/RoutingDiagnosticEngine';
-import { analyzeNode, NOISY_PORTNUMS } from '../lib/diagnostics/RoutingDiagnosticEngine';
+import {
+  analyzeNode,
+  MESHCORE_NOISY_PORTS,
+  type NoiseStats,
+  NOISY_PORTNUMS,
+} from '../lib/diagnostics/RoutingDiagnosticEngine';
 import {
   classifyProximity,
   type PacketClass,
@@ -32,16 +37,31 @@ import { homeNodeForDistanceChecks, type OurPositionReference } from '../lib/loc
 import { parseStoredJson } from '../lib/parseStoredJson';
 import type { ProtocolCapabilities } from '../lib/radio/BaseRadioProvider';
 import {
+  CU_HISTORY_MIN_INTERVAL_MS,
+  HOP_HISTORY_MIN_INTERVAL_MS,
   LARGE_MESH_DIAGNOSTICS_REANALYSIS_DELAY_MS,
   LARGE_MESH_NODE_THRESHOLD,
+  MAX_CU_HISTORY_NODES,
+  MAX_CU_SAMPLES_PER_NODE,
   MAX_DIAGNOSTICS_TRACKED_NODES,
+  MAX_FOREIGN_LORA_SENDERS_PER_NODE,
+  MAX_HOP_HISTORY_NODES,
+  MAX_HOP_HISTORY_POINTS_PER_NODE,
+  MAX_MESHCORE_DIAGNOSTICS_NODES,
+  MAX_NODE_REDUNDANCY_NODES,
+  MAX_NOISE_RATE_SAMPLES_PER_PORT,
+  MAX_NOISE_RATE_TRACKED_NODES,
+  MAX_PACKET_CACHE_ENTRIES,
+  MAX_PATHS_PER_CACHED_PACKET,
+  MAX_RF_ROW_COOLDOWNS,
+  setWithMaxSize,
+  trimMapToMaxSize,
   trimMapToMaxSizeKeeping,
 } from '../lib/sessionMemoryCaps';
 import type {
   DiagnosticRow,
   HopHistoryPoint,
   MeshNode,
-  MeshProtocol,
   NodeAnomaly,
   RfDiagnosticRow,
 } from '../lib/types';
@@ -231,7 +251,7 @@ export interface CuSample {
   cu: number;
 }
 
-interface LocalStatsBaseline {
+export interface LocalStatsBaseline {
   rxTotal: number;
   rxDupe: number;
   rxBad: number;
@@ -245,7 +265,9 @@ export function computeCuStats24h(samples: CuSample[]): {
 } | null {
   if (samples.length === 0) return null;
   const now = Date.now();
-  const pruned = samples.filter((s) => s.t > now - TWENTY_FOUR_HOURS);
+  const pruned = samples.filter(
+    (s) => Number.isFinite(s.t) && Number.isFinite(s.cu) && s.t > now - TWENTY_FOUR_HOURS,
+  );
   if (pruned.length === 0) return null;
   const sum = pruned.reduce((a, s) => a + s.cu, 0);
   const oldest = pruned.reduce((m, s) => Math.min(m, s.t), pruned[0].t);
@@ -255,6 +277,83 @@ export function computeCuStats24h(samples: CuSample[]): {
     sampleCount: pruned.length,
     spanMs: newest - oldest,
   };
+}
+
+function finiteCounter(v: number | undefined): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function hasConnectedRfStats(node: MeshNode): boolean {
+  return (
+    hasLocalStatsData(node) ||
+    (typeof node.channel_utilization === 'number' && Number.isFinite(node.channel_utilization)) ||
+    node.meshcore_local_stats != null
+  );
+}
+
+/**
+ * Compute baseline-adjusted LocalStats counters for the connected node without coercing
+ * absent (`undefined`) counters to `0`, and reset baselines when counters roll over / reboot.
+ */
+function adjustConnectedNodeLocalStats(
+  node: MeshNode,
+  baselines: Map<number, LocalStatsBaseline>,
+  now: number,
+): {
+  adjustedNode: MeshNode;
+  nextBaseline?: LocalStatsBaseline;
+} {
+  if (!hasLocalStatsData(node)) {
+    return { adjustedNode: node };
+  }
+
+  const rxTotal = finiteCounter(node.num_packets_rx);
+  const rxDupe = finiteCounter(node.num_rx_dupe);
+  const rxBad = finiteCounter(node.num_packets_rx_bad);
+
+  let baselineValue = baselines.get(node.node_id);
+  let nextBaseline: LocalStatsBaseline | undefined;
+
+  if (!baselineValue) {
+    baselineValue = {
+      rxTotal: rxTotal ?? 0,
+      rxDupe: rxDupe ?? 0,
+      rxBad: rxBad ?? 0,
+      capturedAt: now,
+    };
+    nextBaseline = baselineValue;
+  } else {
+    const rolledOver =
+      (rxTotal !== undefined && rxTotal < baselineValue.rxTotal) ||
+      (rxDupe !== undefined && rxDupe < baselineValue.rxDupe) ||
+      (rxBad !== undefined && rxBad < baselineValue.rxBad);
+    if (rolledOver) {
+      baselineValue = {
+        rxTotal: 0,
+        rxDupe: 0,
+        rxBad: 0,
+        capturedAt: now,
+      };
+      nextBaseline = baselineValue;
+    } else if (now - baselineValue.capturedAt > LOCAL_STATS_BASELINE_RESET_MS) {
+      baselineValue = {
+        rxTotal: rxTotal ?? 0,
+        rxDupe: rxDupe ?? 0,
+        rxBad: rxBad ?? 0,
+        capturedAt: now,
+      };
+      nextBaseline = baselineValue;
+    }
+  }
+
+  const adjustedNode: MeshNode = {
+    ...node,
+    num_packets_rx:
+      rxTotal !== undefined ? Math.max(0, rxTotal - baselineValue.rxTotal) : undefined,
+    num_rx_dupe: rxDupe !== undefined ? Math.max(0, rxDupe - baselineValue.rxDupe) : undefined,
+    num_packets_rx_bad: rxBad !== undefined ? Math.max(0, rxBad - baselineValue.rxBad) : undefined,
+  };
+  return { adjustedNode, nextBaseline };
 }
 
 const DIAGNOSTIC_ROWS_STORAGE_KEY = 'mesh-client:diagnosticRowsSnapshot';
@@ -288,10 +387,14 @@ function loadForeignLoraSnapshot(): Map<number, Map<string, ForeignLoraDetection
   const now = Date.now();
   const cutoff = now - FOREIGN_LORA_WINDOW_MS;
   const out = new Map<number, Map<string, ForeignLoraDetection>>();
-  for (const [nodeId, pairs] of parsed.entries) {
+  for (const entry of parsed.entries as unknown[]) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [nodeId, pairs] = entry as [unknown, unknown];
     if (typeof nodeId !== 'number' || !Array.isArray(pairs)) continue;
     const bySender = new Map<string, ForeignLoraDetection>();
-    for (const [key, det] of pairs) {
+    for (const pair of pairs as unknown[]) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const [key, det] = pair as [unknown, unknown];
       if (typeof key !== 'string' || !isValidForeignLoraDetection(det)) continue;
       if (det.detectedAt < cutoff) continue;
       if (!isPersistableForeignLoraDetection(det)) continue;
@@ -394,7 +497,9 @@ function loadCuHistorySnapshot(): Map<number, CuSample[]> {
   const now = Date.now();
   const cutoff = now - TWENTY_FOUR_HOURS;
   const out = new Map<number, CuSample[]>();
-  for (const [nodeId, samples] of parsed.entries) {
+  for (const entry of parsed.entries as unknown[]) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [nodeId, samples] = entry as [unknown, unknown];
     if (typeof nodeId !== 'number' || !Array.isArray(samples)) continue;
     const pruned = samples.filter(isValidCuSample).filter((s) => s.t > cutoff);
     if (pruned.length > 0) out.set(nodeId, pruned);
@@ -403,6 +508,9 @@ function loadCuHistorySnapshot(): Map<number, CuSample[]> {
 }
 
 let cuHistoryPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+const MAX_PERSISTED_CU_HISTORY_NODES = 500;
+const MAX_PERSISTED_CU_SAMPLES_PER_NODE = 200;
 
 function schedulePersistCuHistory(getMap: () => Map<number, CuSample[]>): void {
   if (!loadCuHistoryPersistEnabled()) return;
@@ -415,14 +523,27 @@ function schedulePersistCuHistory(getMap: () => Map<number, CuSample[]>): void {
     const entries: CuHistorySnapshot['entries'] = [];
     for (const [nodeId, samples] of map) {
       const pruned = samples.filter((s) => s.t > cutoff);
-      if (pruned.length > 0) entries.push([nodeId, pruned]);
+      if (pruned.length > 0) {
+        entries.push([
+          nodeId,
+          pruned.length > MAX_PERSISTED_CU_SAMPLES_PER_NODE
+            ? pruned.slice(-MAX_PERSISTED_CU_SAMPLES_PER_NODE)
+            : pruned,
+        ]);
+      }
+    }
+    let boundedEntries = entries;
+    if (entries.length > MAX_PERSISTED_CU_HISTORY_NODES) {
+      // Keep the freshest nodes by latest sample timestamp (so long-lived self/active nodes stay).
+      entries.sort((a, b) => (b[1].at(-1)?.t ?? 0) - (a[1].at(-1)?.t ?? 0));
+      boundedEntries = entries.slice(0, MAX_PERSISTED_CU_HISTORY_NODES);
     }
     try {
-      if (entries.length === 0) {
+      if (boundedEntries.length === 0) {
         localStorage.removeItem(CU_HISTORY_STORAGE_KEY);
         return;
       }
-      const payload: CuHistorySnapshot = { v: 1, savedAt: now, entries };
+      const payload: CuHistorySnapshot = { v: 1, savedAt: now, entries: boundedEntries };
       localStorage.setItem(CU_HISTORY_STORAGE_KEY, JSON.stringify(payload));
     } catch (e) {
       console.warn('mcL1392 [diagnosticsStore] persist cuHistory failed ' + errLikeToLogString(e));
@@ -587,7 +708,13 @@ function schedulePersistDiagnosticRows(getRows: () => DiagnosticRow[]): void {
   }, PERSIST_DEBOUNCE_MS);
 }
 
-interface DiagnosticsState {
+export interface NoiseRateSamples {
+  timestamps: number[];
+  /** True when the per-port cap dropped older in-window timestamps (count is a lower bound). */
+  saturated: boolean;
+}
+
+export interface DiagnosticsState {
   /** Routing + RF findings as table rows (replaces anomalies map). */
   diagnosticRows: DiagnosticRow[];
   /** When non-null, rows were restored from disk (savedAt from snapshot) — clear on first live update. */
@@ -599,7 +726,7 @@ interface DiagnosticsState {
   localStatsBaselines: Map<number, LocalStatsBaseline>;
   packetStats: Map<number, { total: number; duplicates: number }>;
   /** Rolling window of timestamps per node per noisy portnum (1h window). Outer key: nodeId, inner key: portnum. */
-  noiseRateStats: Map<number, Map<number, number[]>>;
+  noiseRateStats: Map<number, Map<number, NoiseRateSamples>>;
   packetCache: Map<number, PacketRecord>;
   nodeRedundancy: Map<number, NodeRedundancy>;
   congestionHalosEnabled: boolean;
@@ -665,7 +792,7 @@ interface DiagnosticsState {
   ): void;
   setCongestionHalosEnabled(enabled: boolean): void;
   setAnomalyHalosEnabled(enabled: boolean): void;
-  setAutoTracerouteEnabled(protocol: MeshProtocol, enabled: boolean): void;
+  setAutoTracerouteEnabled(protocol: 'meshtastic' | 'meshcore', enabled: boolean): void;
   setIgnoreMqttEnabled(enabled: boolean): void;
   setNodeMqttIgnored(nodeId: number, ignored: boolean): void;
   /** Reference position for distance checks; untrusted references skip those checks. */
@@ -681,7 +808,7 @@ interface DiagnosticsState {
    */
   distanceOffsetKm: number;
   setDistanceOffsetKm(km: number): void;
-  clearDiagnostics(options?: { preserveForeignLora?: boolean }): void;
+  clearDiagnostics(options?: { preserveForeignLora?: boolean; preserveReticulum?: boolean }): void;
   /** Clear persisted snapshot only (rows unchanged until next analysis). */
   clearDiagnosticRowsSnapshot(): void;
   /** Load MeshCore hop/trace history from database for a node */
@@ -713,7 +840,15 @@ interface DiagnosticsState {
 const diagnosticsDebounce = {
   incrementalAnalysisTimer: null as ReturnType<typeof setTimeout> | null,
   fullReanalysisTimer: null as ReturnType<typeof setTimeout> | null,
-  pendingAnalyses: new Map<number, { node: MeshNode; homeNode: MeshNode | null }>(),
+  pendingAnalyses: new Map<
+    number,
+    {
+      node: MeshNode;
+      homeNode: MeshNode | null;
+      myNodeNum?: number;
+      capabilities?: ProtocolCapabilities;
+    }
+  >(),
 };
 let diagnosticsReanalysisGeneration = 0;
 
@@ -723,16 +858,13 @@ function capDiagnosticsNodeMaps<
     cuHistory: Map<number, CuSample[]>;
     packetStats: Map<number, { total: number; duplicates: number }>;
     pathUpdatedTimestamps: Map<number, number[]>;
+    noiseRateStats: Map<number, Map<number, NoiseRateSamples>>;
   },
 >(maps: T, keepNodeIds: Iterable<number>): T {
   return {
     ...maps,
-    hopHistory: trimMapToMaxSizeKeeping(
-      maps.hopHistory,
-      MAX_DIAGNOSTICS_TRACKED_NODES,
-      keepNodeIds,
-    ),
-    cuHistory: trimMapToMaxSizeKeeping(maps.cuHistory, MAX_DIAGNOSTICS_TRACKED_NODES, keepNodeIds),
+    hopHistory: trimMapToMaxSizeKeeping(maps.hopHistory, MAX_HOP_HISTORY_NODES, keepNodeIds),
+    cuHistory: trimMapToMaxSizeKeeping(maps.cuHistory, MAX_CU_HISTORY_NODES, keepNodeIds),
     packetStats: trimMapToMaxSizeKeeping(
       maps.packetStats,
       MAX_DIAGNOSTICS_TRACKED_NODES,
@@ -740,10 +872,39 @@ function capDiagnosticsNodeMaps<
     ),
     pathUpdatedTimestamps: trimMapToMaxSizeKeeping(
       maps.pathUpdatedTimestamps,
-      MAX_DIAGNOSTICS_TRACKED_NODES,
+      MAX_MESHCORE_DIAGNOSTICS_NODES,
+      keepNodeIds,
+    ),
+    noiseRateStats: trimMapToMaxSizeKeeping(
+      maps.noiseRateStats,
+      MAX_NOISE_RATE_TRACKED_NODES,
       keepNodeIds,
     ),
   };
+}
+
+/**
+ * Drop expired timestamps / empty port maps / empty senders from noiseRateStats.
+ * Exported for unit tests.
+ */
+export function pruneNoiseRateStatsMap(
+  noiseRateStats: Map<number, Map<number, NoiseRateSamples>>,
+  cutoff: number,
+): Map<number, Map<number, NoiseRateSamples>> {
+  const next = new Map<number, Map<number, NoiseRateSamples>>();
+  for (const [nodeId, byPortnum] of noiseRateStats) {
+    const prunedPorts = new Map<number, NoiseRateSamples>();
+    for (const [portnum, samples] of byPortnum) {
+      const inWindow = samples.timestamps.filter((t) => t >= cutoff);
+      const overflowed = inWindow.length > MAX_NOISE_RATE_SAMPLES_PER_PORT;
+      const timestamps = overflowed ? inWindow.slice(-MAX_NOISE_RATE_SAMPLES_PER_PORT) : inWindow;
+      const saturated =
+        overflowed || (samples.saturated && timestamps.length >= MAX_NOISE_RATE_SAMPLES_PER_PORT);
+      if (timestamps.length > 0) prunedPorts.set(portnum, { timestamps, saturated });
+    }
+    if (prunedPorts.size > 0) next.set(nodeId, prunedPorts);
+  }
+  return next;
 }
 
 /** Test-only: clear debounce state to prevent timer leakage across vitest cases. */
@@ -760,21 +921,35 @@ export function resetDiagnosticsDebounceStateForTests(): void {
 }
 
 const NOISE_WINDOW_MS = 60 * 60 * 1000; // 1 hour rolling window
+/** Full-map expiry sweep every N accepted noisy packets (not on every write). */
+export const NOISE_RATE_STATS_GLOBAL_PRUNE_EVERY = 64;
+let noiseRateStatsWritesSinceGlobalPrune = 0;
 
-function getNoiseStatsForNode(
-  noiseRateStats: Map<number, Map<number, number[]>>,
+export function getNoiseStatsForNode(
+  noiseRateStats: Map<number, Map<number, NoiseRateSamples>>,
   nodeId: number,
 ): NoiseStats | null {
   const byPortnum = noiseRateStats.get(nodeId);
   if (!byPortnum || byPortnum.size === 0) return null;
   const cutoff = Date.now() - NOISE_WINDOW_MS;
   const counts: Record<number, number> = {};
-  for (const [portnum, timestamps] of byPortnum) {
-    const inWindow = timestamps.filter((t) => t >= cutoff).length;
-    if (inWindow > 0) counts[portnum] = inWindow;
+  const saturatedPorts: number[] = [];
+  for (const [portnum, samples] of byPortnum) {
+    const inWindow = samples.timestamps.filter((t) => t >= cutoff).length;
+    if (inWindow > 0) {
+      counts[portnum] = inWindow;
+      if (samples.saturated && inWindow >= MAX_NOISE_RATE_SAMPLES_PER_PORT) {
+        saturatedPorts.push(portnum);
+      }
+    }
   }
   if (Object.keys(counts).length === 0) return null;
-  return { nodeId, counts, windowMs: NOISE_WINDOW_MS };
+  return {
+    nodeId,
+    counts,
+    windowMs: NOISE_WINDOW_MS,
+    ...(saturatedPorts.length > 0 ? { saturatedPorts } : {}),
+  };
 }
 
 function loadPersistedBool(key: string): boolean {
@@ -906,7 +1081,11 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
               snr: hopRow.snr,
               rssi: hopRow.rssi,
             });
-            return { meshcoreHopHistory: newMap };
+            return {
+              meshcoreHopHistory: trimMapToMaxSizeKeeping(newMap, MAX_MESHCORE_DIAGNOSTICS_NODES, [
+                nodeId,
+              ]),
+            };
           });
         }
       })
@@ -930,7 +1109,13 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
           set((state) => {
             const newMap = new Map(state.meshcoreTraceHistory);
             newMap.set(nodeId, parsed);
-            return { meshcoreTraceHistory: newMap };
+            return {
+              meshcoreTraceHistory: trimMapToMaxSizeKeeping(
+                newMap,
+                MAX_MESHCORE_DIAGNOSTICS_NODES,
+                [nodeId],
+              ),
+            };
           });
         }
       })
@@ -963,7 +1148,11 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       set((state) => {
         const newMap = new Map(state.meshcoreHopHistory);
         newMap.set(nodeId, { timestamp, hops, snr, rssi });
-        return { meshcoreHopHistory: newMap };
+        return {
+          meshcoreHopHistory: trimMapToMaxSizeKeeping(newMap, MAX_MESHCORE_DIAGNOSTICS_NODES, [
+            nodeId,
+          ]),
+        };
       });
     } catch (e) {
       console.warn(
@@ -1001,7 +1190,11 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         const existing = newMap.get(nodeId) ?? [];
         const updated = [newEntry, ...existing].slice(0, 5);
         newMap.set(nodeId, updated);
-        return { meshcoreTraceHistory: newMap };
+        return {
+          meshcoreTraceHistory: trimMapToMaxSizeKeeping(newMap, MAX_MESHCORE_DIAGNOSTICS_NODES, [
+            nodeId,
+          ]),
+        };
       });
     } catch (e) {
       console.warn(
@@ -1038,23 +1231,44 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
     capabilities?: ProtocolCapabilities,
   ) {
     const now = Date.now();
+    let cuHistoryChanged = false;
     set((state) => {
       // Record hop history (keep last 24h)
       const existing = state.hopHistory.get(node.node_id) ?? [];
       const pruned = existing.filter((p) => p.t > now - TWENTY_FOUR_HOURS);
       if (node.hops_away !== undefined) {
-        pruned.push({ t: now, h: node.hops_away });
+        const last = pruned.at(-1);
+        // Unchanged hop count seen moments ago adds no information; skip to bound growth.
+        const redundant = last?.h === node.hops_away && now - last.t < HOP_HISTORY_MIN_INTERVAL_MS;
+        if (!redundant) pruned.push({ t: now, h: node.hops_away });
+      }
+      if (pruned.length > MAX_HOP_HISTORY_POINTS_PER_NODE) {
+        pruned.splice(0, pruned.length - MAX_HOP_HISTORY_POINTS_PER_NODE);
       }
       const newHopHistory = new Map(state.hopHistory);
       newHopHistory.set(node.node_id, pruned);
 
-      // CU history for spike detection (24h rolling)
-      const newCuHistory = new Map(state.cuHistory);
-      if (node.channel_utilization != null) {
+      // CU history for spike detection (24h rolling); skip unchanged values within min interval
+      // because callers pass merged MeshNode snapshots on non-telemetry packets too.
+      let newCuHistory = state.cuHistory;
+      const finiteCu =
+        typeof node.channel_utilization === 'number' && Number.isFinite(node.channel_utilization)
+          ? node.channel_utilization
+          : null;
+      if (finiteCu !== null) {
         const cuExisting = state.cuHistory.get(node.node_id) ?? [];
-        const cuPruned = cuExisting.filter((s) => s.t > now - TWENTY_FOUR_HOURS);
-        cuPruned.push({ t: now, cu: node.channel_utilization });
-        newCuHistory.set(node.node_id, cuPruned);
+        const lastCu = cuExisting.at(-1);
+        const redundantCu = lastCu?.cu === finiteCu && now - lastCu.t < CU_HISTORY_MIN_INTERVAL_MS;
+        if (!redundantCu) {
+          const cuPruned = cuExisting.filter((s) => s.t > now - TWENTY_FOUR_HOURS);
+          cuPruned.push({ t: now, cu: finiteCu });
+          if (cuPruned.length > MAX_CU_SAMPLES_PER_NODE) {
+            cuPruned.splice(0, cuPruned.length - MAX_CU_SAMPLES_PER_NODE);
+          }
+          newCuHistory = new Map(state.cuHistory);
+          newCuHistory.set(node.node_id, cuPruned);
+          cuHistoryChanged = true;
+        }
       }
 
       // Increment total packet count
@@ -1068,16 +1282,31 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
           cuHistory: newCuHistory,
           packetStats: newPacketStats,
           pathUpdatedTimestamps: state.pathUpdatedTimestamps,
+          noiseRateStats: state.noiseRateStats,
         },
         [node.node_id],
       );
     });
-    if (node.channel_utilization != null) {
+    if (cuHistoryChanged) {
       schedulePersistCuHistory(() => get().cuHistory);
     }
 
-    // Buffer this node for debounced analysis
-    diagnosticsDebounce.pendingAnalyses.set(node.node_id, { node, homeNode });
+    // Buffer this node for debounced analysis (keep per-entry myNodeNum/capabilities so later
+    // remote updates cannot clobber a queued connected-node update). Bound map size under
+    // continuous traffic so debounce resets cannot grow pendingAnalyses without limit.
+    if (
+      !diagnosticsDebounce.pendingAnalyses.has(node.node_id) &&
+      diagnosticsDebounce.pendingAnalyses.size >= MAX_HOP_HISTORY_NODES
+    ) {
+      const oldest = diagnosticsDebounce.pendingAnalyses.keys().next();
+      if (!oldest.done) diagnosticsDebounce.pendingAnalyses.delete(oldest.value);
+    }
+    diagnosticsDebounce.pendingAnalyses.set(node.node_id, {
+      node,
+      homeNode,
+      myNodeNum,
+      capabilities,
+    });
 
     if (diagnosticsDebounce.incrementalAnalysisTimer)
       clearTimeout(diagnosticsDebounce.incrementalAnalysisTimer);
@@ -1092,7 +1321,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         const { distanceMultiplier, hopsThreshold } = getEnvParams(s.envMode);
         for (const [
           nodeId,
-          { node: n, homeNode: pendingHome },
+          { node: n, homeNode: pendingHome, capabilities: entryCapabilities },
         ] of diagnosticsDebounce.pendingAnalyses) {
           const hn = homeNodeForDistanceChecks(pendingHome, s.ourPositionReference);
           const history = s.hopHistory.get(nodeId) ?? [];
@@ -1100,7 +1329,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
           const ignoreMqtt = s.ignoreMqttEnabled || s.mqttIgnoredNodes.has(nodeId);
           const noiseData = getNoiseStatsForNode(s.noiseRateStats, nodeId);
           const traceHistory = s.meshcoreTraceHistory.get(nodeId);
-          const tracePathSnrs = traceHistory?.at(-1)?.pathSnrs;
+          const tracePathSnrs = traceHistory?.[0]?.pathSnrs;
           const pathUpdatedTs = s.pathUpdatedTimestamps.get(nodeId);
           const anomaly = analyzeNode(
             n,
@@ -1111,7 +1340,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
             distanceMultiplier,
             s.distanceOffsetKm,
             hopsThreshold,
-            capabilities,
+            entryCapabilities,
             noiseData,
             tracePathSnrs,
             pathUpdatedTs,
@@ -1121,67 +1350,36 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         }
         let diagnosticRows = replaceRoutingRowsFromMap(s.diagnosticRows, newAnomalies);
         let localStatsBaselines = s.localStatsBaselines;
-        if (myNodeNum != null) {
-          const homeFromPending = diagnosticsDebounce.pendingAnalyses.get(myNodeNum)?.node;
-          if (
-            homeFromPending &&
-            (hasLocalStatsData(homeFromPending) || homeFromPending.channel_utilization != null)
-          ) {
-            const baseline =
-              s.localStatsBaselines.get(myNodeNum) ??
-              (() => {
-                const next = new Map(s.localStatsBaselines);
-                next.set(myNodeNum, {
-                  rxTotal: homeFromPending.num_packets_rx ?? 0,
-                  rxDupe: homeFromPending.num_rx_dupe ?? 0,
-                  rxBad: homeFromPending.num_packets_rx_bad ?? 0,
-                  capturedAt: now,
-                });
-                return {
-                  baseline: next.get(myNodeNum)!,
-                  baselines: next,
-                };
-              })();
-            let baselineValue = 'baseline' in baseline ? baseline.baseline : baseline;
-            let baselinesNext = 'baselines' in baseline ? baseline.baselines : localStatsBaselines;
-            if (now - baselineValue.capturedAt > LOCAL_STATS_BASELINE_RESET_MS) {
-              baselinesNext = new Map(baselinesNext);
-              baselineValue = {
-                rxTotal: homeFromPending.num_packets_rx ?? 0,
-                rxDupe: homeFromPending.num_rx_dupe ?? 0,
-                rxBad: homeFromPending.num_packets_rx_bad ?? 0,
-                capturedAt: now,
-              };
-              baselinesNext.set(myNodeNum, baselineValue);
-            }
-            localStatsBaselines = baselinesNext;
-            const adjustedHomeNode: MeshNode = {
-              ...homeFromPending,
-              num_packets_rx: Math.max(
-                0,
-                (homeFromPending.num_packets_rx ?? 0) - baselineValue.rxTotal,
-              ),
-              num_rx_dupe: Math.max(0, (homeFromPending.num_rx_dupe ?? 0) - baselineValue.rxDupe),
-              num_packets_rx_bad: Math.max(
-                0,
-                (homeFromPending.num_packets_rx_bad ?? 0) - baselineValue.rxBad,
-              ),
-            };
-            const cuStats24h = computeCuStats24h(s.cuHistory.get(myNodeNum) ?? []);
-            const findings = diagnoseConnectedNode(adjustedHomeNode, {
-              cuStats24h: cuStats24h ?? undefined,
-              capabilities,
-            });
-            if (findings.length > 0) {
-              diagnosticRows = replaceRfRowsForNode(diagnosticRows, myNodeNum, findings);
-            } else {
-              diagnosticRows = diagnosticRows.filter(
-                (r) =>
-                  r.kind !== 'rf' ||
-                  r.nodeId !== myNodeNum ||
-                  FOREIGN_LORA_RF_CONDITIONS.has(r.condition),
-              );
-            }
+        for (const [
+          nodeId,
+          { node: pendingNode, myNodeNum: entryMyNodeNum, capabilities: entryCapabilities },
+        ] of diagnosticsDebounce.pendingAnalyses) {
+          if (entryMyNodeNum == null || nodeId !== entryMyNodeNum) continue;
+          if (!hasConnectedRfStats(pendingNode)) continue;
+          const { adjustedNode, nextBaseline } = adjustConnectedNodeLocalStats(
+            pendingNode,
+            localStatsBaselines,
+            now,
+          );
+          if (nextBaseline) {
+            localStatsBaselines = new Map(localStatsBaselines);
+            localStatsBaselines.set(entryMyNodeNum, nextBaseline);
+          }
+          const cuStats24h = computeCuStats24h(s.cuHistory.get(entryMyNodeNum) ?? []);
+          const findings = diagnoseConnectedNode(adjustedNode, {
+            cuStats24h: cuStats24h ?? undefined,
+            capabilities: entryCapabilities,
+          });
+          if (findings.length > 0) {
+            diagnosticRows = replaceRfRowsForNode(diagnosticRows, entryMyNodeNum, findings);
+          } else {
+            diagnosticRows = diagnosticRows.filter(
+              (r) =>
+                r.kind !== 'rf' ||
+                r.nodeId !== entryMyNodeNum ||
+                FOREIGN_LORA_RF_CONDITIONS.has(r.condition) ||
+                isReticulumDiagnosticRow(r),
+            );
           }
         }
         diagnosticRows = pruneDiagnosticRowsByAge(
@@ -1202,7 +1400,11 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       const stats = state.packetStats.get(fromNodeId) ?? { total: 0, duplicates: 0 };
       const newPacketStats = new Map(state.packetStats);
       newPacketStats.set(fromNodeId, { ...stats, duplicates: stats.duplicates + 1 });
-      return { packetStats: newPacketStats };
+      return {
+        packetStats: trimMapToMaxSizeKeeping(newPacketStats, MAX_DIAGNOSTICS_TRACKED_NODES, [
+          fromNodeId,
+        ]),
+      };
     });
   },
 
@@ -1215,27 +1417,46 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       pruned.push(now);
       const next = new Map(state.pathUpdatedTimestamps);
       next.set(nodeId, pruned);
-      return { pathUpdatedTimestamps: next };
+      return {
+        pathUpdatedTimestamps: trimMapToMaxSizeKeeping(next, MAX_MESHCORE_DIAGNOSTICS_NODES, [
+          nodeId,
+        ]),
+      };
     });
   },
 
   recordNoisePort(fromNodeId: number, portnum: number) {
     const noisyPortnumValues: readonly number[] = Object.values(NOISY_PORTNUMS);
-    const isMeshCorePort = portnum === 1001 || portnum === 1002;
+    const isMeshCorePort = (Object.values(MESHCORE_NOISY_PORTS) as readonly number[]).includes(
+      portnum,
+    );
     if (!isMeshCorePort && !noisyPortnumValues.includes(portnum)) return;
     const now = Date.now();
     const cutoff = now - NOISE_WINDOW_MS;
     set((state) => {
-      const byPortnum = state.noiseRateStats.get(fromNodeId) ?? new Map<number, number[]>();
-      const existing = byPortnum.get(portnum) ?? [];
-      // Prune expired entries on write to prevent unbounded growth
-      const pruned = existing.filter((t) => t >= cutoff);
-      pruned.push(now);
+      const byPortnum = state.noiseRateStats.get(fromNodeId) ?? new Map<number, NoiseRateSamples>();
+      const existing = byPortnum.get(portnum) ?? { timestamps: [], saturated: false };
+      // Hot path: filter only this sender+port. getNoiseStatsForNode still filters at read time.
+      let timestamps = existing.timestamps.filter((t) => t >= cutoff);
+      let saturated = existing.saturated && timestamps.length >= MAX_NOISE_RATE_SAMPLES_PER_PORT;
+      timestamps.push(now);
+      if (timestamps.length > MAX_NOISE_RATE_SAMPLES_PER_PORT) {
+        timestamps = timestamps.slice(-MAX_NOISE_RATE_SAMPLES_PER_PORT);
+        saturated = true;
+      }
       const newByPortnum = new Map(byPortnum);
-      newByPortnum.set(portnum, pruned);
-      const newMap = new Map(state.noiseRateStats);
-      newMap.set(fromNodeId, newByPortnum);
-      return { noiseRateStats: newMap };
+      newByPortnum.set(portnum, { timestamps, saturated });
+      let next = new Map(state.noiseRateStats);
+      next.set(fromNodeId, newByPortnum);
+      noiseRateStatsWritesSinceGlobalPrune += 1;
+      if (noiseRateStatsWritesSinceGlobalPrune >= NOISE_RATE_STATS_GLOBAL_PRUNE_EVERY) {
+        noiseRateStatsWritesSinceGlobalPrune = 0;
+        next = pruneNoiseRateStatsMap(next, cutoff);
+      }
+      const noiseRateStats = trimMapToMaxSizeKeeping(next, MAX_NOISE_RATE_TRACKED_NODES, [
+        fromNodeId,
+      ]);
+      return { noiseRateStats };
     });
   },
 
@@ -1283,8 +1504,11 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
         if (d.detectedAt < cutoff) bySender.delete(k);
       }
       pruneForeignLoraBySender(bySender);
+      const boundedBySender = trimMapToMaxSizeKeeping(bySender, MAX_FOREIGN_LORA_SENDERS_PER_NODE, [
+        senderKey,
+      ]);
       const next = new Map(state.foreignLoraDetections);
-      next.set(nodeId, bySender);
+      next.set(nodeId, boundedBySender);
       return { foreignLoraDetections: next };
     });
 
@@ -1296,7 +1520,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       const meshcoreRfCooldown = `${nodeId}:meshcore-rf`;
       const lastRfUpdate = rfRowCooldowns.get(meshcoreRfCooldown) ?? 0;
       if (now - lastRfUpdate >= 5 * 60 * 1000) {
-        rfRowCooldowns.set(meshcoreRfCooldown, now);
+        setWithMaxSize(rfRowCooldowns, meshcoreRfCooldown, now, MAX_RF_ROW_COOLDOWNS);
         const extraRows: RfDiagnosticRow[] = [];
         if (meshcoreRateCounter.getRate() > 5) {
           extraRows.push({
@@ -1333,7 +1557,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
     const cooldownKey = `${nodeId}:${packetClass}`;
     const lastUpdate = rfRowCooldowns.get(cooldownKey) ?? 0;
     if (now - lastUpdate < 5 * 60 * 1000) return;
-    rfRowCooldowns.set(cooldownKey, now);
+    setWithMaxSize(rfRowCooldowns, cooldownKey, now, MAX_RF_ROW_COOLDOWNS);
 
     // Build cause text
     const nodes = getNodes?.();
@@ -1407,14 +1631,22 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       if (!existing || now - existing.firstSeen > FIFTEEN_MIN) {
         record = { packetId, fromNodeId, firstSeen: now, lastSeen: now, paths: [path] };
       } else {
-        record = { ...existing, lastSeen: now, paths: [...existing.paths, path] };
+        const paths = [...existing.paths, path];
+        if (paths.length > MAX_PATHS_PER_CACHED_PACKET) {
+          paths.splice(0, paths.length - MAX_PATHS_PER_CACHED_PACKET);
+        }
+        record = { ...existing, lastSeen: now, paths };
       }
       newPacketCache.set(packetId, record);
 
-      // Periodic TTL cleanup when cache gets large
-      if (newPacketCache.size > 2000) {
-        for (const [id, rec] of newPacketCache) {
-          if (now - rec.firstSeen > FIFTEEN_MIN) newPacketCache.delete(id);
+      // Periodic TTL cleanup when cache gets large, plus hard ceiling for high packet rates.
+      let boundedPacketCache = newPacketCache;
+      if (boundedPacketCache.size > 2000) {
+        for (const [id, rec] of boundedPacketCache) {
+          if (now - rec.firstSeen > FIFTEEN_MIN) boundedPacketCache.delete(id);
+        }
+        if (boundedPacketCache.size > MAX_PACKET_CACHE_ENTRIES) {
+          boundedPacketCache = trimMapToMaxSize(boundedPacketCache, MAX_PACKET_CACHE_ENTRIES);
         }
       }
 
@@ -1429,8 +1661,13 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
 
       const newNodeRedundancy = new Map(state.nodeRedundancy);
       newNodeRedundancy.set(fromNodeId, { maxPaths, score, recentPackets });
+      const boundedNodeRedundancy = trimMapToMaxSizeKeeping(
+        newNodeRedundancy,
+        MAX_NODE_REDUNDANCY_NODES,
+        [fromNodeId],
+      );
 
-      return { packetCache: newPacketCache, nodeRedundancy: newNodeRedundancy };
+      return { packetCache: boundedPacketCache, nodeRedundancy: boundedNodeRedundancy };
     });
   },
 
@@ -1495,61 +1732,9 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
 
       const finishAfterRouting = () => {
         if (generation !== diagnosticsReanalysisGeneration) return;
-        let diagnosticRows = replaceRoutingRowsFromMap(state.diagnosticRows, newAnomalies);
         const preserveRestoredRf = restoredAt != null;
         const selfNode = nodes.get(myNodeNum);
-        if (selfNode && (hasLocalStatsData(selfNode) || selfNode.channel_utilization != null)) {
-          const baseline =
-            state.localStatsBaselines.get(myNodeNum) ??
-            (() => {
-              const next = new Map(state.localStatsBaselines);
-              next.set(myNodeNum, {
-                rxTotal: selfNode.num_packets_rx ?? 0,
-                rxDupe: selfNode.num_rx_dupe ?? 0,
-                rxBad: selfNode.num_packets_rx_bad ?? 0,
-                capturedAt: Date.now(),
-              });
-              set({ localStatsBaselines: next });
-              return next.get(myNodeNum)!;
-            })();
-          let baselineValue = baseline;
-          if (Date.now() - baselineValue.capturedAt > LOCAL_STATS_BASELINE_RESET_MS) {
-            const refreshed = {
-              rxTotal: selfNode.num_packets_rx ?? 0,
-              rxDupe: selfNode.num_rx_dupe ?? 0,
-              rxBad: selfNode.num_packets_rx_bad ?? 0,
-              capturedAt: Date.now(),
-            };
-            baselineValue = refreshed;
-            const nextBaselines = new Map(state.localStatsBaselines);
-            nextBaselines.set(myNodeNum, refreshed);
-            set({ localStatsBaselines: nextBaselines });
-          }
-          const adjustedSelfNode: MeshNode = {
-            ...selfNode,
-            num_packets_rx: Math.max(0, (selfNode.num_packets_rx ?? 0) - baselineValue.rxTotal),
-            num_rx_dupe: Math.max(0, (selfNode.num_rx_dupe ?? 0) - baselineValue.rxDupe),
-            num_packets_rx_bad: Math.max(
-              0,
-              (selfNode.num_packets_rx_bad ?? 0) - baselineValue.rxBad,
-            ),
-          };
-          const cuStats24h = get().getCuStats24h(myNodeNum);
-          const findings = diagnoseConnectedNode(adjustedSelfNode, {
-            cuStats24h: cuStats24h ?? undefined,
-            capabilities,
-          });
-          if (findings.length > 0) {
-            diagnosticRows = replaceRfRowsForNode(diagnosticRows, myNodeNum, findings);
-          } else if (!preserveRestoredRf) {
-            diagnosticRows = diagnosticRows.filter(
-              (r) =>
-                r.kind !== 'rf' ||
-                r.nodeId !== myNodeNum ||
-                FOREIGN_LORA_RF_CONDITIONS.has(r.condition),
-            );
-          }
-        }
+        const remoteRfFindings = new Map<number, ReturnType<typeof diagnoseOtherNode>>();
         runDiagnosticsInChunks(
           remoteEntries,
           DIAGNOSTICS_REANALYSIS_CHUNK_SIZE,
@@ -1559,27 +1744,58 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
               cuStats24h: cuStats24h ?? undefined,
               capabilities,
             });
-            if (findings && findings.length > 0) {
-              diagnosticRows = replaceRfRowsForNode(diagnosticRows, nodeId, findings);
-            } else if (!preserveRestoredRf) {
-              diagnosticRows = diagnosticRows.filter(
-                (r) =>
-                  r.kind !== 'rf' ||
-                  r.nodeId !== nodeId ||
-                  FOREIGN_LORA_RF_CONDITIONS.has(r.condition),
-              );
-            }
+            remoteRfFindings.set(nodeId, findings);
           },
           () => {
             if (generation !== diagnosticsReanalysisGeneration) return;
             const now = Date.now();
-            diagnosticRows = pruneDiagnosticRowsByAge(
-              diagnosticRows,
-              now,
-              loadRoutingDiagnosticMaxAgeMs(),
-              DEFAULT_RF_DIAGNOSTIC_MAX_AGE_MS,
-            );
-            set({ diagnosticRows, diagnosticRowsRestoredAt: null });
+            set((latest) => {
+              let diagnosticRows = replaceRoutingRowsFromMap(latest.diagnosticRows, newAnomalies);
+              let localStatsBaselines = latest.localStatsBaselines;
+              if (selfNode && hasConnectedRfStats(selfNode)) {
+                const { adjustedNode, nextBaseline } = adjustConnectedNodeLocalStats(
+                  selfNode,
+                  localStatsBaselines,
+                  now,
+                );
+                if (nextBaseline) {
+                  localStatsBaselines = new Map(localStatsBaselines);
+                  localStatsBaselines.set(myNodeNum, nextBaseline);
+                }
+                const cuStats24h = computeCuStats24h(latest.cuHistory.get(myNodeNum) ?? []);
+                const findings = diagnoseConnectedNode(adjustedNode, {
+                  cuStats24h: cuStats24h ?? undefined,
+                  capabilities,
+                });
+                if (findings.length > 0) {
+                  diagnosticRows = replaceRfRowsForNode(diagnosticRows, myNodeNum, findings);
+                } else if (!preserveRestoredRf) {
+                  diagnosticRows = diagnosticRows.filter(
+                    (r) =>
+                      r.kind !== 'rf' ||
+                      r.nodeId !== myNodeNum ||
+                      FOREIGN_LORA_RF_CONDITIONS.has(r.condition) ||
+                      isReticulumDiagnosticRow(r),
+                  );
+                }
+              }
+              diagnosticRows = replaceRfRowsForNodes(
+                diagnosticRows,
+                remoteRfFindings,
+                preserveRestoredRf,
+              );
+              diagnosticRows = pruneDiagnosticRowsByAge(
+                diagnosticRows,
+                now,
+                loadRoutingDiagnosticMaxAgeMs(),
+                DEFAULT_RF_DIAGNOSTIC_MAX_AGE_MS,
+              );
+              return {
+                diagnosticRows,
+                diagnosticRowsRestoredAt: null,
+                localStatsBaselines,
+              };
+            });
             schedulePersistDiagnosticRows(() => get().diagnosticRows);
           },
         );
@@ -1593,7 +1809,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
           hopHistory: state.hopHistory.get(nodeId) ?? [],
           ignoreMqtt: state.ignoreMqttEnabled || state.mqttIgnoredNodes.has(nodeId),
           noiseStats: getNoiseStatsForNode(state.noiseRateStats, nodeId),
-          tracePathSnrs: state.meshcoreTraceHistory.get(nodeId)?.at(-1)?.pathSnrs,
+          tracePathSnrs: state.meshcoreTraceHistory.get(nodeId)?.[0]?.pathSnrs,
           pathUpdatedTimestamps: state.pathUpdatedTimestamps.get(nodeId),
         }));
 
@@ -1613,7 +1829,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
               hopsThreshold,
               capabilities,
               getNoiseStatsForNode(state.noiseRateStats, nodeId),
-              state.meshcoreTraceHistory.get(nodeId)?.at(-1)?.pathSnrs,
+              state.meshcoreTraceHistory.get(nodeId)?.[0]?.pathSnrs,
               state.pathUpdatedTimestamps.get(nodeId),
             );
             if (anomaly) newAnomalies.set(nodeId, anomaly);
@@ -1674,21 +1890,26 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
     set({ anomalyHalosEnabled: enabled });
   },
 
-  setAutoTracerouteEnabled(protocol: MeshProtocol, enabled: boolean) {
-    if (protocol === 'meshcore') {
-      mergeAppSetting(
-        'autoTracerouteEnabledMeshcore',
-        enabled,
-        'diagnosticsStore setAutoTracerouteEnabled meshcore',
-      );
-      set({ autoTracerouteEnabledMeshcore: enabled });
-    } else {
-      mergeAppSetting(
-        'autoTracerouteEnabledMeshtastic',
-        enabled,
-        'diagnosticsStore setAutoTracerouteEnabled meshtastic',
-      );
-      set({ autoTracerouteEnabledMeshtastic: enabled });
+  setAutoTracerouteEnabled(protocol: 'meshtastic' | 'meshcore', enabled: boolean) {
+    switch (protocol) {
+      case 'meshcore':
+        mergeAppSetting(
+          'autoTracerouteEnabledMeshcore',
+          enabled,
+          'diagnosticsStore setAutoTracerouteEnabled meshcore',
+        );
+        set({ autoTracerouteEnabledMeshcore: enabled });
+        return;
+      case 'meshtastic':
+        mergeAppSetting(
+          'autoTracerouteEnabledMeshtastic',
+          enabled,
+          'diagnosticsStore setAutoTracerouteEnabled meshtastic',
+        );
+        set({ autoTracerouteEnabledMeshtastic: enabled });
+        return;
+      default:
+        return;
     }
   },
 
@@ -1765,6 +1986,7 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
 
   clearDiagnostics(options) {
     const preserveForeignLora = options?.preserveForeignLora === true;
+    const preserveReticulum = options?.preserveReticulum ?? preserveForeignLora;
     // Invalidate in-flight reanalysis so worker/chunked results cannot restore cleared rows.
     diagnosticsReanalysisGeneration += 1;
     if (diagnosticsDebounce.incrementalAnalysisTimer)
@@ -1782,23 +2004,34 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       clearPersistedForeignLoraSnapshot();
     }
     rfRowCooldowns.clear();
-    const foreignLoraDetections = preserveForeignLora
-      ? get().foreignLoraDetections
-      : new Map<number, Map<string, ForeignLoraDetection>>();
-    set({
-      diagnosticRows: [],
-      diagnosticRowsRestoredAt: null,
-      hopHistory: new Map(),
-      cuHistory: new Map(),
-      localStatsBaselines: new Map(),
-      packetStats: new Map(),
-      packetCache: new Map(),
-      nodeRedundancy: new Map(),
-      foreignLoraDetections,
-      meshcoreHopHistory: new Map(),
-      meshcoreTraceHistory: new Map(),
-      pathUpdatedTimestamps: new Map(),
+    noiseRateStatsWritesSinceGlobalPrune = 0;
+    let remainingRows: DiagnosticRow[] = [];
+    set((state) => {
+      remainingRows = preserveReticulum
+        ? state.diagnosticRows.filter(isReticulumDiagnosticRow)
+        : [];
+      const foreignLoraDetections = preserveForeignLora
+        ? state.foreignLoraDetections
+        : new Map<number, Map<string, ForeignLoraDetection>>();
+      return {
+        diagnosticRows: remainingRows,
+        diagnosticRowsRestoredAt: null,
+        hopHistory: new Map(),
+        cuHistory: new Map(),
+        localStatsBaselines: new Map(),
+        packetStats: new Map(),
+        packetCache: new Map(),
+        nodeRedundancy: new Map(),
+        foreignLoraDetections,
+        meshcoreHopHistory: new Map(),
+        meshcoreTraceHistory: new Map(),
+        pathUpdatedTimestamps: new Map(),
+        noiseRateStats: new Map(),
+      };
     });
+    if (remainingRows.length > 0) {
+      schedulePersistDiagnosticRows(() => get().diagnosticRows);
+    }
   },
 
   migrateForeignLoraFromZero(toNodeId: number) {
@@ -1808,13 +2041,24 @@ export const useDiagnosticsStore = create<DiagnosticsState>((set, get) => ({
       if (!bySenderAtZero) return state;
       const nextDetections = new Map(state.foreignLoraDetections);
       nextDetections.delete(0);
-      nextDetections.set(toNodeId, new Map(bySenderAtZero));
-      const diagnosticRows = state.diagnosticRows.map((r) => {
-        if (r.kind === 'rf' && r.nodeId === 0 && FOREIGN_LORA_RF_CONDITIONS.has(r.condition)) {
-          return { ...r, nodeId: toNodeId, id: rfRowId(toNodeId, r.condition) };
+      const mergedAtTarget = new Map(nextDetections.get(toNodeId) ?? []);
+      for (const [key, detection] of bySenderAtZero) {
+        const existing = mergedAtTarget.get(key);
+        if (!existing || detection.detectedAt >= existing.detectedAt) {
+          mergedAtTarget.set(key, detection);
         }
-        return r;
-      });
+      }
+      nextDetections.set(toNodeId, mergedAtTarget);
+      const rowsById = new Map<string, DiagnosticRow>();
+      for (const r of state.diagnosticRows) {
+        const row =
+          r.kind === 'rf' && r.nodeId === 0 && FOREIGN_LORA_RF_CONDITIONS.has(r.condition)
+            ? { ...r, nodeId: toNodeId, id: rfRowId(toNodeId, r.condition) }
+            : r;
+        const existing = rowsById.get(row.id);
+        if (!existing || row.detectedAt > existing.detectedAt) rowsById.set(row.id, row);
+      }
+      const diagnosticRows = [...rowsById.values()];
       schedulePersistDiagnosticRows(() => get().diagnosticRows);
       return { foreignLoraDetections: nextDetections, diagnosticRows };
     });

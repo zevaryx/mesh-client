@@ -16,7 +16,9 @@ import {
   setRrcHubDisconnectSuppressed,
 } from '@/renderer/lib/rrcHubDisconnectSuppress';
 import { saveRrcHubAutoJoin } from '@/renderer/lib/rrcHubPrefs';
+import { toggleRrcAutoJoinRoom } from '@/renderer/lib/rrcRoomPrefs';
 import { useRrcSessionStore } from '@/renderer/stores/rrcSessionStore';
+import type { RrcHubStatus } from '@/shared/rrcHub-types';
 import { MS_PER_SECOND } from '@/shared/timeConstants';
 
 import {
@@ -45,6 +47,7 @@ describe('runRrcHubAutoConnectBatch', () => {
       focusedHubHash: null,
     });
     vi.mocked(window.electronAPI.reticulum.rrc.connect).mockResolvedValue({ ok: true });
+    vi.mocked(window.electronAPI.reticulum.rrcHub.getStatus).mockResolvedValue({ ok: true });
     vi.spyOn(sidecarReads, 'isReticulumRnsLiveReady').mockResolvedValue(true);
     vi.spyOn(transportReady, 'probeReticulumRrcTransportReady').mockResolvedValue({ ready: true });
     vi.spyOn(pathReady, 'probeReticulumRrcPathReady').mockResolvedValue({
@@ -76,6 +79,48 @@ describe('runRrcHubAutoConnectBatch', () => {
     saveRrcHubAutoJoin([HUB]);
     await runRrcHubAutoConnectBatch('tester');
     expect(window.electronAPI.reticulum.rrc.connect).not.toHaveBeenCalled();
+  });
+
+  it('connects to a running locally hosted hub without transport or path probes', async () => {
+    vi.mocked(window.electronAPI.reticulum.rrcHub.getStatus).mockResolvedValue({
+      ok: true,
+      hub: { destination_hash: HUB, running: true } as unknown as RrcHubStatus,
+    });
+    vi.spyOn(transportReady, 'probeReticulumRrcTransportReady').mockResolvedValue({
+      ready: false,
+      reason: 'no_online_egress',
+    });
+    const pathProbe = vi.spyOn(pathReady, 'probeReticulumRrcPathReady');
+    saveRrcHubAutoJoin([HUB]);
+    await runRrcHubAutoConnectBatch('tester');
+
+    expect(window.electronAPI.reticulum.rrc.connect).toHaveBeenCalledWith({
+      dest_hash: HUB,
+      nickname: 'tester',
+    });
+    expect(transportReady.probeReticulumRrcTransportReady).not.toHaveBeenCalled();
+    expect(pathProbe).not.toHaveBeenCalled();
+  });
+
+  it('defers hosted-hub auto-join until the local hub is running', async () => {
+    const getStatus = vi.mocked(window.electronAPI.reticulum.rrcHub.getStatus);
+    getStatus.mockResolvedValue({
+      ok: true,
+      hub: { destination_hash: HUB, running: false } as unknown as RrcHubStatus,
+    });
+    saveRrcHubAutoJoin([HUB]);
+    await runRrcHubAutoConnectBatch('tester');
+    expect(window.electronAPI.reticulum.rrc.connect).not.toHaveBeenCalled();
+
+    getStatus.mockResolvedValue({
+      ok: true,
+      hub: { destination_hash: HUB, running: true } as unknown as RrcHubStatus,
+    });
+    await runRrcHubAutoConnectBatch('tester');
+    expect(window.electronAPI.reticulum.rrc.connect).toHaveBeenCalledWith({
+      dest_hash: HUB,
+      nickname: 'tester',
+    });
   });
 
   it('no-ops when hub path is not ready yet', async () => {
@@ -191,6 +236,7 @@ describe('useRrcStartupAutoConnect poll timing', () => {
       source: 'passive',
     });
     vi.mocked(window.electronAPI.reticulum.rrc.connect).mockResolvedValue({ ok: true });
+    vi.mocked(window.electronAPI.reticulum.rrcHub.getStatus).mockResolvedValue({ ok: true });
   });
 
   afterEach(() => {
@@ -253,6 +299,105 @@ describe('useRrcStartupAutoConnect poll timing', () => {
     });
     await flushMicrotasks();
     expect(window.electronAPI.reticulum.rrc.connect).not.toHaveBeenCalled();
+  });
+
+  it('retries a failed room auto-join on the next existing poll', async () => {
+    toggleRrcAutoJoinRoom(HUB, 'lobby');
+    let resolveJoin: (value: { ok: boolean; error?: string }) => void = () => {};
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveJoin = resolve;
+        }),
+    );
+    useRrcSessionStore.getState().applyStatus('active', HUB);
+    renderHook(() => {
+      useRrcStartupAutoConnect();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledWith({
+      hub_dest_hash: HUB,
+      room: 'lobby',
+    });
+
+    await act(async () => {
+      resolveJoin({ ok: false, error: 'not ready' });
+      await Promise.resolve();
+    });
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockResolvedValue({ ok: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RRC_AUTO_CONNECT_STEADY_MS);
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not rejoin when /list changes the room spelling', async () => {
+    toggleRrcAutoJoinRoom(HUB, 'lobby');
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockResolvedValue({ ok: true });
+    useRrcSessionStore.getState().applyStatus('active', HUB);
+    renderHook(() => {
+      useRrcStartupAutoConnect();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledWith({
+      hub_dest_hash: HUB,
+      room: 'lobby',
+    });
+
+    await act(async () => {
+      useRrcSessionStore.getState().setListedRooms([{ name: '#lobby' }], HUB);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries only the room whose auto-join failed', async () => {
+    toggleRrcAutoJoinRoom(HUB, 'lobby');
+    toggleRrcAutoJoinRoom(HUB, 'ops');
+    const pending: ((value: { ok: boolean; error?: string }) => void)[] = [];
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockImplementation(
+      (args) =>
+        new Promise((resolve) => {
+          if (args && typeof args === 'object' && 'room' in args && args.room === 'ops') {
+            pending.push(resolve);
+            return;
+          }
+          resolve({ ok: true });
+        }),
+    );
+    useRrcSessionStore.getState().applyStatus('active', HUB);
+    renderHook(() => {
+      useRrcStartupAutoConnect();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      for (const resolve of pending) resolve({ ok: false, error: 'not ready' });
+      await Promise.resolve();
+    });
+
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockClear();
+    vi.mocked(window.electronAPI.reticulum.rrc.join).mockResolvedValue({ ok: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RRC_AUTO_CONNECT_STEADY_MS);
+    });
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledTimes(1);
+    expect(window.electronAPI.reticulum.rrc.join).toHaveBeenCalledWith({
+      hub_dest_hash: HUB,
+      room: 'ops',
+    });
   });
 
   it('does not start a batch when unmounted while status await is pending', async () => {

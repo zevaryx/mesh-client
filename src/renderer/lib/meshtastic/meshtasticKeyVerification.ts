@@ -36,10 +36,10 @@ const KeyVerificationSchema = (
 ).KeyVerificationSchema;
 
 /** First firmware release that ships `KeyVerificationModule` (admin tag 67). */
-export const MESHTASTIC_KEY_VERIFICATION_MIN_FIRMWARE = { major: 2, minor: 7 } as const;
+const MESHTASTIC_KEY_VERIFICATION_MIN_FIRMWARE = { major: 2, minor: 7 } as const;
 
 /** Firmware security numbers are 1..999999 (six digits, zero-padded for display). */
-export const KEY_VERIFICATION_SECURITY_NUMBER_MAX = 999_999;
+const KEY_VERIFICATION_SECURITY_NUMBER_MAX = 999_999;
 
 /**
  * True when the firmware string (e.g. `2.7.15.abc1234`) is at least 2.7.
@@ -137,6 +137,7 @@ export function buildKeyVerificationAdminToRadioBytes(params: {
   const adminMsg = create(Admin.AdminMessageSchema, {
     payloadVariant: {
       case: 'keyVerification',
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Meshtastic AdminMessage marks one payloadVariant arm deprecated; this case is not it and typescript-eslint 8.74 cannot narrow by case
       value: {
         messageType: adminMessageType(request.type),
         remoteNodenum: request.remoteNodeNum >>> 0,

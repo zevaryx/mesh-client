@@ -93,7 +93,7 @@ export function seedDurableRendererSettings(
       if (databaseKey === DURABLE_RENDERER_STORAGE_KEYS.preferences) {
         const existing = db
           .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-          .get(databaseKey) as { value: string } | undefined;
+          .get<{ value: string }>(databaseKey);
         if (
           hasEstablishedRendererPreferenceValues(value) &&
           !isExplicitResetPreferenceBaseline(existing?.value)
@@ -145,6 +145,15 @@ export function resetDurableRendererData(db: NodeSqliteDB): void {
       db.prepareOnce(
         'INSERT OR REPLACE INTO emergency_incident_storage (id, initialized) VALUES (1, 1)',
       ).run();
+      // Radio diagnostics may not exist yet on a fresh profile; any other SQLite failure must
+      // abort the reset so restart recovery retries the whole operation.
+      for (const table of ['radio_health_samples', 'link_test_runs'] as const) {
+        try {
+          db.prepareOnce(`DELETE FROM ${table}`).run();
+        } catch (err: unknown) {
+          if (!/no such table/i.test(err instanceof Error ? err.message : String(err))) throw err;
+        }
+      }
     })();
   });
 }

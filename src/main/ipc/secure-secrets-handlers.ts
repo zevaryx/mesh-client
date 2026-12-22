@@ -16,8 +16,8 @@ export interface SecureSecretsIpcDeps {
   getDatabase: () => NodeSqliteDB;
 }
 
-/** Register every `secureSecrets:*` handler. Channel name literals keep check:ipc-contract aligned. */
-export function registerSecureSecretsIpcHandlers(deps: SecureSecretsIpcDeps): void {
+/** Register every `secureSecrets:*` handler; returns the store for main-process users. Channel name literals keep check:ipc-contract aligned. */
+export function registerSecureSecretsIpcHandlers(deps: SecureSecretsIpcDeps): SecureSecretStore {
   /** Typed secure-secret operations — max 120 / 60s for startup hydration and migrations. */
   const secureSecretIpcRateLimit = createIpcRateLimiter({
     max: 120,
@@ -79,4 +79,5 @@ export function registerSecureSecretsIpcHandlers(deps: SecureSecretsIpcDeps): vo
       return secureSecretStore.migrateLegacyBackupCiphertext(protocol, id, format, ciphertext);
     },
   );
+  return secureSecretStore;
 }

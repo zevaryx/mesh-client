@@ -4,10 +4,16 @@ import fs from 'fs';
 import path from 'path';
 
 import { formatBuildInfoLogFragment } from '../shared/buildInfo';
+import {
+  type ConnectionDebugCaptureStatus,
+  isConnectionDebugCaptureActive,
+  isConnectionLogLine,
+} from '../shared/connectionDebugCapture';
 import type { LogEntry } from '../shared/electron-api.types';
 import { formatLogFileTimestamp } from '../shared/formatLogTimestamp';
 import { resolveLogProtocolFromChannel } from '../shared/logProtocolChannelResolve';
 import type { MeshProtocol } from '../shared/meshProtocol';
+import { getLogLineInterest } from './logLineInterest';
 import { resolveOsReleaseTag } from './osReleaseTag';
 import {
   sanitizeForConsoleEcho,
@@ -104,6 +110,33 @@ function isVerboseOnlyLevel(level: LogLevel): boolean {
   return level === 'debug' || level === 'info' || level === 'log';
 }
 
+/**
+ * Connection-only debug capture window (see `src/shared/connectionDebugCapture.ts`). While open,
+ * debug/info lines from connection sources are persisted even though `verboseLogging` is off.
+ * Auto-reverts when the deadline passes; nothing is changed for other lines.
+ */
+let connectionDebugCaptureUntilMs = 0;
+let connectionDebugCaptureStartedMs = 0;
+let connectionDebugLinesCaptured = 0;
+
+/** Opens (or extends) the capture window. Returns the deadline in epoch ms. */
+export function startConnectionDebugCapture(durationMs: number, nowMs = Date.now()): number {
+  connectionDebugCaptureStartedMs = nowMs;
+  connectionDebugCaptureUntilMs = nowMs + durationMs;
+  connectionDebugLinesCaptured = 0;
+  return connectionDebugCaptureUntilMs;
+}
+
+export function getConnectionDebugCaptureStatus(nowMs = Date.now()): ConnectionDebugCaptureStatus {
+  const active = isConnectionDebugCaptureActive(connectionDebugCaptureUntilMs, nowMs);
+  return {
+    active,
+    startedAtMs: connectionDebugCaptureStartedMs > 0 ? connectionDebugCaptureStartedMs : null,
+    untilMs: connectionDebugCaptureStartedMs > 0 ? connectionDebugCaptureUntilMs : null,
+    linesCaptured: connectionDebugLinesCaptured,
+  };
+}
+
 /** Packaged launch smokes read these from mesh-client.log even when verbose logging is off. */
 function isAlwaysPersistedLogMessage(message: string): boolean {
   return message.includes('[Startup] renderer loaded:');
@@ -130,20 +163,20 @@ export function initLogFile(): void {
   recentEntries.length = 0;
   const p = getLogFilePath();
   const backup = path.join(path.dirname(p), LOG_BACKUP_FILENAME);
-  /** When true, prior session bytes remain on `p` after a failed promote+restore — do not wipe. */
+  /** When true, prior session bytes remain on `p` after a failed preserve — do not wipe. */
   let skipFreshTruncate = false;
   try {
-    if (fs.existsSync(p)) {
-      const { size } = fs.statSync(p);
+    const stat = fs.statSync(p, { throwIfNoEntry: false });
+    if (stat) {
+      const { size } = stat;
       if (size > 0) {
         // Rename current → temp first so a failed replace cannot leave us with neither
         // current nor prior backup.
         const staging = `${backup}.staging-${process.pid}-${Date.now()}`;
         fs.renameSync(p, staging);
         try {
-          if (fs.existsSync(backup)) {
-            fs.unlinkSync(backup);
-          }
+          // force:true ignores ENOENT, avoiding an existsSync-then-unlink race.
+          fs.rmSync(backup, { force: true });
           fs.renameSync(staging, backup);
         } catch (e) {
           debugLogService('[log-service] initLogFile promote staging backup failed', e);
@@ -159,6 +192,8 @@ export function initLogFile(): void {
       }
     }
   } catch (e) {
+    // Stat or the first rename failed: whatever is on `p` may be the prior session log.
+    skipFreshTruncate = true;
     debugLogService('[log-service] initLogFile preserve previous session failed', e);
   }
   if (!skipFreshTruncate) {
@@ -169,7 +204,7 @@ export function initLogFile(): void {
     }
   } else {
     console.debug(
-      '[log-service] initLogFile skipped truncate; prior session log restored on current path',
+      '[log-service] initLogFile skipped truncate; prior session log preserved on current path',
     );
   }
   flushPendingBuffer();
@@ -240,6 +275,9 @@ export function getRecentLines(): LogEntry[] {
   return recentEntries.slice();
 }
 
+/** Re-entrancy guard preventing recursive appendLine calls from internal rotation/error paths. */
+let internalLogInProgress = false;
+
 /**
  * Append one log line to the on-disk log and to the renderer. Every message is passed through
  * {@link sanitizeLogMessage} first so renderer IPC, stdout/stderr hooks, and main console
@@ -252,23 +290,29 @@ export function appendLine(
   message: string,
   protocol?: MeshProtocol,
 ): void {
-  if (
-    isVerboseOnlyLevel(level) &&
-    !verboseLoggingEnabled &&
-    !isAlwaysPersistedLogMessage(message)
-  ) {
-    return;
+  if (internalLogInProgress) return;
+  const ts = Date.now();
+  // Decide on the raw text before sanitizing, so dropped debug/info lines cost nothing extra.
+  let inConnectionCapture = false;
+  if (isVerboseOnlyLevel(level) && !verboseLoggingEnabled) {
+    inConnectionCapture =
+      isConnectionDebugCaptureActive(connectionDebugCaptureUntilMs, ts) &&
+      isConnectionLogLine(source, message);
+    if (!inConnectionCapture && !isAlwaysPersistedLogMessage(message)) return;
   }
+  if (inConnectionCapture) connectionDebugLinesCaptured += 1;
   message = sanitizeLogMessage(message);
   // Source is embedded in the log line; sanitize so the whole line is control-char-free.
   source = sanitizeLogMessage(source);
   const resolved = protocol ?? resolveLogProtocolFromChannel({ source, message });
-  const ts = Date.now();
   pushRecent(ts, level, source, message, resolved);
   const line = formatLine(ts, level, source, message, resolved);
 
   if (!logFilePath) {
     pendingBuffer.push(line);
+    if (pendingBuffer.length > RECENT_MAX) {
+      pendingBuffer.splice(0, pendingBuffer.length - RECENT_MAX);
+    }
     broadcastLine(ts, level, source, message, resolved);
     return;
   }
@@ -279,14 +323,19 @@ export function appendLine(
       () => fs.promises.appendFile(getLogFilePath(), sanitizeLogPayloadForDisk(line), 'utf8'), // codeql[js/http-to-file-access] -- skip; sanitizeLogPayloadForDisk
     )
     .catch((e: unknown) => {
-      debugLogService('[log-service] appendFile failed, retry writeFileSync', e);
+      internalLogInProgress = true;
       try {
-        fs.writeFileSync(getLogFilePath(), sanitizeLogPayloadForDisk(line), {
-          // codeql[js/http-to-file-access] -- skip; sanitizeLogPayloadForDisk
-          encoding: 'utf8',
-        });
-      } catch (e2) {
-        debugLogService('[log-service] writeFileSync retry failed', e2);
+        debugLogService('[log-service] appendFile failed, retry appendFileSync', e);
+        try {
+          fs.appendFileSync(getLogFilePath(), sanitizeLogPayloadForDisk(line), {
+            // codeql[js/http-to-file-access] -- skip; sanitizeLogPayloadForDisk
+            encoding: 'utf8',
+          });
+        } catch (e2) {
+          debugLogService('[log-service] appendFileSync retry failed', e2);
+        }
+      } finally {
+        internalLogInProgress = false;
       }
     });
 
@@ -302,11 +351,16 @@ async function rotateLogIfNeeded(): Promise<void> {
       await fs.promises.rename(p, backup);
     }
   } catch (e: unknown) {
-    console.debug(
-      '[main/log-service] catch:',
-      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-    );
+    if ((e as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+      debugLogService('[log-service] rotateLogIfNeeded failed', e);
+    }
   }
+}
+
+function shouldBroadcastLogLineToRenderer(level: LogLevel): boolean {
+  if (getLogLineInterest() <= 0) return false;
+  if (isVerboseOnlyLevel(level) && !verboseLoggingEnabled) return false;
+  return true;
 }
 
 function broadcastLine(
@@ -316,6 +370,7 @@ function broadcastLine(
   message: string,
   protocol?: MeshProtocol,
 ): void {
+  if (!shouldBroadcastLogLineToRenderer(level)) return;
   const win = mainWindowRef;
   if (!win || win.isDestroyed()) return;
   let msg = message;
@@ -344,19 +399,40 @@ export function getLogPath(): string {
 }
 
 export async function exportLogTo(destPath: string): Promise<void> {
-  const src = getLogFilePath();
-  await fs.promises.copyFile(src, destPath);
+  const job = appendChain.then(async () => {
+    const src = getLogFilePath();
+    try {
+      await fs.promises.copyFile(src, destPath);
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        await fs.promises.writeFile(destPath, '', { encoding: 'utf8', mode: 0o600 });
+        return;
+      }
+      throw e;
+    }
+  });
+  appendChain = job.catch((e: unknown) => {
+    debugLogService('[log-service] exportLogTo failed', e);
+  });
+  await job;
 }
 
 export function clearLogFile(): void {
+  recentEntries.length = 0;
+  pendingBuffer.length = 0;
   const p = getLogFilePath();
-  try {
-    if (fs.existsSync(p)) {
-      fs.unlinkSync(p);
-    }
-  } catch (e) {
-    debugLogService('[log-service] clearLogFile unlink failed', e);
-  }
+  appendChain = appendChain
+    .then(() => {
+      try {
+        // force:true ignores ENOENT, avoiding an existsSync-then-unlink race.
+        fs.rmSync(p, { force: true });
+      } catch (e) {
+        debugLogService('[log-service] clearLogFile unlink failed', e);
+      }
+    })
+    .catch((e: unknown) => {
+      debugLogService('[log-service] clearLogFile chain failed', e);
+    });
 }
 
 // ─── Console patching (main process) ───────────────────────────────
@@ -372,7 +448,13 @@ const original = {
 function debugLogService(context: string, err: unknown): void {
   const detailRaw = err instanceof Error ? (err.stack ?? err.message) : String(err);
   const detail = sanitizeForLogSink(detailRaw);
-  original.debug(sanitizeForConsoleEcho(`${context} ${detail}`));
+  const prev = internalLogInProgress;
+  internalLogInProgress = true;
+  try {
+    original.debug(sanitizeForConsoleEcho(`${context} ${detail}`));
+  } finally {
+    internalLogInProgress = prev;
+  }
 }
 
 function stringifyArg(a: unknown): string {

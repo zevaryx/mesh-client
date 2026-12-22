@@ -179,6 +179,58 @@ describe('NodeListPanel accessibility', () => {
     expect(screen.getByRole('heading', { name: 'Contacts' })).toBeInTheDocument();
   });
 
+  it('shows a load-older banner when SQLite has more nodes than the staged hydrate set', async () => {
+    const { IDENTITY_HYDRATION_INITIAL_NODE_LIMIT } =
+      await import('@/shared/identityNodeHydrationLimits');
+    const nodes = new Map<number, MeshNode>();
+    for (let i = 1; i <= IDENTITY_HYDRATION_INITIAL_NODE_LIMIT; i += 1) {
+      nodes.set(i, makeNode({ node_id: i, long_name: `N${i}`, last_heard: i }));
+    }
+    vi.mocked(window.electronAPI.db.countNodeListRows).mockResolvedValue(
+      IDENTITY_HYDRATION_INITIAL_NODE_LIMIT + 50,
+    );
+    render(
+      <NodeListPanel
+        nodes={nodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    expect(
+      await screen.findByRole('button', { name: 'Load older nodes from the database' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Showing 2000 of 2050 saved nodes/, { exact: false }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows load-older when the listable database count exceeds a short in-memory page', async () => {
+    const { IDENTITY_HYDRATION_INITIAL_NODE_LIMIT } =
+      await import('@/shared/identityNodeHydrationLimits');
+    const nodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Only', last_heard: 1 })],
+    ]);
+    vi.mocked(window.electronAPI.db.countNodeListRows).mockResolvedValue(
+      IDENTITY_HYDRATION_INITIAL_NODE_LIMIT + 50,
+    );
+    render(
+      <NodeListPanel
+        nodes={nodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    expect(
+      await screen.findByRole('button', { name: 'Load older nodes from the database' }),
+    ).toBeInTheDocument();
+  });
+
   it.each([
     ['meshcore', 'Contacts'],
     ['meshtastic', 'Node Database'],
@@ -409,6 +461,36 @@ describe('NodeListPanel import contacts', () => {
     expect(screen.getByText('ChatPeer')).toBeInTheDocument();
     expect(screen.queryByText('RepeaterPeer')).not.toBeInTheDocument();
     expect(screen.queryByText('RoomPeer')).not.toBeInTheDocument();
+  });
+
+  it('filters MeshCom contacts by user-managed group and hides Meshtastic built-ins', () => {
+    const nodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Self', hw_model: 'HELTEC-V3' })],
+      [2, makeNode({ node_id: 2, long_name: 'GroupPeer', hw_model: 'HELTEC-V3' })],
+      [3, makeNode({ node_id: 3, long_name: 'OtherPeer', hw_model: 'HELTEC-V3' })],
+    ]);
+    render(
+      <NodeListPanel
+        nodes={nodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcom"
+        contactGroupsEnabled
+        selectedGroupId={5}
+        onGroupChange={vi.fn()}
+        onManageGroups={vi.fn()}
+        groups={[{ group_id: 5, name: 'Ops', member_count: 1 }]}
+        groupMemberIds={new Set([2])}
+      />,
+    );
+    expect(screen.getByText('GroupPeer')).toBeInTheDocument();
+    expect(screen.queryByText('OtherPeer')).not.toBeInTheDocument();
+    expect(screen.queryByText('Self')).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'GPS' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'RF+MQTT' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Router' })).not.toBeInTheDocument();
   });
 
   it('filters Meshtastic nodes by GPS built-in group', () => {
@@ -733,8 +815,8 @@ describe('NodeListPanel import contacts', () => {
         mode="meshcore"
       />,
     );
-    expect(screen.getByRole('status')).toBeInTheDocument();
-    expect(screen.getByText('Removing 12 of 349…')).toBeInTheDocument();
+    const progress = screen.getByText('Removing 12 of 349…');
+    expect(progress.closest('[role="status"]')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Offload' })).not.toBeInTheDocument();
   });
@@ -963,7 +1045,12 @@ describe('NodeListPanel toolbar', () => {
 
 describe('NodeListPanel search', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     positionHistoryStoreState.history = new Map();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('filters MeshCore contacts by node_id hex fragment', () => {
@@ -982,6 +1069,9 @@ describe('NodeListPanel search', () => {
       />,
     );
     fireEvent.change(screen.getByLabelText('Search contacts'), { target: { value: 'f6' } });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
     expect(screen.getByText('Repeater Alpha')).toBeInTheDocument();
     expect(screen.queryByText('Other Node')).not.toBeInTheDocument();
   });
@@ -1162,6 +1252,28 @@ describe('NodeListPanel virtualization', () => {
     expect(source).toContain('shouldVirtualizeNodeRows');
     expect(source).toMatch(/nodeList\.length\s*>\s*100/);
   });
+
+  it('does not map the full node list while virtualizing', () => {
+    const source = readFileSync(join(__dirname, 'NodeListPanel.tsx'), 'utf8');
+    expect(source).toMatch(/const rowsForRender = shouldVirtualizeNodeRows\s*\?\s*virtualNodeRows/);
+    expect(source).not.toMatch(
+      /shouldVirtualizeNodeRows && virtualNodeRows\.length > 0\s*\?\s*virtualNodeRows/,
+    );
+  });
+
+  it('shows a skeleton spacer until the virtualizer returns rows', () => {
+    const source = readFileSync(join(__dirname, 'NodeListPanel.tsx'), 'utf8');
+    expect(source).toContain('shouldVirtualizeNodeRows && virtualNodeRows.length === 0');
+  });
+});
+
+describe('NodeListPanel search debounce', () => {
+  it('debounces node list search by 250ms', () => {
+    const source = readFileSync(join(__dirname, 'NodeListPanel.tsx'), 'utf8');
+    expect(source).toContain('debouncedSearchQuery');
+    expect(source).toMatch(/setDebouncedSearchQuery\(searchQuery\)[\s\S]*?250/);
+    expect(source).toContain('filterNodeListBySearch(list, debouncedSearchQuery');
+  });
 });
 
 describe('NodeListPanel History tab', () => {
@@ -1273,6 +1385,110 @@ describe('NodeListPanel History tab', () => {
     await user.click(screen.getByRole('radio', { name: 'History' }));
     await waitFor(() => {
       expect(screen.getByText('FromDb')).toBeInTheDocument();
+    });
+  });
+
+  it('reloads SQLite DM peers on activation without re-querying when parking', async () => {
+    const user = userEvent.setup();
+    const listMock = vi.mocked(window.electronAPI.db.listMeshtasticDmPeers);
+    listMock.mockResolvedValueOnce([{ node_id: 9, last_message_at: 1_700_000_100_000 }]);
+    const nodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Me' })],
+      [9, makeNode({ node_id: 9, long_name: 'FirstPeer' })],
+      [10, makeNode({ node_id: 10, long_name: 'ArrivedWhileParked' })],
+    ]);
+    const baseProps = {
+      nodes,
+      myNodeNum: 1,
+      onNodeClick: vi.fn(),
+      locationFilter: defaultFilter,
+      onToggleFavorite: vi.fn(),
+      mode: 'meshtastic' as const,
+    };
+
+    const { rerender } = render(<NodeListPanel {...baseProps} active />);
+    await waitFor(() => {
+      expect(listMock).toHaveBeenCalledTimes(1);
+    });
+
+    // Parking (active true -> false) must not re-query SQLite.
+    rerender(<NodeListPanel {...baseProps} active={false} />);
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    // Returning (active false -> true) reloads DB peers so evicted DMs appear in History.
+    listMock.mockResolvedValueOnce([
+      { node_id: 9, last_message_at: 1_700_000_100_000 },
+      { node_id: 10, last_message_at: 1_700_000_200_000 },
+    ]);
+    rerender(<NodeListPanel {...baseProps} active />);
+    await waitFor(() => {
+      expect(listMock).toHaveBeenCalledTimes(2);
+    });
+
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await waitFor(() => {
+      expect(screen.getByText('ArrivedWhileParked')).toBeInTheDocument();
+    });
+  });
+
+  it('does not leak Meshtastic cached DB DM peers into MeshCore History while MeshCore loads', async () => {
+    const user = userEvent.setup();
+    vi.mocked(window.electronAPI.db.listMeshtasticDmPeers).mockResolvedValue([
+      { node_id: 9, last_message_at: 1_700_000_100_000 },
+    ]);
+    let resolveMeshcore!: (rows: { node_id: number; last_message_at: number }[]) => void;
+    vi.mocked(window.electronAPI.db.listMeshcoreDmPeers).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMeshcore = resolve;
+        }),
+    );
+
+    const mtNodes = new Map<number, MeshNode>([
+      [1, makeNode({ node_id: 1, long_name: 'Me' })],
+      [9, makeNode({ node_id: 9, long_name: 'MeshtasticOnlyPeer' })],
+    ]);
+    const mcNodes = new Map<number, MeshNode>([
+      [2, makeNode({ node_id: 2, long_name: 'McMe' })],
+      [20, makeNode({ node_id: 20, long_name: 'MeshCorePeer' })],
+    ]);
+
+    const { rerender } = render(
+      <NodeListPanel
+        active
+        nodes={mtNodes}
+        myNodeNum={1}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshtastic"
+      />,
+    );
+    await user.click(screen.getByRole('radio', { name: 'History' }));
+    await waitFor(() => {
+      expect(screen.getByText('MeshtasticOnlyPeer')).toBeInTheDocument();
+    });
+
+    // Switch to MeshCore while listMeshcoreDmPeers is still pending: Meshtastic peer must not leak.
+    rerender(
+      <NodeListPanel
+        active
+        nodes={mcNodes}
+        myNodeNum={2}
+        onNodeClick={vi.fn()}
+        locationFilter={defaultFilter}
+        onToggleFavorite={vi.fn()}
+        mode="meshcore"
+      />,
+    );
+    expect(screen.queryByText('MeshtasticOnlyPeer')).not.toBeInTheDocument();
+    expect(screen.queryByText(/00000009/i)).not.toBeInTheDocument();
+
+    act(() => {
+      resolveMeshcore([{ node_id: 20, last_message_at: 1_700_000_200_000 }]);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('MeshCorePeer')).toBeInTheDocument();
     });
   });
 
@@ -1461,10 +1677,15 @@ describe('NodeListPanel History tab', () => {
       expect(screen.getByText('Alice')).toBeInTheDocument();
     });
     fireEvent.change(screen.getByLabelText('Search nodes'), { target: { value: 'bob' } });
-    expect(screen.getByText('Bob')).toBeInTheDocument();
-    expect(screen.queryByText('Alice')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Bob')).toBeInTheDocument();
+      expect(screen.queryByText('Alice')).not.toBeInTheDocument();
+    });
 
     fireEvent.change(screen.getByLabelText('Search nodes'), { target: { value: '' } });
+    await waitFor(() => {
+      expect(screen.getByText('Alice')).toBeInTheDocument();
+    });
     await user.click(screen.getByRole('radio', { name: 'All' }));
     expect(screen.getByText('NeverMessaged')).toBeInTheDocument();
     expect(screen.getByText('Alice')).toBeInTheDocument();

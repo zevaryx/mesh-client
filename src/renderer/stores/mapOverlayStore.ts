@@ -31,6 +31,7 @@ interface MapOverlayState {
   setVisible: (id: string, visible: boolean) => void;
   setOpacity: (id: string, opacity: number) => void;
   removeLayer: (id: string) => void;
+  updateLayerGeojson: (id: string, geojson: MapOverlayFeatureCollection, name?: string) => void;
   setImportError: (message: string | null) => void;
   clearImportError: () => void;
 }
@@ -57,7 +58,7 @@ function isFeatureCollection(value: unknown): value is MapOverlayFeatureCollecti
 }
 
 /** Accept only well-shaped persisted overlay records; drop the rest. */
-export function sanitizePersistedOverlayLayers(raw: unknown): MapOverlayLayer[] | null {
+function sanitizePersistedOverlayLayers(raw: unknown): MapOverlayLayer[] | null {
   if (!Array.isArray(raw)) return null;
   const out: MapOverlayLayer[] = [];
   for (const item of raw) {
@@ -137,6 +138,19 @@ export const useMapOverlayStore = create<MapOverlayState>()(
       },
       removeLayer: (id) => {
         set((state) => ({ layers: state.layers.filter((layer) => layer.id !== id) }));
+      },
+      updateLayerGeojson: (id, geojson, name) => {
+        set((state) => ({
+          layers: state.layers.map((layer) =>
+            layer.id === id
+              ? {
+                  ...layer,
+                  geojson,
+                  ...(name != null ? { name: sanitizeOverlayName(name) } : {}),
+                }
+              : layer,
+          ),
+        }));
       },
       setImportError: (message) => {
         set({ lastImportError: message });

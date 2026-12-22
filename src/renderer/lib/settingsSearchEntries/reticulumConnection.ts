@@ -100,7 +100,10 @@ export const reticulumConnectionSurface: SettingsSearchSurface = {
     'connectionPanel.reticulumInterfaces.*Confirm*': 'interface delete confirmation dialog copy',
     'connectionPanel.reticulumInterfaces.*Required': 'add-interface validation error',
     'connectionPanel.reticulumInterfaces.invalid*': 'add/edit interface validation error',
+    'connectionPanel.reticulumInterfaces.kr*': 'KR preset EIRP validation on add/save',
     'connectionPanel.reticulumInterfaces.localOfflineRow*': 'per-row offline status text',
+    'connectionPanel.reticulumInterfaces.rf*': 'per-row RF bitrate / TX queue status text',
+    'connectionPanel.reticulumSidecarUnresponsive*': 'stack health notice, not a control',
     'connectionPanel.reticulumInterfaces.backbone*':
       'guidance and directory link beside the indexed Add default backbones button',
     'connectionPanel.reticulumInterfaces.rfProfile.*': 'per-row RF profile badge',
@@ -149,6 +152,7 @@ export const reticulumConnectionSurface: SettingsSearchSurface = {
     'connectionPanel.reticulumInterfaces.hidePassphrase': 'reveal toggle of the IFAC passphrase',
     'connectionPanel.reticulumInterfaces.advanced': 'advanced key/value block of the row editor',
     'connectionPanel.reticulumInterfaces.advancedKeyReserved': 'row editor validation error',
+    'connectionPanel.reticulumInterfaces.advancedCatalogKeyReserved': 'row editor validation error',
     'connectionPanel.reticulumInterfaces.defaultHubsLabel':
       'caption above the indexed Add default backbones button',
     'connectionPanel.reticulumInterfaces.bleAvailable': 'status text under the add-interface form',
@@ -171,7 +175,6 @@ export const reticulumConnectionSurface: SettingsSearchSurface = {
     'reticulumRmapDiscovery.restart*': 'restart dialog after a per-row RMAP toggle',
     'connectionPanel.reticulumInterfaces.profiles*':
       'profile rows and actions inside the indexed Interface profiles card',
-    'connectionPanel.reticulumInterfaces.restartStackFailed': 'error toast, not a control',
     'connectionPanel.tiles.stopped': 'stack status tile text',
     'connectionPanel.tiles.running': 'stack status tile text',
     'connectionPanel.tiles.stack': 'stack status tile label',

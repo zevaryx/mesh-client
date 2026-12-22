@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   CornerUpLeft,
+  Hash,
   Info,
   MapPin,
   Mic,
@@ -26,7 +27,9 @@ import {
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
+import { buttonClassName } from '@/renderer/components/ui/Button';
 import { useFloodScopeOverride } from '@/renderer/hooks/useFloodScopeOverride';
+import { useSarnegComposeEnabled } from '@/renderer/hooks/useSarnegAppSettings';
 import { BUNDLED_EMOJI_DATA_SOURCE } from '@/renderer/lib/bundledEmojiData';
 import {
   isElementOnScreen,
@@ -39,6 +42,7 @@ import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { usesInlineEmojiPicker } from '@/renderer/lib/hostKind';
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
 import { nodeDisplayName } from '@/renderer/lib/nodeLongNameOrHex';
+import { requestOpenSetting } from '@/renderer/lib/openSettingRequest';
 import {
   navigateRoomMacroAndMaybeQueueText,
   resolveMeshcoreRoomNodeIdDefault,
@@ -48,6 +52,8 @@ import {
   subscribeRoomMacroTextApply,
   takePendingRoomMacroTextApplyIfMatch,
 } from '@/renderer/lib/roomMacros';
+import { encodeSarneg, encodeSarnegPreview } from '@/renderer/lib/sarneg/codec';
+import { formatSardotPlain } from '@/renderer/lib/sarneg/sardot';
 import type { ChatMessage, ConnectionType, MeshNode, MeshProtocol } from '@/renderer/lib/types';
 import {
   isChatMacroSlotEmpty,
@@ -55,6 +61,7 @@ import {
   useChatMacrosStore,
 } from '@/renderer/stores/chatMacrosStore';
 import { useReticulumVoiceMemoStore } from '@/renderer/stores/reticulumVoiceMemoStore';
+import { useSarnegStore } from '@/renderer/stores/sarnegStore';
 import type { OutboxEntry, OutboxEntryInput } from '@/shared/electron-api.types';
 import { touch } from '@/shared/touch';
 
@@ -100,7 +107,7 @@ import { isMeshcoreSendTooFast, recordMeshcoreSend } from '../lib/meshcoreSendRa
 import { withMeshtasticTextSendPacing } from '../lib/meshtasticTextSendPacing';
 import { useRadioProvider } from '../lib/radio/providerFactory';
 import { insertRrcNickMention, nextRrcNickCompleteIndex } from '../lib/rrcNickComplete';
-import { toScheduledEntry } from '../lib/scheduledSend';
+import { isScheduledOutboxRow, toScheduledEntry } from '../lib/scheduledSend';
 import { MESHCORE_FAST_SEND_WARN_INTERVAL_MS } from '../lib/timeConstants';
 import { ChatMacroBar } from './chat/ChatMacroBar';
 import { ChatMarkdownToolbar } from './chat/ChatMarkdownToolbar';
@@ -218,6 +225,16 @@ export interface ChatComposerProps {
   outboxDestination?: number;
   /** When provided, used instead of an internal outbox hook (ChatPanel shares one instance for message list). */
   queueOutbox?: (entry: OutboxEntryInput) => Promise<OutboxEntry>;
+  /** Shared outbox rows used to validate a partially persisted scheduled send before resuming. */
+  outboxRows?: readonly OutboxEntry[];
+  /** Reschedule an already persisted scheduled row/group when the chosen time changes on retry. */
+  rescheduleOutbox?: (id: number, scheduledAt: number) => Promise<boolean>;
+  /** Remove a persisted row when abandoning or restarting a partial scheduled send. */
+  discardOutbox?: (id: number) => Promise<void>;
+  /** Synchronously revoke rows before awaiting deletion/cleanup (keeps later targets non-drainable). */
+  revokeOutboxRows?: (ids: readonly number[]) => void;
+  /** Publish staged scheduled rows once every chunk is persisted. */
+  publishScheduledOutboxRows?: (ids: readonly number[], scheduledAt: number) => Promise<void>;
   onSendChunk: (text: string, opts?: ChatComposerSendOpts) => Promise<void>;
   /** Called after a successful send (e.g. clear unread divider). */
   onSendSuccess?: () => void;
@@ -234,6 +251,8 @@ export interface ChatComposerProps {
    * When omitted, Composer persists via the storage helper directly.
    */
   onRememberFloodScopePreset?: (hashtag: string) => void;
+  /** Protocol identity bound to this composer (guards async location share against identity swaps). */
+  identityId?: string | null;
   /**
    * Resolve GPS/static position for one-click location share.
    * Sourced from runtime `refreshOurPosition` (Composer reads position via runtime, not nodeStore).
@@ -244,6 +263,8 @@ export interface ChatComposerProps {
    * Omitted / no-op for MeshCore and Reticulum. Channel is closed over by ChatPanel.
    */
   onSendLocationWaypoint?: (lat: number, lon: number) => Promise<void>;
+  /** Licensed amateur mode — SARNEG compose is hard-disabled. */
+  sarnegLicensedBlocked?: boolean;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   /** When set, renders a mic button that triggers voice memo recording. */
   onVoiceMemo?: () => void;
@@ -287,6 +308,25 @@ export interface ChatComposerProps {
 }
 
 /** Shared channel/DM/room compose box: draft, mentions, macros, GIF, schedule, and send. */
+function buildMacroInsertion(
+  current: string,
+  text: string,
+  textarea: HTMLTextAreaElement | null,
+): { next: string; caret: number } {
+  const focused = textarea != null && document.activeElement === textarea;
+  const start = focused ? (textarea.selectionStart ?? current.length) : current.length;
+  const end = focused ? (textarea.selectionEnd ?? current.length) : current.length;
+  const before = current.slice(0, start);
+  const insert = before && !/\s$/.test(before) ? ` ${text}` : text;
+  return { next: before + insert + current.slice(end), caret: start + insert.length };
+}
+
+function normalizeChatComposerDraft(text: string, meshcoreOpenWireCompat: boolean): string {
+  const trimmed = text.trim();
+  if (!meshcoreOpenWireCompat) return trimmed;
+  return normalizeMeshcoreGifOutboundWire(trimmed) ?? trimmed;
+}
+
 export function ChatComposer({
   protocol,
   viewKey,
@@ -308,6 +348,11 @@ export function ChatComposer({
   outboxChannel = 0,
   outboxDestination,
   queueOutbox: queueOutboxProp,
+  outboxRows,
+  rescheduleOutbox,
+  discardOutbox,
+  revokeOutboxRows,
+  publishScheduledOutboxRows,
   onSendChunk,
   onSendSuccess,
   lxmfReplyHashReplies = false,
@@ -315,8 +360,10 @@ export function ChatComposer({
   floodScopePresets = [],
   floodScopeStorageKey,
   onRememberFloodScopePreset,
+  identityId,
   resolveShareLocation,
   onSendLocationWaypoint,
+  sarnegLicensedBlocked = false,
   textareaRef,
   onVoiceMemo,
   actionSlot,
@@ -353,11 +400,36 @@ export function ChatComposer({
   );
 
   const [input, setInput] = useState('');
+  const sarnegComposeEnabled = useSarnegComposeEnabled();
+  const [sarnegMode, setSarnegMode] = useState(false);
+  const sarnegHydrated = useSarnegStore((s) => s.hydrated);
+  const sarnegHydrate = useSarnegStore((s) => s.hydrate);
+  const sarnegWord = useSarnegStore((s) => s.wordForNow());
+  const sarnegKeepGridZoneInClear = useSarnegStore((s) => s.keepGridZoneInClear);
+  const sarnegSendWithoutTag = useSarnegStore((s) => s.sendWithoutTag);
+  const sarnegSardotOrigin = useSarnegStore((s) => s.sardotOrigin);
+  useEffect(() => {
+    if (!sarnegHydrated) void sarnegHydrate();
+  }, [sarnegHydrate, sarnegHydrated]);
+  // Leaving the chat (or losing the word / setting) must never keep encoding silently.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset encode mode on chat change
+    setSarnegMode(false);
+  }, [viewKey, protocol]);
+  useEffect(() => {
+    if (!sarnegComposeEnabled || sarnegLicensedBlocked || !sarnegWord) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset mode when it becomes unusable
+      setSarnegMode(false);
+    }
+  }, [sarnegComposeEnabled, sarnegLicensedBlocked, sarnegWord]);
   const scopeKey = floodScopeStorageKey === undefined ? viewKey : floodScopeStorageKey;
   const floodScopeOverride = useFloodScopeOverride(
     protocol,
     showFloodScopeOverride ? scopeKey : null,
   );
+  /** `ChatComposerSendOpts.floodScopeOverride` value for the active per-channel selection. */
+  const floodScopeOverrideSendValue =
+    floodScopeOverride === FLOOD_SCOPE_OVERRIDE_UNSCOPED ? '' : floodScopeOverride || undefined;
   const [floodScopeMenuOpen, setFloodScopeMenuOpen] = useState(false);
   const [floodScopeCustomEditing, setFloodScopeCustomEditing] = useState(false);
   const [floodScopeCustomDraft, setFloodScopeCustomDraft] = useState('');
@@ -385,6 +457,17 @@ export function ChatComposer({
   const [meshcoreFastSendWarn, setMeshcoreFastSendWarn] = useState(false);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const scheduleProgressRef = useRef<{
+    signature: string;
+    scheduledAt: number;
+    nextIndex: number;
+    groupId: string | null;
+    rowIds: number[];
+    /** Cancelled attempt whose outbox cleanup is incomplete; retry rollback before reuse. */
+    abandoned?: boolean;
+  } | null>(null);
+  const scheduleActiveRef = useRef(false);
+  const scheduleCancelledRef = useRef(false);
   const meshcoreFastSendWarnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const emojiPickerRef = useRef<HTMLElement | null>(null);
   const floodScopeMenuButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -540,9 +623,30 @@ export function ChatComposer({
 
   const suppressLimits = shouldSuppressLimits?.(input) ?? false;
 
+  const sarnegTrimmedDraft = input.trim();
+  const sarnegPreview = useMemo(() => {
+    if (!sarnegMode || !sarnegWord || sarnegTrimmedDraft === '') return null;
+    try {
+      return encodeSarnegPreview(sarnegTrimmedDraft, {
+        word: sarnegWord,
+        includeTag: !sarnegSendWithoutTag,
+        keepGridZoneInClear: sarnegKeepGridZoneInClear,
+      });
+    } catch (e: unknown) {
+      console.debug('[ChatComposer] SARNEG preview failed: ' + errLikeToLogString(e));
+      return null;
+    }
+  }, [sarnegKeepGridZoneInClear, sarnegMode, sarnegSendWithoutTag, sarnegTrimmedDraft, sarnegWord]);
+  const sarnegWireDraft = sarnegPreview?.wire ?? input;
+  const sarnegEncodedChars =
+    sarnegPreview?.segments.reduce(
+      (total, segment) => total + (segment.encoded ? segment.text.length : 0),
+      0,
+    ) ?? 0;
+
   const limitStatus = useMemo(
     () =>
-      computeComposerLimitStatus(input, protocol, {
+      computeComposerLimitStatus(sarnegWireDraft, protocol, {
         payloadLimitOverride: payloadLimit,
         composerContext,
         senderDisplayName,
@@ -553,7 +657,7 @@ export function ChatComposer({
         suppressLimits,
       }),
     [
-      input,
+      sarnegWireDraft,
       protocol,
       payloadLimit,
       composerContext,
@@ -584,12 +688,12 @@ export function ChatComposer({
   const inputChunks = useMemo(
     () =>
       splitChatMessage(
-        input.trim(),
+        sarnegWireDraft.trim(),
         protocol,
         limitStatus.singleMessageLimit,
         wireOverheadFirstChunk,
       ),
-    [input, protocol, limitStatus.singleMessageLimit, wireOverheadFirstChunk],
+    [sarnegWireDraft, protocol, limitStatus.singleMessageLimit, wireOverheadFirstChunk],
   );
 
   const emptyMentionNodes = useMemo(() => new Map<number, MeshNode>(), []);
@@ -778,23 +882,64 @@ export function ChatComposer({
   const handleSend = useCallback(async () => {
     if (!input.trim() || sending || disabled) return;
     const draftSnapshot = input;
-    let trimmedSend = input.trim();
-    if (meshcoreOpenWireCompat) {
-      const gifWire = normalizeMeshcoreGifOutboundWire(trimmedSend);
-      if (gifWire != null) trimmedSend = gifWire;
-    }
-    if (onInterceptSend) {
+    const trimmedSend = normalizeChatComposerDraft(input, meshcoreOpenWireCompat);
+
+    const markSent = () => {
+      clearSentDraft(draftSnapshot);
+      setMentionQuery(null);
+      onReplyClear?.();
+      onSendSuccess?.();
+    };
+    // A view the user has left keeps the reason until a composer shows it again.
+    const reportSendError = (message: string) => {
+      if (mountedRef.current && prevViewKeyRef.current === viewKey) {
+        setChatActionError({ message, viewKey });
+      } else {
+        holdSendError(protocol, viewKey, message);
+      }
+    };
+    const fallbackKey = variant === 'room' ? 'roomsPanel.postFailed' : 'chatPanel.sendFailed';
+    const queueChunks = async (texts: string[], startIndex = 0): Promise<void> => {
+      const groupId = texts.length > 1 ? crypto.randomUUID() : null;
+      for (let i = 0; i < texts.length; i++) {
+        await queueOutbox({
+          protocol,
+          viewKey,
+          channel: outboxChannel,
+          toNode: outboxDestination ?? null,
+          payload: texts[i],
+          replyId: startIndex + i === 0 && typeof replyKey === 'number' ? replyKey : null,
+          status: 'queued',
+          error: null,
+          nextRetryAt: null,
+          groupId,
+          groupIndex: groupId ? startIndex + i : null,
+          groupTotal: groupId ? startIndex + texts.length : null,
+        });
+      }
+      markSent();
+    };
+    const queueChunksSafely = async (texts: string[], startIndex = 0): Promise<boolean> => {
+      try {
+        await queueChunks(texts, startIndex);
+        return true;
+      } catch (queueErr) {
+        console.error(
+          'mcL1655 [ChatComposer] Outbox queue failed: ' + errLikeToLogString(queueErr),
+        );
+        reportSendError(translateChatSendError(t, queueErr, { fallbackKey }));
+        return false;
+      }
+    };
+    const runInterceptedSend = async (text: string): Promise<'sent' | 'declined' | 'failed'> => {
+      if (!onInterceptSend) return 'declined';
       setSending(true);
       setChatActionError(null);
       try {
-        const handled = await onInterceptSend(trimmedSend);
-        if (handled) {
-          clearSentDraft(draftSnapshot);
-          setMentionQuery(null);
-          onReplyClear?.();
-          onSendSuccess?.();
-          return;
-        }
+        const handled = await onInterceptSend(text);
+        if (!handled) return 'declined';
+        markSent();
+        return 'sent';
       } catch (err) {
         console.error('mcL0377 [ChatComposer] Intercept send failed: ' + errLikeToLogString(err));
         const fallbackKey = variant === 'room' ? 'roomsPanel.postFailed' : 'chatPanel.sendFailed';
@@ -802,31 +947,93 @@ export function ChatComposer({
           fallbackKey,
           passthroughUnknown: true,
         });
-        // A view the user has left keeps the reason until a composer shows it again.
-        if (mountedRef.current && prevViewKeyRef.current === viewKey) {
-          setChatActionError({ message, viewKey });
-        } else {
-          holdSendError(protocol, viewKey, message);
-        }
-        return;
+        reportSendError(message);
+        return 'failed';
       } finally {
         setSending(false);
       }
-    }
-    // suppressLimits: slash / no hub cap — never multi-part split this draft.
-    let textsToSend: string[];
-    if (suppressLimits) {
-      textsToSend = [trimmedSend];
-    } else {
+    };
+    const splitDraft = (text: string): string[] | null => {
+      // suppressLimits: slash / no hub cap — never multi-part split this draft.
+      if (suppressLimits) return [text];
       const chunks = splitChatMessage(
-        trimmedSend,
+        text,
         protocol,
         limitStatus.singleMessageLimit,
         wireOverheadFirstChunk,
       );
-      if (chunks === null) return;
-      textsToSend = chunks.length === 0 ? [trimmedSend] : chunks;
+      if (chunks === null) return null;
+      return chunks.length === 0 ? [text] : chunks;
+    };
+    const sendChunks = async (texts: string[]): Promise<void> => {
+      setSending(true);
+      setChatActionError(null);
+      // Advisory fast-send cadence: capture before recording this send so the warning reflects
+      // proximity to the *previous* single-packet-protocol send. Never blocks or delays the send.
+      const sendTooFast = tracksSendCadence && isMeshcoreSendTooFast();
+      let nextChunkIndex = 0;
+      try {
+        for (let i = 0; i < texts.length; i++) {
+          const sendChunk = () =>
+            onSendChunk(texts[i], {
+              replyId: i === 0 && typeof replyKey === 'number' ? replyKey : undefined,
+              replyHash: i === 0 ? reticulumReplyHash : undefined,
+              chunkIndex: i,
+              floodScopeOverride: floodScopeOverrideSendValue,
+            });
+          // Shared Meshtastic TEXT_MESSAGE_APP pacing (with outbox drain) — firmware rejects
+          // a second locally-originated text within ~2s (RATE_LIMIT_EXCEEDED).
+          if (protocol === 'meshtastic') {
+            await withMeshtasticTextSendPacing(sendChunk);
+          } else {
+            await sendChunk();
+          }
+          nextChunkIndex = i + 1;
+        }
+        finishSendCadence(sendTooFast);
+        rememberFloodScopeIfNeeded(floodScopeOverride);
+        markSent();
+      } catch (err) {
+        console.error('mcL0378 [ChatComposer] Send failed: ' + errLikeToLogString(err));
+        const errMsg = translateChatSendError(t, err, { fallbackKey });
+        // Only queue chunks that were not already transmitted live.
+        if (allowOutbox && queueOutboxProp && nextChunkIndex < texts.length) {
+          await queueChunksSafely(texts.slice(nextChunkIndex), nextChunkIndex);
+          return;
+        }
+        reportSendError(errMsg);
+      } finally {
+        setSending(false);
+      }
+    };
+
+    const interceptOutcome = await runInterceptedSend(trimmedSend);
+    if (interceptOutcome !== 'declined') return;
+
+    let wireSend = trimmedSend;
+    if (sarnegMode && !trimmedSend.startsWith('/')) {
+      await useSarnegStore.getState().refreshSarnegUtcDay();
+      const sarneg = useSarnegStore.getState();
+      const word = sarneg.wordForNow();
+      if (!word) {
+        reportSendError(t('chatPanel.sarnegNoWord'));
+        return;
+      }
+      try {
+        wireSend = encodeSarneg(trimmedSend, {
+          word,
+          includeTag: !sarneg.sendWithoutTag,
+          keepGridZoneInClear: sarneg.keepGridZoneInClear,
+        });
+      } catch (err: unknown) {
+        console.warn('mcL1599 [ChatComposer] SARNEG encode failed ' + errLikeToLogString(err));
+        reportSendError(t('chatPanel.sarnegEncodeFailed'));
+        return;
+      }
     }
+
+    const textsToSend = splitDraft(wireSend);
+    if (!textsToSend) return;
 
     if (replyTo && protocol === 'meshtastic' && (replyKey == null || replyKey === 0)) {
       setChatActionError({
@@ -838,33 +1045,17 @@ export function ChatComposer({
 
     const shouldQueue =
       allowOutbox && (!isConnected || (isMqttOnly && !protocolMqttProvidesChatSend(protocol)));
-
     if (shouldQueue) {
       if (!queueOutboxProp) return;
-      const groupId = textsToSend.length > 1 ? crypto.randomUUID() : null;
-      for (let i = 0; i < textsToSend.length; i++) {
-        await queueOutbox({
-          protocol,
-          viewKey,
-          channel: outboxChannel,
-          toNode: outboxDestination ?? null,
-          payload: textsToSend[i],
-          replyId: i === 0 && typeof replyKey === 'number' ? replyKey : null,
-          status: 'queued',
-          error: null,
-          nextRetryAt: null,
-          groupId,
-          groupIndex: groupId ? i : null,
-          groupTotal: groupId ? textsToSend.length : null,
-        });
+      setSending(true);
+      setChatActionError(null);
+      try {
+        await queueChunksSafely(textsToSend);
+      } finally {
+        setSending(false);
       }
-      clearSentDraft(draftSnapshot);
-      setMentionQuery(null);
-      onReplyClear?.();
-      onSendSuccess?.();
       return;
     }
-
     if (!isConnected) {
       setChatActionError({
         message: t('chatPanel.composePlaceholderConnectFirst'),
@@ -872,81 +1063,13 @@ export function ChatComposer({
       });
       return;
     }
-
-    setSending(true);
-    setChatActionError(null);
-    // Advisory fast-send cadence: capture before recording this send so the warning reflects
-    // proximity to the *previous* single-packet-protocol send. Never blocks or delays the send.
-    const sendTooFast = tracksSendCadence && isMeshcoreSendTooFast();
-    try {
-      for (let i = 0; i < textsToSend.length; i++) {
-        const sendChunk = () =>
-          onSendChunk(textsToSend[i], {
-            replyId: i === 0 && typeof replyKey === 'number' ? replyKey : undefined,
-            replyHash: i === 0 ? reticulumReplyHash : undefined,
-            chunkIndex: i,
-            floodScopeOverride:
-              floodScopeOverride === FLOOD_SCOPE_OVERRIDE_UNSCOPED
-                ? ''
-                : floodScopeOverride
-                  ? floodScopeOverride
-                  : undefined,
-          });
-        // Shared Meshtastic TEXT_MESSAGE_APP pacing (with outbox drain) — firmware rejects
-        // a second locally-originated text within ~2s (RATE_LIMIT_EXCEEDED).
-        if (protocol === 'meshtastic') {
-          await withMeshtasticTextSendPacing(sendChunk);
-        } else {
-          await sendChunk();
-        }
-      }
-      finishSendCadence(sendTooFast);
-      rememberFloodScopeIfNeeded(floodScopeOverride);
-      clearSentDraft(draftSnapshot);
-      setMentionQuery(null);
-      onReplyClear?.();
-      onSendSuccess?.();
-    } catch (err) {
-      console.error('mcL0378 [ChatComposer] Send failed: ' + errLikeToLogString(err));
-      const fallbackKey = variant === 'room' ? 'roomsPanel.postFailed' : 'chatPanel.sendFailed';
-      const errMsg = translateChatSendError(t, err, { fallbackKey });
-      if (allowOutbox && queueOutbox) {
-        const groupId = textsToSend.length > 1 ? crypto.randomUUID() : null;
-        for (let i = 0; i < textsToSend.length; i++) {
-          await queueOutbox({
-            protocol,
-            viewKey,
-            channel: outboxChannel,
-            toNode: outboxDestination ?? null,
-            payload: textsToSend[i],
-            replyId: i === 0 && typeof replyKey === 'number' ? replyKey : null,
-            status: 'queued',
-            error: null,
-            nextRetryAt: null,
-            groupId,
-            groupIndex: groupId ? i : null,
-            groupTotal: groupId ? textsToSend.length : null,
-          });
-        }
-        clearSentDraft(draftSnapshot);
-        setMentionQuery(null);
-        onReplyClear?.();
-        onSendSuccess?.();
-        return;
-      }
-      if (mountedRef.current && prevViewKeyRef.current === viewKey) {
-        setChatActionError({ message: errMsg, viewKey });
-      } else {
-        holdSendError(protocol, viewKey, errMsg);
-      }
-    } finally {
-      setSending(false);
-    }
+    await sendChunks(textsToSend);
   }, [
     allowOutbox,
     clearSentDraft,
     disabled,
     floodScopeOverride,
+    floodScopeOverrideSendValue,
     input,
     isConnected,
     isMqttOnly,
@@ -968,6 +1091,7 @@ export function ChatComposer({
     t,
     variant,
     viewKey,
+    sarnegMode,
     wireOverheadFirstChunk,
     meshcoreOpenWireCompat,
     tracksSendCadence,
@@ -980,18 +1104,190 @@ export function ChatComposer({
   /**
    * Queue the current draft for `scheduledAt` via the durable outbox (survives restart; the
    * shared drain sends it once due and a link is available). Resolves false on failure so the
-   * dialog stays open and the draft is kept.
+   * dialog stays open and the draft is kept. Retrying after a partial multi-chunk failure
+   * resumes at the first unqueued chunk so persisted rows are not duplicated. Scheduled outbox
+   * entries have no flood-scope field, so the drain uses the radio's default scope.
    */
+  const reportScheduleCleanupFailure = useCallback(() => {
+    const message = t('chatPanel.scheduleSendFailed');
+    if (mountedRef.current && prevViewKeyRef.current === viewKey) {
+      setChatActionError({ message, viewKey });
+    } else {
+      holdSendError(protocol, viewKey, message);
+    }
+  }, [protocol, t, viewKey]);
+
+  const rollbackScheduledRows = useCallback(
+    async (ids: readonly number[]): Promise<number[]> => {
+      if (ids.length === 0) return [];
+      if (!discardOutbox) {
+        console.warn('mcL0379 [ChatComposer] cannot roll back partial scheduled send');
+        return [...ids];
+      }
+      // Revoke every target synchronously before awaiting any lock/deletion so a drain holding
+      // the lock cannot send a later chunk while the first discard is still waiting.
+      revokeOutboxRows?.(ids);
+      const remaining: number[] = [];
+      for (const id of ids) {
+        try {
+          await discardOutbox(id);
+        } catch (err) {
+          remaining.push(id);
+          console.warn(
+            'mcL0379 [ChatComposer] scheduled send rollback failed ' + errLikeToLogString(err),
+          );
+        }
+      }
+      return remaining;
+    },
+    [discardOutbox, revokeOutboxRows],
+  );
+
   const handleScheduleSend = useCallback(
     async (scheduledAt: number): Promise<boolean> => {
       if (!queueOutboxProp || !input.trim() || inputChunks === null) return false;
-      const draftSnapshot = input;
-      const texts = inputChunks.length === 0 ? [input.trim()] : inputChunks;
-      const groupId = texts.length > 1 ? crypto.randomUUID() : null;
+      if (scheduleActiveRef.current) return false;
+      scheduleActiveRef.current = true;
+      scheduleCancelledRef.current = false;
+      const cancelled = () => scheduleCancelledRef.current;
       try {
-        for (let i = 0; i < texts.length; i++) {
-          await queueOutboxProp(
-            toScheduledEntry(
+        const abandonedProgress = scheduleProgressRef.current;
+        if (abandonedProgress?.abandoned) {
+          const remaining = await rollbackScheduledRows(abandonedProgress.rowIds);
+          if (remaining.length > 0) {
+            scheduleProgressRef.current = { ...abandonedProgress, rowIds: remaining };
+            reportScheduleCleanupFailure();
+            return false;
+          }
+          scheduleProgressRef.current = null;
+        }
+        const draftSnapshot = input;
+        const texts = inputChunks.length === 0 ? [input.trim()] : inputChunks;
+        const signature = JSON.stringify([
+          protocol,
+          viewKey,
+          outboxChannel ?? null,
+          outboxDestination ?? null,
+          replyKey ?? null,
+          texts,
+        ]);
+        const existingProgress =
+          scheduleProgressRef.current?.signature === signature ? scheduleProgressRef.current : null;
+        const mismatchedProgress = existingProgress ? null : scheduleProgressRef.current;
+        if (mismatchedProgress && mismatchedProgress.rowIds.length > 0) {
+          // The draft/view changed after a partial schedule failure. Do not leave those
+          // persisted rows drainable as a partial message while a different draft is scheduled.
+          const remaining = await rollbackScheduledRows(mismatchedProgress.rowIds);
+          if (remaining.length > 0) {
+            scheduleProgressRef.current = {
+              ...mismatchedProgress,
+              rowIds: remaining,
+              abandoned: true,
+            };
+            reportScheduleCleanupFailure();
+            return false;
+          }
+          scheduleProgressRef.current = null;
+          if (cancelled()) return false;
+        }
+        const rowsById = outboxRows ? new Map(outboxRows.map((row) => [row.id, row])) : null;
+        const prefixValid =
+          existingProgress != null &&
+          existingProgress.rowIds.length === existingProgress.nextIndex &&
+          existingProgress.nextIndex <= texts.length &&
+          existingProgress.rowIds.every((id, index) => {
+            if (rowsById == null) return true;
+            const row = rowsById.get(id);
+            if (row == null) return false;
+            return (
+              row.protocol === protocol &&
+              row.viewKey === viewKey &&
+              row.channel === outboxChannel &&
+              row.toNode === (outboxDestination ?? null) &&
+              (row.identityId ?? null) === (identityId ?? null) &&
+              row.payload === texts[index] &&
+              row.priority === 'normal' &&
+              isScheduledOutboxRow(row) &&
+              row.groupId === existingProgress.groupId &&
+              (existingProgress.groupId == null ||
+                (row.groupIndex === index && row.groupTotal === texts.length))
+            );
+          });
+
+        const progress = prefixValid ? existingProgress : null;
+        if (existingProgress && !progress) {
+          // The acknowledged prefix no longer matches the outbox (e.g. a row was cancelled).
+          // Roll back any rows still owned by this attempt before starting the full draft again.
+          const staleIds = existingProgress.rowIds.filter(
+            (id) => rowsById == null || rowsById.has(id),
+          );
+          if (staleIds.length > 0) {
+            const remaining = await rollbackScheduledRows(staleIds);
+            if (remaining.length > 0) {
+              scheduleProgressRef.current = { ...existingProgress, rowIds: remaining };
+              reportScheduleCleanupFailure();
+              return false;
+            }
+          }
+          scheduleProgressRef.current = null;
+          if (cancelled()) return false;
+        }
+
+        let attempt = progress ?? {
+          signature,
+          scheduledAt,
+          nextIndex: 0,
+          groupId: texts.length > 1 ? crypto.randomUUID() : null,
+          rowIds: [] as number[],
+        };
+        const abandonAttempt = async (snapshot: {
+          signature: string;
+          scheduledAt: number;
+          nextIndex: number;
+          groupId: string | null;
+          rowIds: number[];
+        }): Promise<void> => {
+          const remaining = await rollbackScheduledRows(snapshot.rowIds);
+          if (remaining.length > 0) {
+            scheduleProgressRef.current = {
+              ...snapshot,
+              rowIds: remaining,
+              abandoned: true,
+            };
+            reportScheduleCleanupFailure();
+          } else {
+            scheduleProgressRef.current = null;
+          }
+        };
+        if (progress && progress.scheduledAt !== scheduledAt) {
+          if (progress.rowIds.length > 0) {
+            if (!rescheduleOutbox) {
+              console.warn(
+                'mcL0379 [ChatComposer] cannot change scheduled time without rescheduleOutbox',
+              );
+              return false;
+            }
+            const rescheduled = await rescheduleOutbox(progress.rowIds[0], scheduledAt);
+            if (cancelled()) {
+              await abandonAttempt(progress);
+              return false;
+            }
+            if (!rescheduled) {
+              console.warn('mcL0379 [ChatComposer] reschedule of partial scheduled send failed');
+              return false;
+            }
+          }
+          attempt = { ...progress, scheduledAt };
+          scheduleProgressRef.current = attempt;
+        }
+
+        try {
+          for (let i = attempt.nextIndex; i < texts.length; i++) {
+            if (cancelled()) {
+              await abandonAttempt(attempt);
+              return false;
+            }
+            const scheduledEntry = toScheduledEntry(
               {
                 protocol,
                 viewKey,
@@ -1002,39 +1298,101 @@ export function ChatComposer({
                 status: 'queued',
                 error: null,
                 nextRetryAt: null,
-                groupId,
-                groupIndex: groupId ? i : null,
-                groupTotal: groupId ? texts.length : null,
+                groupId: attempt.groupId,
+                groupIndex: attempt.groupId ? i : null,
+                groupTotal: attempt.groupId ? texts.length : null,
               },
               scheduledAt,
-            ),
-          );
+            );
+            const entry = await queueOutboxProp(
+              publishScheduledOutboxRows
+                ? {
+                    ...scheduledEntry,
+                    status: 'blocked',
+                    error: 'chatPanel.scheduleSendFailed',
+                  }
+                : scheduledEntry,
+            );
+            attempt = {
+              ...attempt,
+              nextIndex: i + 1,
+              rowIds: [...attempt.rowIds, entry.id],
+            };
+            scheduleProgressRef.current = attempt;
+            if (cancelled()) {
+              await abandonAttempt(attempt);
+              return false;
+            }
+          }
+          if (publishScheduledOutboxRows && attempt.rowIds.length > 0) {
+            await publishScheduledOutboxRows(attempt.rowIds, scheduledAt);
+          }
+        } catch (err) {
+          console.warn('mcL0379 [ChatComposer] schedule send failed ' + errLikeToLogString(err));
+          // Fail closed: a partial multi-chunk schedule that could not be completed must not
+          // leave its acknowledged prefix drainable at scheduledAt.
+          await abandonAttempt(attempt);
+          return false;
         }
-      } catch (err) {
-        console.warn('mcL0379 [ChatComposer] schedule send failed ' + errLikeToLogString(err));
-        return false;
+        if (cancelled()) {
+          await abandonAttempt(attempt);
+          return false;
+        }
+        scheduleProgressRef.current = null;
+        clearSentDraft(draftSnapshot);
+        setMentionQuery(null);
+        onReplyClear?.();
+        setScheduleDialogOpen(false);
+        return true;
+      } finally {
+        scheduleActiveRef.current = false;
+        scheduleCancelledRef.current = false;
       }
-      clearSentDraft(draftSnapshot);
-      setMentionQuery(null);
-      onReplyClear?.();
-      setScheduleDialogOpen(false);
-      return true;
     },
     [
       clearSentDraft,
+      identityId,
       input,
       inputChunks,
       onReplyClear,
       outboxChannel,
       outboxDestination,
+      outboxRows,
       protocol,
+      publishScheduledOutboxRows,
       queueOutboxProp,
       replyKey,
+      reportScheduleCleanupFailure,
+      rescheduleOutbox,
+      rollbackScheduledRows,
+      setScheduleDialogOpen,
       viewKey,
     ],
   );
-
   const macroComposerId = useId();
+  const rollbackScheduledRowsRef = useRef(rollbackScheduledRows);
+  useEffect(() => {
+    rollbackScheduledRowsRef.current = rollbackScheduledRows;
+  }, [rollbackScheduledRows]);
+  useEffect(
+    () => () => {
+      // An in-flight attempt observes scheduleCancelledRef and rolls back its own rows.
+      if (scheduleActiveRef.current) {
+        scheduleCancelledRef.current = true;
+        return;
+      }
+      const progress = scheduleProgressRef.current;
+      if (!progress || progress.rowIds.length === 0) return;
+      void rollbackScheduledRowsRef.current(progress.rowIds).then((remaining) => {
+        if (remaining.length > 0) {
+          scheduleProgressRef.current = { ...progress, rowIds: remaining, abandoned: true };
+        } else if (scheduleProgressRef.current === progress) {
+          scheduleProgressRef.current = null;
+        }
+      });
+    },
+    [],
+  );
   const [macroDialogFocus, setMacroDialogFocus] = useState<number | null>(null);
   /** Macro text waiting for the `input` state update before Send now fires. */
   const pendingMacroSendRef = useRef<string | null>(null);
@@ -1065,19 +1423,13 @@ export function ChatComposer({
         return true;
       }
 
-      const focused = textarea != null && document.activeElement === textarea;
-      const start = focused ? (textarea.selectionStart ?? current.length) : current.length;
-      const end = focused ? (textarea.selectionEnd ?? current.length) : current.length;
-      const before = current.slice(0, start);
-      const insert = before && !/\s$/.test(before) ? ` ${text}` : text;
-      const next = before + insert + current.slice(end);
+      const { next, caret } = buildMacroInsertion(current, text, textarea);
       if (!suppressLimits && next.length > maxInputLength) return false;
       if (shouldMarkUsed) macros.markUsed(index);
       setInput(next);
       setChatActionError(null);
       setMentionQuery(null);
       requestAnimationFrame(() => {
-        const caret = start + insert.length;
         textarea?.focus();
         textarea?.setSelectionRange(caret, caret);
       });
@@ -1186,7 +1538,27 @@ export function ChatComposer({
 
   const closeScheduleDialog = useCallback(() => {
     setScheduleDialogOpen(false);
-  }, []);
+    if (scheduleActiveRef.current) {
+      // The in-flight attempt observes this flag after its pending enqueue settles, then rolls
+      // back every acknowledged row without clearing the draft.
+      scheduleCancelledRef.current = true;
+      return;
+    }
+    const progress = scheduleProgressRef.current;
+    if (!progress || progress.rowIds.length === 0) {
+      scheduleProgressRef.current = null;
+      return;
+    }
+    void (async () => {
+      const remaining = await rollbackScheduledRows(progress.rowIds);
+      if (remaining.length === 0) {
+        if (scheduleProgressRef.current === progress) scheduleProgressRef.current = null;
+        return;
+      }
+      scheduleProgressRef.current = { ...progress, rowIds: remaining, abandoned: true };
+      reportScheduleCleanupFailure();
+    })();
+  }, [reportScheduleCleanupFailure, rollbackScheduledRows, setScheduleDialogOpen]);
 
   const sendGifWire = useCallback(
     async (wireText: string) => {
@@ -1202,7 +1574,11 @@ export function ChatComposer({
       setChatActionError(null);
       const sendTooFast = tracksSendCadence && isMeshcoreSendTooFast();
       try {
-        await onSendChunk(wireText);
+        if (floodScopeOverrideSendValue !== undefined) {
+          await onSendChunk(wireText, { floodScopeOverride: floodScopeOverrideSendValue });
+        } else {
+          await onSendChunk(wireText);
+        }
         // GIF is a live send on single-packet protocols — same cadence check/record/warn as text.
         finishSendCadence(sendTooFast);
         setShowGifModal(false);
@@ -1222,6 +1598,7 @@ export function ChatComposer({
       allowOutbox,
       disabled,
       finishSendCadence,
+      floodScopeOverrideSendValue,
       isConnected,
       onSendChunk,
       onSendSuccess,
@@ -1268,6 +1645,11 @@ export function ChatComposer({
     [outboxChannel, outboxDestination, protocol, queueOutbox, queueOutboxProp, viewKey],
   );
 
+  const identityIdRef = useRef(identityId);
+  useEffect(() => {
+    identityIdRef.current = identityId;
+  }, [identityId]);
+
   const handleShareLocation = useCallback(async () => {
     if (sending || disabled || !resolveShareLocation) return;
     if (!isConnected && !allowOutbox) {
@@ -1277,11 +1659,17 @@ export function ChatComposer({
       });
       return;
     }
+    const startIdentityId = identityIdRef.current;
     setSending(true);
     setChatActionError(null);
     let text = '';
     try {
       const pos = await resolveShareLocation();
+      // Cancel if the originating radio/identity changed while GPS lookup was pending so the
+      // location message cannot be sent from a different identity.
+      if (identityIdRef.current !== startIdentityId) {
+        return;
+      }
       if (pos == null) {
         addToast(t('chatPanel.shareLocationUnavailable'), 'warning');
         return;
@@ -1294,7 +1682,11 @@ export function ChatComposer({
         return;
       }
       const sendTooFast = tracksSendCadence && isMeshcoreSendTooFast();
-      await onSendChunk(text);
+      if (floodScopeOverrideSendValue !== undefined) {
+        await onSendChunk(text, { floodScopeOverride: floodScopeOverrideSendValue });
+      } else {
+        await onSendChunk(text);
+      }
       // Live location send on single-packet protocols uses the same cadence sequence as text.
       finishSendCadence(sendTooFast);
       if (
@@ -1340,6 +1732,7 @@ export function ChatComposer({
     disabled,
     enqueueLocationText,
     finishSendCadence,
+    floodScopeOverrideSendValue,
     isConnected,
     isMqttOnly,
     onSendChunk,
@@ -1352,6 +1745,45 @@ export function ChatComposer({
     tracksSendCadence,
     viewKey,
   ]);
+
+  const appendSarnegCoordinate = useCallback((coordinate: string) => {
+    setInput((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed} ${coordinate}` : coordinate;
+    });
+  }, []);
+
+  const insertSarnegPosition = useCallback(() => {
+    if (!resolveShareLocation) return;
+    void resolveShareLocation()
+      .then((pos) => {
+        if (!pos) {
+          addToast(t('sarneg.compose.needPosition'), 'warning');
+          return;
+        }
+        appendSarnegCoordinate(`${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)}`);
+      })
+      .catch((err: unknown) => {
+        console.debug('[ChatComposer] SARNEG position catch ' + errLikeToLogString(err));
+        addToast(t('sarneg.compose.needPosition'), 'warning');
+      });
+  }, [addToast, appendSarnegCoordinate, resolveShareLocation, t]);
+
+  const insertSarnegSardot = useCallback(() => {
+    if (!resolveShareLocation || !sarnegSardotOrigin) return;
+    void resolveShareLocation()
+      .then((pos) => {
+        if (!pos) {
+          addToast(t('sarneg.compose.needPosition'), 'warning');
+          return;
+        }
+        appendSarnegCoordinate(formatSardotPlain(sarnegSardotOrigin, pos));
+      })
+      .catch((err: unknown) => {
+        console.debug('[ChatComposer] SARNEG SARDOT catch ' + errLikeToLogString(err));
+        addToast(t('sarneg.compose.needPosition'), 'warning');
+      });
+  }, [addToast, appendSarnegCoordinate, resolveShareLocation, sarnegSardotOrigin, t]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -1582,6 +2014,15 @@ export function ChatComposer({
       ? 'border-brand-green/35 bg-brand-green/12 text-bright-green'
       : 'border-secondary-dark bg-sidebar-active-bg text-muted hover:text-ink-200'
   }`;
+  // SARNEG compose toggle: ember-orange mode signal (amber/ember is the theme's warm
+  // state family; brand green stays reserved for the primary send action). The active
+  // icon uses the fixed ink-950 foreground, not text-app-bg, because appBg is
+  // user-customizable and a light custom theme would wash out the orange fill.
+  const sarnegButtonClass = `flex h-[2.625rem] min-w-[2.625rem] shrink-0 items-center justify-center rounded-lg border px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+    sarnegMode
+      ? 'border-orange-500 bg-orange-500 text-ink-950 hover:bg-orange-400'
+      : 'border-orange-500/45 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'
+  }`;
 
   const showMeshcoreGifButton =
     protocol === 'meshcore' && meshcoreOpenWireCompat && variant === 'chat';
@@ -1723,6 +2164,86 @@ export function ChatComposer({
         </span>
       )}
 
+      {sarnegMode ? (
+        <div className="border-brand-green/30 bg-brand-green/5 mb-2 rounded-lg border px-3 py-2">
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <span className="text-bright-green text-2xs font-semibold">
+              {t('chatPanel.sarnegModeBadge')}
+            </span>
+            <span className="text-muted text-2xs">{t('sarneg.compose.preview')}</span>
+          </div>
+          {!sarnegWord ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-2xs text-orange-200">{t('sarneg.compose.needWord')}</p>
+              <button
+                type="button"
+                className="text-bright-green text-2xs underline underline-offset-2"
+                aria-label={t('sarneg.compose.openSettings')}
+                onClick={() => {
+                  requestOpenSetting({ slot: 'App', id: 'app.sarneg.word' });
+                }}
+              >
+                {t('sarneg.compose.openSettings')}
+              </button>
+            </div>
+          ) : sarnegPreview == null ? (
+            <p className="text-muted text-2xs">{t('chatPanel.sarnegPreviewEmpty')}</p>
+          ) : (
+            <>
+              <pre className="text-ink-100 text-2xs font-mono break-all whitespace-pre-wrap">
+                {sarnegPreview.includeTag ? <span className="text-muted">[SARNEG] </span> : null}
+                {sarnegPreview.segments.map((segment, index) =>
+                  segment.encoded ? (
+                    <span key={index} className="text-bright-green font-semibold">
+                      {segment.text}
+                    </span>
+                  ) : (
+                    <span key={index}>{segment.text}</span>
+                  ),
+                )}
+              </pre>
+              {sarnegPreview.segments.every((segment) => !segment.encoded) ? (
+                <p className="text-2xs mt-1 text-orange-200">
+                  {t('chatPanel.sarnegNothingToEncode')}
+                </p>
+              ) : (
+                <p className="text-muted text-2xs mt-1">
+                  {t('chatPanel.sarnegEncodedSummary', { count: sarnegEncodedChars })}
+                </p>
+              )}
+            </>
+          )}
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={buttonClassName('secondary', 'sm')}
+              disabled={!resolveShareLocation}
+              title={!resolveShareLocation ? t('sarneg.compose.needPosition') : undefined}
+              aria-label={t('sarneg.compose.addPosition')}
+              onClick={insertSarnegPosition}
+            >
+              {t('sarneg.compose.addPosition')}
+            </button>
+            <button
+              type="button"
+              className={buttonClassName('secondary', 'sm')}
+              disabled={!resolveShareLocation || !sarnegSardotOrigin}
+              title={
+                !sarnegSardotOrigin
+                  ? t('sarneg.compose.needSardot')
+                  : !resolveShareLocation
+                    ? t('sarneg.compose.needPosition')
+                    : undefined
+              }
+              aria-label={t('sarneg.compose.addSardot')}
+              onClick={insertSarnegSardot}
+            >
+              {t('sarneg.compose.addSardot')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       <div className="flex min-w-0 items-end gap-2">
         <div className="relative min-w-0 flex-1">
           {mentionQuery != null && mentionCandidates.length > 0 && (
@@ -1845,6 +2366,42 @@ export function ChatComposer({
             </button>
           </HelpTooltip>
         )}
+        {variant === 'chat' && sarnegComposeEnabled ? (
+          <HelpTooltip
+            text={
+              sarnegLicensedBlocked
+                ? t('chatPanel.sarnegLicensedDisabled')
+                : t('chatPanel.sarnegComposeHint')
+            }
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (sarnegMode) {
+                  setSarnegMode(false);
+                  return;
+                }
+                if (!sarnegWord) {
+                  requestOpenSetting({ slot: 'App', id: 'app.sarneg.word' });
+                  return;
+                }
+                setSarnegMode(true);
+              }}
+              disabled={disabled || sending || sarnegLicensedBlocked}
+              aria-pressed={sarnegMode}
+              aria-label={
+                sarnegLicensedBlocked
+                  ? t('chatPanel.sarnegLicensedDisabled')
+                  : sarnegMode
+                    ? t('chatPanel.sarnegModeOn')
+                    : t('chatPanel.sarnegCompose')
+              }
+              className={sarnegButtonClass}
+            >
+              <Hash aria-hidden className="h-4 w-4" trigger={iconTrigger} size={16} />
+            </button>
+          </HelpTooltip>
+        ) : null}
         {actionSlot}
         {showSendSplit ? (
           <div className="flex items-center gap-1">

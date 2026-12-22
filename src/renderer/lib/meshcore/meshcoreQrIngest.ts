@@ -7,6 +7,7 @@ import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { syncNodesMapToIdentityStore } from '@/renderer/lib/hydrateIdentityStoresFromDb';
 import { getIdentityNodeMap } from '@/renderer/lib/identityStoreReads';
 import { meshcoreContactToMeshNode, pubkeyToNodeId } from '@/renderer/lib/meshcoreUtils';
+import { meshcoreDbIdentityId } from '@/renderer/lib/meshProfiles/meshProfileHistoryIdentity';
 import type { MeshNode } from '@/renderer/lib/types';
 import { removeNode } from '@/renderer/stores/nodeStore';
 import { hexToBytesExact } from '@/shared/hexBytes';
@@ -76,6 +77,7 @@ export interface MeshcoreQrContactImportDeps {
     name: string;
     contactType: number;
     onRadio?: boolean;
+    identityId?: string | null;
   }) => Promise<boolean>;
 }
 
@@ -97,11 +99,14 @@ async function defaultSaveMeshcoreContact(opts: {
   name: string;
   contactType: number;
   onRadio?: boolean;
+  identityId?: string | null;
 }): Promise<boolean> {
   try {
     await window.electronAPI.db.saveMeshcoreContact({
+      identity_id: meshcoreDbIdentityId(opts.identityId),
       node_id: opts.nodeId,
       public_key: opts.publicKeyHex.toLowerCase(),
+      create_only: true,
       adv_name: opts.name,
       contact_type: opts.contactType,
       // Omit when unknown so UPSERT does not overwrite a live on_radio with 0/null.
@@ -249,6 +254,10 @@ export async function importMeshcoreQr(
     });
 
     previous = storeId != null ? getIdentityNodeMap(storeId).get(nodeId) : undefined;
+    const incomingKey = decoded.publicKeyHex.toLowerCase();
+    if (previous?.public_key_hex && previous.public_key_hex.toLowerCase() !== incomingKey) {
+      return { ok: false, kind: 'contact', toastKey: 'qrIngest.meshcoreContactKeyCollision' };
+    }
     const node = mergeMeshcoreQrContactNode(previous, imported);
     // New contacts default false; existing without a known flag omit so DB on_radio is retained.
     const onRadio = node.on_radio;
@@ -270,6 +279,7 @@ export async function importMeshcoreQr(
       publicKeyHex: decoded.publicKeyHex.toLowerCase(),
       name: decoded.name,
       contactType: decoded.type,
+      identityId: storeId,
       ...(onRadio !== undefined ? { onRadio } : {}),
     });
 

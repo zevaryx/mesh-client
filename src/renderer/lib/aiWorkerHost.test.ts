@@ -14,14 +14,13 @@ const fixture = vi.hoisted(() => ({
   load: vi.fn(),
   exit: vi.fn(),
   completion: vi.fn(),
-  compat: vi.fn(),
   logger: {
     error: (...args: unknown[]) => {
       if (args.length < 0) throw new Error('unreachable');
     },
   },
 }));
-vi.mock('@wllama/wllama/esm/index', () => ({
+vi.mock('@wllama/wllama', () => ({
   Wllama: class {
     constructor(_paths: unknown, options: { logger: { error: (...args: unknown[]) => void } }) {
       fixture.logger = options.logger;
@@ -29,7 +28,6 @@ vi.mock('@wllama/wllama/esm/index', () => ({
     loadModel = fixture.load;
     exit = fixture.exit;
     createChatCompletion = fixture.completion;
-    setCompat = fixture.compat;
   },
 }));
 vi.mock('@wllama/wllama/esm/wasm/wllama.wasm?url', () => ({ default: 'file:///bundled.wasm' }));
@@ -63,6 +61,10 @@ describe('bundledWllamaThreadCount', () => {
     expect(bundledWllamaThreadCount(12, true)).toBe(6);
     expect(bundledWllamaThreadCount(2, true)).toBe(1);
     expect(bundledWllamaThreadCount(32, true)).toBe(8);
+  });
+
+  it('forces one thread when memory profile is constrained', () => {
+    expect(bundledWllamaThreadCount(12, true, 'constrained')).toBe(1);
   });
 });
 
@@ -124,6 +126,40 @@ describe('bundled AI worker lifecycle', () => {
         }),
       ],
     ]);
+  });
+
+  it('passes optional wllama 4.1 MoE/checkpoint load options through to loadModel', async () => {
+    fixture.load.mockResolvedValue(undefined);
+    fixture.exit.mockResolvedValue(undefined);
+    fixture.completion.mockImplementation(complete('digest'));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async () => new Response('model')),
+    );
+    await new AiWorkerHost().generate(
+      {
+        ...job,
+        wllamaLoadOptions: {
+          moeCpu: true,
+          moeCacheMib: 512,
+          moeDisk: true,
+          nCtxCheckpoints: 4,
+          checkpointMinStep: 16,
+        },
+      },
+      new AbortController().signal,
+      vi.fn(),
+    );
+    expect(fixture.load).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({
+        moe_cpu: true,
+        moe_cache_mib: 512,
+        moe_disk: true,
+        n_ctx_checkpoints: 4,
+        checkpoint_min_step: 16,
+      }),
+    );
   });
 
   it('routes a retained runtime failure to the current pass and releases the model', async () => {
@@ -215,7 +251,6 @@ describe('bundled AI worker lifecycle', () => {
     await host.generate(job, new AbortController().signal, delta, phase);
     expect(phase.mock.calls).toEqual([['loadingModel'], ['readingMessages']]);
     expect(delta).toHaveBeenCalledWith('summary');
-    expect(fixture.compat).toHaveBeenCalledWith(null);
     expect(fixture.load).toHaveBeenCalledWith(
       expect.any(Array),
       expect.objectContaining({

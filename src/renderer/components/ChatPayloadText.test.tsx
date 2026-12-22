@@ -37,6 +37,35 @@ describe('ChatPayloadText', () => {
     );
   });
 
+  it('keeps overflow contact tuples visible instead of consuming a location card', () => {
+    const key = 'a'.repeat(64);
+    const tuples = Array.from({ length: 5 }, (_, index) => `<${key}:1:Place ${index}>`).join(' ');
+    render(
+      <ChatPayloadText
+        text={`📍 Shared location: 39.7392, -104.9903\n${tuples}`}
+        query=""
+        contactTuplesEnabled
+        onAddContactCard={() => true}
+      />,
+    );
+    expect(screen.queryByRole('img', { name: 'Shared location map tile' })).toBeNull();
+    expect(screen.getByText(/Place 4/)).toBeInTheDocument();
+  });
+
+  it('renders contact cards alongside a structured GIF message', () => {
+    const key = 'a'.repeat(64);
+    render(
+      <ChatPayloadText
+        text={`g:a5viI92PAF89q <${key}:1:Roseville>`}
+        query=""
+        contactTuplesEnabled
+        onAddContactCard={() => true}
+      />,
+    );
+    expect(screen.getByTestId('chat-contact-card')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'GIF' })).toBeInTheDocument();
+  });
+
   it('automatically loads a replacement Giphy resource', () => {
     const { rerender } = render(<ChatPayloadText text="g:a5viI92PAF89q" query="" />);
     expect(screen.getByRole('img', { name: 'GIF' })).toHaveAttribute(
@@ -121,6 +150,26 @@ describe('ChatPayloadText', () => {
     render(<ChatPayloadText text="http://example.com" query="" />);
     expect(screen.getByRole('link')).toHaveAttribute('href', 'http://example.com');
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('does not leave an unhandled rejection when a link-preview fetch fails', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    mockFetch.mockRejectedValue(new Error('preview failed'));
+    try {
+      render(<ChatPayloadText text="see https://example.com out" query="" />);
+      await waitFor(() => {
+        expect(mockFetch).toHaveBeenCalledWith('https://example.com');
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('shows preview card when fetch returns metadata', async () => {
@@ -336,6 +385,21 @@ describe('ChatPayloadText', () => {
 
     it('ignores codes inside other text', () => {
       render(<ChatPayloadText text="see MHC-ABCDEF" query="" />);
+      expect(screen.queryByTestId('health-check-code-chip')).toBeNull();
+    });
+
+    it('labels a long code for a configured community prefix', () => {
+      render(
+        <ChatPayloadText text="CM-FE2FF8514BB6E5E6" query="" healthCheckPrefixes={['MHC', 'CM']} />,
+      );
+      expect(screen.getByTestId('health-check-code-chip')).toHaveAttribute(
+        'data-code',
+        'CM-FE2FF8514BB6E5E6',
+      );
+    });
+
+    it('ignores a code whose prefix is not configured', () => {
+      render(<ChatPayloadText text="CM-AF2F88" query="" healthCheckPrefixes={['MHC']} />);
       expect(screen.queryByTestId('health-check-code-chip')).toBeNull();
     });
 

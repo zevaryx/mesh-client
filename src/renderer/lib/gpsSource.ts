@@ -4,7 +4,7 @@ import { parseStoredJson } from '@/renderer/lib/parseStoredJson';
 
 export const GPS_SETTINGS_STORAGE_KEY = 'mesh-client:gpsSettings';
 
-export type GpsSource = 'device' | 'browser' | 'ip' | 'static';
+export type GpsSource = 'device' | 'browser' | 'ip' | 'static' | 'advert';
 
 interface StoredGpsSettings {
   staticLat?: number;
@@ -120,7 +120,7 @@ export function overlayStoredStaticGpsOnSelfNode<
 }
 
 /** Sources that provide only city-level (~10–50 km) accuracy (browser WiFi/IP positioning included) */
-export const LOW_ACCURACY_SOURCES: ReadonlySet<GpsSource> = new Set(['ip', 'browser']);
+const LOW_ACCURACY_SOURCES: ReadonlySet<GpsSource> = new Set(['ip', 'browser']);
 
 export function isLowAccuracyPosition(source: GpsSource): boolean {
   return LOW_ACCURACY_SOURCES.has(source);
@@ -135,7 +135,9 @@ export interface OurPosition {
 }
 
 /**
- * GPS waterfall: device coords → static override → browser geolocation → IP geolocation → null.
+ * GPS waterfall: live device coords → static override → radio advert coords → browser
+ * geolocation → IP geolocation → null. MeshCore advert coords are configured, not a live fix,
+ * so an active app static/saved location takes precedence over them.
  */
 export async function resolveOurPosition(
   deviceLat?: number | null,
@@ -143,6 +145,8 @@ export async function resolveOurPosition(
   staticLat?: number,
   staticLon?: number,
   deviceAltMeters?: number | null,
+  advertLat?: number | null,
+  advertLon?: number | null,
 ): Promise<OurPosition | null> {
   // 1. Device GPS — use if clearly non-zero
   if (
@@ -167,12 +171,23 @@ export async function resolveOurPosition(
     return { lat: staticLat, lon: staticLon, source: 'static' };
   }
 
-  // 3–4. Host GPS — skipped when user disabled share-my-location (privacy)
+  // 3. Radio-advertised position — configured fallback below app static, above host/IP.
+  if (
+    advertLat != null &&
+    advertLon != null &&
+    Number.isFinite(advertLat) &&
+    Number.isFinite(advertLon) &&
+    (Math.abs(advertLat) > 0.0001 || Math.abs(advertLon) > 0.0001)
+  ) {
+    return { lat: advertLat, lon: advertLon, source: 'advert' };
+  }
+
+  // 4–5. Host GPS — skipped when user disabled share-my-location (privacy)
   if (!isShareMyLocationEnabled()) {
     return null;
   }
 
-  // 3. Native OS geolocation via main process (bypasses Chromium permission issues)
+  // 4. Native OS geolocation via main process (bypasses Chromium permission issues)
   if (typeof window !== 'undefined') {
     try {
       const result = await window.electronAPI.getGpsFix();
@@ -191,7 +206,7 @@ export async function resolveOurPosition(
     }
   }
 
-  // 4. IP-based geolocation (city-level, no API key required)
+  // 5. IP-based geolocation (city-level, no API key required)
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => {

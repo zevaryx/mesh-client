@@ -53,7 +53,7 @@ export interface AiSummaryRequest {
   /** Conversation label shown to the model, e.g. "#general", "DM with KX4ABC", "Room: NodeChat". */
   conversationLabel: string;
   protocol: MeshProtocol;
-  surface: 'channel' | 'dm' | 'room' | 'rrc';
+  surface: 'channel' | 'dm' | 'room' | 'rrc' | 'log';
   /** UI locale (BCP-47) so the summary comes back in the user's language. */
   locale: string;
   messages: AiSummaryMessage[];
@@ -98,6 +98,10 @@ export type AiSummaryErrorReason =
   | 'invalidResponse'
   | 'repetitiveOutput'
   | 'cancelled'
+  /** Log Analyze with AI could not fetch docs-site troubleshooting material. */
+  | 'docsUnavailable'
+  /** Log Analyze with AI had only the synthetic empty finding row (no real categories). */
+  | 'noFindings'
   | 'error';
 
 export interface AiOsAiStatus {
@@ -177,6 +181,15 @@ export interface AiEndpointConfig {
 }
 
 export type AiModelRuntime = 'wllama' | 'mlx';
+
+/** Optional wllama 4.1+ load options for MoE/checkpoint-capable GGUF models. */
+export interface AiWllamaLoadOptions {
+  moeCpu?: boolean;
+  moeCacheMib?: number;
+  moeDisk?: boolean;
+  nCtxCheckpoints?: number;
+  checkpointMinStep?: number;
+}
 /** Soft catalog badges: quality = recommended; fasterMachines = lighter/slower-host hint. */
 export type AiModelRecommendation = 'quality' | 'fasterMachines';
 
@@ -218,6 +231,8 @@ export interface AiLocalJob {
   model: string;
   /** Completion budget; map/reduce use a lower cap than final. */
   maxTokens: number;
+  /** Optional wllama load options resolved from the selected local model manifest. */
+  wllamaLoadOptions?: AiWllamaLoadOptions;
 }
 
 export interface AiActionResult {
@@ -244,6 +259,12 @@ export const AI_MAX_OUTPUT_TOKENS = 250;
  * Structured final catch-up (conversations + one-offs) for large / multi-pass jobs.
  */
 export const AI_STRUCTURED_FINAL_OUTPUT_TOKENS = 512;
+/**
+ * Log Analyze / Troubleshoot AI triage — longer than Catch up bullets so docs citations
+ * and multi-finding guidance are not clipped at the ~1k visible-char client cap
+ * (`maxTokens * 4` in `AiClient`).
+ */
+export const AI_LOG_ANALYSIS_OUTPUT_TOKENS = 512;
 /**
  * Single-pass finals with more than this many messages use the structured style.
  * Multi-pass finals always use structured regardless of digest count.
@@ -290,9 +311,11 @@ export function resolveAiSummaryFinalStyle(
 export function aiSummaryOutputTokens(
   mode: AiSummaryPassMode = 'final',
   finalStyle: AiSummaryFinalStyle = 'compact',
+  surface?: AiSummaryRequest['surface'],
 ): number {
   if (mode === 'map') return AI_MAP_OUTPUT_TOKENS;
   if (mode === 'reduce') return AI_REDUCE_OUTPUT_TOKENS;
+  if (surface === 'log') return AI_LOG_ANALYSIS_OUTPUT_TOKENS;
   return finalStyle === 'structured' ? AI_STRUCTURED_FINAL_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
 }
 /**
@@ -302,9 +325,9 @@ export function aiSummaryOutputTokens(
 export const AI_ON_DEVICE_MAX_PROMPT_BYTES = 12_288;
 /** Whole-prompt UTF-8 ceiling for local/remote HTTP engines. */
 export const AI_ENDPOINT_MAX_PROMPT_BYTES = 64_000;
-export const AI_OS_MAX_CHARS = 9000;
-export const AI_BUNDLED_MAX_CHARS = 20_000;
-export const AI_ENDPOINT_MAX_CHARS = 60_000;
+const AI_OS_MAX_CHARS = 9000;
+const AI_BUNDLED_MAX_CHARS = 20_000;
+const AI_ENDPOINT_MAX_CHARS = 60_000;
 /**
  * Approximate UTF-8 size of one transcript line (timestamp + callsign + short body)
  * used only for App → AI capacity estimates — not a hard limit.
@@ -312,7 +335,7 @@ export const AI_ENDPOINT_MAX_CHARS = 60_000;
 export const AI_TYPICAL_SUMMARY_LINE_BYTES = 120;
 export const AI_REQUEST_TIMEOUT_MS = MS_PER_MINUTE;
 /** CPU WASM also needs time to load and evaluate the downloaded model. */
-export const AI_LOCAL_REQUEST_TIMEOUT_MS = 5 * MS_PER_MINUTE;
+const AI_LOCAL_REQUEST_TIMEOUT_MS = 5 * MS_PER_MINUTE;
 export const AI_MIN_TIMEOUT_SECONDS = 30;
 export const AI_MAX_TIMEOUT_SECONDS = 1800;
 export function aiSummaryTimeoutMs(engine: AiEngine | null, seconds?: number): number {

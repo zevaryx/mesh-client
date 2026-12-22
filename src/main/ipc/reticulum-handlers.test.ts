@@ -41,7 +41,7 @@ vi.mock('../validate-ipc-sender', () => ({
 }));
 
 vi.mock('../log-service', () => ({
-  sanitizeLogMessage: (s: string) => s,
+  sanitizeLogMessage: vi.fn((s: string) => s),
 }));
 
 vi.mock('../reticulum-config-paths', () => ({
@@ -97,6 +97,8 @@ import {
   VOICE_MEMO_START_API_PATH,
   VOICE_MEMO_STOP_API_PATH,
 } from '../../shared/reticulum-voice-memo-types';
+import { reticulumStartAbortError } from '../../shared/reticulumStartAbort';
+import { sanitizeLogMessage } from '../log-service';
 import {
   isAllowedNomadContentSourcePath,
   readFirstExistingConfig,
@@ -314,6 +316,33 @@ describe('registerReticulumIpcHandlers', () => {
       await expect(handlers.get('reticulum:start')?.(event, {})).rejects.toThrow('boom');
     });
 
+    it('start resolves the idle status when a quit aborts it (no handler error on exit)', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      manager.start.mockRejectedValueOnce(
+        reticulumStartAbortError('quit', 'stop requested for quit'),
+      );
+
+      await expect(handlers.get('reticulum:start')?.(event, {})).resolves.toBe(IDLE_STATUS);
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      errorSpy.mockRestore();
+    });
+
+    it('start still rethrows a user Stop abort (Cancel) after logging', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      manager.start.mockRejectedValueOnce(
+        reticulumStartAbortError('stop', 'stop requested during start'),
+      );
+
+      await expect(handlers.get('reticulum:start')?.(event, {})).rejects.toThrow(/START_ABORTED/);
+      expect(errorSpy).toHaveBeenCalledWith(
+        'mcL0175 [ReticulumIPC] start failed:',
+        expect.stringContaining('stop requested during start'),
+      );
+
+      errorSpy.mockRestore();
+    });
+
     it('stop no-ops when there is no manager yet', async () => {
       getManagerResult = null;
       await expect(handlers.get('reticulum:stop')?.(event)).resolves.toBeUndefined();
@@ -409,6 +438,21 @@ describe('registerReticulumIpcHandlers', () => {
         __reticulumProxyError: true,
         message: 'Reticulum sidecar is not running',
       });
+    });
+
+    it('sanitizes renderer-supplied proxy path before appending it to failure logs', async () => {
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+      manager.proxyPost.mockRejectedValueOnce(new Error('Reticulum sidecar is not running'));
+      const apiPath = '/api/v1/peers?x=\nFORGED LINE';
+      try {
+        await expect(handlers.get('reticulum:proxyPost')?.(event, apiPath, {})).resolves.toEqual({
+          __reticulumProxyError: true,
+          message: 'Reticulum sidecar is not running',
+        });
+        expect(sanitizeLogMessage).toHaveBeenCalledWith(apiPath);
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
 
     it('proxyGet rethrows unexpected manager failures', async () => {
@@ -552,6 +596,26 @@ describe('registerReticulumIpcHandlers', () => {
         { path: '/tmp/site' },
       );
       expect(result).toEqual({ ok: true, serving: { content_source: '/tmp/site' } });
+    });
+
+    it('setNomadContentSource returns the sidecar folder error instead of throwing', async () => {
+      isAllowedNomadContentSourcePathMock.mockReturnValue(true);
+      manager.proxyPutWithPathCapability.mockRejectedValueOnce(new Error('invalid_content_source'));
+      const result = await handlers.get('reticulum:setNomadContentSource')?.(
+        event,
+        '/tmp/empty-pages',
+      );
+      expect(result).toEqual({ ok: false, error: 'invalid_content_source' });
+    });
+
+    it('setNomadContentSource still throws unexpected sidecar failures', async () => {
+      isAllowedNomadContentSourcePathMock.mockReturnValue(true);
+      manager.proxyPutWithPathCapability.mockRejectedValueOnce(
+        new Error('sidecar PUT /api/v1/nomadnetwork/serving/content-source failed: 500'),
+      );
+      await expect(
+        handlers.get('reticulum:setNomadContentSource')?.(event, '/tmp/site'),
+      ).rejects.toThrow(/failed: 500/);
     });
 
     it('proxyPut rejects Nomad content-source mutations', async () => {

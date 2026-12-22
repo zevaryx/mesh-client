@@ -22,6 +22,7 @@ import {
   noteReticulumPropagationSyncFailure,
   omitRecentlyFailedPropagationTargets,
 } from '@/renderer/lib/reticulum/reticulumPropagationSyncBackoff';
+import { SYNC_LOCAL_LOADING_KEY } from '@/renderer/lib/reticulum/reticulumPropagationSyncShared';
 import { useReticulumPropagationStore } from '@/renderer/stores/reticulumPropagationStore';
 import { MS_PER_MINUTE, MS_PER_SECOND } from '@/shared/timeConstants';
 
@@ -33,20 +34,20 @@ const MAX_DISCOVERED_SYNC_ATTEMPTS = 3;
  * stall (45s) and ceiling (180s) watchdogs; this stops a chain of slow nodes from delaying the
  * local-inbox settle for many minutes.
  */
-export const PROPAGATION_CASCADE_BUDGET_MS = 5 * MS_PER_MINUTE;
+const PROPAGATION_CASCADE_BUDGET_MS = 5 * MS_PER_MINUTE;
 
 /**
  * Per remote attempt while cascading. Remotes that get past Establishing can otherwise burn the
  * full ~120s lxmf-core timeout before failing; cascade advances (and reaches local) sooner.
  * Slack past the Establishing stall so a late WS failure still settles before we force-cancel.
  */
-export const PROPAGATION_CASCADE_ATTEMPT_TIMEOUT_MS =
+const PROPAGATION_CASCADE_ATTEMPT_TIMEOUT_MS =
   RETICULUM_PROPAGATION_SYNC_STALL_MS + 15 * MS_PER_SECOND;
 
 /** No discovered PN, no reachable configured remote, and no usable local inbox. */
 export const PROPAGATION_SYNC_NO_TARGET_KEY = 'reticulumPropagation.syncNoTarget';
 /** Local inbox is enabled but its messagestore is still loading, so it cannot settle yet. */
-export const PROPAGATION_SYNC_LOCAL_LOADING_KEY = 'reticulumPropagation.syncLocalLoading';
+export const PROPAGATION_SYNC_LOCAL_LOADING_KEY = SYNC_LOCAL_LOADING_KEY;
 /** Remotes existed but every start was soft-deferred (retrieve already in flight). */
 export const PROPAGATION_SYNC_RETRIEVE_BUSY_KEY = 'reticulumPropagation.syncRetrieveBusy';
 
@@ -207,7 +208,7 @@ async function runLocalSettle(
  * True when the sidecar reports at least one enabled interface.
  * Fail closed on read/rate-limit errors so Auto does not burn remote cascade budget.
  */
-export async function fetchHasEnabledReticulumInterfaces(): Promise<boolean> {
+async function fetchHasEnabledReticulumInterfaces(): Promise<boolean> {
   try {
     const body = (await window.electronAPI.reticulum.proxyGet('/api/v1/interfaces')) as {
       interfaces?: { enabled?: boolean }[];

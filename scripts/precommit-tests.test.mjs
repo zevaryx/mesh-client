@@ -5,17 +5,24 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  appendCodeqlWorkflowTestIfNeeded,
+  appendDiscoveredPathReaderTests,
   appendFlakeStackPinsTestIfNeeded,
+  appendFlatpakWorkflowTestsIfNeeded,
   appendServiceAnnouncementFeedTestIfNeeded,
   appendSettingsSearchEntriesLoaderTestIfNeeded,
   appendSettingsSearchGuardTestsIfNeeded,
   appendSidecarRouteDocsTestIfNeeded,
+  appendSourceReaderContractTestsIfNeeded,
+  CODEQL_WORKFLOW_TEST_PATH,
   expandWithSiblingTests,
   FLAKE_STACK_PINS_TEST_PATH,
+  FLATPAK_WORKFLOW_TEST_PATHS,
   isForceFullSuitePath,
   isManifestOnlyCommit,
   pickProjects,
   planPrecommitTests,
+  resolveNodeOnlyMaxWorkers,
   runPrecommitTests,
   runVitestArgv,
   SERVICE_ANNOUNCEMENT_FEED_TEST_PATH,
@@ -34,6 +41,7 @@ describe('precommit-tests force-full', () => {
     expect(isForceFullSuitePath('package.json')).toBe(true);
     expect(isForceFullSuitePath('pnpm-lock.yaml')).toBe(true);
     expect(isForceFullSuitePath('src/renderer/vitest.setup.ts')).toBe(true);
+    expect(isForceFullSuitePath('scripts/lib/test-path-readers.mjs')).toBe(true);
     expect(isForceFullSuitePath('src/shared/appTagline.ts')).toBe(false);
     expect(isForceFullSuitePath('src/preload/index.ts')).toBe(false);
   });
@@ -42,6 +50,10 @@ describe('precommit-tests force-full', () => {
     const plan = planPrecommitTests(['pnpm-lock.yaml', 'README.md']);
     expect(plan.mode).toBe('full');
   });
+
+  it('plans full suite when the test-path reader helper changes', () => {
+    expect(planPrecommitTests(['scripts/lib/test-path-readers.mjs']).mode).toBe('full');
+  });
 });
 
 describe('precommit-tests skip', () => {
@@ -49,6 +61,70 @@ describe('precommit-tests skip', () => {
     const plan = planPrecommitTests(['docs/ci-cd.md', 'README.md']);
     expect(plan.mode).toBe('skip');
     expect(plan.relatedPaths).toEqual([]);
+  });
+});
+
+describe('precommit-tests source-reading contract guards', () => {
+  it('appends the log-service contract test when log-service.ts is staged', () => {
+    const plan = planPrecommitTests(['src/main/log-service.ts']);
+    expect(plan.relatedPaths).toContain('src/main/log-service.contract.test.ts');
+  });
+
+  it('appends the window lifecycle contract test when index.ts is staged', () => {
+    const plan = planPrecommitTests(['src/main/index.ts']);
+    expect(plan.relatedPaths).toContain('src/main/index.window-lifecycle.test.ts');
+  });
+
+  it('appends the Linux pairing deadline guard when linux_pairing.rs is staged', () => {
+    const plan = planPrecommitTests(['reticulum-sidecar/src/gatt/linux_pairing.rs']);
+    expect(plan.relatedPaths).toContain('src/architecture/linuxPairingDeadlines.test.ts');
+  });
+
+  it('appends the live-map E2E copy contract when the spec or pop-out chrome is staged', () => {
+    expect(planPrecommitTests(['e2e/live-map-window.spec.ts']).relatedPaths).toContain(
+      'src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts',
+    );
+    expect(
+      planPrecommitTests(['src/renderer/components/map/LiveMapWindow.tsx']).relatedPaths,
+    ).toContain('src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts');
+    expect(
+      planPrecommitTests(['src/renderer/components/map/LiveTrafficWindowSlot.tsx']).relatedPaths,
+    ).toContain('src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts');
+  });
+
+  it('leaves unrelated staged paths alone', () => {
+    expect(
+      appendSourceReaderContractTestsIfNeeded(['src/main/other.ts'], ['src/main/other.ts']),
+    ).toEqual(['src/main/other.ts']);
+  });
+});
+
+describe('precommit-tests relative path reader discovery', () => {
+  it('finds contract tests that read a staged source by relative path', () => {
+    expect(
+      appendDiscoveredPathReaderTests(['src/main/tak-server-manager.ts'], [], () => {}),
+    ).toContain('src/renderer/runtime/auditHardening.contract.test.ts');
+  });
+
+  it('keeps the planned tests when discovery finds no additional readers', () => {
+    expect(
+      appendDiscoveredPathReaderTests(
+        ['src/main/database.ts'],
+        ['src/main/database.test.ts'],
+        () => {},
+      ),
+    ).toContain('src/main/database.test.ts');
+  });
+
+  it('returns null when the test source listing fails', () => {
+    expect(
+      appendDiscoveredPathReaderTests(
+        ['src/main/database.ts'],
+        ['src/main/database.test.ts'],
+        () => {},
+        () => null,
+      ),
+    ).toBeNull();
   });
 });
 
@@ -220,6 +296,57 @@ describe('precommit-tests flake stack pins guard', () => {
   });
 });
 
+describe('precommit-tests CodeQL workflow contract', () => {
+  it('runs the workflow contract test when codeql.yaml is staged', () => {
+    expect(appendCodeqlWorkflowTestIfNeeded(['.github/workflows/codeql.yaml'], [])).toEqual([
+      CODEQL_WORKFLOW_TEST_PATH,
+    ]);
+    expect(appendCodeqlWorkflowTestIfNeeded(['.github\\workflows\\codeql.yaml'], [])).toEqual([
+      CODEQL_WORKFLOW_TEST_PATH,
+    ]);
+  });
+
+  it('leaves unrelated paths and existing related tests alone', () => {
+    expect(appendCodeqlWorkflowTestIfNeeded(['README.md'], [])).toEqual([]);
+    expect(
+      appendCodeqlWorkflowTestIfNeeded(
+        ['.github/workflows/codeql.yaml'],
+        [CODEQL_WORKFLOW_TEST_PATH, 'scripts/a.test.mjs'],
+      ),
+    ).toEqual(['scripts/a.test.mjs', CODEQL_WORKFLOW_TEST_PATH]);
+  });
+});
+
+describe('precommit-tests Flatpak workflow contracts', () => {
+  it('runs the Flatpak contract tests when flatpak.yaml is staged', () => {
+    expect(appendFlatpakWorkflowTestsIfNeeded(['.github/workflows/flatpak.yaml'], [])).toEqual(
+      [...FLATPAK_WORKFLOW_TEST_PATHS].sort(),
+    );
+    expect(appendFlatpakWorkflowTestsIfNeeded(['.github\\workflows\\flatpak.yaml'], [])).toEqual(
+      [...FLATPAK_WORKFLOW_TEST_PATHS].sort(),
+    );
+  });
+
+  it('plans the Flatpak contract tests for a workflow-only commit', () => {
+    const plan = planPrecommitTests(['.github/workflows/flatpak.yaml']);
+    expect(plan.mode).toBe('related');
+    for (const testPath of FLATPAK_WORKFLOW_TEST_PATHS) {
+      expect(plan.relatedPaths).toContain(testPath);
+    }
+    expect(plan.projects).toEqual(['main']);
+  });
+
+  it('leaves unrelated paths and existing related tests alone', () => {
+    expect(appendFlatpakWorkflowTestsIfNeeded(['README.md'], [])).toEqual([]);
+    expect(
+      appendFlatpakWorkflowTestsIfNeeded(
+        ['.github/workflows/flatpak.yaml'],
+        ['scripts/a.test.mjs', FLATPAK_WORKFLOW_TEST_PATHS[0]],
+      ),
+    ).toEqual(['scripts/a.test.mjs', ...FLATPAK_WORKFLOW_TEST_PATHS].sort());
+  });
+});
+
 describe('precommit-tests settings-search guards', () => {
   it('runs the guards when a swept component changes without touching the registry', () => {
     const plan = planPrecommitTests([
@@ -370,6 +497,20 @@ process.exit(result.status ?? 1);
     expect(opts.shell).toBe(false);
   });
 
+  it('runs the full suite when reader discovery cannot list test sources', () => {
+    const spawnSyncFn = vi.fn(() => ({ status: 0 }));
+    const logs = [];
+    const code = runPrecommitTests(['src/shared/appTagline.ts'], {
+      spawnSyncFn,
+      log: (m) => logs.push(m),
+      readTestSources: () => null,
+    });
+    expect(code).toBe(0);
+    const [, args] = spawnSyncFn.mock.calls[0];
+    expect(args.slice(1)).toEqual(['run', '--bail', '1']);
+    expect(logs.some((line) => line.includes('full suite'))).toBe(true);
+  });
+
   it('spawns vitest related with main project for shared file', () => {
     const spawnSyncFn = vi.fn(() => ({ status: 0 }));
     const code = runPrecommitTests(['src/shared/appTagline.ts'], {
@@ -384,10 +525,32 @@ process.exit(result.status ?? 1);
     expect(args).toContain('--project');
     expect(args).toContain('main');
     expect(args).toContain('src/shared/appTagline.ts');
+    expect(args).toContain('--maxWorkers');
+    expect(args).toContain(String(resolveNodeOnlyMaxWorkers()));
     expect(opts.shell).toBe(false);
     // Should not use `--` before related paths (breaks Vitest related).
     const relatedIdx = args.indexOf('src/shared/appTagline.ts');
     expect(args[relatedIdx - 1]).not.toBe('--');
+  });
+
+  it('does not pass --maxWorkers when renderer-ui is selected', () => {
+    const spawnSyncFn = vi.fn(() => ({ status: 0 }));
+    const code = runPrecommitTests(['src/renderer/components/ChatPanel.tsx'], {
+      spawnSyncFn,
+      log: () => {},
+      readTestSources: () => [],
+    });
+    expect(code).toBe(0);
+    const [, args] = spawnSyncFn.mock.calls[0];
+    expect(args).toContain('renderer-ui');
+    expect(args).not.toContain('--maxWorkers');
+  });
+
+  it('resolveNodeOnlyMaxWorkers matches vitest.harness node ratio', async () => {
+    const { computeVitestMaxWorkers, NODE_WORKER_CPU_RATIO } =
+      await import('../vitest.harness.mts');
+    expect(resolveNodeOnlyMaxWorkers(8)).toBe(computeVitestMaxWorkers(8, NODE_WORKER_CPU_RATIO));
+    expect(resolveNodeOnlyMaxWorkers(1)).toBe(computeVitestMaxWorkers(1, NODE_WORKER_CPU_RATIO));
   });
 
   it('passes spaced/metacharacter paths as literal argv without a shell', () => {

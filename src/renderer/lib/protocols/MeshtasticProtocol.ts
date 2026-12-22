@@ -15,11 +15,13 @@ import {
   safeDisconnect,
 } from '../connection';
 import { createPacketDedupeRegistry } from '../drivers/packetDedupeRegistry';
+import { capAndDedupeMeshNeighbors, MAX_MESH_NEIGHBOR_ENTRIES } from '../meshNeighborLimits';
 import {
   MESHTASTIC_PRIMARY_CHANNEL,
   toMeshtasticChannelNumber,
 } from '../meshtastic/meshtasticChannelNumber';
 import { meshtasticDeviceStatusForCode } from '../meshtastic/meshtasticDeviceStatus';
+import { buildSetFixedPositionAdminBytes } from '../meshtastic/meshtasticFixedPosition';
 import {
   normalizeWaypointGeofenceForWire,
   readWaypointGeofenceFromDecoded,
@@ -30,6 +32,7 @@ import type { ProtocolCapabilities } from '../radio/BaseRadioProvider';
 import { MESHTASTIC_CAPABILITIES } from '../radio/BaseRadioProvider';
 import type { TransportParams } from '../types';
 import {
+  boundedLatLonFromScaledI,
   decodeMeshtasticNodeInfo,
   decodeMeshtasticPosition,
   decodeMeshtasticTelemetry,
@@ -103,7 +106,7 @@ const TRACE_ROUTE_DEDUPE_MAX_ENTRIES = 256;
 const MAX_TRACE_ROUTE_HOPS = 32;
 
 /** NeighborInfo lists are firmware-capped well below this; bound the UI cost anyway. */
-const MAX_NEIGHBOR_ENTRIES = 256;
+const MAX_NEIGHBOR_ENTRIES = MAX_MESH_NEIGHBOR_ENTRIES;
 
 /** Meshtastic text payloads are limited to ~237 bytes; allow slack for MQTT replays. */
 const MAX_TEXT_MESSAGE_CHARS = MESHTASTIC_MAX_TEXT_MESSAGE_CHARS;
@@ -225,7 +228,7 @@ function resolveTraceRouteFields(p: TraceRouteMeshPacket): DecodedTraceRouteFiel
  * takes the handle as a parameter. Lifecycle (watchdog, reconnect) lives in
  * `ConnectionDriver`, not here.
  */
-export class MeshtasticProtocol implements Protocol {
+class MeshtasticProtocol implements Protocol {
   readonly type = 'meshtastic';
   readonly capabilities: ProtocolCapabilities = MESHTASTIC_CAPABILITIES;
 
@@ -740,7 +743,7 @@ export class MeshtasticProtocol implements Protocol {
       throw new TypeError('meshtastic setRingtone: ringtone must be at most 1024 characters');
     }
     const msg = create(Admin.AdminMessageSchema, {
-      payloadVariant: { case: 'setRingtoneMessage', value: ringtone },
+      payloadVariant: { case: 'setRingtoneMessage', value: ringtone }, // eslint-disable-line @typescript-eslint/no-deprecated -- Meshtastic AdminMessage marks one payloadVariant arm deprecated; this case is not it and typescript-eslint 8.74 cannot narrow by case
     });
     await requireHandle<{
       sendPacket: (b: Uint8Array, p: number, t: string) => Promise<void>;
@@ -754,7 +757,7 @@ export class MeshtasticProtocol implements Protocol {
 
   // --- GPS / position ---
 
-  /** Shared body for `sendPosition` and `sendPositionToDevice` (same firmware call). */
+  /** POSITION_APP body for `sendPosition` (mesh / phone share — not fixed-position admin). */
   private async setDevicePosition(
     handle: unknown,
     operation: string,
@@ -774,13 +777,25 @@ export class MeshtasticProtocol implements Protocol {
     );
   }
 
+  /**
+   * Write fixed coordinates via `AdminMessage.set_fixed_position` (firmware ≥2.3.3).
+   * Always uses the admin path; runtime gates legacy `setPosition` when firmware is known-old.
+   */
   async sendPositionToDevice(
     handle: unknown,
     lat: number,
     lon: number,
     alt?: number,
   ): Promise<void> {
-    await this.setDevicePosition(handle, 'meshtastic sendPositionToDevice', lat, lon, alt);
+    assertFiniteCoordinates('meshtastic sendPositionToDevice', lat, lon);
+    await requireHandle<{
+      sendPacket: (b: Uint8Array, p: number, t: string) => Promise<void>;
+    }>(handle, 'meshtastic sendPositionToDevice').sendPacket(
+      buildSetFixedPositionAdminBytes(lat, lon, alt),
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access -- External SDK value is validated by surrounding boundary logic.
+      Portnums.PortNum.ADMIN_APP,
+      'self',
+    );
   }
 
   async requestPosition(handle: unknown, nodeId: number): Promise<void> {
@@ -823,6 +838,7 @@ export class MeshtasticProtocol implements Protocol {
       to?: number;
       channel?: number;
       rxTime?: Date | number;
+      viaMqtt?: boolean;
       data: {
         id?: number;
         name?: string;
@@ -848,6 +864,8 @@ export class MeshtasticProtocol implements Protocol {
     if (!waypointId) return [];
     const latitudeI = isFiniteNumber(p.data.latitudeI) ? p.data.latitudeI : 0;
     const longitudeI = isFiniteNumber(p.data.longitudeI) ? p.data.longitudeI : 0;
+    const { latitude, longitude } = boundedLatLonFromScaledI(latitudeI, longitudeI);
+    if (latitude === undefined || longitude === undefined) return [];
     const geo = readWaypointGeofenceFromDecoded(p.data);
     return [
       {
@@ -856,8 +874,8 @@ export class MeshtasticProtocol implements Protocol {
           id: waypointId,
           name: p.data.name ?? '',
           description: p.data.description,
-          latitude: latitudeI / 1e7,
-          longitude: longitudeI / 1e7,
+          latitude,
+          longitude,
           latitudeI,
           longitudeI,
           icon: p.data.icon,
@@ -872,6 +890,7 @@ export class MeshtasticProtocol implements Protocol {
           to: normalizedNodeNum(p.to),
           channelIndex: isFiniteNumber(p.channel) ? Math.trunc(p.channel) : undefined,
           timestamp: meshtasticPacketRxTimeMs(p.rxTime) || Date.now(),
+          ...(p.viaMqtt === true ? { viaMqtt: true } : {}),
         },
       },
     ];
@@ -1163,11 +1182,14 @@ export class MeshtasticProtocol implements Protocol {
     if (!nodeId) return [];
     const payload: NeighborInfoEvent = {
       nodeId,
-      neighbors: (data?.neighbors ?? []).slice(0, MAX_NEIGHBOR_ENTRIES).map((n) => ({
-        nodeId: normalizedNodeNum(n.nodeId) ?? 0,
-        snr: isFiniteNumber(n.snr) ? n.snr : 0,
-        lastRxTime: isFiniteNumber(n.lastRxTime) ? n.lastRxTime : 0,
-      })),
+      neighbors: capAndDedupeMeshNeighbors(
+        (data?.neighbors ?? []).map((n) => ({
+          nodeId: normalizedNodeNum(n.nodeId) ?? 0,
+          snr: isFiniteNumber(n.snr) ? n.snr : 0,
+          lastRxTime: isFiniteNumber(n.lastRxTime) ? n.lastRxTime : 0,
+        })),
+        MAX_NEIGHBOR_ENTRIES,
+      ),
       timestamp: Date.now(),
     };
     return [{ type: 'neighbor_info', payload }];

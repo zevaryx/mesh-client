@@ -1,5 +1,5 @@
-import { create, toBinary } from '@bufbuild/protobuf';
-import { Mesh, Portnums } from '@meshtastic/protobufs';
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { Admin, Mesh, Portnums } from '@meshtastic/protobufs';
 import { describe, expect, it, vi } from 'vitest';
 
 import { meshtasticProtocol } from './MeshtasticProtocol';
@@ -177,6 +177,17 @@ describe('MeshtasticProtocol.subscribe', () => {
     const mqttText = events.find((e) => e.type === 'text_message');
     expect(mqttText?.type === 'text_message' && mqttText.payload.hopCount).toBeUndefined();
     expect(mqttText?.type === 'text_message' && !('hopCount' in mqttText.payload)).toBe(true);
+    expect(mqttText?.type === 'text_message' && mqttText.payload.viaMqtt).toBe(true);
+    events.length = 0;
+    emit('onWaypointPacket', {
+      from: 1,
+      to: 0xffffffff,
+      channel: 0,
+      viaMqtt: true,
+      data: { id: 99, name: 'Relay Camp', latitudeI: 40_000_000, longitudeI: -105_000_000 },
+    });
+    const mqttWp = events.find((e) => e.type === 'waypoint');
+    expect(mqttWp?.type === 'waypoint' && mqttWp.payload.viaMqtt).toBe(true);
     events.length = 0;
     emit('onMeshPacket', {
       payloadVariant: {
@@ -437,26 +448,55 @@ describe('MeshtasticProtocol position outbound guards', () => {
     };
   }
 
-  it('sendPosition and sendPositionToDevice build the same protobuf position', async () => {
-    const viaOptions = positionDevice();
-    const viaArgs = positionDevice();
+  function fixedPositionDevice() {
+    const calls: unknown[][] = [];
+    return {
+      calls,
+      device: {
+        sendPacket: (...args: unknown[]) => {
+          calls.push(args);
+          return Promise.resolve();
+        },
+      },
+    };
+  }
 
-    await meshtasticProtocol.sendPosition(viaOptions.device, {
+  it('sendPosition builds a POSITION_APP protobuf via setPosition', async () => {
+    const { device, calls } = positionDevice();
+
+    await meshtasticProtocol.sendPosition(device, {
       latitude: 39.7392,
       longitude: -104.9903,
       altitude: 1609,
     });
-    await meshtasticProtocol.sendPositionToDevice(viaArgs.device, 39.7392, -104.9903, 1609);
 
-    const [first] = viaOptions.calls as { latitudeI: number; longitudeI: number }[];
-    const [second] = viaArgs.calls as { latitudeI: number; longitudeI: number }[];
-    expect(first.latitudeI).toBe(second.latitudeI);
-    expect(first.longitudeI).toBe(second.longitudeI);
+    const [first] = calls as { latitudeI: number; longitudeI: number }[];
     expect(first.latitudeI).toBe(Math.round(39.7392 * 1e7));
+    expect(first.longitudeI).toBe(Math.round(-104.9903 * 1e7));
+  });
+
+  it('sendPositionToDevice sends AdminMessage.setFixedPosition on ADMIN_APP', async () => {
+    const { device, calls } = fixedPositionDevice();
+    const lat = 39.7392;
+    const lon = -104.9903;
+
+    await meshtasticProtocol.sendPositionToDevice(device, lat, lon, 1609);
+
+    expect(calls).toHaveLength(1);
+    const [bytes, port, dest] = calls[0] as [Uint8Array, number, string];
+    expect(port).toBe(Portnums.PortNum.ADMIN_APP);
+    expect(dest).toBe('self');
+    const admin = fromBinary(Admin.AdminMessageSchema, bytes);
+    expect(admin.payloadVariant.case).toBe('setFixedPosition');
+    if (admin.payloadVariant.case !== 'setFixedPosition') return;
+    expect(admin.payloadVariant.value.latitudeI).toBe(Math.round(lat * 1e7));
+    expect(admin.payloadVariant.value.longitudeI).toBe(Math.round(lon * 1e7));
+    expect(admin.payloadVariant.value.altitude).toBe(1609);
   });
 
   it('rejects non-finite and out-of-range coordinates', async () => {
     const { device, calls } = positionDevice();
+    const fixed = fixedPositionDevice();
     await expect(
       meshtasticProtocol.sendPosition(device, { latitude: Number.NaN, longitude: 0 }),
     ).rejects.toThrow(TypeError);
@@ -464,9 +504,10 @@ describe('MeshtasticProtocol position outbound guards', () => {
       meshtasticProtocol.sendPosition(device, { latitude: 0, longitude: 999 }),
     ).rejects.toThrow(RangeError);
     await expect(
-      meshtasticProtocol.sendPositionToDevice(device, 0, Number.POSITIVE_INFINITY),
+      meshtasticProtocol.sendPositionToDevice(fixed.device, 0, Number.POSITIVE_INFINITY),
     ).rejects.toThrow(TypeError);
     expect(calls).toHaveLength(0);
+    expect(fixed.calls).toHaveLength(0);
   });
 
   it('rejects empty text and invalid destinations before calling the SDK', async () => {
@@ -740,6 +781,24 @@ describe('MeshtasticProtocol Date-shaped rxTime', () => {
     const tr = events.find((e) => e.type === 'trace_route');
     expect(tr?.type === 'trace_route' && tr.payload.timestamp).toBe(EXPECTED_MS);
     expect(tr?.type === 'trace_route' && tr.payload.timestamp).not.toBe(DOUBLE_CONVERTED);
+    teardown();
+  });
+
+  it('drops a waypoint whose scaled coordinates are out of range', () => {
+    const { device, emit } = mockMeshDevice();
+    const events: DomainEvent[] = [];
+    const teardown = meshtasticProtocol.subscribe(device, (e) => events.push(e));
+    emit('onWaypointPacket', {
+      from: 7,
+      to: 0xffffffff,
+      data: {
+        id: 1002,
+        name: 'Bad WP',
+        latitudeI: 2_000_000_000,
+        longitudeI: -2_000_000_000,
+      },
+    });
+    expect(events.some((e) => e.type === 'waypoint')).toBe(false);
     teardown();
   });
 

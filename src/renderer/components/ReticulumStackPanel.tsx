@@ -1,5 +1,5 @@
 import { Network, Play, Square } from 'lucide-react-motion';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useReticulumTcpInterfaceRecovery } from '@/renderer/hooks/useReticulumTcpInterfaceRecovery';
@@ -9,9 +9,14 @@ import {
   setReticulumAutoResendOnAnnounceEnabled,
 } from '@/renderer/lib/appSettingsStorage';
 import type { ConnectionHeaderVariant } from '@/renderer/lib/connectionHeaderStatus';
+import { registerTroubleshooterActions } from '@/renderer/lib/connectionTroubleshooterActions';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
+import { formatRelativeOrIsoDate } from '@/renderer/lib/formatRelativeOrIsoDate';
 import { ICON_LG, ICON_MD } from '@/renderer/lib/icons/iconClass';
-import { restartReticulumStack } from '@/renderer/lib/reticulum/restartReticulumStack';
+import {
+  humanizeReticulumStackRestartError,
+  restartReticulumStack,
+} from '@/renderer/lib/reticulum/restartReticulumStack';
 import {
   EMPTY_RETICULUM_INSTANCE_STATUS,
   fetchReticulumInstanceStatus,
@@ -36,6 +41,7 @@ import {
   ConnectionStatusTiles,
   type ConnectionTakSummary,
 } from './connection/ConnectionStatusTiles';
+import { ConnectionErrorHelpBar } from './ConnectionErrorHelpBar';
 import { ReticulumInterfacesPanel } from './reticulum/ReticulumInterfacesPanel';
 import {
   type ReticulumSetupDestination,
@@ -63,10 +69,12 @@ export interface ReticulumStackPanelProps {
   onOpenSetupDestination?: (destination: ReticulumSetupDestination) => boolean;
   /** TAK server summary for the link tiles. */
   tak?: ConnectionTakSummary;
+  /** False when parked off-tab or off-protocol; pauses background interface/TCP/BLE polls. */
+  isActive?: boolean;
 }
 
 /** Connection tab: stack lifecycle, interface CRUD, and local interface health. */
-export function ReticulumStackPanel({
+export const ReticulumStackPanel = memo(function ReticulumStackPanel({
   connecting,
   stackError,
   onStartStack,
@@ -76,12 +84,16 @@ export function ReticulumStackPanel({
   onOpenAdminBluetooth,
   onOpenSetupDestination,
   tak,
+  isActive = true,
 }: ReticulumStackPanelProps) {
   const { t } = useTranslation();
   const [restartError, setRestartError] = useState<string | null>(null);
   const interfaceControlsRef = useRef<HTMLDivElement>(null);
   const [shareInstanceSetting, setShareInstanceSetting] = useState(false);
   const sidecarEventRef = useRef<(evt: ReticulumSidecarEvent) => void>(() => {});
+  const handleSidecarEventBridge = useCallback((evt: ReticulumSidecarEvent) => {
+    sidecarEventRef.current(evt);
+  }, []);
 
   const {
     sidecarStatus,
@@ -100,9 +112,7 @@ export function ReticulumStackPanel({
     onStartStack,
     // Autostart is owned by ReticulumStackAutostartCoordinator (always mounted).
     enableAutostart: false,
-    onEvent: (evt) => {
-      sidecarEventRef.current(evt);
-    },
+    onEvent: handleSidecarEventBridge,
   });
 
   const [autoResendOnAnnounce, setAutoResendOnAnnounce] = useState(
@@ -121,7 +131,7 @@ export function ReticulumStackPanel({
     handleSidecarEvent,
   } = useReticulumInterfaceSnapshot({
     sidecarRunning: sidecarUiRunning,
-    pollActive: sidecarUiRunning,
+    pollActive: sidecarUiRunning && isActive,
   });
 
   useEffect(() => {
@@ -204,8 +214,11 @@ export function ReticulumStackPanel({
         if (cancelled) return;
         setShareInstanceSetting(parseReticulumStackSettingsPayload(raw).share_instance);
       })
-      .catch(() => {
-        if (!cancelled) setShareInstanceSetting(false);
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          console.debug('[ReticulumStackPanel] stack settings ' + errLikeToLogString(e));
+          setShareInstanceSetting(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -261,19 +274,24 @@ export function ReticulumStackPanel({
       return;
     }
     if (!result.ok) {
-      setRestartError(
-        t('connectionPanel.reticulumInterfaces.restartStackFailed', {
-          message: result.message,
-        }),
-      );
+      setRestartError(humanizeReticulumStackRestartError(result.message, t));
     }
   }, [beginBleConnectGrace, refresh, t]);
 
-  const tcpRttById = useReticulumTcpLinkQualityMap(interfaces, sidecarApiReady);
+  // Troubleshooter "Restart Reticulum stack" reuses the soft restart (LoRa GATT stays up).
+  useEffect(
+    () =>
+      registerTroubleshooterActions('reticulum', {
+        restart_reticulum_stack: handleRestartStack,
+      }),
+    [handleRestartStack],
+  );
+
+  const tcpRttById = useReticulumTcpLinkQualityMap(interfaces, sidecarApiReady, isActive);
   useReticulumTcpInterfaceRecovery({
     interfaces,
     rttById: tcpRttById,
-    sidecarReady: sidecarApiReady,
+    sidecarReady: sidecarApiReady && isActive,
     connecting,
     interfaceIssueAlert: sidecarStatus.interfaceIssueAlert,
     stackFastFlapSuspected: sidecarStatus.stackFastFlapSuspected === true,
@@ -339,7 +357,7 @@ export function ReticulumStackPanel({
             onRefresh: refresh,
             onBeginBleConnectGrace: beginBleConnectGrace,
           });
-          if (!result.ok) throw new Error(result.message);
+          if (!result.ok) throw new Error(humanizeReticulumStackRestartError(result.message, t));
           if (!result.restarted)
             throw new Error(t('connectionPanel.reticulumInterfaces.restartStackUnavailable'));
           await refreshSidecarStatus();
@@ -392,7 +410,11 @@ export function ReticulumStackPanel({
                 disabled={connecting}
                 onClick={() => {
                   notifyManualStackStart();
-                  void onStartStack();
+                  void onStartStack().catch((e: unknown) => {
+                    console.debug(
+                      '[ReticulumStackPanel] start stack failed ' + errLikeToLogString(e),
+                    );
+                  });
                 }}
               >
                 {connecting
@@ -406,13 +428,23 @@ export function ReticulumStackPanel({
         <div className="space-y-4">
           <p className="text-muted text-xs">{t('connectionPanel.reticulumStackHint')}</p>
           {stackError ? (
-            <p className={NOTICE_CLASS.error} role="alert">
-              {stackError}
-            </p>
+            <div className={NOTICE_CLASS.error} role="alert">
+              <p>{stackError}</p>
+              <ConnectionErrorHelpBar helpTopicId="log:reticulum-sidecar" protocol="reticulum" />
+            </div>
           ) : null}
           {restartError ? (
             <p className={NOTICE_CLASS.error} role="alert">
               {restartError}
+            </p>
+          ) : null}
+          {sidecarStatus.running && sidecarStatus.healthy === false ? (
+            <p className={NOTICE_CLASS.warn} role="status">
+              {sidecarStatus.unhealthySince
+                ? t('connectionPanel.reticulumSidecarUnresponsiveSince', {
+                    when: formatRelativeOrIsoDate(sidecarStatus.unhealthySince, t),
+                  })
+                : t('connectionPanel.reticulumSidecarUnresponsive')}
             </p>
           ) : null}
           {sidecarUiRunning && sidecarStatus.port > 0 ? (
@@ -448,6 +480,9 @@ export function ReticulumStackPanel({
                 alerts={localAlerts}
                 availablePorts={serialPortPaths}
                 bleBondRemovedNames={sidecarStatus.interfaceIssueAlert?.bleBondRemoved}
+                blePairingInterruptedNames={
+                  sidecarStatus.interfaceIssueAlert?.blePairingInterrupted
+                }
                 onRefreshPorts={() => {
                   void refresh();
                 }}
@@ -462,6 +497,7 @@ export function ReticulumStackPanel({
                 <ReticulumInterfacesPanel
                   sidecarApiReady={sidecarApiReady}
                   sidecarRunning={sidecarUiRunning}
+                  isActive={isActive}
                   connecting={connecting}
                   identityConfigured={identity?.configured === true}
                   identityDisplayName={identity?.display_name ?? null}
@@ -514,4 +550,4 @@ export function ReticulumStackPanel({
       </Panel>
     </div>
   );
-}
+});

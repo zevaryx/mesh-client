@@ -286,7 +286,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     }
     const stream = fs.createReadStream(file);
     stream.on('error', (err) => {
-      console.warn('mcL1529 [headless] static read failed:', sanitizeLogMessage(err.message));
+      console.warn('mcL9022 [headless] static read failed:', sanitizeLogMessage(err.message));
       if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
       else res.destroy();
     });
@@ -313,7 +313,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     }
     if (throttle.recordFailure(client)) {
       console.warn(
-        `mcL1530 [headless] too many bad tokens from ${sanitizeLogMessage(client)}; refusing it for a while`,
+        `mcL9023 [headless] too many bad tokens from ${sanitizeLogMessage(client)}; refusing it for a while`,
       );
     }
     return 401;
@@ -377,7 +377,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
       },
       (err: unknown) => {
         console.warn(
-          'mcL1531 [headless] tile request failed:',
+          'mcL9024 [headless] tile request failed:',
           sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
@@ -418,7 +418,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
         const body = Readable.fromWeb(model.body as unknown as NodeReadableStream<Uint8Array>);
         body.on('error', (err) => {
           console.warn(
-            'mcL1532 [headless] AI model stream failed:',
+            'mcL9025 [headless] AI model stream failed:',
             sanitizeLogMessage(String(err)),
           );
           res.destroy();
@@ -430,7 +430,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
       },
       (err: unknown) => {
         console.warn(
-          'mcL1533 [headless] AI model request failed:',
+          'mcL9026 [headless] AI model request failed:',
           sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
         if (!res.headersSent) sendPlain(res, 500, 'Internal Server Error');
@@ -506,7 +506,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(
-        'mcL1534 [headless] failed to encode bridge frame:',
+        'mcL9027 [headless] failed to encode bridge frame:',
         sanitizeLogMessage(message),
       );
       // An unencodable result must still settle the renderer's invoke, or it hangs forever.
@@ -532,7 +532,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://headless.invalid');
     const reject = (status: number, reason: string): void => {
-      console.warn(`mcL1535 [headless] rejected bridge upgrade (${status} ${reason})`);
+      console.warn(`mcL9028 [headless] rejected bridge upgrade (${status} ${reason})`);
       socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
     };
     if (url.pathname !== WEB_BRIDGE_WS_PATH) {
@@ -579,7 +579,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
-        console.warn(`mcL1536 [headless] session ${sessionId}: dropped binary frame`);
+        console.warn(`mcL9029 [headless] session ${sessionId}: dropped binary frame`);
         return;
       }
       const raw = Array.isArray(data)
@@ -587,7 +587,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
         : Buffer.from(data as ArrayBuffer).toString('utf8');
       const frame = parseWebBridgeClientFrame(raw);
       if (!frame) {
-        console.warn(`mcL1537 [headless] session ${sessionId}: dropped malformed frame`);
+        console.warn(`mcL9030 [headless] session ${sessionId}: dropped malformed frame`);
         return;
       }
       if (frame.t === 'send') {
@@ -641,7 +641,7 @@ export function createHeadlessWebServer(options: HeadlessWebServerOptions): Head
     });
     ws.on('error', (err) => {
       console.warn(
-        `mcL1538 [headless] bridge session ${sessionId} error:`,
+        `mcL9031 [headless] bridge session ${sessionId} error:`,
         sanitizeLogMessage(err.message),
       );
     });

@@ -18,7 +18,9 @@ Open **Layers** on the Map tab and choose under **Basemap**:
 | **ÖPNVKarte (transit)**   | Transit-focused style (MeMO Maps). View-cache only.                                                     |
 | **USGS Topo (US only)**   | United States coverage from the National Map. Native zoom stops at 16 (Leaflet overzooms above that).   |
 
-Basemap choice is remembered. Built-in remotes always go through the privileged `mesh-tiles:` protocol; the renderer never supplies a host for them.
+Basemap choice is remembered and shared across **Overview**, **Live traffic** (including its pop-out window), and **Reticulum**. Built-in remotes always go through the privileged `mesh-tiles:` protocol; the renderer never supplies a host for them.
+
+**Auto day/night** (Layers → Basemap) keeps OSM tiles on the shared `osm` view-cache and toggles dark CSS styling by local clock (day ≈ 07:00–19:00). It does **not** flip the stored basemap id between `osm` and `dark` (those ids use separate cache paths). Choosing a non-OSM basemap turns auto off.
 
 ---
 
@@ -30,12 +32,20 @@ Under **Overlays** you can toggle:
 - **Movement trails** — recent position history
 - **Waypoints** — Meshtastic waypoints when the protocol provides them. Create via the Map control or right-click on the map (`WaypointEditorDialog` → `onSendWaypoint`); edit unlocked owned waypoints from the marker popup.
 - **Traceroute overlay** — Node Detail **Show traceroute on map** stores hop ids in `mapTraceRouteStore` and draws polyline/markers via `buildTraceRouteOverlay` (empty-state when hops lack positions).
-- **Emergency incidents** — open MECP rows with coordinates (all three protocols)
+- **Emergency incidents** — open MECP rows with coordinates (all registered protocols)
 - **MGRS grid** — search-and-rescue grid (off by default)
 - **Weather forecasts** — parsed forecast circles from marked weather bots
 - **Sensors** — temperature / humidity / pressure from telemetry
 - **TAK units** — contacts from the local TAK gateway and remote relay
 - Diagnostic **Route weights**, **Anomaly halos**, and **Congestion halos** when those engines have data
+- **Measured RF links** — NeighborInfo / MeshCore neighbours / MeshCom mheard SNR edges, plus 0-hop self→peer SNR when NeighborInfo is empty (optional age window; weak links dashed; both ends need map GPS)
+- **Busy paths** — recent local RX activity thickened on matching edges
+- **RX hearability** — measured RSSI/SNR circles from local packets (not DEM coverage)
+- **Who can hear me** — peers that list your radio in NeighborInfo / MeshCore neighbours / MeshCom mheard; display-only, no TX probe (local 0-hop RX is not treated as peer reception)
+- **Alert sectors** — client-side circle sectors with enter/exit log (distinct from Meshtastic waypoint geofence fields)
+- **Crisis mode** — high-contrast incident-focused chrome and a local crisis note log (no radio settings change)
+
+An **unplotted** chip shows how many heard nodes lack map coordinates. **My nodes** opens a watched-nodes glance (online/quiet + session packets since local midnight). Quiet/return desktop notifications stay separate.
 
 Overlays are vector layers drawn on top of the basemap. If nodes have latitude/longitude from RF, MQTT, SQLite, or your session, markers and trails can still render when the basemap is blank or only partly cached.
 
@@ -53,7 +63,9 @@ Under **Imported overlays** you can load a **local** GeoJSON, KML, or KMZ file o
 
 v1 does **not** fetch remote KML URLs, apply full KML styling, or draw KMZ ground-overlay imagery.
 
-Use **Measure** to click a multi-point distance line on the map (`km` / `mi` total). Use **LOS profile** to pick two endpoints (map clicks or node markers) and plot a terrain cross-section with first Fresnel-zone clearance for 915 / 868 / 433 MHz. Elevation samples come from a cached Open-Meteo lookup, or from offline SRTM tiles if you downloaded them under **Layers → Offline maps → Offline elevation (DEM)**. **Show my location** recenters on your resolved position when one is available.
+Use **Measure** to click a multi-point distance line on the map (`km` / `mi` total). Use **LOS profile** to pick two endpoints (map clicks or node markers) and plot a terrain cross-section with first Fresnel-zone clearance for 915 / 868 / 433 MHz. Elevation samples come from a cached Open-Meteo lookup, or from offline SRTM tiles if you downloaded them under **Layers → Offline maps → Offline elevation (DEM)**. Site planner can toggle **Terrain coverage** for DEM-shadowed footprints (approximate when ground elevation is unknown). **Alert sector** on the left rail places client-watched circles. **Show my location** recenters on your resolved position when one is available.
+
+**Live traffic** (not Overview) includes an always-visible **Replay** scrubber over a session 24h observation buffer; the live window remains the short real-time feed. Replay sits in the Live traffic header chrome and does not require opening Filters. Status chrome also shows packets/min and known-node count. Inspector hop locations can **Watch** / **Unwatch** local radio nodes. Filters include **Chatter** for Beacon/CoreScope events that already carry decoded `messageText` (no Chat store write; CoreScope has no channel-history catch-up).
 
 ---
 
@@ -84,7 +96,7 @@ Rules enforced before save:
 - OpenStreetMap hosts are rejected — use the built-in basemap instead.
 - Tile requests use only a source id (`mesh-tiles:`). Public source metadata may include the confirmed host, but never the raw URL template (so credentials cannot leak to the renderer).
 
-Custom XYZ sources cache **only tiles you view**. Bulk region download and **Auto-cache** are not available for them — import an MBTiles package when you need a large offline area from a custom map.
+Custom XYZ sources cache tiles you view by default. Bulk region download and **Auto-cache** stay off until you confirm **Allow offline region download** (you must have permission to cache those tiles). Built-in region download remains **USGS Topo only** (United States). For offline maps anywhere in the world without a custom server, import an **MBTiles** or **PMTiles** package.
 
 ### Import MBTiles package…
 
@@ -100,12 +112,13 @@ Vector MBTiles are rejected. Remove a source or **Clear cache** per source from 
 
 Viewed tiles for built-in and custom sources are written under the app **userData** `tile-cache/` directory (about **1 GiB** LRU across sources). Without internet, uncached areas look blank; cached tiles and overlays still render.
 
-| Control                   | When it applies                                                                           |
-| ------------------------- | ----------------------------------------------------------------------------------------- |
-| **Download current view** | **USGS Topo** only — estimate → confirm tile count/size → download                        |
-| **Auto-cache when idle**  | **USGS Topo** only                                                                        |
-| **Clear tile cache**      | Frees the shared disk cache                                                               |
-| View-cache only           | OSM light/dark, OpenTopoMap, HOT, CyclOSM, ÖPNVKarte, and custom XYZ (no region prefetch) |
+| Control                   | When it applies                                                                            |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| **Download current view** | **USGS Topo** or attested custom XYZ — estimate → confirm tile count/size → download       |
+| **Auto-cache when idle**  | Same sources as download                                                                   |
+| **Clear tile cache**      | Frees the shared disk cache                                                                |
+| View-cache only           | OSM light/dark, OpenTopoMap, HOT, CyclOSM, ÖPNVKarte; custom XYZ until offline attestation |
+| Packaged offline          | MBTiles / PMTiles imports — worldwide                                                      |
 
 USGS downloads pause when the network drops and resume after about 60 seconds of stable online. A single job is capped so a finished region is not immediately evicted by the LRU. Cancel stops the job. Outside the United States, USGS Topo is blank by design.
 
@@ -191,3 +204,14 @@ Developer reference: [Internet weather](development/internet-weather.md).
 
 - **Waypoints (Meshtastic):** Map → Create waypoint opens an editor (name ≤ 29, description, icon, lock, expiry). Edit unlocked owned pins; delete-for-everyone still uses `expire: 1` via `onDeleteWaypoint` / `deleteWaypoint`.
 - **Traceroute on map:** Node Detail → Show traceroute on map stores hop ids in `mapTraceRouteStore` and switches to Map. `MapPanel` draws hop markers + polyline via `buildTraceRouteOverlay`; empty state when hop positions are missing.
+- **Message route on map:** Chat → a received RF message's **Show route on map** action stores the ordered sender/relay/self steps in `mapMessageRouteStore` and switches to the Map. The route drawer steps through each stop (Previous / Next, optional Play when reduced motion is off). A missing relay position splits the line; multiple contacts matching one path hash render as dashed “possible” branches and are listed together, never as one guessed relay. The route is session-only and clears on Close/Escape, protocol or identity change, and restart. MeshCore channel flood paths, MeshCom digipeater paths, and Meshtastic's last relay are supported; Reticulum has no route detail.
+
+## PMTiles offline archives
+
+Offline maps → **Reference PMTiles archive…** registers a `.pmtiles` file **in place** (no copy). The archive stays where you selected it; moving or deleting it makes the source unavailable until you re-add it. Only PNG, JPEG and WebP raster archives are accepted (not vector or AVIF). Remove unregisters the source and never deletes your file. This is the practical format for very large packs (tens of GB); MBTiles remains available and is still copied into app storage.
+
+## World-wide offline place boundaries
+
+Offline maps → **Offline place boundaries** imports a user-built SQLite boundary pack. With a pack, a positioned node reads **"In Roseville"** or **"Outside municipal limits · Douglas County"** (the admin2 label comes from the pack, e.g. County, Regional district, Borough). Without coverage, the existing worldwide nearest-place fallback shows **"Near Aurora · 8 km"**.
+
+No boundary data is bundled. Build packs with `scripts/build/make_place_boundaries.py` from any Shapefile/GeoJSON (TIGER, Statistics Canada CSD, ONS, GISCO LAU, LINZ, state open data, or OSM extracts). Build-time dependencies are in `scripts/build/requirements-boundaries.txt`. Packs carry their own licence and attribution; OSM-derived packs are ODbL databases and must be kept separate from the GPL application and other sources. See `docs/development/offline-maps.md` for the schema and OSM recipe.

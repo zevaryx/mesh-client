@@ -1,7 +1,7 @@
 // @vitest-environment node
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 
-import yaml from 'js-yaml';
+import * as yaml from 'js-yaml';
 import { describe, expect, it } from 'vitest';
 
 const read = (path) => readFileSync(path, 'utf8');
@@ -44,6 +44,54 @@ describe('privileged workflow boundaries', () => {
       expect(condition, jobName).not.toContain('!cancelled()');
       expect(condition, jobName).not.toContain("!= 'failure'");
     }
+  });
+
+  it('isolates update manifest signing behind its own protected post-smoke environment', () => {
+    const workflow = loadWorkflow('release');
+    const source = read('.github/workflows/release.yaml');
+    const signing = workflow.jobs['sign-update-manifest'];
+    expect(signing.environment).toBe('release-manifest');
+    expect(signing.permissions).toEqual({ actions: 'read', contents: 'write' });
+    const signingCheckout = signing.steps.find((step) =>
+      step.uses?.startsWith('actions/checkout@'),
+    );
+    expect(signingCheckout.with['persist-credentials']).toBe(false);
+    expect(signing.needs).toEqual(
+      expect.arrayContaining([
+        'release',
+        'prepare-github-release',
+        'finalize-github-release',
+        'packaging-smoke',
+      ]),
+    );
+    expect(String(signing.if)).toContain("needs.packaging-smoke.result == 'success'");
+    expect(
+      signing.steps.some(
+        (step) =>
+          step.uses?.startsWith('actions/download-artifact@') &&
+          step.with?.pattern === 'mesh-client-smoke-digests-*',
+      ),
+    ).toBe(true);
+    const smoke = workflow.jobs['packaging-smoke'];
+    expect(smoke.steps.some((step) => step.run?.includes('write-smoke-artifact-digests.mjs'))).toBe(
+      true,
+    );
+    expect(
+      smoke.steps.some(
+        (step) =>
+          step.uses?.startsWith('actions/upload-artifact@') &&
+          step.with?.name === 'mesh-client-smoke-digests-${{ matrix.os }}-${{ github.sha }}',
+      ),
+    ).toBe(true);
+
+    const signingStart = source.indexOf('  sign-update-manifest:');
+    expect(signingStart).toBeGreaterThan(-1);
+    expect(source.slice(0, signingStart)).not.toContain('UPDATE_MANIFEST_SIGNING_KEY');
+    expect(source.slice(signingStart)).toContain('secrets.UPDATE_MANIFEST_SIGNING_KEY');
+    expect(
+      signing.steps.some((step) => step.run?.includes('scripts/publish-update-manifest.mjs')),
+    ).toBe(true);
+    expect(read('.github/workflows/build.yaml')).not.toContain('UPDATE_MANIFEST_SIGNING_KEY');
   });
 
   it('binds release cutting to its trusted main environment', () => {
@@ -198,6 +246,21 @@ describe('privileged workflow boundaries', () => {
     expect(existsSync('.github/workflows/migrate-release-secrets.yaml')).toBe(false);
   });
 
+  it('requires the protected release tag to match package.json before draft creation', () => {
+    const workflow = loadWorkflow('release');
+    const steps = workflow.jobs['authorize-release'].steps;
+    const checkoutAt = steps.findIndex((step) => step.uses?.startsWith('actions/checkout@'));
+    expect(checkoutAt).toBeGreaterThanOrEqual(0);
+    const verifyAt = steps.findIndex(
+      (step) =>
+        typeof step.run === 'string' &&
+        step.run.includes('RELEASE_REF_NAME') &&
+        step.run.includes("require('./package.json').version"),
+    );
+    expect(verifyAt).toBeGreaterThan(checkoutAt);
+    expect(workflow.jobs['schema-release-compare'].needs).toBe('authorize-release');
+  });
+
   it('records an active v* tag ruleset that blocks creation, updates, and deletion', () => {
     const ruleset = JSON.parse(read('.github/rulesets/release-tags.json'));
     expect(ruleset).toMatchObject({
@@ -216,13 +279,23 @@ describe('privileged workflow boundaries', () => {
     ]);
   });
 
-  it('does not run Semgrep in GitHub Actions workflows', () => {
-    for (const name of ['ci', 'e2e', 'tests', 'cut-release']) {
-      const source = read(`.github/workflows/${name}.yaml`);
-      expect(source, name).not.toMatch(/requirements-semgrep|check:semgrep|Install Semgrep/i);
+  it('does not run Semgrep in any GitHub Actions workflow or action', () => {
+    const workflowFiles = readdirSync('.github/workflows')
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => `.github/workflows/${name}`);
+    const actionFiles = readdirSync('.github/actions', { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .flatMap((entry) =>
+        ['action.yaml', 'action.yml']
+          .map((name) => `.github/actions/${entry.name}/${name}`)
+          .filter((file) => existsSync(file)),
+      );
+    const files = [...workflowFiles, ...actionFiles];
+    expect(files.length).toBeGreaterThan(4);
+    for (const file of files) {
+      const source = read(file);
+      expect(source, file).not.toMatch(/requirements-semgrep|check:semgrep|Install Semgrep/i);
     }
-    const toolchain = read('.github/actions/setup-release-toolchain/action.yaml');
-    expect(toolchain).not.toMatch(/requirements-semgrep|Install Semgrep/i);
   });
 
   it('records an active main merge queue ruleset with admin bypass', () => {

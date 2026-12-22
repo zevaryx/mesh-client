@@ -1,17 +1,30 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { TFunction } from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
 import { computeTabMappings } from '@/renderer/lib/appTabMappings';
-import type { LauncherSettingItem } from '@/renderer/lib/launcherDestinations';
+import type { LauncherMapModeItem, LauncherSettingItem } from '@/renderer/lib/launcherDestinations';
 import { computeNavSections } from '@/renderer/lib/navSections';
 import { MESHCORE_CAPABILITIES } from '@/renderer/lib/radio/BaseRadioProvider';
 import type { TabSlotId } from '@/renderer/lib/tabSlotIds';
 
+import type { Translate } from '../../lib/translateTypes';
 import { PanelLauncher } from './PanelLauncher';
+
+const MAP_MODES: LauncherMapModeItem[] = [
+  {
+    mode: 'traffic',
+    label: 'Live traffic',
+    search: 'live traffic packet traffic',
+  },
+  {
+    mode: 'radar',
+    label: 'Mesh radar',
+    search: 'mesh radar radar constellation',
+  },
+];
 
 const LABELS: Record<string, string> = {
   'tabs.connection': 'Connection',
@@ -33,12 +46,13 @@ const LABELS: Record<string, string> = {
   'tabs.diagnostics': 'Diagnostics',
   'tabs.stats': 'Stats',
   'tabs.sniffer': 'Sniffer',
+  'tabs.channeldata': 'Channel data',
   'tabs.rf': 'RF',
   'tabs.graph': 'Graph',
   'tabs.teamcontacts': 'Contact Cards',
   'tabs.teamroster': 'Team Roster',
 };
-const labelT = ((key: string) => LABELS[key] ?? key) as TFunction;
+const labelT = ((key: string) => LABELS[key] ?? key) as unknown as Translate;
 const mappings = computeTabMappings(labelT, 'meshcore', MESHCORE_CAPABILITIES);
 const sections = computeNavSections(mappings, MESHCORE_CAPABILITIES);
 const tabIndexOf = (label: string) => mappings.displayTabLabels.indexOf(label);
@@ -139,10 +153,10 @@ describe('PanelLauncher', () => {
     );
   });
 
-  it('lists all 23 MeshCore panels grouped by section', () => {
+  it('lists all 25 MeshCore panels grouped by section', () => {
     renderLauncher();
     const dialog = screen.getByRole('dialog', { name: 'All panels' });
-    expect(within(dialog).getByText('23 panels')).toBeInTheDocument();
+    expect(within(dialog).getByText('25 panels')).toBeInTheDocument();
     for (const group of ['Chat', 'Network', 'Monitor', 'Device', 'Other']) {
       expect(within(dialog).getByRole('region', { name: group })).toBeInTheDocument();
     }
@@ -155,6 +169,7 @@ describe('PanelLauncher', () => {
     expect(within(network).getByRole('button', { name: 'Team Roster' })).toBeInTheDocument();
     const monitor = within(dialog).getByRole('region', { name: 'Monitor' });
     expect(within(monitor).getByRole('button', { name: 'Graph' })).toBeInTheDocument();
+    expect(within(monitor).getByRole('button', { name: 'Channel data' })).toBeInTheDocument();
     const other = within(dialog).getByRole('region', { name: 'Other' });
     expect(within(other).getByRole('button', { name: 'Map' })).toBeInTheDocument();
     expect(within(other).getByRole('button', { name: 'Incident' })).toBeInTheDocument();
@@ -375,6 +390,71 @@ describe('PanelLauncher', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  describe('map modes', () => {
+    it('lists Live traffic and Mesh radar with an empty query', () => {
+      const onOpenMapMode = vi.fn();
+      render(
+        <PanelLauncher
+          sections={sections}
+          badgeCounts={{}}
+          pins={[]}
+          platform="linux"
+          onOpenTab={vi.fn()}
+          onTogglePin={vi.fn()}
+          onClose={vi.fn()}
+          mapModes={MAP_MODES}
+          onOpenMapMode={onOpenMapMode}
+        />,
+      );
+      const group = screen.getByRole('region', { name: 'Map mode' });
+      expect(within(group).getByRole('button', { name: 'Live traffic' })).toBeInTheDocument();
+      expect(within(group).getByRole('button', { name: 'Mesh radar' })).toBeInTheDocument();
+    });
+
+    it('opens radar from search and omits radar when that item is not provided', async () => {
+      const user = userEvent.setup();
+      const onOpenMapMode = vi.fn();
+      const { rerender } = render(
+        <PanelLauncher
+          sections={sections}
+          badgeCounts={{}}
+          pins={[]}
+          platform="linux"
+          onOpenTab={vi.fn()}
+          onTogglePin={vi.fn()}
+          onClose={vi.fn()}
+          mapModes={MAP_MODES}
+          onOpenMapMode={onOpenMapMode}
+        />,
+      );
+      const input = screen.getByRole('textbox', {
+        name: 'Search panels, contacts, channels and settings',
+      });
+      await user.type(input, 'radar');
+      const group = screen.getByRole('region', { name: 'Map mode' });
+      expect(within(group).queryByRole('button', { name: /^Live traffic/ })).toBeNull();
+      await user.click(within(group).getByRole('button', { name: /^Mesh radar/ }));
+      expect(onOpenMapMode).toHaveBeenCalledExactlyOnceWith('radar');
+
+      await user.clear(input);
+      rerender(
+        <PanelLauncher
+          sections={sections}
+          badgeCounts={{}}
+          pins={[]}
+          platform="linux"
+          onOpenTab={vi.fn()}
+          onTogglePin={vi.fn()}
+          onClose={vi.fn()}
+          mapModes={MAP_MODES.filter((m) => m.mode === 'traffic')}
+          onOpenMapMode={onOpenMapMode}
+        />,
+      );
+      expect(screen.queryByRole('button', { name: /^Mesh radar/ })).toBeNull();
+      expect(screen.getByRole('button', { name: /^Live traffic/ })).toBeInTheDocument();
+    });
+  });
+
   describe('settings group', () => {
     const SETTINGS: LauncherSettingItem[] = [
       {
@@ -504,6 +584,54 @@ describe('PanelLauncher', () => {
       await user.type(searchInput(), 'offload');
       hydrateAxeThemeColors(container);
       expect(await axe(container)).toHaveNoViolations();
+    });
+
+    it.each(['overlay', 'wardrive', 'elevation'])(
+      'surfaces Map panel when searching for "%s"',
+      async (query) => {
+        const user = userEvent.setup();
+        renderWithSettings();
+        await user.type(searchInput(), query);
+        expect(screen.getByRole('button', { name: 'Map' })).toBeInTheDocument();
+      },
+    );
+
+    it('does not treat live traffic as a Map panel keyword once map modes own that query', async () => {
+      const user = userEvent.setup();
+      renderWithSettings();
+      await user.type(searchInput(), 'live traffic');
+      expect(screen.queryByRole('button', { name: 'Map' })).toBeNull();
+    });
+
+    it('keeps Shift+Tab focus trapping active inside the launcher even when a background popup menu exists', async () => {
+      const user = userEvent.setup();
+      render(
+        <>
+          <div role="menu" data-popup-menu-open="">
+            <button type="button" role="menuitem">
+              Background item
+            </button>
+          </div>
+          <PanelLauncher
+            sections={sections}
+            badgeCounts={{}}
+            pins={['Chat', 'Nodes', 'Map', 'Connection']}
+            platform="linux"
+            onOpenTab={vi.fn()}
+            onTogglePin={vi.fn()}
+            onClose={vi.fn()}
+            variant="dialog"
+          />
+        </>,
+      );
+
+      const dialog = screen.getByRole('dialog');
+      const input = searchInput();
+      expect(input).toHaveFocus();
+
+      await user.tab({ shift: true });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(input);
     });
   });
 });

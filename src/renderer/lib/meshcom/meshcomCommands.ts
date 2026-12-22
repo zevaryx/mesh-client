@@ -13,10 +13,7 @@ import { buildMeshcomSettimeCommand } from './meshcomCommandWire';
 import { sanitizeMeshcomWireLine } from './meshcomWireSanitize';
 
 export {
-  buildMeshcomSettimeCommand,
   formatMeshcomSettimeUtc,
-  isMeshcomSensitiveCommand,
-  MESHCOM_APP_SHORTCUTS,
   normalizeMeshcomCommandInput,
   redactMeshcomCommandForLog,
 } from './meshcomCommandWire';
@@ -57,7 +54,7 @@ export interface MeshcomCommandDescriptor {
   choices?: readonly string[];
   /** Placeholder hint for free-text / number args. */
   argHint?: string;
-  /** Redact argument in logs (WiFi password, webpwd, BLE PIN). */
+  /** Redact argument in logs (WiFi password, webpwd, BLE PIN, node --passwd). */
   sensitive?: boolean;
   /** Confirm before send (reboot / OTA / factory rotate). */
   danger?: boolean;
@@ -727,6 +724,29 @@ export const MESHCOM_COMMANDS: readonly MeshcomCommandDescriptor[] = [
     group: 'misc',
     argKind: 'onOff',
   },
+  {
+    id: 'kissAuth',
+    token: '--kiss auth',
+    channel: 'app',
+    group: 'misc',
+    argKind: 'onOff',
+  },
+  {
+    id: 'netconsole',
+    token: '--netconsole',
+    channel: 'app',
+    group: 'network',
+    argKind: 'onOff',
+  },
+  {
+    id: 'passwd',
+    token: '--passwd',
+    channel: 'app',
+    group: 'network',
+    argKind: 'text',
+    argHint: 'max 14 chars; none clears',
+    sensitive: true,
+  },
 ];
 
 export const MESHCOM_COMMAND_GROUPS: readonly MeshcomCommandGroup[] = [
@@ -753,10 +773,6 @@ export const MESHCOM_RM_ONLY_COMMAND_TOKENS: ReadonlySet<string> = new Set(
 
 export function getMeshcomCommandById(id: string): MeshcomCommandDescriptor | undefined {
   return BY_ID.get(id);
-}
-
-export function getMeshcomCommandsByGroup(group: MeshcomCommandGroup): MeshcomCommandDescriptor[] {
-  return MESHCOM_COMMANDS.filter((c) => c.group === group);
 }
 
 export function buildMeshcomCommandLine(

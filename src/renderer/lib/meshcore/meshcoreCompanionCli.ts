@@ -4,20 +4,21 @@ import {
   MESHCORE_CLI_REDACTED,
   redactMeshcoreCliSecretCommand,
 } from '@/shared/meshcoreCliSecrets';
+import { sanitizeMeshcoreOutgoingText } from '@/shared/utf8Text';
 
 import { MC_CMD_RUN_CLI_COMMAND, MC_RESP_CLI_REPLY } from '../meshcoreWireCodes';
 import { serializeMeshcoreUserMessage } from './meshcoreMessageI18n';
 
 /** Companion protocol version (`deviceQuery().firmwareVer`) that added CMD_RUN_CLI_COMMAND. */
-export const MESHCORE_COMPANION_CLI_MIN_VER = 14;
+const MESHCORE_COMPANION_CLI_MIN_VER = 14;
 
-export const MESHCORE_COMPANION_CLI_TIMEOUT_MS = 8_000;
+const MESHCORE_COMPANION_CLI_TIMEOUT_MS = 8_000;
 
 /**
  * Firmware copies the frame into a fixed buffer and the reply into `reply_buf[166]`; keep
  * commands comfortably under one companion frame including the reflected `xx|` prefix.
  */
-export const MESHCORE_COMPANION_CLI_MAX_COMMAND_BYTES = 150;
+const MESHCORE_COMPANION_CLI_MAX_COMMAND_BYTES = 150;
 
 const UNKNOWN_COMMAND = 'Unknown command';
 
@@ -84,7 +85,10 @@ export function validateMeshcoreCompanionCliCommand(command: string): string {
       serializeMeshcoreUserMessage({ key: 'meshcoreCompanionCli.commandMustBeSingleLine' }),
     );
   }
-  if (new TextEncoder().encode(trimmed).length > MESHCORE_COMPANION_CLI_MAX_COMMAND_BYTES) {
+  // v1.19 firmware validates text payloads: drop C0 controls instead of letting the radio
+  // reject the command (newline injection is still an error above).
+  const sanitized = sanitizeMeshcoreOutgoingText(trimmed);
+  if (new TextEncoder().encode(sanitized).length > MESHCORE_COMPANION_CLI_MAX_COMMAND_BYTES) {
     throw new Error(
       serializeMeshcoreUserMessage({
         key: 'meshcoreCompanionCli.commandTooLong',
@@ -92,7 +96,7 @@ export function validateMeshcoreCompanionCliCommand(command: string): string {
       }),
     );
   }
-  return trimmed;
+  return sanitized;
 }
 
 export function buildRunCliCommandFrame(command: string, prefix: string): Uint8Array {

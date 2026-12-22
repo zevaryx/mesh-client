@@ -65,7 +65,7 @@ export function createSharedSessionSync(deps: SharedSessionDeps): SharedSessionS
     const run = change.kind === 'messages' ? r.refreshMessagesFromDb : r.refreshNodesFromDb;
     run().catch((err: unknown) => {
       console.warn(
-        `mcL1561 [sharedSession] ${change.protocol} ${change.kind} reload failed ` +
+        `mcL9050 [sharedSession] ${change.protocol} ${change.kind} reload failed ` +
           errLikeToLogString(err),
       );
     });
@@ -92,7 +92,7 @@ export function createSharedSessionSync(deps: SharedSessionDeps): SharedSessionS
         console.debug(`[sharedSession] ${change.protocol}: joining the link another tab opened`);
         link.join(change).catch((err: unknown) => {
           console.warn(
-            `mcL1562 [sharedSession] ${change.protocol}: joining the shared link failed ` +
+            `mcL9051 [sharedSession] ${change.protocol}: joining the shared link failed ` +
               errLikeToLogString(err),
           );
         });
@@ -102,7 +102,7 @@ export function createSharedSessionSync(deps: SharedSessionDeps): SharedSessionS
       console.debug(`[sharedSession] ${change.protocol}: another tab disconnected the link`);
       link.disconnect().catch((err: unknown) => {
         console.warn(
-          `mcL1563 [sharedSession] ${change.protocol}: following the disconnect failed ` +
+          `mcL9052 [sharedSession] ${change.protocol}: following the disconnect failed ` +
             errLikeToLogString(err),
         );
       });

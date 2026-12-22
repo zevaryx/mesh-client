@@ -11,7 +11,9 @@ import type {
 import { TCP_PORT_MAX, TCP_PORT_MIN } from '@/shared/tcpPort';
 
 import { useTakRemoteRelay } from '../hooks/useTakRemoteRelay';
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { localizeTakRemoteUserError } from '../lib/takRemoteUserError';
+import type { Translate } from '../lib/translateTypes';
 import { INPUT_BOX_CLASS } from './ui/formClasses';
 import { SettingsSection } from './ui/SettingsSection';
 
@@ -218,7 +220,8 @@ function RemoteRelayForm({ initial, relay }: FormProps) {
       : status.state === 'connecting'
         ? t('takServerPanel.remoteConnecting', { host: status.host, port: status.port })
         : t('takServerPanel.remoteDisconnected');
-  const translateRemoteError = (key: string, options?: Record<string, string>) => t(key, options);
+  const translateRemoteError = ((key: string, options?: Record<string, string>) =>
+    t(asAppTranslationKey(key), options ?? {})) as unknown as Translate;
   const statusError = status.error
     ? localizeTakRemoteUserError(status.error, translateRemoteError)
     : null;

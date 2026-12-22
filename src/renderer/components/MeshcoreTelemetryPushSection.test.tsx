@@ -54,9 +54,56 @@ describe('MeshcoreTelemetryPushSection', () => {
       expect(push.subscribe).toHaveBeenCalledWith(7, {
         timeoutSecs: 1800,
         thresholds: { temperature: 0.5, voltage: 0.1, pressure: 1 },
+        role: 'sensor',
       });
     });
     expect(ensureAccess).toHaveBeenCalled();
+  });
+
+  it('subscribes to GPS movement instead of value thresholds', async () => {
+    const push = makePush({ subscribe: vi.fn(() => Promise.resolve(ACTIVE)) });
+    render(
+      <MeshcoreTelemetryPushSection
+        nodeId={7}
+        push={push}
+        ensureAccess={() => Promise.resolve(true)}
+        disabled={false}
+        pushRole="sensor"
+        hasGps
+      />,
+    );
+    fireEvent.click(screen.getByRole('switch', { name: /Track GPS movement/ }));
+    fireEvent.click(screen.getByRole('switch', { name: /Push updates from this sensor/ }));
+    await waitFor(() => {
+      expect(push.subscribe).toHaveBeenCalledWith(7, {
+        timeoutSecs: 3600,
+        thresholds: { movement: 100 },
+        role: 'sensor',
+      });
+    });
+  });
+
+  it('caps a repeater lease at one hour', async () => {
+    const push = makePush({ subscribe: vi.fn(() => Promise.resolve(ACTIVE)) });
+    render(
+      <MeshcoreTelemetryPushSection
+        nodeId={7}
+        push={push}
+        ensureAccess={() => Promise.resolve(true)}
+        disabled={false}
+        pushRole="repeater"
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Subscription length (minutes)'), {
+      target: { value: '600' },
+    });
+    fireEvent.click(screen.getByRole('switch', { name: /Push updates from this repeater/ }));
+    await waitFor(() => {
+      expect(push.subscribe).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({ timeoutSecs: 3600, role: 'repeater' }),
+      );
+    });
   });
 
   it('does not subscribe when login is cancelled', async () => {
@@ -98,13 +145,18 @@ describe('MeshcoreTelemetryPushSection', () => {
     await waitFor(() => {
       expect(ensureAccess).toHaveBeenCalledTimes(1);
     });
-    expect(screen.getByRole('switch')).toBeDisabled();
-    fireEvent.click(screen.getByRole('switch'));
+    const busySwitch = screen.getByRole('switch');
+    expect(busySwitch).toBeDisabled();
+    expect(busySwitch).toHaveAttribute('aria-busy', 'true');
+    expect(busySwitch.className).toMatch(/\bcursor-wait\b/);
+    expect(busySwitch.className).not.toMatch(/\bcursor-not-allowed\b/);
+    fireEvent.click(busySwitch);
     expect(ensureAccess).toHaveBeenCalledTimes(1);
     resolveAccess(false);
     await waitFor(() => {
       expect(screen.getByRole('switch')).not.toBeDisabled();
     });
+    expect(screen.getByRole('switch')).not.toHaveAttribute('aria-busy');
     expect(push.subscribe).not.toHaveBeenCalled();
   });
 

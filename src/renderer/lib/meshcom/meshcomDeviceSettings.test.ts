@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   emptyMeshcomDeviceSettingsAccum,
+  isMeshcomLiveChannelDumpReady,
   mergeMeshcomBleSettingsJson,
   mergeMeshcomSerialInfoText,
   mergeMeshcomSerialWxText,
@@ -47,6 +48,8 @@ describe('meshcomDeviceSettings', () => {
       PRES: 1013.2,
       GAS: 120000,
       CO2: 410,
+      VOK: 31,
+      VBAD: 0,
     });
     mergeMeshcomBleSettingsJson(accum, {
       TYP: 'SA',
@@ -81,6 +84,19 @@ describe('meshcomDeviceSettings', () => {
     expect(snap.updatedAt).toBe(42);
   });
 
+  it.each(['__proto__', 'hasOwnProperty', 'constructor'])(
+    'ignores malformed BLE TYP %s without dispatching an inherited property',
+    (typ) => {
+      const accum = emptyMeshcomDeviceSettingsAccum();
+      expect(() => mergeMeshcomBleSettingsJson(accum, { TYP: typ })).not.toThrow();
+      expect(accum).toEqual({ complete: false });
+      expect(mergeMeshcomBleSettingsJson(accum, { TYP: 'I', CALL: 'OE1ABC-1' }).confFin).toBe(
+        false,
+      );
+      expect(accum.call).toBe('OE1ABC-1');
+    },
+  );
+
   it('merges BLE TYP IS1 BDATE into full firmware revision display', () => {
     const accum = emptyMeshcomDeviceSettingsAccum();
     mergeMeshcomBleSettingsJson(accum, {
@@ -94,7 +110,7 @@ describe('meshcomDeviceSettings', () => {
     });
     expect(accum.fwver).toBe('4.40 a');
     expect(accum.buildDate).toBe('20261122-143000');
-    expect(snapshotMeshcomDeviceSettings(accum).firmwareVersion).toBe('4.40a.11.22');
+    expect(snapshotMeshcomDeviceSettings(accum).firmwareVersion).toBe('4.40a.2026.11.22');
   });
 
   it('parses serial --info console text', () => {
@@ -149,11 +165,28 @@ describe('meshcomDeviceSettings', () => {
     expect(accum.battVoltage).toBe(3.95);
     expect(accum.battPercent).toBe(72);
     expect(accum.fwver).toBe('4.35p (build: Mar 20 2026)');
-    expect(snapshotMeshcomDeviceSettings(accum).firmwareVersion).toBe('4.35p.03.20');
+    expect(snapshotMeshcomDeviceSettings(accum).firmwareVersion).toBe('4.35p.2026.03.20');
     expect(meshcomListenGroupIdsFromSnapshot(snapshotMeshcomDeviceSettings(accum))).toEqual([
       232, 20,
     ]);
   });
+
+  it.each(['serial', 'ble', 'netconsole'] as const)(
+    'waits for a complete %s settings dump before MeshCom channel send',
+    (connectionType) => {
+      expect(isMeshcomLiveChannelDumpReady({ connectionType, settingsComplete: false })).toBe(
+        false,
+      );
+      expect(isMeshcomLiveChannelDumpReady({ connectionType, settingsComplete: true })).toBe(true);
+    },
+  );
+
+  it.each(['udp', 'tcp', 'http', null] as const)(
+    'treats %s MeshCom links as dump-ready because they never publish listen groups',
+    (connectionType) => {
+      expect(isMeshcomLiveChannelDumpReady({ connectionType, settingsComplete: false })).toBe(true);
+    },
+  );
 
   it('parses serial --wx weather dump', () => {
     const accum = emptyMeshcomDeviceSettingsAccum();

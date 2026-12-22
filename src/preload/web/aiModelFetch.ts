@@ -6,7 +6,7 @@
  */
 import { meshAiUrlToWebPath } from '../../shared/webBridgeProtocol';
 
-type FetchFn = typeof fetch;
+export type FetchFn = typeof fetch;
 
 function requestUrl(input: Parameters<FetchFn>[0]): string {
   if (typeof input === 'string') return input;

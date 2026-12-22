@@ -47,8 +47,17 @@ describe('App protocol-switch tab guard (regression)', () => {
       SOURCE.indexOf('const scheduleProtocolCommit'),
       SOURCE.indexOf('const handleProtocolChange'),
     );
-    expect(helper).toContain('if (!isCurrentProtocolSwitch(id)) return;');
+    // Chrome (protocol/tab) is sync inside markCommit; visit flags stay transitional.
+    // Tab/protocol sync-before-transition behavior is covered by ProtocolSwitcher.pending-commit.
+    expect(helper).toContain('timing.markCommit(() => {');
     expect(helper).toContain('setProtocol(input.nextProtocol)');
+    expect(helper).toContain('setActiveTab(input.nextTab)');
+    const transitionIdx = helper.indexOf('startProtocolTransition(() => {');
+    expect(transitionIdx).toBeGreaterThan(-1);
+    expect(helper.indexOf('setProtocol(input.nextProtocol)')).toBeLessThan(transitionIdx);
+    expect(helper.slice(transitionIdx)).toContain('if (!isCurrentProtocolSwitch(id)) return;');
+    expect(helper.slice(transitionIdx)).toContain('visitFlagsForProtocolCommit');
+    expect(helper.slice(transitionIdx)).not.toContain('setProtocol(');
     expect(helper).not.toContain('setChatTabVisited');
     expect(helper).not.toContain('clearDiagnostics(');
     expect(helper).not.toContain('localStorage.setItem');
@@ -85,6 +94,9 @@ describe('App protocol-switch tab guard (regression)', () => {
     expect(reconnect.indexOf('if (protocolSwitchPending) return;')).toBeLessThan(
       reconnect.indexOf('reconnectInFlightRef.current = true'),
     );
+    // Failed BLE opens can set connectionType=ble without a remembered peripheral id.
+    expect(reconnect).toContain('resolveLastBlePeripheralId(protocol)');
+    expect(reconnect).toContain("lastStored.type !== 'ble'");
     expect(SOURCE).toContain('composerDisabled={protocolSwitchPending || !chatActive}');
     expect(SOURCE).toContain(
       'protocolSwitchPending\n                                  ? ignoreProtocolSwitchConnect',
@@ -121,6 +133,13 @@ describe('App protocol-switch tab guard (regression)', () => {
     expect(helper).not.toContain('setPendingProtocolSelection(null)');
     expect(SOURCE).toMatch(
       /useEffect\(\(\) => \{\s*const pending = getPendingProtocolSelection\(\);\s*if \(pending == null \|\| pending !== protocol\) return;\s*setPendingProtocolSelection\(null\);/,
+    );
+  });
+
+  it('syncs contacts-full dismiss state when toast Do not remind writes storage', () => {
+    expect(SOURCE).toContain('subscribeMeshcoreContactsFullAlarmDismissed');
+    expect(SOURCE).toMatch(
+      /subscribeMeshcoreContactsFullAlarmDismissed\(\s*setMeshcoreContactsFullAlarmDismissedState\s*\)/,
     );
   });
 });

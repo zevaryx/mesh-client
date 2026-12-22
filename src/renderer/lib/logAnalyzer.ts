@@ -6,9 +6,9 @@ import type { MeshProtocol } from './types';
 
 export type { LogEntry };
 
-export type LogSeverity = 'error' | 'warning' | 'info';
+type LogSeverity = 'error' | 'warning' | 'info';
 
-export interface PatternCategory {
+interface PatternCategory {
   id: string;
   patterns: RegExp[];
   severity: LogSeverity;
@@ -22,7 +22,7 @@ export interface PatternCategory {
   recommendationGroup?: string;
 }
 
-type CategorySeverity = 'error' | 'warning' | 'info';
+export type CategorySeverity = 'error' | 'warning' | 'info';
 
 export interface CategoryFinding {
   id: string;
@@ -155,25 +155,25 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
   {
     id: 'mqtt-packet-limit',
     patterns: [
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Broker sent an MQTT packet larger than the \d+-byte safety limit; automatic reconnect is disabled/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Broker sent an MQTT packet larger than the \d+-byte safety limit; automatic reconnect is disabled/i,
     ],
     severity: 'error',
     requireWarnOrError: true,
-    protocols: ['meshtastic', 'meshcore'],
+    protocols: ['meshtastic', 'meshcore', 'meshcom'],
   },
   {
     id: 'mqtt',
-    protocols: ['meshtastic', 'meshcore'],
+    protocols: ['meshtastic', 'meshcore', 'meshcom'],
     patterns: [
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Network error/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Connection timeout/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*will reconnect/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Reconnecting in/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Fatal connection error/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*connection watchdog:/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*power resume token refresh timed out/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*Invalid publish PSK/i,
-      /\[(?:Meshtastic |MeshCore )?MQTT\].*(?:fail|error)/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Network error/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Connection timeout/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*will reconnect/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Reconnecting in/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Fatal connection error/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*connection watchdog:/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*power resume token refresh timed out/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*Invalid publish PSK/i,
+      /\[(?:Meshtastic |MeshCore |MeshCom )?MQTT\].*(?:fail|error)/i,
       /Subscribe failed/i,
       /MQTT disconnected/i,
       /MQTT Network error/i,
@@ -188,7 +188,7 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
     patterns: [/Connection lost after \d+ reconnect attempt/i],
     severity: 'warning',
     requireWarnOrError: true,
-    protocols: ['meshtastic', 'meshcore'],
+    protocols: ['meshtastic', 'meshcore', 'meshcom'],
   },
   {
     id: 'transport-loss',
@@ -273,7 +273,6 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /\[live-map\] window (?:boot|init) failed/i,
       /\[live-map\] regional feed did not resume/i,
       /\[live-map\] keep on top failed/i,
-      /\[live-map\] return to main window failed/i,
     ],
     severity: 'warning',
     requireWarnOrError: true,
@@ -422,6 +421,8 @@ const PATTERN_CATEGORIES: PatternCategory[] = [
       /bluetooth-pair failed/i,
       /bluetooth-unpair failed/i,
       /\[IPC\] bluetooth-connect (?:failed|error):/i,
+      /\[main\] gatt:(?:pair|unpair|pair-state) failed:/i,
+      /in-app pairing failed:/i,
     ],
     severity: 'warning',
     requireWarnOrError: true,

@@ -59,7 +59,7 @@ export class MeshtasticLinkKeeper {
       this.target = deps.loadTarget();
     } catch (err) {
       console.warn(
-        'mcL1545 [%s] could not load the saved radio link',
+        'mcL9038 [%s] could not load the saved radio link',
         this.tag,
         sanitizeLogMessage(errorMessageText(err)),
       );
@@ -118,7 +118,7 @@ export class MeshtasticLinkKeeper {
       this.deps.saveTarget(target);
     } catch (err) {
       console.warn(
-        'mcL1546 [%s] could not save the radio link',
+        'mcL9039 [%s] could not save the radio link',
         this.tag,
         sanitizeLogMessage(errorMessageText(err)),
       );

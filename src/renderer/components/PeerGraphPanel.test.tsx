@@ -1,5 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
+
+import { hydrateAxeThemeColors } from '@/renderer/lib/a11yTestHelpers';
 
 vi.mock('react-i18next', () => {
   const t = (key: string, opts?: Record<string, number | string>) => {
@@ -29,6 +32,7 @@ vi.mock('@/renderer/lib/forceDirectedGraphLayout', async (importOriginal) => {
 });
 
 import type { MeshNode } from '@/renderer/lib/types';
+import { DIAGNOSTICS_GRAPH_DOCS_URL } from '@/shared/docsSite';
 
 import PeerGraphPanel from './PeerGraphPanel';
 
@@ -56,6 +60,26 @@ function nodeMap(peerCount: number, hopsAway: number): Map<number, MeshNode> {
 }
 
 describe('PeerGraphPanel', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('links the peer graph docs from the empty state', () => {
+    render(<PeerGraphPanel nodes={new Map()} myNodeId={0} />);
+    expect(screen.getByRole('link', { name: 'peerGraph.docsAria' })).toHaveAttribute(
+      'href',
+      DIAGNOSTICS_GRAPH_DOCS_URL,
+    );
+  });
+
+  it('links the peer graph docs from the populated graph', () => {
+    render(<PeerGraphPanel nodes={nodeMap(3, 1)} myNodeId={1} />);
+    expect(screen.getByRole('link', { name: 'peerGraph.docsAria' })).toHaveAttribute(
+      'href',
+      DIAGNOSTICS_GRAPH_DOCS_URL,
+    );
+  });
+
   it('always shows the visible-node limit note', () => {
     render(<PeerGraphPanel nodes={nodeMap(3, 1)} myNodeId={1} />);
     expect(screen.getByText('peerGraph.visibleNodeLimitNote:1000')).toBeInTheDocument();
@@ -169,5 +193,50 @@ describe('PeerGraphPanel', () => {
       target: { value: '1' },
     });
     expect(screen.getByText(/peerGraph\.nodeCount:31/)).toBeInTheDocument();
+  });
+
+  it('persists max hops across remounts and isolates preferences per protocol', () => {
+    const nodes = nodeMap(3, 1);
+    const first = render(
+      <PeerGraphPanel nodes={nodes} myNodeId={1} hopLimitMax={64} protocol="meshcore" />,
+    );
+    fireEvent.change(screen.getByLabelText('peerGraph.maxHopsFilter'), {
+      target: { value: '16' },
+    });
+    first.unmount();
+
+    const { rerender } = render(
+      <PeerGraphPanel nodes={nodes} myNodeId={1} hopLimitMax={64} protocol="meshcore" />,
+    );
+    expect(screen.getByLabelText<HTMLSelectElement>('peerGraph.maxHopsFilter').value).toBe('16');
+
+    // Switching to Meshtastic loads Meshtastic's own saved/default hop setting (2) without erasing MeshCore's 16.
+    rerender(<PeerGraphPanel nodes={nodes} myNodeId={1} hopLimitMax={7} protocol="meshtastic" />);
+    expect(screen.getByLabelText<HTMLSelectElement>('peerGraph.maxHopsFilter').value).toBe('2');
+
+    fireEvent.change(screen.getByLabelText('peerGraph.maxHopsFilter'), {
+      target: { value: 'all' },
+    });
+    rerender(<PeerGraphPanel nodes={nodes} myNodeId={1} hopLimitMax={64} protocol="meshcore" />);
+    expect(screen.getByLabelText<HTMLSelectElement>('peerGraph.maxHopsFilter').value).toBe('16');
+
+    rerender(<PeerGraphPanel nodes={nodes} myNodeId={1} hopLimitMax={7} protocol="meshtastic" />);
+    expect(screen.getByLabelText<HTMLSelectElement>('peerGraph.maxHopsFilter').value).toBe('all');
+  });
+
+  it('uses role="group" on interactive SVG graph without nested-interactive axe violations', async () => {
+    const onNodeClick = vi.fn();
+    const { container } = render(
+      <PeerGraphPanel nodes={nodeMap(3, 1)} myNodeId={1} onNodeClick={onNodeClick} />,
+    );
+    const svg = container.querySelector('svg[aria-label="peerGraph.ariaLabel"]');
+    expect(svg).toHaveAttribute('role', 'group');
+
+    const peerBtn = screen.getByRole('button', { name: 'N2' });
+    fireEvent.keyDown(peerBtn, { key: 'Enter' });
+    expect(onNodeClick).toHaveBeenCalledWith(2);
+
+    hydrateAxeThemeColors(container);
+    expect(await axe(container)).toHaveNoViolations();
   });
 });

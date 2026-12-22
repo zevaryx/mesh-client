@@ -40,6 +40,7 @@ The supported public feeds do **not** require an API key. This connection form d
 - **All traffic** includes observations from the selected source regardless of location. A selected server region still limits a regional feed.
 - **Current map area** includes observations with a known location inside the visible map. Pan or zoom to change that area. Packets with no known location cannot match this geographic filter.
 - **Filters** opens packet-type and playback controls. Local MeshCore also offers a **Transport code** filter; it filters observed packet metadata and does not change radio settings.
+- **Layers** (top-right on the map) changes the **Basemap** using the same saved choice and custom sources as **Overview** and **Reticulum**. Changing it in Overview, Live traffic, or the pop-out window updates all map views.
 - **Hop tones** (header checkbox after the map-area control, off by default) plays a soft note for each animated hop on local, Beacon, and CoreScope traffic. Pitch is quantized to one harmonic series by hop distance (shorter = higher); each note lasts for that hop’s on-map flight. Global notification mute also silences them.
 - **+ / −** zoom in half-level steps. **Fit traffic** frames current packet locations, falling back to known nodes.
 - **Pause** freezes the displayed observations and animation for inspection. Use **Resume** to return to live traffic. Pause does not disconnect a regional feed.
@@ -61,7 +62,7 @@ Click **Open in new window**, the button after **Pause**, to move the live map i
 - The window opens on the same protocol, map position, map style and traffic source. A regional feed you connected reconnects there, and the main window's connection ends, so only one window holds the session.
 - Packets your radio receives keep arriving while the main window shows another panel or protocol, or sits behind other windows.
 - Click a node on the map to open its details in the main window. If the main window shows the other protocol, it switches to the window's protocol first.
-- **Keep on top** keeps the window above other windows. **Return to main window** closes it and puts the map back in the Map panel where you left it.
+- **Keep on top** keeps the window above other windows. Closing the window with the OS control, or **Move back here** in the Map panel, docks the map back where you left it.
 - MeshCore and Meshtastic can each have a window open at the same time. Each remembers its size, position and **Keep on top** setting.
 - Closing or reloading the main window closes these windows.
 
@@ -81,3 +82,9 @@ Changing the source or explicitly disconnecting ends the regional session. Closi
 - If a custom server will not connect, verify its URL, provider, and public API availability with the operator. A partial-directory notice means the node directory reached the client's limit, so some locations may be absent.
 
 For offline basemaps, see [Map tab without internet](troubleshooting.md#map-tab-without-internet-offline--no-wan). Regional internet feeds still need connectivity. Implementation details are in the [developer reference](development/live-packet-map.md).
+
+## Mesh radar
+
+The Map tab has a third mode, **Mesh radar**: your own position at the centre, heard nodes by true bearing and distance, with recency fading and a range selector (Auto / 5 / 20 / 50 km). It plots local RF nodes that have positions; nodes without a position are counted but never invented. Clicking a node opens the usual node detail. Reduced motion disables the packet pulses. The view requires a configured own position; otherwise it shows a Set-location hint. An optional **Basemap underlay** toggle shows the Map panel’s current basemap as a semi-opaque circular context behind the polar plot (Web Mercator is approximate vs bearing/distance rings).
+
+**Radar v1:** pulses show the newest packet per update; route-leg highlighting and a high-rate pulse queue are not part of this view yet. Zoom uses the range ladder (buttons, wheel, +/- keys) and is remembered.

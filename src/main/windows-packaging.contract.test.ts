@@ -87,6 +87,26 @@ describe('Windows packaging (contract)', () => {
       expect(normalizeIdx).toBeGreaterThan(-1);
       expect(verifyIdx).toBeGreaterThan(normalizeIdx);
     }
+
+    const publish = packageJson.scripts?.['dist:win:publish'];
+    expect(publish).toBeDefined();
+    expect(publish).not.toContain('--publish always');
+    expect(publish).toContain('electron-builder --win --publish never');
+    expect(publish).toContain('ci-upload-release-assets.mjs');
+    expect(publish!.indexOf('verify-win-packaging.mjs')).toBeLessThan(
+      publish!.indexOf('ci-upload-release-assets.mjs'),
+    );
+    expect(publish!.indexOf('normalize-win-setup-artifact-names.mjs')).toBeLessThan(
+      publish!.indexOf('ci-upload-release-assets.mjs'),
+    );
+    expect(publish).toContain(
+      'verify-win-packaging.mjs --upload-manifest .cache/win-upload-files.txt',
+    );
+    expect(publish).toContain(
+      'ci-upload-release-assets.mjs --verify-package-tag --manifest .cache/win-upload-files.txt',
+    );
+    expect(publish).not.toContain('release/*.exe');
+    expect(publish).not.toContain('release/*.blockmap');
   });
 
   it('strips usocket in beforeBuild so Windows pack-time native rebuild skips it', () => {
@@ -94,9 +114,7 @@ describe('Windows packaging (contract)', () => {
     expect(yml).toMatch(/beforeBuild:\s*scripts\/electron-builder-before-build\.mjs/);
     expect(yml).toMatch(/beforePack:\s*scripts\/electron-builder-before-pack\.mjs/);
 
-    const workspaceYaml = readFileSync(join(REPO_ROOT, 'pnpm-workspace.yaml'), 'utf-8');
-    expect(workspaceYaml).toMatch(/usocket:\s*false/);
-
+    // dbus-next (the only usocket consumer) is gone; beforeBuild stays as the pack-time backstop.
     const beforeBuild = readFileSync(
       join(REPO_ROOT, 'scripts', 'electron-builder-before-build.mjs'),
       'utf-8',
@@ -105,6 +123,14 @@ describe('Windows packaging (contract)', () => {
     expect(beforeBuild).toContain('usocket');
     // void/undefined is treated as false and skips pack-time native rebuild.
     expect(beforeBuild).toMatch(/return true\s*;/);
+    // electron-builder resolveFunction requires a default-exported callable hook.
+    expect(beforeBuild).toMatch(/export\s+default\s+async\s+function\s+beforeBuild\b/);
+
+    const beforePack = readFileSync(
+      join(REPO_ROOT, 'scripts', 'electron-builder-before-pack.mjs'),
+      'utf-8',
+    );
+    expect(beforePack).toMatch(/export\s+default\s+async\s+function\s+beforePack\b/);
   });
 
   it('disables universal NSIS, includes post-install guard, and verifies split Windows installers', () => {
@@ -132,6 +158,8 @@ describe('Windows packaging (contract)', () => {
     expect(verifyScript).toContain("requiredFiles: ['latest.yml']");
     expect(verifyScript).toContain('reticulum-sidecar');
     expect(verifyScript).toContain('assertBundledReticulumSidecarInBundle');
+    expect(verifyScript).toContain('--upload-manifest');
+    expect(verifyScript).toContain('.blockmap');
     expect(verifyScript).not.toContain('resedit');
 
     const setupNamesScript = readFileSync(

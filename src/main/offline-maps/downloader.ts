@@ -3,11 +3,17 @@ import { net } from 'electron';
 
 import {
   buildRemoteTileUrl,
+  isOfflineMapBasemapId,
+  type MapSourceId,
   meshTilesUserAgent,
-  type OfflineMapBasemapId,
   OSM_TILE_HTTP_REFERRER,
   supportsOfflineMapDownload,
 } from '@/shared/offlineMaps/basemapRegistry';
+import {
+  buildCustomRemoteTileUrl,
+  isCustomMapSourceId,
+  validateXyzTemplate,
+} from '@/shared/offlineMaps/customMapSources';
 import {
   enumerateRegionTiles,
   estimateRegionBytes,
@@ -15,6 +21,7 @@ import {
   isRegionWithinCaps,
   type LatLonBounds,
   OFFLINE_MAP_DOWNLOAD_CONCURRENCY,
+  OFFLINE_MAP_MAX_ESTIMATE_BYTES,
   OFFLINE_MAP_MAX_ZOOM,
   OFFLINE_MAP_TILE_FETCH_TIMEOUT_MS,
   type WebMercatorTile,
@@ -22,6 +29,7 @@ import {
 import { MS_PER_SECOND } from '@/shared/timeConstants';
 
 import { sanitizeLogMessage } from '../log-service';
+import { fetchPinnedCustomXyzTile } from './pmtiles-runtime';
 import type { TileCache } from './tile-cache';
 
 /** Match renderer online-recovery debounce (60s). */
@@ -31,7 +39,7 @@ export interface OfflineMapsEstimateRequest {
   bounds: LatLonBounds;
   minZoom: number;
   maxZoom: number;
-  basemapId: OfflineMapBasemapId;
+  basemapId: MapSourceId;
   /** Legacy flag; current basemap sources do not serve retina variants. */
   retina?: boolean;
 }
@@ -46,12 +54,19 @@ export type OfflineMapsDownloadRequest = OfflineMapsEstimateRequest;
 
 export interface OfflineMapsProgress {
   jobId: string;
-  source: OfflineMapBasemapId;
+  source: MapSourceId;
   completed: number;
   total: number;
   failed: number;
   bytes: number;
   paused: boolean;
+}
+
+/** Main-process lookup for attested custom XYZ templates (never accepts a renderer-supplied host). */
+export interface CustomXyzDownloadSource {
+  kind: 'xyz';
+  allowOfflineDownload: boolean;
+  urlTemplate: string;
 }
 
 export interface OfflineMapsJobResult {
@@ -62,9 +77,9 @@ export interface OfflineMapsJobResult {
   cancelled: boolean;
 }
 
-type ProgressCb = (p: OfflineMapsProgress) => void;
-type DoneCb = (r: OfflineMapsJobResult) => void;
-type ErrorCb = (e: { jobId: string; message: string }) => void;
+export type ProgressCb = (p: OfflineMapsProgress) => void;
+export type DoneCb = (r: OfflineMapsJobResult) => void;
+export type ErrorCb = (e: { jobId: string; message: string }) => void;
 
 interface ActiveJob {
   id: string;
@@ -75,6 +90,11 @@ interface ActiveJob {
   completed: number;
   failed: number;
   bytes: number;
+  /**
+   * Hard cap on bytes written this job (actual body sizes). Custom XYZ uses the soft estimate
+   * budget so oversized rasters cannot exceed ~512 MiB even when tile-count caps still pass.
+   */
+  maxBytes: number;
   total: number;
   queue: WebMercatorTile[];
   resumeTimer: ReturnType<typeof setTimeout> | null;
@@ -88,6 +108,12 @@ export interface OfflineMapsDownloaderDeps {
   concurrency?: number;
   onlineDebounceMs?: number;
   offlinePollMs?: number;
+  /** Resolve persisted custom XYZ metadata by id; omit or return null to reject custom downloads. */
+  getCustomXyzSource?: (id: string) => Promise<CustomXyzDownloadSource | null>;
+  /** Test seam: override custom XYZ job byte budget (defaults to OFFLINE_MAP_MAX_ESTIMATE_BYTES). */
+  customJobMaxBytes?: number;
+  /** Test seam for the custom XYZ public-address pin. Production uses DNS. */
+  resolveHost?: (host: string) => Promise<string[]>;
   onProgress: ProgressCb;
   onDone: DoneCb;
   onError: ErrorCb;
@@ -97,12 +123,15 @@ export class OfflineMapsDownloader {
   private readonly jobs = new Map<string, ActiveJob>();
   private readonly isOnline: () => boolean;
   private readonly fetchImpl: typeof fetch;
+  /** Set only when the caller passed `fetchImpl` (tests). Production custom tiles use undici. */
+  private readonly explicitFetch: OfflineMapsDownloaderDeps['fetchImpl'];
   private readonly concurrency: number;
   private readonly onlineDebounceMs: number;
   private readonly offlinePollMs: number;
 
   constructor(private readonly deps: OfflineMapsDownloaderDeps) {
     this.isOnline = deps.isOnline ?? (() => net.isOnline());
+    this.explicitFetch = deps.fetchImpl;
     this.fetchImpl =
       deps.fetchImpl ??
       ((input: RequestInfo | URL, init?: RequestInit) => {
@@ -127,8 +156,13 @@ export class OfflineMapsDownloader {
     };
   }
 
-  start(req: OfflineMapsDownloadRequest): string {
-    if (!supportsOfflineMapDownload(req.basemapId)) {
+  async start(req: OfflineMapsDownloadRequest): Promise<string> {
+    if (isCustomMapSourceId(req.basemapId)) {
+      const probe = await this.resolveRemoteTileUrl(req.basemapId, 0, 0, 0);
+      if (!probe) {
+        throw new Error('This basemap permits viewport caching only, not region downloads');
+      }
+    } else if (!supportsOfflineMapDownload(req.basemapId)) {
       throw new Error('This basemap permits viewport caching only, not region downloads');
     }
     const estimate = this.estimate(req);
@@ -148,6 +182,11 @@ export class OfflineMapsDownloader {
       completed: 0,
       failed: 0,
       bytes: 0,
+      // Custom XYZ responses can be up to CUSTOM_TILE_MAX_BYTES each; enforce the same soft
+      // estimate budget as tile-count caps so a malicious host cannot fill disk beyond it.
+      maxBytes: isCustomMapSourceId(req.basemapId)
+        ? (this.deps.customJobMaxBytes ?? OFFLINE_MAP_MAX_ESTIMATE_BYTES)
+        : Number.POSITIVE_INFINITY,
       total: queue.length,
       queue: [...queue],
       resumeTimer: null,
@@ -191,6 +230,30 @@ export class OfflineMapsDownloader {
       bytes: job.bytes,
       paused: job.paused,
     });
+  }
+
+  private async resolveRemoteTileUrl(
+    basemapId: MapSourceId,
+    z: number,
+    x: number,
+    y: number,
+  ): Promise<string | null> {
+    if (isOfflineMapBasemapId(basemapId)) {
+      return buildRemoteTileUrl(basemapId, z, x, y);
+    }
+    if (!isCustomMapSourceId(basemapId) || !this.deps.getCustomXyzSource) return null;
+    const source = await this.deps.getCustomXyzSource(basemapId);
+    if (
+      source?.kind !== 'xyz' ||
+      !source.allowOfflineDownload ||
+      !supportsOfflineMapDownload(basemapId, source)
+    ) {
+      return null;
+    }
+    // Re-validate the persisted template (defense in depth; never trust a hand-edited store).
+    const v = validateXyzTemplate(source.urlTemplate);
+    if (!v.ok) return null;
+    return buildCustomRemoteTileUrl(v.template, z, x, y);
   }
 
   private async runJob(job: ActiveJob): Promise<void> {
@@ -311,24 +374,64 @@ export class OfflineMapsDownloader {
       return;
     }
 
-    const url = buildRemoteTileUrl(job.request.basemapId, tile.z, tile.x, tile.y);
+    const url = await this.resolveRemoteTileUrl(job.request.basemapId, tile.z, tile.x, tile.y);
+    if (!url) {
+      job.failed += 1;
+      return;
+    }
+    const signal = AbortSignal.any([
+      job.abort.signal,
+      AbortSignal.timeout(OFFLINE_MAP_TILE_FETCH_TIMEOUT_MS),
+    ]);
     try {
-      const res = await this.fetchImpl(url, {
-        headers: {
-          'User-Agent': meshTilesUserAgent(this.deps.getAppVersion()),
-          Referer: OSM_TILE_HTTP_REFERRER,
-        },
-        signal: AbortSignal.any([
-          job.abort.signal,
-          AbortSignal.timeout(OFFLINE_MAP_TILE_FETCH_TIMEOUT_MS),
-        ]),
-      });
-      if (job.cancelled || job.abort.signal.aborted) return;
-      if (!res.ok) {
-        job.failed += 1;
-        return;
+      let buf: Buffer;
+      if (isCustomMapSourceId(job.request.basemapId)) {
+        let host: string;
+        try {
+          host = new URL(url).hostname;
+        } catch (e: unknown) {
+          console.debug(
+            '[offline-maps] tile fetch failed:',
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+          );
+          job.failed += 1;
+          return;
+        }
+        const pinned = await fetchPinnedCustomXyzTile(
+          url,
+          host,
+          meshTilesUserAgent(this.deps.getAppVersion()),
+          signal,
+          { fetchImpl: this.explicitFetch, resolveHost: this.deps.resolveHost },
+        );
+        if (job.cancelled || job.abort.signal.aborted) return;
+        if (!pinned) {
+          job.failed += 1;
+          return;
+        }
+        buf = pinned;
+      } else {
+        const res = await this.fetchImpl(url, {
+          headers: {
+            'User-Agent': meshTilesUserAgent(this.deps.getAppVersion()),
+            ...(isOfflineMapBasemapId(job.request.basemapId)
+              ? { Referer: OSM_TILE_HTTP_REFERRER }
+              : {}),
+          },
+          signal,
+        });
+        if (job.cancelled || job.abort.signal.aborted) return;
+        if (!res.ok) {
+          job.failed += 1;
+          return;
+        }
+        buf = Buffer.from(await res.arrayBuffer());
       }
-      const buf = Buffer.from(await res.arrayBuffer());
+      if (job.bytes + buf.byteLength > job.maxBytes) {
+        job.cancelled = true;
+        job.abort.abort();
+        throw new Error('Region download exceeded offline byte budget');
+      }
       await this.deps.cache.putCachedTile(coords, buf);
       job.completed += 1;
       job.bytes += buf.byteLength;

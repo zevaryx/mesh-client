@@ -1,12 +1,15 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 
 import { hydrateAxeThemeColors } from '../lib/a11yTestHelpers';
 import { activeDmStorageKey, openDmTabsStorageKey } from '../lib/chatPanelProtocolStorage';
+import { useReachCheckStore } from '../lib/reachCheck/reachCheckStore';
 import { useRelayCoverageStore } from '../lib/relayCoverage/relayCoverageStore';
 import { addMessage, renameMessageId, useMessageStore } from '../stores/messageStore';
 import ChatPanel from './ChatPanel';
+import { GlobalInstantTooltip } from './GlobalInstantTooltip';
 import { RelayCoverageLine, relayCoverageMessageKey } from './RelayCoverageLine';
 import { ToastProvider } from './Toast';
 
@@ -402,6 +405,121 @@ describe('RelayCoverageLine / ChatPanel.relayCoverage', () => {
     expect(screen.getByText('Heard by network')).toBeInTheDocument();
   });
 
+  it('shows reach check results under the sent code, and not under other messages', () => {
+    const now = Date.now();
+    useReachCheckStore.setState({ entries: {} });
+    useReachCheckStore.getState().start(IDENTITY, 'out:1700000000000:abc', {
+      origin: 'https://rangecheck.example.org',
+      sessionId: 's1',
+      code: 'MHC-1A2B3C',
+      session: {
+        id: 's1',
+        code: 'MHC-1A2B3C',
+        status: 'active',
+        expiresAt: now + 600_000,
+        observedCount: 4,
+        expectedCount: 9,
+        repeaterCount: 0,
+        distanceText: '',
+        sharePath: '/share/s1',
+      },
+      state: 'polling',
+      startedAt: now,
+    });
+    render(
+      <ToastProvider>
+        <ChatPanel
+          messages={[
+            {
+              storeId: 'out:1700000000000:abc',
+              sender_id: 7,
+              sender_name: 'Me',
+              payload: 'MHC-1A2B3C',
+              channel: 0,
+              timestamp: now,
+              status: 'acked',
+            },
+            {
+              storeId: 'in:1',
+              sender_id: 9,
+              sender_name: 'Them',
+              payload: 'hello',
+              channel: 0,
+              timestamp: now + 1,
+            },
+          ]}
+          channels={[{ index: 0, name: 'cm-reach' }]}
+          myNodeNum={7}
+          onSend={vi.fn()}
+          onReact={vi.fn().mockResolvedValue(undefined)}
+          onResend={vi.fn()}
+          onNodeClick={vi.fn()}
+          isConnected
+          nodes={new Map()}
+          isActive
+          protocol="meshcore"
+          identityId={IDENTITY}
+        />
+      </ToastProvider>,
+    );
+    expect(screen.getAllByRole('status', { name: '' }).map((el) => el.textContent)).toContain(
+      'Reach check: 4 of 9 observers',
+    );
+    expect(screen.getAllByText(/Reach check:/)).toHaveLength(1);
+    expect(screen.getByRole('link', { name: 'Full results' })).toHaveAttribute(
+      'href',
+      'https://rangecheck.example.org/share/s1',
+    );
+  });
+
+  it('shows no reach check line under a failed bubble, and drops its entry', async () => {
+    const now = Date.now();
+    useReachCheckStore.setState({ entries: {} });
+    useReachCheckStore.getState().start(IDENTITY, 'out:1700000000000:abc', {
+      origin: 'https://rangecheck.example.org',
+      sessionId: 's1',
+      code: 'MHC-1A2B3C',
+      session: null,
+      state: 'polling',
+      startedAt: now,
+    });
+    render(
+      <ToastProvider>
+        <ChatPanel
+          messages={[
+            {
+              storeId: 'out:1700000000000:abc',
+              sender_id: 7,
+              sender_name: 'Me',
+              payload: 'MHC-1A2B3C',
+              channel: 0,
+              timestamp: now,
+              status: 'failed',
+            },
+          ]}
+          channels={[{ index: 0, name: 'cm-reach' }]}
+          myNodeNum={7}
+          onSend={vi.fn()}
+          onReact={vi.fn().mockResolvedValue(undefined)}
+          onResend={vi.fn()}
+          onNodeClick={vi.fn()}
+          isConnected
+          nodes={new Map()}
+          isActive
+          protocol="meshcore"
+          identityId={IDENTITY}
+        />
+      </ToastProvider>,
+    );
+    expect(screen.getByText('MHC-1A2B3C')).toBeInTheDocument();
+    expect(screen.queryByText(/Reach check:/)).toBeNull();
+    await waitFor(() => {
+      expect(
+        useReachCheckStore.getState().entryFor(IDENTITY, 'out:1700000000000:abc'),
+      ).toBeUndefined();
+    });
+  });
+
   it('shows Reticulum hops-only coverage inside ChatPanel status row', () => {
     const storeId = 'reticulum-pending-chat';
     const now = Date.now();
@@ -518,5 +636,131 @@ describe('RelayCoverageLine / ChatPanel.relayCoverage', () => {
     expect(screen.getByLabelText(/Device:.*delivered/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/MQTT:/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/^MQTT /)).not.toBeInTheDocument();
+  });
+
+  it('updates MeshCore heard-by repeater tooltip live and on re-hover as more repeaters hear a message', async () => {
+    const user = userEvent.setup();
+    useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+      protocol: 'meshcore',
+      mode: 'confirmed',
+      heardRepeaters: [{ nodeId: 1, name: 'Hilltop', snr: 4.5 }],
+    });
+    render(
+      <>
+        <GlobalInstantTooltip />
+        <RelayCoverageLine protocol="meshcore" messageId={MSG} isOwn identityId={IDENTITY} />
+      </>,
+    );
+
+    const pill = screen.getByText('Heard by 1');
+    await user.hover(pill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Heard by 1: Hilltop (4.5 dB)');
+
+    // More repeaters hear the message while the user is inspecting the tooltip.
+    await act(async () => {
+      useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+        protocol: 'meshcore',
+        mode: 'confirmed',
+        heardRepeaters: [
+          { nodeId: 1, name: 'Hilltop', snr: 4.5 },
+          { nodeId: 2, name: 'Summit', snr: 7 },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('Heard by 2')).toBeInTheDocument();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Heard by 2: Hilltop (4.5 dB); Summit (7 dB)',
+    );
+
+    // Move away, let a third repeater hear it, and look again.
+    await user.unhover(pill);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    act(() => {
+      useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+        protocol: 'meshcore',
+        mode: 'confirmed',
+        heardRepeaters: [
+          { nodeId: 1, name: 'Hilltop', snr: 4.5 },
+          { nodeId: 2, name: 'Summit', snr: 7 },
+          { nodeId: 3, name: 'Ridge', snr: 2 },
+        ],
+      });
+    });
+
+    await user.hover(screen.getByText('Heard by 3'));
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Heard by 3: Hilltop (4.5 dB); Summit (7 dB); Ridge (2 dB)',
+    );
+  });
+
+  it('updates Reticulum relay coverage tooltip when store coverage changes while hovered', async () => {
+    const user = userEvent.setup();
+    useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+      protocol: 'reticulum',
+      mode: 'predicted',
+      predictedRelayHops: 2,
+      predictedFirstHop: 'aaaaaa',
+    });
+    render(
+      <>
+        <GlobalInstantTooltip />
+        <RelayCoverageLine protocol="reticulum" messageId={MSG} isOwn identityId={IDENTITY} />
+      </>,
+    );
+
+    const pill = screen.getByText('Route: ~2 relays via aaaaaa');
+    await user.hover(pill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Route: ~2 relays via aaaaaa');
+
+    await act(async () => {
+      useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+        protocol: 'reticulum',
+        mode: 'predicted',
+        predictedRelayHops: 4,
+        predictedFirstHop: 'bbbbbb',
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Route: ~4 relays via bbbbbb');
+    await user.unhover(pill);
+    await user.hover(pill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Route: ~4 relays via bbbbbb');
+  });
+
+  it('updates Meshtastic relay coverage tooltip when status transitions while hovered', async () => {
+    const user = userEvent.setup();
+    useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+      protocol: 'meshtastic',
+      mode: 'binary-heard',
+      broadcastHeard: false,
+    });
+    render(
+      <>
+        <GlobalInstantTooltip />
+        <RelayCoverageLine protocol="meshtastic" messageId={MSG} isOwn identityId={IDENTITY} />
+      </>,
+    );
+
+    const pill = screen.getByText('Not heard (timeout)');
+    await user.hover(pill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Not heard (timeout)');
+
+    await act(async () => {
+      useRelayCoverageStore.getState().set(IDENTITY, MSG, {
+        protocol: 'meshtastic',
+        mode: 'binary-heard',
+        broadcastHeard: true,
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Heard by network');
+    await user.unhover(pill);
+    await user.hover(pill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Heard by network');
   });
 });

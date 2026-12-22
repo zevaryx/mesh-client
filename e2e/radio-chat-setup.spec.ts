@@ -7,7 +7,9 @@ import {
   type LaunchedApp,
   navName,
   openPanel,
+  seedStaticGps,
   teardownApp,
+  waitForStartupLocationPrompt,
 } from './electronApp';
 import { startMeshcoreRadio } from './fixtures/meshcore-radio';
 
@@ -115,7 +117,7 @@ test('fresh opt-in defaults, radio import/sync, drag/A–Z and restart persisten
     .poll(async () =>
       page.evaluate(async () => {
         const api = (window as unknown as { electronAPI: ElectronAPI }).electronAPI;
-        const contacts = (await api.db.getMeshcoreContacts()) as {
+        const contacts = (await api.db.getMeshcoreContacts('offline-meshcore')) as {
           adv_name: string;
           on_radio: number;
         }[];
@@ -182,6 +184,10 @@ test('same-session DM tab order across protocols with keyboard and touch reorder
   test.setTimeout(120_000);
   launched = await launchApp();
   const { page } = launched;
+  // The phone layout below must survive the startup location strip, so pin it on screen: static
+  // GPS with no saved location is `needsConfirm` and renders immediately (the `unknown` strip
+  // now waits out a post-connect grace).
+  await seedStaticGps(page);
   for (const name of ['Meshtastic', 'MeshCore', 'Reticulum']) {
     await resizeChatWindow(launched, 1280, 900);
     await page.getByRole('radio', { name: `Switch to ${name}` }).click();
@@ -357,6 +363,10 @@ test('header sync leaves every channel reachable at desktop, narrow and phone wi
   radio.setChats(channels, ['Test Room']);
   launched = await launchApp();
   const { page } = launched;
+  // Pin the startup location strip on screen (static GPS = `needsConfirm`). After connect the
+  // strip waits out the device-GPS grace; the 390x645 assertion below needs it present to prove
+  // the channel list stays reachable.
+  await seedStaticGps(page);
   await page.getByRole('radio', { name: 'Switch to MeshCore' }).click();
   const sync = page.locator('header').getByRole('button', { name: 'Sync chats from radio' });
   await expect(sync).toBeDisabled();
@@ -367,6 +377,7 @@ test('header sync leaves every channel reachable at desktop, narrow and phone wi
   await page.locator('[data-setting-anchor="connection.radio.connect"]').click();
   await openPanel(page, 'Chat');
   await expect(sync).toBeEnabled();
+  await waitForStartupLocationPrompt(page);
   const region = page.getByRole('region', { name: 'Channels', exact: true });
   await expect(region.getByRole('button')).toHaveCount(24);
   await expect(page.getByText('DMs', { exact: true })).toHaveCount(0);
@@ -461,15 +472,16 @@ test('header sync leaves every channel reachable at desktop, narrow and phone wi
       for (const section of ['Network', 'Monitor', 'Device']) {
         if (section === 'Network') await openPanel(page, section);
         else {
-          await page
+          // Badge-aware: More may be "More, update available" when Device/App overflow has notices.
+          const more = page
             .getByRole('navigation', { name: 'Application panels' })
-            .getByRole('button', { name: 'More', exact: true })
-            .click();
+            .locator('[data-nav-section="more"]');
+          await expect(more).toBeVisible();
+          await more.click();
           await page
             .getByRole('dialog')
             .getByRole('button', {
-              name: section === 'Monitor' ? 'Stats' : 'Connection',
-              exact: true,
+              name: navName(section === 'Monitor' ? 'Stats' : 'Connection'),
             })
             .click();
           await expect(page.getByRole('dialog')).toHaveCount(0);

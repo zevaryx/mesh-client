@@ -23,8 +23,12 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'scheduledBroadcasts.targetKind.', leafKeys: true },
   { prefix: 'chatPanel.fetchStoreForwardHistoryError.', leafKeys: true },
   { prefix: 'liveTraffic.connectionState.', leafKeys: true },
+  { prefix: 'satellitePanel.titles.', leafKeys: true },
+  { prefix: 'satellitePanel.protocols.', leafKeys: true },
   { prefix: 'liveTraffic.kinds.', leafKeys: true },
   { prefix: 'liveTraffic.sources.', leafKeys: true },
+  { prefix: 'mapPanel.watchedGlance.status.', leafKeys: true },
+  { prefix: 'appPanel.heapSnapshotFailed.', leafKeys: true },
   { prefix: 'liveTraffic.routeStatus.', leafKeys: true },
   { prefix: 'liveTraffic.beacon.status.', leafKeys: true },
   { prefix: 'radioPanel.deviceRoles.', suffixes: ['label', 'description'] },
@@ -58,6 +62,10 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'connectionPanel.reticulumInterfaces.modeOption.', leafKeys: true },
   { prefix: 'connectionPanel.reticulumInterfaces.modeDescriptions.', leafKeys: true },
   { prefix: 'connectionPanel.reticulumInterfaces.defaultHubRegion.', leafKeys: true },
+  {
+    prefix: 'connectionPanel.reticulumInterfaces.',
+    suffixes: ['krAntennaGainInvalid', 'krEirpExceedsCap', 'krTxPowerRequired'],
+  },
   // Purpose text and generic form fields are keyed off the shared interface
   // catalog (src/shared/reticulumInterfaceCatalog.json), so no literal appears in src/.
   // `purpose.` is alwaysActive: the key is composed in reticulumInterfaceHelp.ts and
@@ -89,6 +97,9 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'reticulumRemote.settings.inboundMode.', leafKeys: true },
   { prefix: 'reticulumRemote.settings.decision.', leafKeys: true },
   { prefix: 'gamesPanel.apps.', leafKeys: true },
+  { prefix: 'rngit.scope.', leafKeys: true },
+  { prefix: 'rngitPermissions.perm.', leafKeys: true },
+  { prefix: 'rngit.tab.', leafKeys: true },
   { prefix: 'gamesPanel.chess.promoteTo.', leafKeys: true },
   { prefix: 'gamesPanel.delivery.', leafKeys: true },
   { prefix: 'gamesPanel.status.', leafKeys: true },
@@ -107,6 +118,19 @@ export const DYNAMIC_T_PREFIXES = [
   { prefix: 'channelSecurityBadges.', leafKeys: true },
   { prefix: 'meshcom.grc.notes.', leafKeys: true },
   { prefix: 'meshcom.grc.reach.', leafKeys: true },
+  { prefix: 'rawPacketLog.meshcomKind.', leafKeys: true },
+  { prefix: 'rawPacketLog.meshcomKindTooltip.', leafKeys: true },
+  { prefix: 'rawPacketLog.meshcomTransport.', leafKeys: true },
+  { prefix: 'rawPacketLog.meshcomTransportTooltip.', leafKeys: true },
+  { prefix: 'deviceBackup.exportError.', leafKeys: true },
+  { prefix: 'deviceBackup.importError.', leafKeys: true },
+  { prefix: 'help.guideFamilies.', leafKeys: true },
+  // Composed as help.symptoms.${id} then passed to t(symptomKey) — no t(`…`) site.
+  {
+    prefix: 'help.symptoms.',
+    leafKeys: true,
+    alwaysActive: true,
+  },
 ];
 
 export function flatten(obj, prefix = '') {
@@ -138,7 +162,11 @@ function collectSourceFiles(dir) {
 }
 
 const T_STATIC_RE = /\b(?:t|i18n\.t)\(\s*['"]([^'"]+)['"]\s*[),]/g;
+const T_STATIC_WRAPPED_RE =
+  /\b(?:t|i18n\.t)\(\s*asAppTranslationKey\(\s*['"]([^'"]+)['"]\s*\)\s*[),]/g;
 const T_TEMPLATE_RE = /\b(?:t|i18n\.t)\(\s*`([^`]*)\$\{[^}]+\}([^`]*)`\s*[),]/g;
+const T_TEMPLATE_WRAPPED_RE =
+  /\b(?:t|i18n\.t)\(\s*asAppTranslationKey\(\s*`([^`]*)\$\{[^}]+\}([^`]*)`\s*\)\s*[),]/g;
 const QUOTED_LITERAL_RE = /['"]([^'"]+)['"]/g;
 const I18N_OK_RE = /\/\/\s*i18n-ok\b/;
 
@@ -186,10 +214,10 @@ export function collectUsedI18nKeys(
     const lines = src.split('\n');
     lines.forEach((line, idx) => {
       if (I18N_OK_RE.test(line)) return;
-      for (const m of line.matchAll(T_STATIC_RE)) {
+      for (const m of [...line.matchAll(T_STATIC_RE), ...line.matchAll(T_STATIC_WRAPPED_RE)]) {
         usedStatic.add(m[1]);
       }
-      for (const m of line.matchAll(T_TEMPLATE_RE)) {
+      for (const m of [...line.matchAll(T_TEMPLATE_RE), ...line.matchAll(T_TEMPLATE_WRAPPED_RE)]) {
         const combined = `${m[1]}${m[2]}`;
         let matched = false;
         for (const prefix of registeredPrefixes) {

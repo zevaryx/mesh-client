@@ -34,6 +34,7 @@ export function RadarLayer({ frames }: { frames: RadarFrames }): React.JSX.Eleme
     <>
       {showCoverage && frames.coverageUrlTemplate ? (
         <TileLayer
+          key={`coverage-${frames.provider}`}
           url={hostMeshWeatherUrl(frames.coverageUrlTemplate)}
           opacity={0.25}
           maxNativeZoom={frames.maxNativeZoom}
@@ -43,6 +44,7 @@ export function RadarLayer({ frames }: { frames: RadarFrames }): React.JSX.Eleme
         />
       ) : null}
       <TileLayer
+        key={frames.provider}
         ref={(ref) => {
           layerRef.current = ref;
         }}

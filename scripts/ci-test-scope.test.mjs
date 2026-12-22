@@ -13,6 +13,7 @@ import {
   resolveCiTestPlanFromEnvironment,
   resolvePullRequestChangedPaths,
 } from './ci-test-scope.mjs';
+import { resolveRelativeToken } from './lib/test-path-readers.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -39,6 +40,13 @@ describe('ci-test-scope planning', () => {
     const plan = planCiTests('pull_request', ['reticulum-sidecar/src/api/mod.rs']);
     expect(plan.mode).toBe('related');
     expect(plan.relatedPaths).toContain('src/architecture/sidecarRouteDocs.test.ts');
+  });
+
+  it('fails closed to the full suite when the test-path reader helper changes', () => {
+    expect(planCiTests('pull_request', ['scripts/lib/test-path-readers.mjs'])).toMatchObject({
+      mode: 'full',
+      projects: ALL_VITEST_PROJECTS,
+    });
   });
 
   it.each(['push', 'merge_group', 'workflow_dispatch'])(
@@ -272,6 +280,95 @@ describe('ci-test-scope path-reader tests', () => {
       'scripts/bundle-size-workflow.test.mjs',
     );
   });
+
+  it('resolves relative read paths against the test file directory', () => {
+    const sources = [
+      [
+        'src/renderer/runtime/auditHardening.contract.test.ts',
+        "readFileSync(join(import.meta.dirname ?? __dirname, '../../main/tak-server-manager.ts'), 'utf-8');",
+      ],
+      [
+        'src/renderer/runtime/nomad.contract.test.ts',
+        "readFileSync(join(import.meta.dirname ?? __dirname, '../stores/nomadPageViewerStore.ts'), 'utf-8');",
+      ],
+    ];
+    expect(
+      findPathReaderTests(
+        ['src/main/tak-server-manager.ts', 'src/renderer/stores/nomadPageViewerStore.ts'],
+        sources,
+      ),
+    ).toEqual([
+      'src/renderer/runtime/auditHardening.contract.test.ts',
+      'src/renderer/runtime/nomad.contract.test.ts',
+    ]);
+  });
+
+  it('does not resolve tokens that escape the repository root', () => {
+    expect(
+      resolveRelativeToken('src/renderer/runtime/escape.test.ts', '../../../../../../main/foo.ts'),
+    ).toBeNull();
+    expect(resolveRelativeToken('src/renderer/runtime/escape.test.ts', 'ordinaryWord')).toBeNull();
+  });
+
+  // The #1700/#1701 regression: the TAK + window-lifecycle contract tests read
+  // production sources with relative `join()` paths, so a refactor that changed
+  // either source landed red on `main` while PR CI stayed green.
+  it('resolves multi-arg join and joinUnderRoot reads', () => {
+    const sources = [
+      [
+        'src/main/geo/gazetteer.test.ts',
+        "const asset = path.join(__dirname, '..', '..', '..', 'resources', 'geo', 'cities15000.tsv');",
+      ],
+      [
+        'src/main/index.contract.test.ts',
+        "readFileSync(joinUnderRoot(dirname(__dirname), 'preload', 'index.ts'), 'utf-8');",
+      ],
+      [
+        'src/main/windows-packaging.contract.test.ts',
+        "const REPO_ROOT = join(__dirname, '..', '..');\nreadFileSync(join(REPO_ROOT, '.github', 'workflows', 'release.yaml'));",
+      ],
+      [
+        'scripts/check-flatpak.test.mjs',
+        "const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');\nfs.readFileSync(path.join(ROOT, 'flatpak', 'mesh-client-wrapper.sh'));",
+      ],
+    ];
+    expect(findPathReaderTests(['resources/geo/cities15000.tsv'], sources)).toEqual([
+      'src/main/geo/gazetteer.test.ts',
+    ]);
+    expect(findPathReaderTests(['src/preload/index.ts'], sources)).toEqual([
+      'src/main/index.contract.test.ts',
+    ]);
+    expect(findPathReaderTests(['.github/workflows/release.yaml'], sources)).toEqual([
+      'src/main/windows-packaging.contract.test.ts',
+    ]);
+    expect(findPathReaderTests(['flatpak/mesh-client-wrapper.sh'], sources)).toEqual([
+      'scripts/check-flatpak.test.mjs',
+    ]);
+  });
+
+  // Scans every test file in the repository six times; slow machines need more than 5 s.
+  it('selects source-reading contract tests for real relative joins in this repository', () => {
+    const sources = readVitestTestSources({ root: ROOT });
+    expect(sources).not.toBeNull();
+    expect(findPathReaderTests(['src/main/tak-server-manager.ts'], sources)).toContain(
+      'src/renderer/runtime/auditHardening.contract.test.ts',
+    );
+    expect(findPathReaderTests(['src/main/log-service.ts'], sources)).toContain(
+      'src/main/log-service.contract.test.ts',
+    );
+    expect(findPathReaderTests(['src/preload/index.ts'], sources)).toContain(
+      'src/main/index.contract.test.ts',
+    );
+    expect(findPathReaderTests(['.github/workflows/release.yaml'], sources)).toContain(
+      'src/main/windows-packaging.contract.test.ts',
+    );
+    expect(findPathReaderTests(['resources/geo/cities15000.tsv'], sources)).toContain(
+      'src/main/geo/gazetteer.test.ts',
+    );
+    expect(findPathReaderTests(['flatpak/mesh-client-wrapper.sh'], sources)).toContain(
+      'scripts/check-flatpak.test.mjs',
+    );
+  }, 60_000);
 });
 
 describe('ci-test-scope git resolution', () => {

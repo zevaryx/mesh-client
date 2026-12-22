@@ -167,6 +167,7 @@ describe('store shape contracts', () => {
       expect(data).toMatchInlineSnapshot(`
         [
           "pendingFocus",
+          "pendingMapMode",
           "viewport",
         ]
       `);
@@ -177,7 +178,9 @@ describe('store shape contracts', () => {
       expect(fns).toMatchInlineSnapshot(`
         [
           "clearPendingFocus",
+          "clearPendingMapMode",
           "requestFocus",
+          "requestMapMode",
           "setViewport",
         ]
       `);
@@ -227,6 +230,7 @@ describe('store shape contracts', () => {
       expect(data).toMatchInlineSnapshot(`
         [
           "messages",
+          "orderedMessageIds",
         ]
       `);
     });
@@ -248,10 +252,17 @@ describe('store shape contracts', () => {
       const { data } = stateKeys(useMapLayerStore.getState());
       expect(data).toMatchInlineSnapshot(`
         [
+          "basemapAutoDayNight",
           "basemapId",
+          "crisisMode",
           "layersPanelOpen",
+          "measuredRfMaxAgeHours",
           "sensorMetric",
+          "showAlertSectors",
+          "showBusyPaths",
+          "showHearability",
           "showIncidents",
+          "showMeasuredRfLinks",
           "showMgrsGrid",
           "showNodes",
           "showRadar",
@@ -261,6 +272,7 @@ describe('store shape contracts', () => {
           "showWeatherForecasts",
           "showWeatherTemperature",
           "showWeatherWind",
+          "showWhoCanHearMe",
         ]
       `);
     });
@@ -270,10 +282,17 @@ describe('store shape contracts', () => {
       expect(fns).toMatchInlineSnapshot(`
         [
           "hydrateFromDatabase",
+          "setBasemapAutoDayNight",
           "setBasemapId",
+          "setCrisisMode",
           "setLayersPanelOpen",
+          "setMeasuredRfMaxAgeHours",
           "setSensorMetric",
+          "setShowAlertSectors",
+          "setShowBusyPaths",
+          "setShowHearability",
           "setShowIncidents",
+          "setShowMeasuredRfLinks",
           "setShowMgrsGrid",
           "setShowNodes",
           "setShowRadar",
@@ -283,6 +302,7 @@ describe('store shape contracts', () => {
           "setShowWeatherForecasts",
           "setShowWeatherTemperature",
           "setShowWeatherWind",
+          "setShowWhoCanHearMe",
         ]
       `);
     });

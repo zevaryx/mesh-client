@@ -2,6 +2,7 @@ import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { mapMeshcoreDbRowsToChatMessages } from '@/renderer/hooks/meshcore/meshcoreHookPreamble';
+import { LORA_BLOCKLIST_SCOPE_ID } from '@/renderer/lib/loraBlocklist';
 import {
   MECP_ALERT_THROTTLE_MAX,
   resetMecpAlertThrottleForTests,
@@ -12,6 +13,7 @@ import {
   chatMessageToMessageRecord,
   reticulumDbRowToMessageRecord,
 } from '@/renderer/lib/storeRecordAdapters';
+import { useBlockStore } from '@/renderer/stores/blockStore';
 import {
   selectOpenIncidentsSorted,
   selectUnseenCriticalIncidents,
@@ -24,9 +26,10 @@ import {
   upsertMessageRecordsForIdentity,
   useMessageStore,
 } from '@/renderer/stores/messageStore';
+import { useReticulumIdentityActivityStore } from '@/renderer/stores/reticulumIdentityActivityStore';
 import type { SavedMessage } from '@/shared/electron-api.types';
 
-import { useMecpAlertWatcher } from './useMecpAlertWatcher';
+import { pruneMecpDedupSets, useMecpAlertWatcher } from './useMecpAlertWatcher';
 
 const appendReceived = vi.fn().mockResolvedValue({ ok: true });
 const triggerMecpAlert = vi.fn();
@@ -168,6 +171,11 @@ describe('useMecpAlertWatcher', () => {
           ownNodeIds: own,
         },
         { protocol: 'reticulum', messages: [], ownNodeIds: own },
+        {
+          protocol: 'meshcom',
+          messages: [msg({ id: 'h4', payload: 'MECP/2/D01 M01', from: 5 })],
+          ownNodeIds: own,
+        },
       );
     });
 
@@ -175,6 +183,7 @@ describe('useMecpAlertWatcher', () => {
     expect(open.map((i) => [i.protocol, i.severity, i.senderId])).toEqual([
       ['meshtastic', 0, '9'],
       ['meshcore', 1, '7'],
+      ['meshcom', 2, '5'],
     ]);
     expect(open[0]?.senderName).toBe('Ada');
     expect(open[0]?.messageIds).toEqual(['h1']);
@@ -367,7 +376,7 @@ describe('useMecpAlertWatcher', () => {
     });
     expect(open.find((i) => i.messageIds.includes(rnForeign.id))).toMatchObject({
       protocol: 'reticulum',
-      senderId: String(foreignRnId),
+      senderId: foreignRnHash,
       senderName: 'Cara',
       severity: 2,
     });
@@ -406,6 +415,62 @@ describe('useMecpAlertWatcher', () => {
     });
     expect(triggerMecpAlert).not.toHaveBeenCalled();
     expect(appendReceived).not.toHaveBeenCalled();
+  });
+
+  it('treats MeshCom from:0 with senderName as own (localOrigin) without treating bare from:0 as own', async () => {
+    const empty = new Set<number>();
+    const ownBeacon = msg({
+      id: 'mc-own-b01',
+      payload: 'MECP/0/B01 M01',
+      from: 0,
+      to: 15,
+      senderName: 'N0CALL',
+    });
+    const remoteZero = msg({
+      id: 'mc-remote-0',
+      payload: 'MECP/0/M01 trapped',
+      from: 0,
+      senderName: undefined,
+    });
+    const { rerender } = renderHook(
+      ({ messages }: { messages: MessageRecord[] }) => {
+        useMecpAlertWatcher(
+          { protocol: 'meshtastic', messages: [], ownNodeIds: empty },
+          { protocol: 'meshcore', messages: [], ownNodeIds: empty },
+          { protocol: 'reticulum', messages: [], ownNodeIds: empty },
+          {
+            protocol: 'meshcom',
+            messages,
+            ownNodeIds: empty,
+            ownSenderId: null,
+            zeroFromNamedSenderIsOwn: true,
+          },
+        );
+      },
+      { initialProps: { messages: [] as MessageRecord[] } },
+    );
+    rerender({ messages: [ownBeacon, remoteZero] });
+
+    await vi.waitFor(() => {
+      expect(selectOpenIncidentsSorted(useIncidentStore.getState()).length).toBeGreaterThanOrEqual(
+        1,
+      );
+    });
+    const open = selectOpenIncidentsSorted(useIncidentStore.getState());
+    expect(open.find((i) => i.messageIds.includes(ownBeacon.id))).toMatchObject({
+      protocol: 'meshcom',
+      localOrigin: true,
+      beaconActive: true,
+    });
+    const remoteIncident = open.find((i) => i.messageIds.includes(remoteZero.id));
+    expect(remoteIncident?.protocol).toBe('meshcom');
+    expect(remoteIncident?.localOrigin).toBeUndefined();
+    expect(triggerMecpAlert).toHaveBeenCalledTimes(1);
+    expect(executeMecpRebroadcast).toHaveBeenCalledTimes(1);
+    expect(executeMecpRebroadcast.mock.calls[0]?.[0]).toMatchObject({
+      protocol: 'meshcom',
+      isOwn: false,
+    });
   });
 
   it('applies an own B03 to the originated beacon without alerting', async () => {
@@ -605,6 +670,37 @@ describe('useMecpAlertWatcher', () => {
     expect(Object.keys(useIncidentStore.getState().incidents)).toHaveLength(0);
   });
 
+  it('does not seed hydrated incidents from a fully blocked sender (Node Detail block)', () => {
+    useBlockStore.setState({
+      byProtocol: {
+        meshtastic: {
+          identityId: LORA_BLOCKLIST_SCOPE_ID,
+          hashes: new Set(['9']),
+          entries: [],
+          loaded: true,
+        },
+      },
+    });
+    try {
+      const own = new Set<number>([1]);
+      renderHook(() => {
+        useMecpAlertWatcher(
+          {
+            protocol: 'meshtastic',
+            messages: [msg({ id: 'fb1', payload: 'MECP/0/M01 old', from: 9 })],
+            ownNodeIds: own,
+            ownSenderId: 1,
+          },
+          { protocol: 'meshcore', messages: [], ownNodeIds: own },
+          { protocol: 'reticulum', messages: [], ownNodeIds: own },
+        );
+      });
+      expect(Object.keys(useIncidentStore.getState().incidents)).toHaveLength(0);
+    } finally {
+      useBlockStore.setState({ byProtocol: {} });
+    }
+  });
+
   it('throttles repeated alerts from one sender but still records each incident quietly', async () => {
     const { rerender } = renderMeshtasticWatcher();
     const messages: MessageRecord[] = [];
@@ -630,5 +726,119 @@ describe('useMecpAlertWatcher', () => {
     const onBlock = notifyMecpAlertsSuppressed.mock.calls[0]?.[2] as () => void;
     onBlock();
     expect(useMecpBlockStore.getState().blocked['meshtastic:9']).toBeDefined();
+  });
+
+  it('correlates distinct RRC identity_hash blocks to LXMF messages and ignores colliding uint32 attackers (S18)', async () => {
+    const rrcIdentityHash = '11111111222222223333333344444444';
+    const lxmfDestHash = 'abcdef01234567890000000000000001';
+    const collidingAttackerRrcHash = 'abcdef0123456789ffffffffffffffff';
+    const victimLxmfDestHash = 'abcdef01234567891111111111111111';
+    const derivedNodeId = reticulumHashToNodeId(lxmfDestHash);
+    expect(reticulumHashToNodeId(collidingAttackerRrcHash)).toBe(derivedNodeId);
+    expect(reticulumHashToNodeId(victimLxmfDestHash)).toBe(derivedNodeId);
+
+    useReticulumIdentityActivityStore.setState({
+      byDestination: new Map([
+        [
+          lxmfDestHash,
+          [
+            {
+              destination_hash: lxmfDestHash,
+              identity_hash: rrcIdentityHash,
+              aspect: 'lxmf.delivery',
+              hops: 1,
+              last_seen: 1000,
+              display_name: 'Spammer',
+            },
+          ],
+        ],
+      ]),
+    });
+    useMecpBlockStore.getState().block('reticulum', rrcIdentityHash, 'Spammer');
+    useMecpBlockStore.getState().block('reticulum', collidingAttackerRrcHash, 'Attacker');
+    const own = new Set<number>([1]);
+    const { rerender } = renderHook(
+      ({ messages }: { messages: MessageRecord[] }) => {
+        useMecpAlertWatcher(
+          { protocol: 'meshtastic', messages: [], ownNodeIds: own },
+          { protocol: 'meshcore', messages: [], ownNodeIds: own },
+          { protocol: 'reticulum', messages, ownNodeIds: own, ownSenderId: 1 },
+        );
+      },
+      { initialProps: { messages: [] as MessageRecord[] } },
+    );
+
+    rerender({
+      messages: [
+        msg({
+          id: 'rt-blocked-1',
+          from: derivedNodeId,
+          reticulumSenderHash: lxmfDestHash,
+          payload: 'MECP/0/M01 spoof',
+        }),
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(appendReceived).toHaveBeenCalledWith(
+        expect.objectContaining({ messageId: 'rt-blocked-1', blocked: true }),
+      );
+    });
+    expect(triggerMecpAlert).not.toHaveBeenCalled();
+    expect(executeMecpRebroadcast).not.toHaveBeenCalled();
+    expect(Object.keys(useIncidentStore.getState().incidents)).toHaveLength(0);
+
+    // Unrelated victim sharing the same 32-bit folded nodeId as collidingAttackerRrcHash MUST still alert!
+    rerender({
+      messages: [
+        msg({
+          id: 'rt-blocked-1',
+          from: derivedNodeId,
+          reticulumSenderHash: lxmfDestHash,
+          payload: 'MECP/0/M01 spoof',
+        }),
+        msg({
+          id: 'rt-victim-1',
+          from: derivedNodeId,
+          reticulumSenderHash: victimLxmfDestHash,
+          payload: 'MECP/0/M01 real distress',
+        }),
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(triggerMecpAlert).toHaveBeenCalledTimes(1);
+    });
+    expect(Object.values(useIncidentStore.getState().incidents)[0]?.senderId).toBe(
+      victimLxmfDestHash,
+    );
+    useReticulumIdentityActivityStore.setState({ byDestination: new Map() });
+  });
+});
+
+describe('pruneMecpDedupSets', () => {
+  it('is a no-op while under the cap', () => {
+    const seen = new Set(['a', 'b']);
+    const alerted = new Set(['a']);
+    pruneMecpDedupSets(seen, alerted, new Set(), 10);
+    expect([...seen]).toEqual(['a', 'b']);
+    expect([...alerted]).toEqual(['a']);
+  });
+
+  it('drops keys whose message left memory once over the cap, keeping live ones', () => {
+    const seen = new Set(['a', 'b', 'c', 'd']);
+    const alerted = new Set(['a', 'd']);
+    pruneMecpDedupSets(seen, alerted, new Set(['c', 'd']), 3);
+    expect([...seen]).toEqual(['c', 'd']);
+    expect([...alerted]).toEqual(['d']);
+  });
+
+  it('never evicts a key whose message is still live, even above the cap', () => {
+    const live = new Set(['a', 'b', 'c', 'd', 'e']);
+    const seen = new Set(live);
+    const alerted = new Set(['a', 'e']);
+    pruneMecpDedupSets(seen, alerted, live, 3);
+    expect([...seen]).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect([...alerted]).toEqual(['a', 'e']);
   });
 });

@@ -37,9 +37,12 @@ import {
   validateMeshtasticMqttModuleApply,
 } from '@/renderer/lib/meshtastic/meshtasticMqttModuleApply';
 import { validateMeshtasticSerialModuleApply } from '@/renderer/lib/meshtastic/meshtasticSerialModuleApply';
+import { MESHTASTIC_LIAM_1883 } from '@/renderer/lib/meshtasticMqttFeedPresets';
 import type { ConfigTargetContext } from '@/renderer/lib/types';
-import { useTemperatureUnitStore } from '@/renderer/stores/temperatureUnitStore';
+import { useDisplayUnitsStore } from '@/renderer/stores/displayUnitsStore';
+import { MESHTASTIC_MODULES_DOCS_URL } from '@/shared/docsSite';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { ConfigApplyNotice } from './ConfigApplyNotice';
 import { ConfirmModal } from './ConfirmModal';
 import { MeshBeaconHeardList } from './MeshBeaconHeardList';
@@ -61,9 +64,11 @@ import {
   StatusOnlySection,
 } from './moduleConfigControls';
 import { useToast } from './Toast';
+import { Button } from './ui/Button';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import { SELECT_BOX_CLASS, TEXTAREA_BOX_SM_CLASS } from './ui/formClasses';
 
-interface PacketMessage {
+export interface PacketMessage {
   from: number;
   data: Uint8Array;
   timestamp: number;
@@ -73,7 +78,7 @@ function storeForwardRecordsFromCfg(cfg: Record<string, unknown>): number {
   return cfgNum(cfg.records ?? cfg.numRecords, 0);
 }
 
-interface Props {
+export interface Props {
   configTarget?: ConfigTargetContext;
   /** Display map (may include last-known modules for visibility during rehydrate). */
   moduleConfigs: Record<string, unknown>;
@@ -791,6 +796,17 @@ export default function ModulePanel({
     });
   };
 
+  /** Fills the form with Liam Cottle's map uplink settings; nothing is sent until Apply. */
+  const applyLiamMapMqttSettings = () => {
+    setMqttEnabled(true);
+    setMqttAddress(MESHTASTIC_LIAM_1883.server);
+    setMqttUsername(MESHTASTIC_LIAM_1883.username ?? '');
+    setMqttPassword(MESHTASTIC_LIAM_1883.password);
+    setMqttEncryption(true);
+    setMqttJson(false);
+    setMqttTls(false);
+  };
+
   const validateMqttRelayBeforeApply = (): string | null => {
     const merged = buildMeshtasticMqttModuleApplyValue(mqttCfg, buildMqttUiValues(), deviceNetwork);
     return validateMeshtasticMqttModuleApply(merged, t, deviceNetwork);
@@ -798,7 +814,10 @@ export default function ModulePanel({
 
   return (
     <div data-panel-anchor="Modules" className="w-full space-y-4">
-      <h2 className="text-ink-200 text-xl font-semibold">{t('modulePanel.title')}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-ink-200 text-xl font-semibold">{t('modulePanel.title')}</h2>
+        <DocsSiteLink href={MESHTASTIC_MODULES_DOCS_URL} />
+      </div>
 
       {!isConnected && (
         <div className="rounded-lg border border-orange-700 bg-orange-900/30 px-4 py-2 text-sm text-orange-300">
@@ -811,7 +830,7 @@ export default function ModulePanel({
       )}
 
       {configTarget?.mode === 'remote' && configTarget.error && (
-        <p className="text-sm text-red-400">{t(configTarget.error)}</p>
+        <p className="text-sm text-red-400">{t(asAppTranslationKey(configTarget.error))}</p>
       )}
 
       <ConfigApplyNotice />
@@ -911,6 +930,17 @@ export default function ModulePanel({
           onChange={setMqttTls}
           disabled={disabled || !mqttEnabled}
         />
+        <div className="space-y-1" data-setting-anchor="modules.mqttRelay.liamPreset">
+          <Button
+            size="sm"
+            disabled={disabled}
+            aria-label={t('modulePanel.fields.applyLiamMapSettingsAria')}
+            onClick={applyLiamMapMqttSettings}
+          >
+            {t('modulePanel.fields.applyLiamMapSettings')}
+          </Button>
+          <p className="text-muted text-xs">{t('modulePanel.fields.applyLiamMapSettingsDesc')}</p>
+        </div>
       </ModuleSection>
 
       {/* ═══ Map Report (MQTT module fields) ═══ */}
@@ -1432,7 +1462,7 @@ export default function ModulePanel({
             checked={telEnvFahrenheit}
             onChange={(v) => {
               setTelEnvFahrenheit(v);
-              useTemperatureUnitStore.getState().setUseFahrenheit(v);
+              useDisplayUnitsStore.getState().setTemperature(v ? 'f' : 'c');
             }}
             disabled={disabled || !telEnvEnabled}
             description={t('modulePanel.fields.telEnvFahrenheitDesc')}

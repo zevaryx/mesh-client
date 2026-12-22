@@ -95,7 +95,8 @@ describe('CodeQL advanced workflow', () => {
     expect(init.with['dependency-caching']).toBe(true);
     expect(load(init.with.config)).toEqual({
       'threat-models': ['remote'],
-      'paths-ignore': ['.rsstack'],
+      // Intentionally vulnerable Semgrep fixtures must not be analyzed.
+      'paths-ignore': ['.rsstack', 'scripts/semgrep-tests/**'],
     });
     const clone = job.steps.find((step) => step.name === 'Clone Ratspeak stack');
     expect(clone.if).toBe("matrix.language == 'rust'");

@@ -48,6 +48,17 @@ fn discovery_timeout() -> Duration {
     }
 }
 
+/// First `discover_services` on Windows must fail fast (#1571): btleplug's Cached
+/// characteristic fallback can hang for minutes, which would burn the whole connect
+/// deadline and skip rediscover/uuid_probe recovery. Align with recovery rediscover.
+fn first_discovery_timeout() -> Duration {
+    if cfg!(target_os = "windows") {
+        Duration::from_secs(10)
+    } else {
+        discovery_timeout()
+    }
+}
+
 fn characteristic_write_type(properties: CharPropFlags) -> Result<WriteType, GattError> {
     if properties.contains(CharPropFlags::WRITE) {
         Ok(WriteType::WithResponse)
@@ -152,18 +163,59 @@ impl Drop for ScanLease {
     }
 }
 
+/// Test helper around [`serialized_scan_abortable`] without Cancel handles.
+#[cfg(test)]
 async fn serialized_scan<T>(
     lock: &Arc<Mutex<()>>,
     scan: impl Future<Output = Result<T, GattError>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<T, GattError> {
+    match serialized_scan_abortable(lock, None, None, scan, stop).await? {
+        Some(v) => Ok(v),
+        None => Err(GattError::new(
+            GattErrorCode::Internal,
+            "scan cancelled without abort handles",
+        )),
+    }
+}
+
+/// Cancel during the lock wait returns `Ok(None)` without a lease.
+async fn serialized_scan_abortable<T>(
+    lock: &Arc<Mutex<()>>,
+    abort: Option<&Notify>,
+    abort_pending: Option<&AtomicBool>,
+    scan: impl Future<Output = Result<T, GattError>>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<Option<T>, GattError> {
+    let owned = match (abort, abort_pending) {
+        (Some(abort), Some(pending)) => loop {
+            if pending.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let notified = abort.notified();
+            tokio::pin!(notified);
+            // Register before re-check so Cancel between check and wait is not lost.
+            if pending.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            tokio::select! {
+                guard = Arc::clone(lock).lock_owned() => break guard,
+                () = &mut notified => {
+                    if pending.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                }
+            }
+        },
+        _ => Arc::clone(lock).lock_owned().await,
+    };
     let lease = ScanLease {
-        lock: Some(Arc::clone(lock).lock_owned().await),
+        lock: Some(owned),
         stop: Some(Box::pin(stop)),
     };
     let result = scan.await;
     lease.finish().await;
-    result
+    Ok(Some(result?))
 }
 
 /// WinRT `ReadValueAsync` has no deadline of its own; one wedged read must not stall
@@ -514,6 +566,63 @@ fn connect_address_for(
     ble_id_match_key(&format!("{:?}", peripheral.id()))
 }
 
+const MAX_SCANNED_RSSI_KEYS: usize = 512;
+
+#[derive(Default)]
+struct ScannedRssiCache {
+    entries: HashMap<String, i16>,
+}
+
+impl ScannedRssiCache {
+    fn insert_bounded(&mut self, key: String, rssi: i16) {
+        if self.entries.len() < MAX_SCANNED_RSSI_KEYS || self.entries.contains_key(&key) {
+            self.entries.insert(key, rssi);
+        }
+    }
+
+    fn remember_latest(&mut self, devices: &[ScannedDevice]) {
+        // Keep only the latest scan so rotating BLE addresses and long-running sessions
+        // cannot grow the cache indefinitely.
+        self.entries.clear();
+        for d in devices {
+            let Some(rssi) = d.rssi else { continue };
+            // Match connect-time `normalize_address` keys (MAC punctuation stripped).
+            if let Ok(norm) = normalize_address(&d.address) {
+                self.insert_bounded(norm, rssi);
+            }
+            let lower = d.address.to_ascii_lowercase();
+            self.insert_bounded(lower.clone(), rssi);
+            let compact: String = lower.chars().filter(char::is_ascii_hexdigit).collect();
+            if compact.len() >= 12 {
+                self.insert_bounded(compact, rssi);
+            }
+        }
+    }
+
+    fn get(&self, address: &str) -> Option<i16> {
+        let key = address.to_ascii_lowercase();
+        if let Some(rssi) = self.entries.get(&key).copied() {
+            return Some(rssi);
+        }
+        if let Some(rssi) = normalize_address(address)
+            .ok()
+            .and_then(|norm| self.entries.get(&norm).copied())
+        {
+            return Some(rssi);
+        }
+        let compact: String = key.chars().filter(char::is_ascii_hexdigit).collect();
+        if compact.len() >= 12 {
+            return self.entries.get(&compact).copied();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct OpenConn {
     peripheral: Peripheral,
     write_char: Characteristic,
@@ -532,14 +641,34 @@ pub struct BtleplugBackend {
     adapter: Adapter,
     scan_lock: Arc<Mutex<()>>,
     scan_needs_stop: Arc<AtomicBool>,
+    /// Wakes an in-flight scan sleep so Cancel can stop the adapter promptly.
+    scan_abort: Arc<Notify>,
+    /// Retained Cancel bit shared with [`LazyBtleplugBackend`] (Notify alone loses waiters).
+    scan_abort_pending: Arc<AtomicBool>,
     open: Mutex<HashMap<String, OpenConn>>,
     /// RSSI from the most recent advertisement / scan, keyed by normalized connect address.
     /// `std` mutex: sync helpers must not silently drop samples via `try_lock`.
-    last_seen_rssi: std::sync::Mutex<HashMap<String, i16>>,
+    last_seen_rssi: std::sync::Mutex<ScannedRssiCache>,
+}
+
+/// Outcome of the adapter scan sleep. A cancelled wait must not treat the
+/// adapter's cached peripheral list as a completed scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanWait {
+    Finished,
+    Aborted,
+}
+
+fn scan_wait_reads_peripherals(wait: Option<ScanWait>) -> bool {
+    matches!(wait, Some(ScanWait::Finished))
 }
 
 impl BtleplugBackend {
-    pub async fn try_new() -> Result<Self, GattError> {
+    /// Construct with shared abort handles so [`LazyBtleplugBackend`] can cancel scans.
+    pub async fn try_new_with_abort(
+        scan_abort: Arc<Notify>,
+        scan_abort_pending: Arc<AtomicBool>,
+    ) -> Result<Self, GattError> {
         let manager = BtleManager::new().await.map_err(|e| {
             GattError::new(
                 GattErrorCode::AdapterMissing,
@@ -557,8 +686,10 @@ impl BtleplugBackend {
             adapter,
             scan_lock: Arc::new(Mutex::new(())),
             scan_needs_stop: Arc::new(AtomicBool::new(false)),
+            scan_abort,
+            scan_abort_pending,
             open: Mutex::new(HashMap::new()),
-            last_seen_rssi: std::sync::Mutex::new(HashMap::new()),
+            last_seen_rssi: std::sync::Mutex::new(ScannedRssiCache::default()),
         })
     }
 
@@ -626,8 +757,10 @@ impl BtleplugBackend {
     ) -> Result<Vec<ScannedDevice>, GattError> {
         let stop_adapter = self.adapter.clone();
         let needs_stop = Arc::clone(&self.scan_needs_stop);
-        serialized_scan(
+        let scanned = serialized_scan_abortable(
             &self.scan_lock,
+            Some(&self.scan_abort),
+            Some(&self.scan_abort_pending),
             async {
                 if self.scan_needs_stop.load(Ordering::Relaxed) {
                     tokio::time::timeout(Duration::from_secs(3), self.adapter.stop_scan())
@@ -650,8 +783,25 @@ impl BtleplugBackend {
                 self.adapter.start_scan(filter).await.map_err(|e| {
                     GattError::new(GattErrorCode::Internal, format!("start_scan: {e}"))
                 })?;
-                tokio::time::sleep(Duration::from_secs(timeout_secs.max(1))).await;
-                Ok(())
+                let sleep = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
+                tokio::pin!(sleep);
+                let abort = self.scan_abort.notified();
+                tokio::pin!(abort);
+                // Register before consuming pending so Cancel mid-setup is not lost.
+                let wait = if self.scan_abort_pending.swap(false, Ordering::SeqCst) {
+                    tracing::info!(target: "gatt", "gatt scan aborted before sleep");
+                    ScanWait::Aborted
+                } else {
+                    tokio::select! {
+                        () = &mut sleep => ScanWait::Finished,
+                        () = &mut abort => {
+                            self.scan_abort_pending.store(false, Ordering::SeqCst);
+                            tracing::info!(target: "gatt", "gatt scan aborted by client");
+                            ScanWait::Aborted
+                        }
+                    }
+                };
+                Ok(wait)
             },
             async move {
                 match tokio::time::timeout(Duration::from_secs(3), stop_adapter.stop_scan()).await {
@@ -664,6 +814,10 @@ impl BtleplugBackend {
             },
         )
         .await?;
+        if !scan_wait_reads_peripherals(scanned) {
+            self.scan_abort_pending.store(false, Ordering::SeqCst);
+            return Ok(Vec::new());
+        }
         let peris =
             self.adapter.peripherals().await.map_err(|e| {
                 GattError::new(GattErrorCode::Internal, format!("peripherals: {e}"))
@@ -775,53 +929,17 @@ impl BtleplugBackend {
     }
 
     fn remember_scanned_rssi(&self, devices: &[ScannedDevice]) {
-        let mut map = self
-            .last_seen_rssi
+        self.last_seen_rssi
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for d in devices {
-            let Some(rssi) = d.rssi else { continue };
-            // Match connect-time `normalize_address` keys (MAC punctuation stripped).
-            if let Ok(norm) = normalize_address(&d.address) {
-                map.insert(norm, rssi);
-            }
-            let lower = d.address.to_ascii_lowercase();
-            map.insert(lower.clone(), rssi);
-            let compact: String = lower.chars().filter(char::is_ascii_hexdigit).collect();
-            if compact.len() >= 12 {
-                map.insert(compact, rssi);
-            }
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remember_latest(devices);
     }
 
     fn cached_rssi_for(&self, address: &str) -> Option<i16> {
-        let map = self
-            .last_seen_rssi
+        self.last_seen_rssi
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = address.to_ascii_lowercase();
-        if let Some(rssi) = map.get(&key).copied() {
-            return Some(rssi);
-        }
-        if let Some(rssi) = normalize_address(address)
-            .ok()
-            .and_then(|norm| map.get(&norm).copied())
-        {
-            return Some(rssi);
-        }
-        let compact: String = key.chars().filter(char::is_ascii_hexdigit).collect();
-        if compact.len() >= 12 {
-            if let Some(rssi) = map.get(&compact).copied() {
-                return Some(rssi);
-            }
-            for (map_key, rssi) in map.iter() {
-                let map_compact: String = map_key.chars().filter(char::is_ascii_hexdigit).collect();
-                if map_compact == compact {
-                    return Some(*rssi);
-                }
-            }
-        }
-        None
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
     }
 }
 
@@ -903,7 +1021,7 @@ impl BleBackend for BtleplugBackend {
             .map_err(|e| classify_setup_error(e.to_string(), GattErrorCode::ConnectTimeout))?;
 
             // OS-specific: open MaintainConnection before discover so WinRT discovery
-            // does not race an idle link (btleplug#325 / mesh-client#1528).
+            // does not race an idle link (btleplug#325 / mesh-client#1528 / #1571).
             #[cfg(target_os = "windows")]
             let mut keep_alive = open_windows_keep_alive(&peripheral, profile).await;
             #[cfg(not(target_os = "windows"))]
@@ -961,10 +1079,72 @@ impl BleBackend for BtleplugBackend {
                 }
             };
 
+            // #1571: warm WinRT cache before the first btleplug discover_services. On some
+            // adapters (e.g. Killer AX1675 + MeshCore T1000E) Uncached char discovery times
+            // out and the Cached fallback hangs for minutes, so post-failure recovery never
+            // runs. UUID probe is spawn_blocking-bounded; on Found, reconnect so btleplug
+            // clears empty ble_services entries before discover.
+            // WinRT GetGattServicesForUuid during the probe can emit a transient
+            // DeviceDisconnected on some adapters/radios (MeshCom NUS / dual-central). Hold the
+            // recovery latch for the probe itself — Found still uses windows_recovery_reconnect
+            // which re-arms the latch for its intentional drop.
+            #[cfg(target_os = "windows")]
+            if wants_windows_keep_alive(profile)
+                && remaining_until(deadline)
+                    >= super::windows_gatt_uuid_probe::UUID_PROBE_TIMEOUT
+                        + WINDOWS_RECOVERY_CONNECT_TIMEOUT
+                        + WINDOWS_REDISCOVER_SETTLE
+                        + WINDOWS_RECOVERY_DISCOVERY_TIMEOUT
+            {
+                stage("uuid_probe_pre");
+                if let Some(addr) = windows_peripheral_address_u64(&peripheral).await {
+                    match super::windows_gatt_uuid_probe::UuidProbeRequest::for_profile(
+                        addr, profile,
+                    ) {
+                        Ok(req) => {
+                            ignore_recovery_disconnect.store(true, Ordering::SeqCst);
+                            let probe_outcome =
+                                super::windows_gatt_uuid_probe::probe_profile_characteristics(req)
+                                    .await;
+                            match probe_outcome {
+                                super::windows_gatt_uuid_probe::UuidProbeOutcome::Found => {
+                                    tracing::info!(
+                                        target: "gatt",
+                                        profile = %profile,
+                                        "gatt: windows pre-discover UUID probe found characteristics — reconnecting to refresh btleplug cache"
+                                    );
+                                    keep_alive = None;
+                                    // windows_recovery_reconnect clears the latch when done.
+                                    keep_alive = windows_recovery_reconnect(
+                                        &peripheral,
+                                        profile,
+                                        deadline,
+                                        &ignore_recovery_disconnect,
+                                    )
+                                    .await?;
+                                }
+                                outcome => {
+                                    ignore_recovery_disconnect.store(false, Ordering::SeqCst);
+                                    tracing::info!(
+                                        target: "gatt",
+                                        ?outcome,
+                                        profile = %profile,
+                                        "gatt: windows pre-discover UUID probe did not warm cache — continuing to discover"
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(target: "gatt", "gatt: skip pre-discover UUID probe: {e}");
+                        }
+                    }
+                }
+            }
+
             #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
             let mut chars_result = discover_once(clamp_timeout(
                 remaining_until(deadline),
-                discovery_timeout(),
+                first_discovery_timeout(),
             ))
             .await;
 
@@ -1008,11 +1188,13 @@ impl BleBackend for BtleplugBackend {
                             addr, profile,
                         ) {
                             Ok(req) => {
-                                match super::windows_gatt_uuid_probe::probe_profile_characteristics(
-                                    req,
-                                )
-                                .await
-                                {
+                                ignore_recovery_disconnect.store(true, Ordering::SeqCst);
+                                let probe_outcome =
+                                    super::windows_gatt_uuid_probe::probe_profile_characteristics(
+                                        req,
+                                    )
+                                    .await;
+                                match probe_outcome {
                                     super::windows_gatt_uuid_probe::UuidProbeOutcome::Found => {
                                         tracing::info!(
                                             target: "gatt",
@@ -1037,6 +1219,7 @@ impl BleBackend for BtleplugBackend {
                                         .await;
                                     }
                                     outcome => {
+                                        ignore_recovery_disconnect.store(false, Ordering::SeqCst);
                                         tracing::warn!(
                                             target: "gatt",
                                             ?outcome,
@@ -1268,30 +1451,77 @@ impl BleBackend for BtleplugBackend {
     }
 
     async fn rssi(&self, conn: &BackendConnId) -> Result<i16, GattError> {
-        let mut open = self.open.lock().await;
-        let session = open
-            .get_mut(&conn.0)
-            .ok_or_else(|| GattError::new(GattErrorCode::SessionNotFound, "not connected"))?;
-        if let Some(rssi) = session
-            .peripheral
+        let (peripheral, last_rssi) = {
+            let open = self.open.lock().await;
+            let session = open
+                .get(&conn.0)
+                .ok_or_else(|| GattError::new(GattErrorCode::SessionNotFound, "not connected"))?;
+            (session.peripheral.clone(), session.last_rssi)
+        };
+        if let Some(rssi) = peripheral
             .properties()
             .await
             .ok()
             .flatten()
             .and_then(|p| p.rssi)
         {
-            session.last_rssi = Some(rssi);
+            let mut open = self.open.lock().await;
+            if let Some(session) = open.get_mut(&conn.0) {
+                session.last_rssi = Some(rssi);
+            }
             return Ok(rssi);
         }
-        session
-            .last_rssi
-            .ok_or_else(|| GattError::new(GattErrorCode::Internal, "rssi unavailable"))
+        last_rssi.ok_or_else(|| GattError::new(GattErrorCode::Internal, "rssi unavailable"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborted_scan_wait_skips_cached_peripherals() {
+        assert!(!scan_wait_reads_peripherals(None));
+        assert!(!scan_wait_reads_peripherals(Some(ScanWait::Aborted)));
+        assert!(scan_wait_reads_peripherals(Some(ScanWait::Finished)));
+    }
+
+    #[test]
+    fn scanned_rssi_cache_is_bounded_and_evicts_rotating_addresses() {
+        let mut cache = ScannedRssiCache::default();
+        let devices: Vec<_> = (0..300)
+            .map(|i| ScannedDevice {
+                address: format!("AA:BB:CC:DD:{:02X}:{:02X}", (i >> 8) & 0xff, i & 0xff),
+                name: None,
+                rssi: Some(-40 - (i % 40) as i16),
+                service_uuids: Vec::new(),
+            })
+            .collect();
+        cache.remember_latest(&devices);
+        assert!(cache.len() <= MAX_SCANNED_RSSI_KEYS);
+        assert_eq!(cache.get(&devices[0].address), Some(-40));
+        assert_eq!(cache.get("aabbccdd0000"), Some(-40));
+        assert_eq!(cache.get(&devices[299].address), None);
+    }
+
+    #[test]
+    fn scanned_rssi_cache_keeps_only_the_latest_scan() {
+        let mut cache = ScannedRssiCache::default();
+        cache.remember_latest(&[ScannedDevice {
+            address: "AA:BB:CC:DD:EE:01".into(),
+            name: None,
+            rssi: Some(-50),
+            service_uuids: Vec::new(),
+        }]);
+        cache.remember_latest(&[ScannedDevice {
+            address: "AA:BB:CC:DD:EE:02".into(),
+            name: None,
+            rssi: Some(-60),
+            service_uuids: Vec::new(),
+        }]);
+        assert_eq!(cache.get("AA:BB:CC:DD:EE:01"), None);
+        assert_eq!(cache.get("AA:BB:CC:DD:EE:02"), Some(-60));
+    }
 
     #[test]
     fn meshcore_picker_does_not_require_advertised_nus() {
@@ -1428,6 +1658,17 @@ mod tests {
             clamp_timeout(Duration::from_secs(60), Duration::from_secs(10)),
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn first_discovery_timeout_is_short_on_windows() {
+        let first = first_discovery_timeout();
+        if cfg!(target_os = "windows") {
+            // Keep in sync with WINDOWS_RECOVERY_DISCOVERY_TIMEOUT (10s).
+            assert_eq!(first, Duration::from_secs(10));
+        } else {
+            assert_eq!(first, discovery_timeout());
+        }
     }
 
     #[test]

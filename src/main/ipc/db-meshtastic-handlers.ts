@@ -7,20 +7,27 @@
 import { app, ipcMain } from 'electron';
 
 import { isChannelIdentityKey } from '../../shared/channelIdentityKey';
-import { chatReceivedAtForDb } from '../../shared/chatReceivedAt';
+import { clampQueryLimit } from '../../shared/clampQueryLimit';
+import {
+  IDENTITY_HYDRATION_INITIAL_NODE_LIMIT,
+  IDENTITY_HYDRATION_NODE_LIMIT_MAX,
+} from '../../shared/identityNodeHydrationLimits';
 import { NODES_LAST_HEARD_SEC_SQL, normalizeLastHeardToUnixSec } from '../../shared/lastHeardUnits';
-import { sanitizeUnicodeReactionScalar } from '../../shared/reactionEmoji';
+import { sanitizeMemoryGauges } from '../../shared/memoryGauges';
 import {
   backfillChannelKeys,
   type ChannelKeyBackfillEntry,
   clearMeshtasticMessagesByChannel,
 } from '../channelIdentityDb';
+import { countNodeListRows, readMeshtasticListableNodesPage } from '../countNodeListRows';
 import {
   DB_SAVE_NODE_PATH_MAX_BYTES,
+  deleteFailedMeshcoreOutboundOn,
   deleteNodesBySource,
   deleteNodesWithoutLongname,
   MAX_SAVE_NODES_BATCH,
   migrateRfStubNodes,
+  pruneMessagesByCountOn,
   prunePositionHistory,
   prunePositionHistoryPerNode,
   sanitizeExemptNodeIdsArg,
@@ -32,18 +39,34 @@ import {
 } from '../database';
 import type { NodeSqliteDB } from '../db-compat';
 import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from '../db-ipc-lifecycle';
+import { runDatabaseMaintenance } from '../dbMaintenance';
+import {
+  clearMeshtasticDmMessages,
+  parseClearDmOwnNodeIds,
+  parseClearDmPeerNodeId,
+} from '../dmMessageClear';
 import { listMeshtasticDmPeersFromDb } from '../listDmPeers';
 import { saveNodeRowViaSibling, toNodeUpsertParamsViaSibling } from '../loadNodeUpsert';
 import { sanitizeLogMessage } from '../log-service';
 import { decodePathPayload, isPathPacket } from '../meshcore-path-decoder';
-import { persistMeshtasticMessage } from '../meshtasticMessageRow';
-import { migrateMeshtasticNodeNumInDb } from '../meshtasticNodeRenumber';
 import {
+  deleteFailedMeshtasticOutboundOn,
+  deleteMeshtasticMessageByPacketIdOn,
+  persistMeshtasticMessage,
+  updateMeshtasticMessagePacketIdOn,
+  updateMeshtasticMessageReceivedViaOn,
+  updateMeshtasticMessageStatusOn,
+} from '../meshtasticMessageRow';
+import { migrateMeshtasticNodeNumInDb } from '../meshtasticNodeRenumber';
+import { mtMcIdentityMatchSql, offlineIdentityIdForMtMcProtocol } from '../mtMcIdentityDb';
+import {
+  annotateRendererMemorySample,
   exportRendererMemorySamples,
   insertRendererMemorySample,
 } from '../renderer-memory-samples';
 import { assertIpcSender, validateIpcSender } from '../validate-ipc-sender';
 import {
+  buildPersistableMeshtasticMessage,
   capStatusString,
   optionalNonNegativeSafeInteger,
   safeMeshcoreRadioNodeId,
@@ -53,46 +76,14 @@ import {
   validateSaveMessage,
   validateSaveNode,
 } from './db-ipc-validation';
+import { resolvePersistedMtMcIdentityId } from './mt-mc-identity-db-handlers';
 
 /**
  * `INSERT OR IGNORE` one Meshtastic chat row (dedup: `idx_msg_packet_dedup` on sender + packet id).
  * Shared by `db:saveMessage` and the main-process background ingest; callers validate first.
  */
 export function insertMeshtasticMessageRow(db: NodeSqliteDB, message: SaveMessageInput) {
-  const radioNodeId = message.radioNodeId != null ? Number(message.radioNodeId) >>> 0 : 0;
-  const validReceivedVia = ['rf', 'mqtt', 'both'];
-  return persistMeshtasticMessage(db, {
-    sender_id: safeNonNegativeInt(message.sender_id),
-    sender_name: message.sender_name,
-    payload: message.payload,
-    channel: safeNonNegativeInt(message.channel),
-    timestamp: message.timestamp,
-    packet_id: message.packetId != null ? safeNonNegativeInt(message.packetId) : null,
-    status: message.status ?? 'acked',
-    error: message.error ?? null,
-    emoji: message.emoji != null ? (sanitizeUnicodeReactionScalar(message.emoji) ?? null) : null,
-    reply_id: message.replyId != null ? safeNonNegativeInt(message.replyId) : null,
-    to_node: message.to != null ? safeNonNegativeInt(message.to) : null,
-    mqtt_status: message.mqttStatus ?? null,
-    received_via:
-      message.receivedVia != null && validReceivedVia.includes(message.receivedVia)
-        ? message.receivedVia
-        : null,
-    reply_preview_text:
-      typeof message.replyPreviewText === 'string' ? message.replyPreviewText : null,
-    reply_preview_sender:
-      typeof message.replyPreviewSender === 'string' ? message.replyPreviewSender : null,
-    rx_hops:
-      message.rxHops != null &&
-      typeof message.rxHops === 'number' &&
-      Number.isFinite(message.rxHops)
-        ? Math.trunc(message.rxHops)
-        : null,
-    via_store_forward: message.viaStoreForward ? 1 : 0,
-    radio_node_id: radioNodeId > 0 ? radioNodeId : null,
-    channel_key: isChannelIdentityKey(message.channelKey) ? message.channelKey : null,
-    received_at: chatReceivedAtForDb(message.receivedAt),
-  });
+  return persistMeshtasticMessage(db, buildPersistableMeshtasticMessage(message));
 }
 
 /**
@@ -134,9 +125,38 @@ export function insertPositionHistoryRow(
   ).run(nodeId, lat, lon, recordedAt, source);
 }
 
+interface NodeUpsertBatch {
+  params: ReturnType<typeof toNodeUpsertParams>[];
+  dropped: number;
+}
+
+function buildNodeUpsertParams(nodes: unknown[]): NodeUpsertBatch {
+  const params: ReturnType<typeof toNodeUpsertParams>[] = [];
+  let dropped = 0;
+  for (const node of nodes) {
+    try {
+      validateSaveNode(node);
+      if (node.path != null) {
+        const pathJson = JSON.stringify(node.path);
+        if (pathJson.length > DB_SAVE_NODE_PATH_MAX_BYTES) {
+          dropped++;
+          continue;
+        }
+      }
+      params.push(toNodeUpsertParams(node));
+    } catch (e: unknown) {
+      console.debug(
+        '[main/index] catch:',
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      dropped++;
+    }
+  }
+  return { params, dropped };
+}
+
 /** Register the Meshtastic `db:*` handlers. Channel name literals keep check:ipc-contract aligned. */
 export function registerMeshtasticDbIpcHandlers(): void {
-  // ─── IPC: Database operations ──────────────────────────────────────
   ipcMain.handle('db:saveMessage', (event, message) => {
     if (!validateIpcSender(event)) throw new Error('db:saveMessage: unauthorized sender');
     try {
@@ -152,17 +172,20 @@ export function registerMeshtasticDbIpcHandlers(): void {
   // `db:getMessages` lives in `identity-hydration.js` beside the Meshtastic cold-hydrate query
   // it shares columns and load order with (out of the measured main bundle).
 
-  ipcMain.handle('db:listMeshtasticDmPeers', (event, ownNodeId: unknown, limit?: unknown) => {
-    try {
-      assertIpcSender(event, 'db:listMeshtasticDmPeers');
-      if (typeof ownNodeId !== 'number' || !Number.isFinite(ownNodeId)) return [];
-      const db = getDbForIpc('db:listMeshtasticDmPeers');
-      if (!db) return [];
-      return listMeshtasticDmPeersFromDb(db, ownNodeId, limit);
-    } catch (err) {
-      return finishDbIpcReadHandler('db:listMeshtasticDmPeers', err, []);
-    }
-  });
+  ipcMain.handle(
+    'db:listMeshtasticDmPeers',
+    (event, ownNodeId: unknown, limit?: unknown, identityId?: unknown) => {
+      try {
+        assertIpcSender(event, 'db:listMeshtasticDmPeers');
+        if (typeof ownNodeId !== 'number' || !Number.isFinite(ownNodeId)) return [];
+        const db = getDbForIpc('db:listMeshtasticDmPeers');
+        if (!db) return [];
+        return listMeshtasticDmPeersFromDb(db, ownNodeId, limit, identityId);
+      } catch (err) {
+        return finishDbIpcReadHandler('db:listMeshtasticDmPeers', err, []);
+      }
+    },
+  );
 
   ipcMain.handle('db:saveNode', (event, node) => {
     if (!validateIpcSender(event)) throw new Error('db:saveNode: unauthorized sender');
@@ -192,28 +215,7 @@ export function registerMeshtasticDbIpcHandlers(): void {
         if (nodes.length > 0) throw new Error('db:saveNodes: database unavailable');
         return { saved: 0, dropped: 0 };
       }
-      const params = [];
-      let dropped = 0;
-      for (const node of nodes) {
-        try {
-          validateSaveNode(node);
-          if (node.path != null) {
-            const pathJson = JSON.stringify(node.path);
-            if (pathJson.length > DB_SAVE_NODE_PATH_MAX_BYTES) {
-              dropped++;
-              continue;
-            }
-          }
-          params.push(toNodeUpsertParams(node));
-        } catch (e: unknown) {
-          console.debug(
-            '[main/index] catch:',
-            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-          );
-
-          dropped++;
-        }
-      }
+      const { params, dropped } = buildNodeUpsertParams(nodes);
       const result = saveNodesBatch(params);
       return { saved: result.saved, dropped: result.dropped + dropped };
     } catch (err) {
@@ -271,8 +273,9 @@ export function registerMeshtasticDbIpcHandlers(): void {
       const id = safeNonNegativeInt(nodeId);
       const db = getDbForIpc('db:getNodeNote');
       if (!db) return null;
-      const row = db.prepareOnce('SELECT notes FROM node_notes WHERE node_id = ?').get(id) as
-        { notes: string } | undefined;
+      const row = db
+        .prepareOnce('SELECT notes FROM node_notes WHERE node_id = ?')
+        .get<{ notes: string }>(id);
       return row?.notes ?? null;
     } catch (err) {
       finishDbIpcHandler('db:getNodeNote', err);
@@ -307,6 +310,7 @@ export function registerMeshtasticDbIpcHandlers(): void {
         jsHeapBytes?: unknown;
         totalJsHeapBytes?: unknown;
         domNodes?: unknown;
+        gauges?: unknown;
       },
     ) => {
       if (!validateIpcSender(event)) {
@@ -334,12 +338,56 @@ export function registerMeshtasticDbIpcHandlers(): void {
           js_heap_bytes: optionalNonNegativeSafeInteger(sample?.jsHeapBytes),
           total_js_heap_bytes: optionalNonNegativeSafeInteger(sample?.totalJsHeapBytes),
           dom_nodes: optionalNonNegativeSafeInteger(sample?.domNodes),
+          gauges: sanitizeMemoryGauges(sample?.gauges),
         });
       } catch (err) {
         finishDbIpcHandler('db:recordRendererMemorySample', err);
       }
     },
   );
+
+  /** Fill JS heap / DOM / gauges on a main-owned auto sample row (renderer-only diagnostics). */
+  ipcMain.handle(
+    'db:annotateRendererMemorySample',
+    (
+      event,
+      sample: {
+        capturedAt?: unknown;
+        jsHeapBytes?: unknown;
+        totalJsHeapBytes?: unknown;
+        domNodes?: unknown;
+        gauges?: unknown;
+      },
+    ) => {
+      if (!validateIpcSender(event)) {
+        throw new Error('db:annotateRendererMemorySample: unauthorized sender');
+      }
+      try {
+        const capturedAt = safeNonNegativeSafeInteger(sample?.capturedAt);
+        const db = getDbForIpc('db:annotateRendererMemorySample');
+        if (!db) return;
+        annotateRendererMemorySample(db, capturedAt, {
+          js_heap_bytes: optionalNonNegativeSafeInteger(sample?.jsHeapBytes),
+          total_js_heap_bytes: optionalNonNegativeSafeInteger(sample?.totalJsHeapBytes),
+          dom_nodes: optionalNonNegativeSafeInteger(sample?.domNodes),
+          gauges: sanitizeMemoryGauges(sample?.gauges),
+        });
+      } catch (err) {
+        finishDbIpcHandler('db:annotateRendererMemorySample', err);
+      }
+    },
+  );
+
+  ipcMain.handle('db:runMaintenance', (event) => {
+    try {
+      assertIpcSender(event, 'db:runMaintenance');
+      const db = getDbForIpc('db:runMaintenance');
+      if (!db) return { ok: false };
+      return runDatabaseMaintenance(db);
+    } catch (err) {
+      finishDbIpcHandler('db:runMaintenance', err);
+    }
+  });
 
   ipcMain.handle('db:getRendererMemorySampleSummary', (event) => {
     if (!validateIpcSender(event)) {
@@ -364,25 +412,100 @@ export function registerMeshtasticDbIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('db:getNodes', (event) => {
+  ipcMain.handle('db:getNodes', (event, limit?: unknown) => {
     try {
       assertIpcSender(event, 'db:getNodes');
       const db = getDbForIpc('db:getNodes');
       if (!db) return [];
-      return db.prepareOnce('SELECT * FROM nodes ORDER BY last_heard DESC').all();
+      if (limit === undefined) {
+        return db.prepareOnce('SELECT * FROM nodes ORDER BY last_heard DESC, node_id DESC').all();
+      }
+      const safeLimit = clampQueryLimit(limit, {
+        default: IDENTITY_HYDRATION_INITIAL_NODE_LIMIT,
+        max: IDENTITY_HYDRATION_NODE_LIMIT_MAX,
+      });
+      return readMeshtasticListableNodesPage(db, safeLimit);
     } catch (err) {
       finishDbIpcHandler('db:getNodes', err);
     }
   });
 
-  ipcMain.handle('db:clearMessages', (event) => {
+  ipcMain.handle('db:countNodes', (event) => {
+    try {
+      assertIpcSender(event, 'db:countNodes');
+      const db = getDbForIpc('db:countNodes');
+      if (!db) return 0;
+      const row = db.prepareOnce('SELECT COUNT(*) AS count FROM nodes').get<{ count: number }>();
+      return typeof row?.count === 'number' ? row.count : 0;
+    } catch (err) {
+      finishDbIpcHandler('db:countNodes', err);
+    }
+  });
+
+  /** Protocol-scoped COUNT for the Nodes/Contacts partial-hydrate banner (not Support scaleSummary). */
+  ipcMain.handle('db:countNodeListRows', (event, protocol: unknown, identityId: unknown) => {
+    try {
+      assertIpcSender(event, 'db:countNodeListRows');
+      if (protocol !== 'meshtastic' && protocol !== 'meshcore') {
+        throw new Error('db:countNodeListRows: protocol must be meshtastic or meshcore');
+      }
+      const db = getDbForIpc('db:countNodeListRows');
+      if (!db) return 0;
+      const identity =
+        protocol === 'meshcore'
+          ? resolvePersistedMtMcIdentityId(identityId, 'db:countNodeListRows')
+          : undefined;
+      return countNodeListRows(db, protocol, identity);
+    } catch (err) {
+      finishDbIpcHandler('db:countNodeListRows', err);
+    }
+  });
+
+  ipcMain.handle('db:getNodeById', (event, nodeId: unknown) => {
+    try {
+      assertIpcSender(event, 'db:getNodeById');
+      const db = getDbForIpc('db:getNodeById');
+      if (!db) return null;
+      const id = safeNonNegativeInt(nodeId);
+      return db.prepareOnce('SELECT * FROM nodes WHERE node_id = ?').get(id) ?? null;
+    } catch (err) {
+      finishDbIpcHandler('db:getNodeById', err);
+    }
+  });
+
+  ipcMain.handle('db:getNodesByIds', (event, nodeIds: unknown) => {
+    try {
+      assertIpcSender(event, 'db:getNodesByIds');
+      const db = getDbForIpc('db:getNodesByIds');
+      if (!db) return [];
+      if (!Array.isArray(nodeIds) || nodeIds.length === 0) return [];
+      const safe: number[] = [];
+      for (const id of nodeIds) {
+        if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) continue;
+        safe.push(id);
+        if (safe.length >= 10_000) break;
+      }
+      if (safe.length === 0) return [];
+      const placeholders = safe.map(() => '?').join(', ');
+      const stmt = db.prepareOnce(`SELECT * FROM nodes WHERE node_id IN (${placeholders})`);
+      return stmt.all(...safe);
+    } catch (err) {
+      finishDbIpcHandler('db:getNodesByIds', err);
+    }
+  });
+
+  ipcMain.handle('db:clearMessages', (event, identityId: unknown) => {
     if (!validateIpcSender(event)) {
       throw new Error('IPC sender validation failed');
     }
     try {
       const db = getDbForIpc('db:clearMessages');
       if (!db) return { changes: 0 };
-      const result = db.prepareOnce('DELETE FROM messages').run();
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMessages');
+      const result = db.prepareOnce(`DELETE FROM messages WHERE ${mtMcIdentityMatchSql()}`).run({
+        identity_id: identity,
+        offline_identity_id: offlineIdentityIdForMtMcProtocol('meshtastic'),
+      });
       console.debug(`[IPC] db:clearMessages: deleted ${result.changes} messages`);
       return result;
     } catch (err) {
@@ -491,16 +614,15 @@ export function registerMeshtasticDbIpcHandlers(): void {
       if (!db) return 0;
       if (typeof maxCount !== 'number' || maxCount < 1 || !isFinite(maxCount))
         return { changes: 0 };
-      const total = (db.prepareOnce('SELECT COUNT(*) as cnt FROM nodes').get() as { cnt: number })
-        .cnt;
+      const total =
+        db.prepareOnce('SELECT COUNT(*) as cnt FROM nodes').get<{ cnt: number }>()?.cnt ?? 0;
       if (total <= maxCount) return { changes: 0 };
-      const deletable = (
+      const deletable =
         db
           .prepareOnce(
             'SELECT COUNT(*) as cnt FROM nodes WHERE (favorited IS NULL OR favorited = 0)',
           )
-          .get() as { cnt: number }
-      ).cnt;
+          .get<{ cnt: number }>()?.cnt ?? 0;
       const toDelete = Math.min(total - maxCount, deletable);
       if (toDelete <= 0) return { changes: 0 };
       const result = db
@@ -534,17 +656,13 @@ export function registerMeshtasticDbIpcHandlers(): void {
       if (typeof maxCount !== 'number' || maxCount < 100 || !isFinite(maxCount))
         return { changes: 0 };
       const cap = Math.floor(maxCount);
-      const result = db
-        .prepareOnce(
-          'DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY timestamp DESC, id DESC LIMIT ?)',
-        )
-        .run(cap);
-      if (result.changes > 0) {
+      const changes = pruneMessagesByCountOn(db, cap);
+      if (changes > 0) {
         console.debug(
-          `[IPC] db:pruneMessagesByCount: pruned ${result.changes} messages, keeping newest ${cap}`,
+          `[IPC] db:pruneMessagesByCount: pruned ${changes} messages, keeping newest ${cap} per identity`,
         );
       }
-      return { changes: Number(result.changes) };
+      return { changes };
     } catch (err) {
       finishDbIpcHandler('db:pruneMessagesByCount', err);
     }
@@ -617,22 +735,44 @@ export function registerMeshtasticDbIpcHandlers(): void {
 
   ipcMain.handle(
     'db:clearMessagesByChannel',
-    (event, channel: number, radioNodeId?: unknown, channelKey?: unknown) => {
+    (event, channel: number, radioNodeId?: unknown, channelKey?: unknown, identityId?: unknown) => {
       if (!validateIpcSender(event)) {
         throw new Error('IPC sender validation failed');
       }
       try {
         const db = getDbForIpc('db:clearMessagesByChannel');
         if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMessagesByChannel');
         const ch = safeNonNegativeInt(channel);
         const radio = radioNodeId != null ? safeMeshcoreRadioNodeId(radioNodeId) : 0;
-        const result = clearMeshtasticMessagesByChannel(db, ch, radio, channelKey);
+        const result = clearMeshtasticMessagesByChannel(db, identity, ch, radio, channelKey);
         console.debug(
           `[IPC] db:clearMessagesByChannel: deleted ${result.changes} messages for channel ${ch}`,
         );
         return result;
       } catch (err) {
         finishDbIpcHandler('db:clearMessagesByChannel', err);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'db:clearMeshtasticDmMessages',
+    (event, identityId: unknown, peerNodeId: unknown, ownNodeIds?: unknown) => {
+      try {
+        assertIpcSender(event, 'db:clearMeshtasticDmMessages');
+        const db = getDbForIpc('db:clearMeshtasticDmMessages');
+        if (!db) return { changes: 0 };
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:clearMeshtasticDmMessages');
+        const peer = parseClearDmPeerNodeId(peerNodeId, 'db:clearMeshtasticDmMessages');
+        const own = parseClearDmOwnNodeIds(ownNodeIds);
+        const result = clearMeshtasticDmMessages(db, identity, peer, own);
+        console.debug(
+          `[IPC] db:clearMeshtasticDmMessages: deleted ${result.changes} messages for peer ${peer}`,
+        );
+        return result;
+      } catch (err) {
+        finishDbIpcHandler('db:clearMeshtasticDmMessages', err);
       }
     },
   );
@@ -736,12 +876,20 @@ export function registerMeshtasticDbIpcHandlers(): void {
     },
   );
 
-  // ─── IPC: Update message delivery status ────────────────────────────
+  // ─── IPC: Update message delivery status (scoped to mesh-profile identity) ─
   ipcMain.handle(
     'db:updateMessageStatus',
-    (event, packetId: number, status: string, error?: string, mqttStatus?: string) => {
+    (
+      event,
+      identityId: unknown,
+      packetId: number,
+      status: string,
+      error?: string,
+      mqttStatus?: string,
+    ) => {
       if (!validateIpcSender(event)) throw new Error('db:updateMessageStatus: unauthorized sender');
       try {
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:updateMessageStatus');
         const pid = safeNonNegativeInt(packetId);
         if (typeof status !== 'string')
           throw new Error('db:updateMessageStatus: status must be a string');
@@ -753,15 +901,16 @@ export function registerMeshtasticDbIpcHandlers(): void {
           if (typeof mqttStatus !== 'string')
             throw new Error('db:updateMessageStatus: mqttStatus must be a string');
           const mqttSafe = capStatusString('db:updateMessageStatus: mqttStatus', mqttStatus)!;
-          return db
-            .prepareOnce(
-              'UPDATE messages SET status = ?, error = ?, mqtt_status = ? WHERE packet_id = ?',
-            )
-            .run(statusSafe, errorSafe, mqttSafe, pid);
+          return updateMeshtasticMessageStatusOn(
+            db,
+            identity,
+            pid,
+            statusSafe,
+            errorSafe ?? null,
+            mqttSafe,
+          );
         }
-        return db
-          .prepareOnce('UPDATE messages SET status = ?, error = ? WHERE packet_id = ?')
-          .run(statusSafe, errorSafe, pid);
+        return updateMeshtasticMessageStatusOn(db, identity, pid, statusSafe, errorSafe ?? null);
       } catch (err) {
         finishDbIpcHandler('db:updateMessageStatus', err);
       }
@@ -771,10 +920,11 @@ export function registerMeshtasticDbIpcHandlers(): void {
   // ─── IPC: Upgrade received_via to 'both' when packet arrives on second transport ─
   ipcMain.handle(
     'db:updateMessageReceivedVia',
-    (event, packetId: number, rxHops?: number | null) => {
+    (event, identityId: unknown, packetId: number, rxHops?: number | null) => {
       if (!validateIpcSender(event))
         throw new Error('db:updateMessageReceivedVia: unauthorized sender');
       try {
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:updateMessageReceivedVia');
         const pid = safeNonNegativeInt(packetId);
         const db = getDbForIpc('db:updateMessageReceivedVia');
         if (!db) return { changes: 0 };
@@ -782,11 +932,7 @@ export function registerMeshtasticDbIpcHandlers(): void {
           rxHops != null && typeof rxHops === 'number' && Number.isFinite(rxHops)
             ? Math.trunc(rxHops)
             : null;
-        return db
-          .prepareOnce(
-            "UPDATE messages SET received_via = 'both', rx_hops = COALESCE(?, rx_hops) WHERE packet_id = ? AND received_via != 'both'",
-          )
-          .run(hopBind, pid);
+        return updateMeshtasticMessageReceivedViaOn(db, identity, pid, hopBind);
       } catch (err) {
         finishDbIpcHandler('db:updateMessageReceivedVia', err);
       }
@@ -796,35 +942,32 @@ export function registerMeshtasticDbIpcHandlers(): void {
   /** Replace optimistic temp `packet_id` with the real mesh id from `sendText()` (tapbacks key on `reply_id`). */
   ipcMain.handle(
     'db:updateMessagePacketId',
-    (event, oldPacketId: number, newPacketId: number, senderId?: number) => {
+    (event, identityId: unknown, oldPacketId: number, newPacketId: number, senderId?: number) => {
       if (!validateIpcSender(event))
         throw new Error('db:updateMessagePacketId: unauthorized sender');
+      const identity = resolvePersistedMtMcIdentityId(identityId, 'db:updateMessagePacketId');
       const oldPid = safeNonNegativeInt(oldPacketId);
       const newPid = safeNonNegativeInt(newPacketId);
       if (oldPid === newPid) return;
       const db = getDbForIpc('db:updateMessagePacketId');
       if (!db) return;
-      const deleteByPacketId = db.prepareOnce('DELETE FROM messages WHERE packet_id = ?');
       try {
         const scopedSenderId =
           senderId != null && Number.isFinite(senderId) ? safeNonNegativeInt(senderId) : undefined;
-        const updated =
-          scopedSenderId != null
-            ? db
-                .prepareOnce(
-                  'UPDATE messages SET packet_id = ? WHERE packet_id = ? AND sender_id = ?',
-                )
-                .run(newPid, oldPid, scopedSenderId)
-            : db
-                .prepareOnce('UPDATE messages SET packet_id = ? WHERE packet_id = ?')
-                .run(newPid, oldPid);
+        const updated = updateMeshtasticMessagePacketIdOn(
+          db,
+          identity,
+          oldPid,
+          newPid,
+          scopedSenderId,
+        );
         if (updated.changes > 0) return;
         // RF echo may have inserted the real packet_id before this runs; drop orphan temp row.
-        deleteByPacketId.run(oldPid);
+        deleteMeshtasticMessageByPacketIdOn(db, identity, oldPid);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('UNIQUE constraint failed')) {
-          deleteByPacketId.run(oldPid);
+          deleteMeshtasticMessageByPacketIdOn(db, identity, oldPid);
           return;
         }
         finishDbIpcHandler('db:updateMessagePacketId', err);
@@ -832,36 +975,48 @@ export function registerMeshtasticDbIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('db:searchMessages', (event, query: string, limit?: number) => {
-    try {
-      assertIpcSender(event, 'db:searchMessages');
-      if (!getDbForIpc('db:searchMessages')) return [];
-      if (typeof query !== 'string' || query.length > 500) return [];
-      return searchMessages(query, Math.min(limit ?? 50, 200));
-    } catch (err) {
-      finishDbIpcHandler('db:searchMessages', err);
-    }
-  });
+  ipcMain.handle(
+    'db:searchMessages',
+    (event, identityId: unknown, query: string, limit?: number) => {
+      try {
+        assertIpcSender(event, 'db:searchMessages');
+        if (!getDbForIpc('db:searchMessages')) return [];
+        if (typeof query !== 'string' || query.length > 500) return [];
+        const identity = resolvePersistedMtMcIdentityId(identityId, 'db:searchMessages');
+        return searchMessages(identity, query, Math.min(limit ?? 50, 200));
+      } catch (err) {
+        finishDbIpcHandler('db:searchMessages', err);
+      }
+    },
+  );
 
   // ─── IPC: Drop a failed outbound row superseded by an automatic resend ─────
   // Only `status = 'failed'` rows match, so a packet-id collision cannot delete delivered or
   // inbound history.
   ipcMain.handle(
     'db:deleteFailedOutboundMessage',
-    (event, protocol: unknown, packetId: unknown): { changes: number } | undefined => {
+    (
+      event,
+      protocol: unknown,
+      identityId: unknown,
+      packetId: unknown,
+    ): { changes: number } | undefined => {
       if (!validateIpcSender(event))
         throw new Error('db:deleteFailedOutboundMessage: unauthorized sender');
       try {
         if (protocol !== 'meshtastic' && protocol !== 'meshcore')
           throw new Error('db:deleteFailedOutboundMessage: invalid protocol');
+        const identity = resolvePersistedMtMcIdentityId(
+          identityId,
+          'db:deleteFailedOutboundMessage',
+        );
         const pid = safeNonNegativeInt(packetId);
         const db = getDbForIpc('db:deleteFailedOutboundMessage');
         if (!db) return { changes: 0 };
-        const table = protocol === 'meshtastic' ? 'messages' : 'meshcore_messages';
-        const result = db
-          .prepareOnce(`DELETE FROM ${table} WHERE packet_id = ? AND status = 'failed'`)
-          .run(pid);
-        return { changes: Number(result.changes) };
+        if (protocol === 'meshtastic') {
+          return deleteFailedMeshtasticOutboundOn(db, identity, pid);
+        }
+        return deleteFailedMeshcoreOutboundOn(db, identity, pid);
       } catch (err) {
         finishDbIpcHandler('db:deleteFailedOutboundMessage', err);
       }

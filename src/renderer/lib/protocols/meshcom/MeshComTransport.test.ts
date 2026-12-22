@@ -15,7 +15,9 @@ vi.mock('../../connection', () => ({
 }));
 
 vi.mock('../../serialPortClaim', () => ({
-  releaseConflictingSerialSessions: vi.fn().mockResolvedValue(undefined),
+  withExclusiveSerialPortClaim: vi.fn(
+    async (_protocol: string, _port: SerialPort, open: () => Promise<unknown>) => open(),
+  ),
   logLoraSerialConnectedSnapshot: vi.fn(),
 }));
 
@@ -24,7 +26,7 @@ vi.mock('../../serialPortRecovery', () => ({
 }));
 
 import { closeSerialPortIfOpen } from '../../connection';
-import { releaseConflictingSerialSessions } from '../../serialPortClaim';
+import { withExclusiveSerialPortClaim } from '../../serialPortClaim';
 import { openSerialPortWithTimeout } from '../../serialPortRecovery';
 
 vi.mock('../../serialPortSignature', async (importOriginal) => {
@@ -41,7 +43,12 @@ vi.mock('../../meshtastic/meshtasticTransportLossDetection', () => ({
 }));
 
 import { connectGattWithScanBusyRetry } from '../../bleReconnectHelper';
-import { createMeshComConnection, transportParamsToMeshCom } from './MeshComTransport';
+import {
+  createMeshComConnection,
+  isMeshcomSerialNeedsReselectError,
+  MESHCOM_SERIAL_NEEDS_RESELECT,
+  transportParamsToMeshCom,
+} from './MeshComTransport';
 
 const connectGattWithScanBusyRetryMock = vi.mocked(connectGattWithScanBusyRetry);
 const openMock = vi.mocked(openSerialPortWithTimeout);
@@ -52,6 +59,7 @@ function mockSerialPort(opts?: {
   portId?: string;
   usbVendorId?: number;
   usbProductId?: number;
+  setSignals?: SerialPort['setSignals'];
 }): SerialPort {
   return {
     readable: {
@@ -72,6 +80,7 @@ function mockSerialPort(opts?: {
     open: vi.fn(),
     close: vi.fn(),
     forget: vi.fn(),
+    setSignals: opts?.setSignals ?? vi.fn().mockResolvedValue(undefined),
   } as unknown as SerialPort;
 }
 
@@ -82,18 +91,42 @@ describe('MeshComTransport', () => {
     connectGattWithScanBusyRetryMock.mockResolvedValue(undefined);
   });
 
-  it('transportParamsToMeshCom maps serial portSignature, ble peripheralId, and http→tcp', () => {
+  it('transportParamsToMeshCom maps serial, ble, http→tcp, and netconsole with auth', () => {
     expect(transportParamsToMeshCom({ type: 'serial', portSignature: 'port-1' })).toEqual({
       transport: 'serial',
       portSignature: 'port-1',
+    });
+    expect(
+      transportParamsToMeshCom({
+        type: 'serial',
+        portSignature: 'port-1',
+        allowPortPicker: false,
+      }),
+    ).toEqual({
+      transport: 'serial',
+      portSignature: 'port-1',
+      allowPortPicker: false,
     });
     expect(transportParamsToMeshCom({ type: 'ble', peripheralId: 'aa:bb' })).toEqual({
       transport: 'ble',
       peripheralId: 'aa:bb',
     });
-    expect(transportParamsToMeshCom({ type: 'http', host: '10.0.0.1' })).toEqual({
+    expect(
+      transportParamsToMeshCom({ type: 'http', host: '10.0.0.1' }, { authPassword: 'secret' }),
+    ).toEqual({
       transport: 'tcp',
       host: '10.0.0.1',
+      authPassword: 'secret',
+    });
+    expect(
+      transportParamsToMeshCom(
+        { type: 'netconsole', host: '10.0.0.2:2323' },
+        { authPassword: 'pw' },
+      ),
+    ).toEqual({
+      transport: 'netconsole',
+      host: '10.0.0.2:2323',
+      authPassword: 'pw',
     });
   });
 
@@ -165,13 +198,18 @@ describe('MeshComTransport', () => {
   it('serial opens Web Serial at 115200 and pipes readable chunks', async () => {
     openMock.mockClear();
     closeMock.mockClear();
-    vi.mocked(releaseConflictingSerialSessions).mockClear();
+    vi.mocked(withExclusiveSerialPortClaim).mockClear();
 
     let releaseResolve: (() => void) | undefined;
     const releasePending = new Promise<void>((resolve) => {
       releaseResolve = resolve;
     });
-    vi.mocked(releaseConflictingSerialSessions).mockImplementationOnce(() => releasePending);
+    vi.mocked(withExclusiveSerialPortClaim).mockImplementationOnce(
+      async (_protocol, _port, open) => {
+        await releasePending;
+        return open();
+      },
+    );
 
     const written: Uint8Array[] = [];
     let readResolve: ((result: ReadableStreamReadResult<Uint8Array>) => void) | undefined;
@@ -201,6 +239,7 @@ describe('MeshComTransport', () => {
       open: vi.fn(),
       close: vi.fn(),
       forget: vi.fn(),
+      setSignals: vi.fn().mockResolvedValue(undefined),
     } as unknown as SerialPort;
 
     Object.defineProperty(navigator, 'serial', {
@@ -213,7 +252,11 @@ describe('MeshComTransport', () => {
 
     const connectPromise = createMeshComConnection({ transport: 'serial' });
     await vi.waitFor(() => {
-      expect(releaseConflictingSerialSessions).toHaveBeenCalledWith('meshcom', port);
+      expect(withExclusiveSerialPortClaim).toHaveBeenCalledWith(
+        'meshcom',
+        port,
+        expect.any(Function),
+      );
     });
     expect(closeMock).not.toHaveBeenCalled();
     expect(openMock).not.toHaveBeenCalled();
@@ -261,6 +304,7 @@ describe('MeshComTransport', () => {
       expect.stringContaining('mcL1503 [MeshComTransport] no granted serial ports'),
     );
     expect(openMock).toHaveBeenCalledWith(port, 115200, 'MeshCom serial open');
+    // CP210x DTR/RTS hygiene lives in openSerialPortWithTimeout (mocked here).
     expect(conn.getSerialPort?.()).toBe(port);
     await conn.close();
     warn.mockRestore();
@@ -295,6 +339,53 @@ describe('MeshComTransport', () => {
     warn.mockRestore();
   });
 
+  it('serial auto path with no matching port does not call requestPort', async () => {
+    openMock.mockClear();
+
+    const other = mockSerialPort({ portId: 'other-device' });
+    const requestPort = vi.fn();
+    const getPorts = vi.fn().mockResolvedValue([other]);
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: { requestPort, getPorts },
+    });
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(
+      createMeshComConnection({
+        transport: 'serial',
+        portSignature: 'stale-flasher-port',
+        allowPortPicker: false,
+      }),
+    ).rejects.toThrow(MESHCOM_SERIAL_NEEDS_RESELECT);
+    expect(requestPort).not.toHaveBeenCalled();
+    expect(openMock).not.toHaveBeenCalled();
+    expect(isMeshcomSerialNeedsReselectError(new Error(MESHCOM_SERIAL_NEEDS_RESELECT))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it('serial auto path with empty granted list does not call requestPort', async () => {
+    openMock.mockClear();
+
+    const requestPort = vi.fn();
+    const getPorts = vi.fn().mockResolvedValue([]);
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: { requestPort, getPorts },
+    });
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(
+      createMeshComConnection({
+        transport: 'serial',
+        portSignature: 'saved-but-ungranted',
+        allowPortPicker: false,
+      }),
+    ).rejects.toThrow(MESHCOM_SERIAL_NEEDS_RESELECT);
+    expect(requestPort).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('serial matches MeshCom portId and ignores another granted device', async () => {
     openMock.mockClear();
 
@@ -326,6 +417,131 @@ describe('MeshComTransport', () => {
     await conn.close();
   });
 
+  it('TCP disconnect during auth rejects and disconnects without completing later', async () => {
+    let onDataCb: ((bytes: Uint8Array) => void) | undefined;
+    let onDiscCb: (() => void) | undefined;
+    const offData = vi.fn();
+    const offDisc = vi.fn();
+    vi.mocked(window.electronAPI.meshcom.tcp.onData).mockImplementation((cb) => {
+      onDataCb = cb;
+      return offData;
+    });
+    vi.mocked(window.electronAPI.meshcom.tcp.onDisconnected).mockImplementation((cb) => {
+      onDiscCb = cb;
+      return offDisc;
+    });
+    const write = vi.mocked(window.electronAPI.meshcom.tcp.write);
+    write.mockClear();
+    const disconnect = vi.mocked(window.electronAPI.meshcom.tcp.disconnect);
+    disconnect.mockClear();
+
+    const connectPromise = createMeshComConnection({
+      transport: 'tcp',
+      host: '10.0.0.5:8001',
+      authPassword: 'secret',
+    });
+    await vi.waitFor(() => {
+      expect(window.electronAPI.meshcom.tcp.connect).toHaveBeenCalled();
+      expect(onDataCb).toBeTypeOf('function');
+    });
+    // Enter HMAC wait so authGate is latched before disconnect.
+    onDataCb?.(new TextEncoder().encode('NONCE: 3e62d1be9d352ffcbd2edcc5cfa07b36\n'));
+    await vi.waitFor(() => {
+      expect(write).toHaveBeenCalled();
+    });
+    onDiscCb?.();
+    await expect(connectPromise).rejects.toThrow(/auth/i);
+    expect(disconnect).toHaveBeenCalled();
+    expect(offData).toHaveBeenCalled();
+    expect(offDisc).toHaveBeenCalled();
+
+    // Late OK after disconnect must not revive the attempt.
+    onDataCb?.(new TextEncoder().encode('OK\n'));
+  });
+
+  it('drops TCP listeners and queued bytes without disconnecting the shared socket', async () => {
+    let onDataCb: ((bytes: Uint8Array) => void) | undefined;
+    const offData = vi.fn();
+    const offDisc = vi.fn();
+    vi.mocked(window.electronAPI.meshcom.tcp.onData).mockImplementation((cb) => {
+      onDataCb = cb;
+      return offData;
+    });
+    vi.mocked(window.electronAPI.meshcom.tcp.onDisconnected).mockImplementation(() => offDisc);
+    const disconnect = vi.mocked(window.electronAPI.meshcom.tcp.disconnect);
+    disconnect.mockClear();
+
+    const connectPromise = createMeshComConnection({
+      transport: 'tcp',
+      host: '10.0.0.5:8001',
+    });
+    await vi.waitFor(() => {
+      expect(onDataCb).toBeTypeOf('function');
+    });
+    onDataCb?.(new TextEncoder().encode('OK\nLEFT\n'));
+    const conn = await connectPromise;
+    conn.releaseLocal?.();
+    expect(offData).toHaveBeenCalled();
+    expect(offDisc).toHaveBeenCalled();
+    expect(disconnect).not.toHaveBeenCalled();
+    const onData = vi.fn();
+    conn.onData = onData;
+    expect(onData).not.toHaveBeenCalled();
+    await conn.close();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues post-auth leftover until onData is installed', async () => {
+    let onDataCb: ((bytes: Uint8Array) => void) | undefined;
+    vi.mocked(window.electronAPI.meshcom.tcp.onData).mockImplementation((cb) => {
+      onDataCb = cb;
+      return () => {};
+    });
+    vi.mocked(window.electronAPI.meshcom.tcp.onDisconnected).mockReturnValue(() => {});
+
+    const connectPromise = createMeshComConnection({
+      transport: 'tcp',
+      host: '10.0.0.5:8001',
+    });
+    await vi.waitFor(() => {
+      expect(onDataCb).toBeTypeOf('function');
+    });
+    onDataCb?.(new TextEncoder().encode('OK\n{"type":"msg"}\n'));
+    const conn = await connectPromise;
+
+    const onData = vi.fn();
+    conn.onData = onData;
+    expect(onData).toHaveBeenCalledTimes(1);
+    expect(new TextDecoder().decode(onData.mock.calls[0]?.[0] as Uint8Array)).toBe(
+      '{"type":"msg"}\n',
+    );
+    await conn.close();
+  });
+
+  it('NET Console setinfo failure disconnects and does not return the connection', async () => {
+    let onDataCb: ((bytes: Uint8Array) => void) | undefined;
+    vi.mocked(window.electronAPI.meshcom.tcp.onData).mockImplementation((cb) => {
+      onDataCb = cb;
+      return () => {};
+    });
+    vi.mocked(window.electronAPI.meshcom.tcp.onDisconnected).mockReturnValue(() => {});
+    const write = vi.mocked(window.electronAPI.meshcom.tcp.write);
+    write.mockRejectedValueOnce(new Error('write failed'));
+    const disconnect = vi.mocked(window.electronAPI.meshcom.tcp.disconnect);
+    disconnect.mockClear();
+
+    const connectPromise = createMeshComConnection({
+      transport: 'netconsole',
+      host: '10.0.0.9:2323',
+    });
+    await vi.waitFor(() => {
+      expect(onDataCb).toBeTypeOf('function');
+    });
+    onDataCb?.(new TextEncoder().encode('OK\n'));
+    await expect(connectPromise).rejects.toThrow(/write failed/);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
   it('serial does not bind another granted device when MeshCom portId is missing', async () => {
     openMock.mockClear();
 
@@ -353,5 +569,150 @@ describe('MeshComTransport', () => {
     expect(conn.getSerialPort?.()).toBe(chosen);
     await conn.close();
     warn.mockRestore();
+  });
+
+  it('LORA-18: rejects BLE connect when peripheral disconnects during HELLO handshake', async () => {
+    let onDiscCb: Parameters<typeof window.electronAPI.onGattDisconnected>[0] | undefined;
+    vi.mocked(window.electronAPI.onGattDisconnected).mockImplementation((cb) => {
+      onDiscCb = cb;
+      return () => {};
+    });
+    vi.mocked(window.electronAPI.onGattFromRadio).mockReturnValue(() => {});
+    const disconnectGatt = vi.mocked(window.electronAPI.disconnectGatt);
+    disconnectGatt.mockClear();
+
+    let resolveHello!: () => void;
+    vi.mocked(window.electronAPI.gattToRadio).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveHello = resolve;
+        }),
+    );
+
+    const connectPromise = createMeshComConnection({
+      transport: 'ble',
+      peripheralId: 'aa:bb:cc:dd:ee:ff',
+    });
+    await vi.waitFor(() => {
+      expect(window.electronAPI.gattToRadio).toHaveBeenCalledWith('meshcom', MESHCOM_BLE_HELLO);
+    });
+
+    // Peripheral drops before HELLO resolves.
+    onDiscCb?.('meshcom');
+    await expect(connectPromise).rejects.toThrow(/disconnected during connect/i);
+    expect(disconnectGatt).toHaveBeenCalledWith('meshcom');
+    // Late HELLO settlement must not throw or revive anything.
+    resolveHello();
+  });
+
+  it('buffers UDP datagrams until Protocol.subscribe attaches onData', async () => {
+    let onDataCb: ((bytes: Uint8Array) => void) | undefined;
+    vi.mocked(window.electronAPI.meshcom.udp.onData).mockImplementation((cb) => {
+      onDataCb = cb;
+      return () => {};
+    });
+    vi.mocked(window.electronAPI.meshcom.udp.onDisconnected).mockReturnValue(() => {});
+
+    const conn = await createMeshComConnection({ transport: 'udp', host: '10.0.0.1' });
+    const early = new TextEncoder().encode('{"type":"msg"}');
+    onDataCb?.(early);
+
+    const onData = vi.fn();
+    conn.onData = onData;
+    expect(onData).toHaveBeenCalledTimes(1);
+    expect(Array.from(onData.mock.calls[0]?.[0] as Uint8Array)).toEqual(Array.from(early));
+    await conn.close();
+  });
+
+  it('buffers serial chunks until Protocol.subscribe attaches onData', async () => {
+    let readResolve: ((result: ReadableStreamReadResult<Uint8Array>) => void) | undefined;
+    const reader = {
+      read: vi.fn(
+        () =>
+          new Promise<ReadableStreamReadResult<Uint8Array>>((resolve) => {
+            readResolve = resolve;
+          }),
+      ),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      releaseLock: vi.fn(),
+    };
+    const port = {
+      readable: { getReader: () => reader },
+      writable: new WritableStream<Uint8Array>(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      getInfo: () => ({}),
+      open: vi.fn(),
+      close: vi.fn(),
+      forget: vi.fn(),
+      setSignals: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SerialPort;
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: {
+        requestPort: vi.fn().mockResolvedValue(port),
+        getPorts: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const conn = await createMeshComConnection({ transport: 'serial' });
+    const early = new Uint8Array([0x41, 0x42]);
+    readResolve?.({ value: early, done: false });
+    await vi.waitFor(() => {
+      expect(reader.read).toHaveBeenCalledTimes(1);
+    });
+    await Promise.resolve();
+
+    const onData = vi.fn();
+    conn.onData = onData;
+    expect(onData).toHaveBeenCalledTimes(1);
+    expect(onData.mock.calls[0]?.[0]).toEqual(early);
+    readResolve?.({ value: undefined, done: true });
+    await conn.close();
+  });
+
+  it('unsubscribes UDP IPC listeners when udp.connect rejects', async () => {
+    const offData = vi.fn();
+    const offDisc = vi.fn();
+    vi.mocked(window.electronAPI.meshcom.udp.onData).mockReturnValue(offData);
+    vi.mocked(window.electronAPI.meshcom.udp.onDisconnected).mockReturnValue(offDisc);
+    vi.mocked(window.electronAPI.meshcom.udp.connect).mockRejectedValueOnce(
+      new Error('EADDRINUSE'),
+    );
+
+    await expect(createMeshComConnection({ transport: 'udp', host: '10.0.0.1' })).rejects.toThrow(
+      'EADDRINUSE',
+    );
+    expect(offData).toHaveBeenCalledTimes(1);
+    expect(offDisc).toHaveBeenCalledTimes(1);
+  });
+
+  it('BLE releaseLocal drops listeners and queued frames without calling disconnectGatt', async () => {
+    let onDataCb: Parameters<typeof window.electronAPI.onGattFromRadio>[0] | undefined;
+    const offData = vi.fn();
+    const offDisc = vi.fn();
+    vi.mocked(window.electronAPI.onGattFromRadio).mockImplementation((cb) => {
+      onDataCb = cb;
+      return offData;
+    });
+    vi.mocked(window.electronAPI.onGattDisconnected).mockReturnValue(offDisc);
+    vi.mocked(window.electronAPI.gattToRadio).mockResolvedValue(undefined);
+    const disconnectGatt = vi.mocked(window.electronAPI.disconnectGatt);
+    disconnectGatt.mockClear();
+
+    const conn = await createMeshComConnection({
+      transport: 'ble',
+      peripheralId: '11:22:33:44:55:66',
+    });
+    onDataCb?.({ sessionId: 'meshcom', bytes: new Uint8Array([1, 2, 3]) });
+
+    conn.releaseLocal?.();
+    expect(offData).toHaveBeenCalledTimes(1);
+    expect(offDisc).toHaveBeenCalledTimes(1);
+    expect(disconnectGatt).not.toHaveBeenCalled();
+
+    const onData = vi.fn();
+    conn.onData = onData;
+    expect(onData).not.toHaveBeenCalled();
   });
 });

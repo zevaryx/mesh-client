@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   isMeshcomGroupDest,
+  meshcomDestinationIsForNode,
   meshcomOutboundDest,
   resolveMeshcomDestination,
 } from './meshcomChannel';
@@ -22,5 +23,68 @@ describe('meshcomChannel', () => {
     expect(meshcomOutboundDest({ destinationCallsign: '*' })).toBe('*');
     expect(isMeshcomGroupDest('100001')).toBe(false);
     expect(isMeshcomGroupDest('99999')).toBe(true);
+  });
+
+  it('meshcomDestinationIsForNode matches display/BLE gating', () => {
+    expect(
+      meshcomDestinationIsForNode('*', { operatorCallsign: 'N0CALL-1', listenGroupIds: [20] }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('262', { operatorCallsign: 'N0CALL-1', listenGroupIds: [] }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('262', {
+        operatorCallsign: 'N0CALL-1',
+        listenGroupIds: [262, 20],
+      }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('262', { operatorCallsign: 'N0CALL-1', listenGroupIds: [20] }),
+    ).toBe(false);
+    expect(
+      meshcomDestinationIsForNode('DL5RAZ-14', {
+        operatorCallsign: 'N0CALL-1',
+        listenGroupIds: [],
+      }),
+    ).toBe(false);
+    expect(
+      meshcomDestinationIsForNode('n0call-1', {
+        operatorCallsign: 'N0CALL-1',
+        listenGroupIds: [],
+      }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('N0CALL-1', { operatorCallsign: '', listenGroupIds: [] }),
+    ).toBe(false);
+    expect(
+      meshcomDestinationIsForNode('ABCDEFG-1', {
+        operatorCallsign: 'ABCDEFG-12',
+        listenGroupIds: [],
+      }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('ABCDEFG-12', {
+        operatorCallsign: 'ABCDEFG-12',
+        listenGroupIds: [],
+      }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('ABCDEFG-2', {
+        operatorCallsign: 'ABCDEFG-12',
+        listenGroupIds: [],
+      }),
+    ).toBe(false);
+    expect(
+      meshcomDestinationIsForNode('OE1ABCDE', {
+        operatorCallsign: 'OE1ABCDE-12',
+        listenGroupIds: [],
+      }),
+    ).toBe(true);
+    expect(
+      meshcomDestinationIsForNode('OE1ABCDE-', {
+        operatorCallsign: 'OE1ABCDE-12',
+        listenGroupIds: [],
+      }),
+    ).toBe(true);
   });
 });

@@ -12,9 +12,9 @@ export function isMeshcoreSetupAbortError(err: unknown): boolean {
   );
 }
 
-/** Main-process MeshCore TCP bridge has no live socket (peer FIN / local teardown). */
+/** Main-process MeshCore TCP/WS bridge has no live socket (peer FIN / local teardown). */
 const MESHCORE_TCP_TRANSPORT_DEAD_RE =
-  /meshcore:tcp-write:\s*no active socket|Error invoking remote method 'meshcore:tcp-write'/i;
+  /meshcore:(?:tcp|ws)-write:\s*no active socket|Error invoking remote method 'meshcore:(?:tcp|ws)-write'/i;
 
 /**
  * True when a MeshCore companion RPC failed because the TCP IPC bridge is already down.
@@ -105,7 +105,7 @@ export function isReticulumSidecarResolveErrorMessage(message: string): boolean 
 }
 
 /** Stable sidecar GATT error codes → `connectionPanel.errors.ble.*`. */
-export const GATT_BLE_ERROR_CODES = [
+const GATT_BLE_ERROR_CODES = [
   'adapter_missing',
   'permission_denied',
   'scan_busy',
@@ -125,7 +125,7 @@ export type GattBleErrorCode = (typeof GATT_BLE_ERROR_CODES)[number];
 
 const GATT_BLE_ERROR_CODE_SET = new Set<string>(GATT_BLE_ERROR_CODES);
 
-export function isGattBleErrorCode(code: string): code is GattBleErrorCode {
+function isGattBleErrorCode(code: string): code is GattBleErrorCode {
   return GATT_BLE_ERROR_CODE_SET.has(code);
 }
 
@@ -161,9 +161,22 @@ const BLUEZ_PAIRING_ERROR_RE =
 
 const CHROME_PAIRING_ERROR_NAMES = new Set(['SecurityError', 'NetworkError']);
 
+/**
+ * Sidecar in-app pairing `authentication_failed` (wrong PIN / refused). It is not a connect-time
+ * `GattBleErrorCode` (no `connectionPanel.errors.ble.*` copy), so match the raw code.
+ */
+function isAuthenticationFailedError(err: unknown): boolean {
+  if (err && typeof err === 'object' && 'code' in err && err.code === 'authentication_failed') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /^authentication_failed\s*:/.test(msg);
+}
+
 /** True when an error looks like OS-level BLE pairing/auth failure. */
 export function isBlePairingError(err: unknown): boolean {
   if (extractGattBleErrorCode(err) === 'pairing_required') return true;
+  if (isAuthenticationFailedError(err)) return true;
   if (err instanceof DOMException) {
     if (CHROME_PAIRING_ERROR_NAMES.has(err.name)) return true;
     if (BLUEZ_PAIRING_ERROR_RE.test(err.message)) return true;

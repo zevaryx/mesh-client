@@ -528,7 +528,11 @@ else
 fi
 
 print_header "Syncing Flatpak Electron vendored archives..."
-node scripts/sync-flatpak-electron.mjs
+if [ "$PREFLIGHT_ONLY" = true ]; then
+  node scripts/sync-flatpak-electron.mjs --check
+else
+  node scripts/sync-flatpak-electron.mjs
+fi
 
 # 4. Get the last tag
 LAST_TAG=$(git describe --tags --abbrev=0 2> /dev/null || echo "")
@@ -700,6 +704,11 @@ if ! pnpm run check:ipc-contract; then
   exit 1
 fi
 
+if ! pnpm run check:help-topics; then
+  print_error "Help-topic registry check failed."
+  exit 1
+fi
+
 if ! pnpm run check:reticulum-interface-modes; then
   print_error "Reticulum interface mode catalog check failed."
   exit 1
@@ -819,12 +828,8 @@ fi
 
 # GitHub Actions validation (required — do not soft-skip)
 echo "Validating GitHub Actions..."
-if ! command -v actionlint > /dev/null 2>&1; then
-  print_error "actionlint not found. Install via 'pnpm run setup:actionlint' — release does not skip workflow validation."
-  exit 1
-fi
-if ! actionlint; then
-  print_error "GitHub Actions validation failed."
+if ! pnpm exec github-actionlint; then
+  print_error "GitHub Actions validation failed. Ensure dependencies are installed (pnpm install) — release does not skip workflow validation."
   exit 1
 fi
 

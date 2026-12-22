@@ -17,11 +17,13 @@ import {
   Star,
   X,
 } from 'lucide-react-motion';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { useSatellitePanelWindow } from '@/renderer/hooks/useSatellitePanelWindow';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { formatRelativeOrIsoDate } from '@/renderer/lib/formatRelativeOrIsoDate';
+import { getIdentityIdForProtocol } from '@/renderer/lib/identityByProtocol';
 import {
   buildNomadLinkRequest,
   DEFAULT_NOMAD_NODE_PAGE_PATH,
@@ -60,8 +62,12 @@ import {
 } from '@/renderer/lib/nomad/nomadPageFitWidth';
 import { nomadRasterDataUrl } from '@/renderer/lib/nomad/nomadRasterPreview';
 import { isReticulumSidecarRunning } from '@/renderer/lib/reticulum/reticulumSidecarReads';
+import { registerNomadSatelliteActions } from '@/renderer/lib/satellite/nomadSatelliteActions';
+import { buildNomadSnapshot } from '@/renderer/lib/satellite/satelliteSnapshots';
+import { RETICULUM_NOMAD_DOCS_URL } from '@/shared/docsSite';
 import type { NomadNodeRow, NomadPageRequestData } from '@/shared/nomad-types';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { useNomadNetworkStore } from '../stores/nomadNetworkStore';
 import {
   formatNomadPageCountdown,
@@ -71,12 +77,20 @@ import {
   type NomadPageLoadOptions,
   useNomadPageViewerStore,
 } from '../stores/nomadPageViewerStore';
+import { ListInsightsToggle } from './charts/ListInsightsToggle';
+import { ListWithInsights } from './charts/ListWithInsights';
+import { PeerHopsInsights } from './charts/PeerHopsInsights';
 import { ConversationLayout, useConversationLayoutMode } from './chat/ConversationLayout';
 import { ConfirmModal } from './ConfirmModal';
 import NomadMicronPageView from './NomadMicronPageView';
 import NomadPageServerPanel from './NomadPageServerPanel';
+import {
+  SatellitePanelPlaceholder,
+  SatellitePanelPopOutButton,
+} from './satellite/SatellitePanelSlot';
 import { useToast } from './Toast';
 import { IconButton } from './ui/Button';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 import { INPUT_BOX_CLASS, INPUT_BOX_SM_CLASS } from './ui/formClasses';
 import { SegmentedControl } from './ui/SegmentedControl';
 
@@ -221,7 +235,7 @@ function NomadExpandedNodeItem({
   );
 }
 
-export default function NomadNetworkPanel({
+function NomadNetworkPanel({
   onOpenDm,
   isActive = true,
 }: {
@@ -452,6 +466,13 @@ export default function NomadNetworkPanel({
   }, [filteredRows, sortDir, sortKey]);
 
   const favouritesCount = useMemo(() => allRows.filter((node) => node.favorited).length, [allRows]);
+  const hopValues = useMemo(
+    () =>
+      allRows
+        .map((node) => node.hops)
+        .filter((hops): hops is number => typeof hops === 'number' && hops >= 0),
+    [allRows],
+  );
 
   const identifyingCount = useMemo(
     () => allRows.filter((node) => node.identify === true).length,
@@ -580,38 +601,84 @@ export default function NomadNetworkPanel({
     [historyIndex, historyStack, loadNodePage],
   );
 
+  const nomadSnapshot = useMemo(
+    () =>
+      buildNomadSnapshot({
+        identityId: getIdentityIdForProtocol('reticulum'),
+        hash: selectedHash,
+        path: pagePath,
+        content: pageContent,
+        contentType: pageContentType ?? null,
+        fitWidth: pageFitWidth,
+        displayName: selectedNode?.display_name ?? null,
+        hops: selectedNode?.hops ?? null,
+        urlBar: urlBarValue,
+        canGoBack,
+        canGoForward,
+        favorited: selectedNode?.favorited === true,
+        identifying: selectedNode?.identify === true,
+        sidecarRunning,
+        nodes: allRows,
+      }),
+    [
+      allRows,
+      canGoBack,
+      canGoForward,
+      pageContent,
+      pageContentType,
+      pageFitWidth,
+      pagePath,
+      selectedHash,
+      selectedNode?.display_name,
+      selectedNode?.favorited,
+      selectedNode?.hops,
+      selectedNode?.identify,
+      sidecarRunning,
+      urlBarValue,
+    ],
+  );
+  const nomadWindow = useSatellitePanelWindow('nomad', nomadSnapshot);
+
   const activeDestinationHash = selectedNode?.destination_hash ?? selectedHash;
 
-  const submitUrlBar = useCallback(() => {
-    const trimmed = urlBarValue.trim();
-    if (!trimmed) return;
+  const submitUrlBar = useCallback(
+    (overrideUrl?: string) => {
+      const trimmed = (overrideUrl ?? urlBarValue).trim();
+      if (!trimmed) return;
+      if (overrideUrl != null) setUrlBarValue(overrideUrl);
 
-    let target = trimmed;
-    if (target.startsWith(':')) {
-      if (!activeDestinationHash) {
+      let target = trimmed;
+      if (target.startsWith(':')) {
+        if (!activeDestinationHash) {
+          setInvalidUrlError();
+          return;
+        }
+        target = `${activeDestinationHash}${target}`;
+      }
+
+      const { destination: baseDestination, requestData } = buildNomadLinkRequest(
+        target,
+        null,
+        null,
+      );
+      const parsed = parseNomadNetworkLinkUrl(baseDestination, DEFAULT_NOMAD_NODE_PAGE_PATH);
+      if (!parsed) {
         setInvalidUrlError();
         return;
       }
-      target = `${activeDestinationHash}${target}`;
-    }
 
-    const { destination: baseDestination, requestData } = buildNomadLinkRequest(target, null, null);
-    const parsed = parseNomadNetworkLinkUrl(baseDestination, DEFAULT_NOMAD_NODE_PAGE_PATH);
-    if (!parsed) {
-      setInvalidUrlError();
-      return;
-    }
-
-    const hash = parsed.destination_hash ?? activeDestinationHash;
-    if (!hash) {
-      setInvalidUrlError();
-      return;
-    }
-    const normalizedRequest = normalizeNomadPageRequestData(requestData);
-    void loadNodePage(hash, parsed.path, {
-      requestData: normalizedRequest,
-    });
-  }, [activeDestinationHash, loadNodePage, setInvalidUrlError, urlBarValue]);
+      const hash = parsed.destination_hash ?? activeDestinationHash;
+      if (!hash) {
+        setInvalidUrlError();
+        return;
+      }
+      const normalizedRequest = normalizeNomadPageRequestData(requestData);
+      void loadNodePage(hash, parsed.path, {
+        requestData: normalizedRequest,
+      });
+    },
+    [activeDestinationHash, loadNodePage, setInvalidUrlError, urlBarValue],
+  );
 
   const closeViewer = useCallback(() => {
     closeViewerStore();
@@ -796,6 +863,26 @@ export default function NomadNetworkPanel({
     setPendingIdentifyConfirm,
   ]);
 
+  useEffect(() => {
+    return registerNomadSatelliteActions({
+      navigateHistory,
+      clearCaches: clearBrowserCaches,
+      submitUrl: (url) => {
+        submitUrlBar(url);
+      },
+      toggleFavorite: handleViewerFavoriteToggle,
+      toggleIdentify: handleIdentifyToggle,
+      openNode: handleOpenNode,
+    });
+  }, [
+    clearBrowserCaches,
+    handleIdentifyToggle,
+    handleOpenNode,
+    handleViewerFavoriteToggle,
+    navigateHistory,
+    submitUrlBar,
+  ]);
+
   const handleStopIdentifying = useCallback(
     (hash: string) => {
       void applyIdentify(hash, false);
@@ -841,7 +928,7 @@ export default function NomadNetworkPanel({
     [downloadNodeFile],
   );
 
-  const searchPlaceholder = t(nomadNetworkSearchPlaceholderKey(activeTab), {
+  const searchPlaceholder = t(asAppTranslationKey(nomadNetworkSearchPlaceholderKey(activeTab)), {
     count: activeTab === 'favourites' ? favouritesCount : allRows.length,
   });
 
@@ -854,7 +941,7 @@ export default function NomadNetworkPanel({
       return <p className="text-muted px-3 pb-3 text-sm">{t('nomadNetwork.serving.title')}</p>;
     }
     if (filteredRows.length === 0) {
-      return <p className="text-muted px-3 pb-3 text-sm">{t(emptyKey)}</p>;
+      return <p className="text-muted px-3 pb-3 text-sm">{t(asAppTranslationKey(emptyKey))}</p>;
     }
     return sortedRows.map((node) => {
       const isSelected = selectedHash?.toLowerCase() === node.destination_hash.toLowerCase();
@@ -900,123 +987,133 @@ export default function NomadNetworkPanel({
   };
 
   const listColumn = (
-    <div ref={listRef} className="flex min-h-0 flex-1 flex-col">
-      <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-1.5 border-b pr-2 pl-3">
-        <h2 className="text-ink-100 min-w-0 flex-1 text-sm font-semibold">
-          {t('nomadNetwork.title')}
-        </h2>
-        <IconButton
-          size="sm"
-          aria-label={t('common.refresh')}
-          onClick={() => void refreshFromSidecar()}
-          icon={<RefreshCw aria-hidden size={14} />}
-        />
-        {layoutMode.compact ? (
-          <IconButton
-            size="sm"
-            aria-label={t('nomadNetwork.showBrowser')}
-            onClick={() => {
-              movePaneFocus.current = true;
-              setCompactPane('conversation');
-            }}
-            icon={<PanelLeftClose aria-hidden trigger="manual" size={16} />}
-          />
-        ) : (
-          <IconButton
-            ref={listToggleRef}
-            size="sm"
-            aria-label={t('nomadNetwork.collapseNodeList')}
-            aria-expanded
-            onClick={handleNodeListToggle}
-            icon={<PanelLeftClose aria-hidden trigger="manual" size={16} />}
-          />
-        )}
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-        <SegmentedControl
-          aria-label={t('nomadNetwork.title')}
-          value={activeTab}
-          onChange={chooseListTab}
-          className="w-full flex-wrap"
-          options={[
-            { value: 'favourites', label: t('nomadNetwork.favourites') },
-            { value: 'announces', label: t('nomadNetwork.announces') },
-            { value: 'myPages', label: t('nomadNetwork.myPagesTab') },
-          ]}
-        />
-        {identifyingCount > 0 ? (
-          <button
-            type="button"
-            disabled={!sidecarRunning || identifyBusy}
-            className="text-bright-green hover:bg-ink-800 rounded-control inline-flex items-center gap-1 self-start px-1 py-0.5 text-xs disabled:opacity-40"
-            aria-label={t('nomadNetwork.identifyClearAllAria', { count: identifyingCount })}
-            title={t('nomadNetwork.identifyClearAllAria', { count: identifyingCount })}
-            onClick={() => {
-              setPendingClearAllIdentify(true);
-            }}
-          >
-            <FingerprintPattern aria-hidden className="h-3.5 w-3.5" />
-            <span>{t('nomadNetwork.identifyClearAll')}</span>
-          </button>
-        ) : null}
-        {activeTab !== 'myPages' && (
-          <>
-            <div className="relative">
-              <Search
-                aria-hidden
-                size={14}
-                className="text-muted pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
-              />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
+    <ListWithInsights
+      detailPaneOpen={selectedHash != null}
+      insights={<PeerHopsInsights hops={hopValues} />}
+      list={
+        <div ref={listRef} className="flex min-h-0 flex-1 flex-col">
+          <div className="border-ink-800 flex min-h-14 shrink-0 items-center gap-1.5 border-b pr-2 pl-3">
+            <h2 className="text-ink-100 min-w-0 flex-1 text-sm font-semibold">
+              {t('nomadNetwork.title')}
+            </h2>
+            <ListInsightsToggle />
+            {nomadWindow.available && layoutMode.compact && compactPane === 'list' ? (
+              <SatellitePanelPopOutButton onClick={nomadWindow.popOut} />
+            ) : null}
+            <IconButton
+              size="sm"
+              aria-label={t('common.refresh')}
+              onClick={() => void refreshFromSidecar()}
+              icon={<RefreshCw aria-hidden size={14} />}
+            />
+            {layoutMode.compact ? (
+              <IconButton
+                size="sm"
+                aria-label={t('nomadNetwork.showBrowser')}
+                onClick={() => {
+                  movePaneFocus.current = true;
+                  setCompactPane('conversation');
                 }}
-                placeholder={searchPlaceholder}
-                aria-label={searchPlaceholder}
-                className={`${INPUT_BOX_CLASS} w-full pl-8`}
+                icon={<PanelLeftClose aria-hidden trigger="manual" size={16} />}
               />
-            </div>
-            <div
-              role="toolbar"
-              aria-label={t('nomadNetwork.sortToolbar')}
-              className="flex flex-wrap items-center gap-1 text-xs"
-            >
-              {NOMAD_SORT_KEYS.map((key) => {
-                const active = sortKey === key;
-                const dirForAria = active ? sortDir : defaultNomadNodeSortDir(key);
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-pressed={active}
-                    aria-label={t(nomadSortAriaLabelKey(key, dirForAria))}
-                    className={`rounded-control inline-flex items-center gap-1 px-2 py-1 transition-colors ${active ? 'bg-sidebar-active-bg text-ink-100' : 'text-muted hover:text-ink-200'}`}
-                    onClick={() => {
-                      toggleSort(key);
+            ) : (
+              <IconButton
+                ref={listToggleRef}
+                size="sm"
+                aria-label={t('nomadNetwork.collapseNodeList')}
+                aria-expanded
+                onClick={handleNodeListToggle}
+                icon={<PanelLeftClose aria-hidden trigger="manual" size={16} />}
+              />
+            )}
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+            <SegmentedControl
+              aria-label={t('nomadNetwork.title')}
+              value={activeTab}
+              onChange={chooseListTab}
+              className="w-full flex-wrap"
+              options={[
+                { value: 'favourites', label: t('nomadNetwork.favourites') },
+                { value: 'announces', label: t('nomadNetwork.announces') },
+                { value: 'myPages', label: t('nomadNetwork.myPagesTab') },
+              ]}
+            />
+            {identifyingCount > 0 ? (
+              <button
+                type="button"
+                disabled={!sidecarRunning || identifyBusy}
+                className="text-bright-green hover:bg-ink-800 rounded-control inline-flex items-center gap-1 self-start px-1 py-0.5 text-xs disabled:opacity-40"
+                aria-label={t('nomadNetwork.identifyClearAllAria', { count: identifyingCount })}
+                title={t('nomadNetwork.identifyClearAllAria', { count: identifyingCount })}
+                onClick={() => {
+                  setPendingClearAllIdentify(true);
+                }}
+              >
+                <FingerprintPattern aria-hidden className="h-3.5 w-3.5" />
+                <span>{t('nomadNetwork.identifyClearAll')}</span>
+              </button>
+            ) : null}
+            {activeTab !== 'myPages' && (
+              <>
+                <div className="relative">
+                  <Search
+                    aria-hidden
+                    size={14}
+                    className="text-muted pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
+                  />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
                     }}
-                  >
-                    {t(nomadSortLabelKey(key))}
-                    {active &&
-                      (sortDir === 'asc' ? (
-                        <ChevronUp aria-hidden size={14} />
-                      ) : (
-                        <ChevronDown aria-hidden size={14} />
-                      ))}
-                  </button>
-                );
-              })}
-            </div>
-          </>
-        )}
-        {activeTab === 'myPages' || filteredRows.length === 0 ? (
-          renderNodeListBody()
-        ) : (
-          <ul className="space-y-0.5">{renderNodeListBody()}</ul>
-        )}
-      </div>
-    </div>
+                    placeholder={searchPlaceholder}
+                    aria-label={searchPlaceholder}
+                    className={`${INPUT_BOX_CLASS} w-full pl-8`}
+                  />
+                </div>
+                <div
+                  role="toolbar"
+                  aria-label={t('nomadNetwork.sortToolbar')}
+                  className="flex flex-wrap items-center gap-1 text-xs"
+                >
+                  {NOMAD_SORT_KEYS.map((key) => {
+                    const active = sortKey === key;
+                    const dirForAria = active ? sortDir : defaultNomadNodeSortDir(key);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={active}
+                        aria-label={t(asAppTranslationKey(nomadSortAriaLabelKey(key, dirForAria)))}
+                        className={`rounded-control inline-flex items-center gap-1 px-2 py-1 transition-colors ${active ? 'bg-sidebar-active-bg text-ink-100' : 'text-muted hover:text-ink-200'}`}
+                        onClick={() => {
+                          toggleSort(key);
+                        }}
+                      >
+                        {t(asAppTranslationKey(nomadSortLabelKey(key)))}
+                        {active &&
+                          (sortDir === 'asc' ? (
+                            <ChevronUp aria-hidden size={14} />
+                          ) : (
+                            <ChevronDown aria-hidden size={14} />
+                          ))}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+            {activeTab === 'myPages' || filteredRows.length === 0 ? (
+              renderNodeListBody()
+            ) : (
+              <ul className="space-y-0.5">{renderNodeListBody()}</ul>
+            )}
+          </div>
+        </div>
+      }
+    />
   );
 
   const viewer = (
@@ -1049,6 +1146,10 @@ export default function NomadNetworkPanel({
         <h2 className="text-ink-100 min-w-0 flex-1 truncate text-sm font-semibold">
           {activeTab === 'myPages' ? t('nomadNetwork.myPagesTab') : t('nomadNetwork.title')}
         </h2>
+        <DocsSiteLink href={RETICULUM_NOMAD_DOCS_URL} />
+        {nomadWindow.available && (!layoutMode.compact || compactPane !== 'list') ? (
+          <SatellitePanelPopOutButton onClick={nomadWindow.popOut} />
+        ) : null}
         {(layoutMode.compact || nodeListCollapsed) && (
           <IconButton
             size="sm"
@@ -1361,11 +1462,16 @@ export default function NomadNetworkPanel({
                   </div>
                 </div>
               ) : null}
-              {pageLoading ? (
+              {nomadWindow.open ? (
+                <SatellitePanelPlaceholder onShow={nomadWindow.popOut} onDock={nomadWindow.dock} />
+              ) : pageLoading ? (
                 <div className="space-y-1">
                   <p className="text-muted text-sm">
                     {pageLoadingProgress
-                      ? t(pageLoadingProgress.messageKey, pageLoadingProgress.messageParams)
+                      ? t(
+                          asAppTranslationKey(pageLoadingProgress.messageKey),
+                          pageLoadingProgress.messageParams,
+                        )
                       : pageLoadingStartedAt == null
                         ? t('nomadNetwork.pageLoading')
                         : pageLoadingRetrying
@@ -1495,3 +1601,5 @@ export default function NomadNetworkPanel({
     </div>
   );
 }
+
+export default memo(NomadNetworkPanel);

@@ -1,19 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 import { boundsFromViewport } from '@/renderer/lib/map/mapViewportBounds';
+import { resolveMapBasemap } from '@/renderer/lib/mapBasemapUtils';
+import { useCustomMapSourcesStore } from '@/renderer/stores/customMapSourcesStore';
 import { useMapLayerStore } from '@/renderer/stores/mapLayerStore';
 import { useMapViewportStore } from '@/renderer/stores/mapViewportStore';
-import {
-  isOfflineMapBasemapId,
-  supportsOfflineMapDownload,
-} from '@/shared/offlineMaps/basemapRegistry';
+import { supportsOfflineMapDownload } from '@/shared/offlineMaps/basemapRegistry';
 import { isCustomMapSourceId } from '@/shared/offlineMaps/customMapSources';
 import { OFFLINE_MAP_MAX_ZOOM } from '@/shared/offlineMaps/tileMath';
 
 import { CustomMapSourcesSection, formatBytes } from './CustomMapSourcesSection';
 import { ElevationOfflineSection } from './ElevationOfflineSection';
+import { OfflinePlaceBoundariesSection } from './OfflinePlaceBoundariesSection';
 
 export { boundsFromViewport };
 
@@ -50,6 +50,8 @@ export function OfflineMapsSection() {
   const { t } = useTranslation();
   const basemapId = useMapLayerStore((s) => s.basemapId);
   const viewport = useMapViewportStore((s) => s.viewport);
+  const customSources = useCustomMapSourcesStore((s) => s.sources);
+  const ensureCustomLoaded = useCustomMapSourcesStore((s) => s.ensureLoaded);
   const [estimating, setEstimating] = useState(false);
   const [confirm, setConfirm] = useState<{
     tileCount: number;
@@ -68,10 +70,23 @@ export function OfflineMapsSection() {
     progressRef.current = progress;
   }, [progress]);
 
-  // Custom XYZ / MBTiles sources never reach the bulk downloader (view-cache / package only).
-  const downloadBasemapId =
-    isOfflineMapBasemapId(basemapId) && supportsOfflineMapDownload(basemapId) ? basemapId : null;
+  useEffect(() => {
+    if (!isCustomMapSourceId(basemapId)) return;
+    void ensureCustomLoaded();
+  }, [basemapId, ensureCustomLoaded]);
+
+  // USGS Topo always; custom XYZ only when the user attested offline cache permission.
+  const downloadBasemapId = useMemo(() => {
+    const custom = isCustomMapSourceId(basemapId)
+      ? (customSources?.find((s) => s.id === basemapId) ?? null)
+      : null;
+    return supportsOfflineMapDownload(basemapId, custom) ? basemapId : null;
+  }, [basemapId, customSources]);
   const downloadSupported = downloadBasemapId !== null;
+  const basemapMaxNativeZoom = useMemo(
+    () => resolveMapBasemap(basemapId, customSources).maxNativeZoom,
+    [basemapId, customSources],
+  );
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -120,23 +135,33 @@ export function OfflineMapsSection() {
     if (downloadBasemapId === null || !autoCache || !viewport) return;
     if (progressRef.current != null) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    const z = Math.floor(viewport.zoom);
+    const floorZoom = Math.max(0, Math.floor(viewport.zoom));
+    const z = basemapMaxNativeZoom != null ? Math.min(floorZoom, basemapMaxNativeZoom) : floorZoom;
+    if (z > OFFLINE_MAP_MAX_ZOOM) return;
+    const bounds = boundsFromViewport(viewport.center, viewport.zoom);
+    const maxZoom = Math.min(
+      OFFLINE_MAP_MAX_ZOOM,
+      basemapMaxNativeZoom ?? OFFLINE_MAP_MAX_ZOOM,
+      z + 1,
+    );
     const key = [
       basemapId,
-      viewport.center[0].toFixed(4),
-      viewport.center[1].toFixed(4),
+      bounds.north.toFixed(4),
+      bounds.south.toFixed(4),
+      bounds.east.toFixed(4),
+      bounds.west.toFixed(4),
       String(z),
+      String(maxZoom),
     ].join(':');
     if (lastAutoCacheKeyRef.current === key) return;
     const timer = setTimeout(() => {
       void (async () => {
         try {
           if (progressRef.current != null) return;
-          const bounds = boundsFromViewport(viewport.center, viewport.zoom);
           const est = await window.electronAPI.offlineMaps.estimate({
             bounds,
             minZoom: z,
-            maxZoom: Math.min(OFFLINE_MAP_MAX_ZOOM, z + 1),
+            maxZoom,
             basemapId: downloadBasemapId,
           });
           if (!est.withinCaps || est.tileCount > 500) return;
@@ -144,7 +169,7 @@ export function OfflineMapsSection() {
           await window.electronAPI.offlineMaps.download({
             bounds,
             minZoom: z,
-            maxZoom: Math.min(OFFLINE_MAP_MAX_ZOOM, z + 1),
+            maxZoom,
             basemapId: downloadBasemapId,
           });
         } catch (e: unknown) {
@@ -155,7 +180,7 @@ export function OfflineMapsSection() {
     return () => {
       clearTimeout(timer);
     };
-  }, [autoCache, viewport, basemapId, downloadBasemapId]);
+  }, [autoCache, viewport, basemapId, basemapMaxNativeZoom, downloadBasemapId]);
 
   const startEstimate = async () => {
     if (downloadBasemapId === null) return;
@@ -167,9 +192,19 @@ export function OfflineMapsSection() {
         setStatusLine(t('mapPanel.offlineMaps.noViewport'));
         return;
       }
-      const z = Math.floor(viewport.zoom);
+      const floorZoom = Math.max(0, Math.floor(viewport.zoom));
+      const z =
+        basemapMaxNativeZoom != null ? Math.min(floorZoom, basemapMaxNativeZoom) : floorZoom;
+      if (z > OFFLINE_MAP_MAX_ZOOM) {
+        setStatusLine(t('mapPanel.offlineMaps.tooLarge'));
+        return;
+      }
       const minZoom = z;
-      const maxZoom = Math.min(OFFLINE_MAP_MAX_ZOOM, z + 3);
+      const maxZoom = Math.min(
+        OFFLINE_MAP_MAX_ZOOM,
+        basemapMaxNativeZoom ?? OFFLINE_MAP_MAX_ZOOM,
+        z + 3,
+      );
       const bounds = boundsFromViewport(viewport.center, viewport.zoom);
       const est = await window.electronAPI.offlineMaps.estimate({
         bounds,
@@ -255,7 +290,7 @@ export function OfflineMapsSection() {
         <p className="text-2xs text-ink-400">
           {isCustomMapSourceId(basemapId)
             ? t('mapPanel.offlineMaps.viewCacheOnlyCustom')
-            : t('mapPanel.offlineMaps.viewCacheOnly')}
+            : t('mapPanel.offlineMaps.viewCacheOnlyWorldwide')}
         </p>
       ) : null}
       <button
@@ -346,6 +381,7 @@ export function OfflineMapsSection() {
       </button>
       {statusLine ? <p className="text-2xs text-ink-400">{statusLine}</p> : null}
       <ElevationOfflineSection />
+      <OfflinePlaceBoundariesSection />
       <CustomMapSourcesSection />
     </div>
   );

@@ -9,8 +9,6 @@ import type { ConnectionType, MeshProtocol } from './types';
 export const HOST_LINK_QUALITY_POLL_MS = 4 * MS_PER_SECOND;
 
 /** Max wait for a single HTTP/TCP RTT probe. */
-export const HOST_LINK_RTT_PROBE_TIMEOUT_MS = 3 * MS_PER_SECOND;
-
 export type SignalBarLevel = 0 | 1 | 2 | 3 | 4;
 
 /** Connection panel host-link meter modes (not LoRa Telemetry). */
@@ -77,8 +75,9 @@ export function parseTcpProbeTarget(
 
 /**
  * True when the Connection panel transport is a live TCP session socket in main
- * (`meshtastic:tcp-*` / `meshcore:tcp-*`). MeshCore OpenHop is stored as `http`
- * (legacy enum) but is TCP on the wire.
+ * (`meshtastic:tcp-*` / `meshcore:tcp-*` / `meshcom:tcp-*`). MeshCore OpenHop and
+ * MeshCom KISS are stored as `http` (legacy enum) but are TCP on the wire.
+ * MeshCom NET Console also uses the MeshCom TCP bridge + session meter.
  */
 export function isLiveTcpSession(
   protocol: MeshProtocol,
@@ -86,7 +85,41 @@ export function isLiveTcpSession(
 ): boolean {
   if (protocol === 'meshtastic' && connectionType === 'tcp') return true;
   if (protocol === 'meshcore' && connectionType === 'http') return true;
+  if (
+    protocol === 'meshcom' &&
+    (connectionType === 'http' || connectionType === 'tcp' || connectionType === 'netconsole')
+  ) {
+    return true;
+  }
   return false;
+}
+
+/**
+ * True for the MeshCom EXTUDP companion link (connectionless datagrams to the node on :1799).
+ * The main-process bridge keeps a passive write→first-datagram meter for it.
+ */
+export function isLiveUdpSession(
+  protocol: MeshProtocol,
+  connectionType: ConnectionType | null,
+): boolean {
+  return protocol === 'meshcom' && connectionType === 'udp';
+}
+
+/** Read the passive write→datagram latency from the MeshCom EXTUDP bridge in main. */
+export async function probeUdpLinkMeter(): Promise<number | null> {
+  const api = window.electronAPI.meshcom.udp.getLinkMeter;
+  if (typeof api !== 'function') return null;
+  try {
+    const snap = await api();
+    const rtt = snap.rttMs;
+    return typeof rtt === 'number' && Number.isFinite(rtt) ? rtt : null;
+  } catch (err) {
+    console.debug(
+      '[hostLinkQuality] UDP link meter read failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
 }
 
 /** Probe Meshtastic HTTP `/json/report` RTT via main process. */
@@ -134,7 +167,7 @@ export async function probeTcpLinkRttMs(
 
 /** Read passive write→data EWMA from the live TCP session meter in main. */
 export async function probeSessionMeter(
-  protocol: 'meshtastic' | 'meshcore',
+  protocol: 'meshtastic' | 'meshcore' | 'meshcom',
 ): Promise<number | null> {
   const api = window.electronAPI.hostLink.getSessionMeter;
   if (typeof api !== 'function') return null;

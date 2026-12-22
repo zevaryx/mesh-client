@@ -1,5 +1,5 @@
 // Adapted from https://github.com/mecp-org/mecp-app (GPLv3). Freetext conventions
-// follow MECP 1.4.1 from https://github.com/mecp-org/MECP. Do not edit without attribution.
+// follow MECP 1.5.0 from https://github.com/mecp-org/MECP. Do not edit without attribution.
 
 /**
  * MECP Decoder — Parses MECP message strings into structured data.
@@ -37,6 +37,7 @@ export function decode(input: string): ParsedMessage {
       language: null,
       timestamp: null,
       callsign: null,
+      appDesignator: null,
     },
     warnings: [],
     raw: input,
@@ -66,7 +67,7 @@ export function decode(input: string): ParsedMessage {
   result.codes = env.codes;
   result.freetext = env.freetext.length > 0 ? env.freetext : null;
 
-  // MECP 1.4.1 §6.1 freetext conventions
+  // MECP 1.5.0 §6.1 freetext conventions
   result.extracted = extractFreetextConventions(env.freetext, env.codes);
 
   // Only D01 and D02 set isDrill. D03 and D04 do NOT.
@@ -77,21 +78,10 @@ export function decode(input: string): ParsedMessage {
 }
 
 /**
- * Check if a string is an MECP message (starts with "MECP/")
- */
-export function isMECP(input: string): boolean {
-  return input.startsWith(MECP_PREFIX);
-}
-
-/**
  * Get the category letter from a code string.
  * @param code - e.g., "M01"
  * @returns The category letter, e.g., "M"
  */
-export function getCategory(code: string): string {
-  return code.charAt(0);
-}
-
 /**
  * Check if codes contain B01 (automated distress beacon active).
  */

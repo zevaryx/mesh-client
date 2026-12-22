@@ -7,6 +7,7 @@ import {
   startTransition,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -37,6 +38,7 @@ import {
   resolveReticulumStaleChatDest,
 } from '@/renderer/lib/reticulum/resolveReticulumStaleChatDest';
 import { parseReticulumDestinationInput } from '@/renderer/lib/reticulum/reticulumDestinationInput';
+import { subscribeReticulumDestinationVerificationChanged } from '@/renderer/lib/reticulum/reticulumDestinationVerificationEvents';
 import {
   refreshReticulumPeerRouteFromPaths,
   RETICULUM_PATH_RETRY_MS,
@@ -62,7 +64,8 @@ import {
 } from '@/renderer/lib/reticulum/reticulumSidecarReads';
 import { isReticulumStaleAlternateDismissed } from '@/renderer/lib/reticulum/reticulumStaleAlternateDismiss';
 import { RETICULUM_DM_HEADER_ACTION_CLASS } from '@/renderer/lib/reticulumDmHeaderActions';
-import type { ReticulumPeer } from '@/shared/reticulum-types';
+import type { Translate } from '@/renderer/lib/translateTypes';
+import type { ReticulumContact, ReticulumPeer } from '@/shared/reticulum-types';
 
 import type { ContactGroup } from '../../shared/electron-api.types';
 import type { MeshNode } from '../lib/types';
@@ -72,10 +75,18 @@ import { useReticulumIdentityActivityStore } from '../stores/reticulumIdentityAc
 import {
   refreshReticulumPeersFromSidecar,
   resolveReticulumPeerLabel,
+  type ReticulumPeerAppearance,
   useReticulumPeerStore,
 } from '../stores/reticulumPeerStore';
+import { ListInsightsToggle } from './charts/ListInsightsToggle';
+import { ListWithInsights } from './charts/ListWithInsights';
+import { PeerHopsInsights } from './charts/PeerHopsInsights';
 import { ReticulumGameChallengeButton } from './reticulum/ReticulumGameChallengeButton';
 import { ReticulumPeerPathsDetail } from './reticulum/ReticulumPeerPathsDetail';
+import {
+  canOfferReticulumTransfer,
+  useReticulumPeerTransferMenu,
+} from './reticulum/ReticulumPeerTransferMenu';
 import { ReticulumVoiceCallButton } from './reticulum/ReticulumVoiceCallButton';
 import { ReticulumProfileIconSlot } from './ReticulumProfileIcon';
 import { useToast } from './Toast';
@@ -111,7 +122,13 @@ export interface ReticulumPeerListPanelProps {
   hasLxstVoice?: boolean;
   /** LRGP games Challenge button on each peer row. */
   hasLrgpGames?: boolean;
+  /** False when kept mounted off-tab or off-protocol; pauses store subscriptions and sorting. */
+  isActive?: boolean;
 }
+
+const EMPTY_CONTACTS_MAP = new Map<string, ReticulumContact>();
+const EMPTY_APPEARANCES_MAP = new Map<string, ReticulumPeerAppearance>();
+const EMPTY_NOMAD_NODES_MAP: ReturnType<typeof useNomadNetworkStore.getState>['nodes'] = new Map();
 
 function peerHashToNodeNum(hash: string): number {
   const nodeId = reticulumHashToNodeId(hash);
@@ -126,13 +143,7 @@ function peerHashToNodeNum(hash: string): number {
  * direct RF one. Showing the medium here makes that visible without opening the
  * peer detail modal, which is the only other place ranked path slots are rendered.
  */
-function PeerHopsCell({
-  peer,
-  t,
-}: {
-  peer: ReticulumPeer;
-  t: (key: string, opts?: Record<string, string>) => string;
-}) {
+function PeerHopsCell({ peer, t }: { peer: ReticulumPeer; t: Translate }) {
   const iface = peer.interface?.trim();
   const via = iface ? classifyReticulumVia(iface) : null;
   return (
@@ -166,7 +177,10 @@ interface PeerTableRowProps {
   onToggleFavorite: (peer: ReticulumPeer) => void;
   renderActionButtons: (peer: ReticulumPeer, busy: boolean) => ReactNode;
   renderDiagnosticButtons: (peer: ReticulumPeer, busy: boolean) => ReactNode;
-  t: (key: string, opts?: Record<string, string>) => string;
+  /** Contacts/favorites only; opens the rncp transfer menu for this peer. */
+  transferMenuEnabled: boolean;
+  onOpenTransferMenu: (anchor: HTMLElement, peer: ReticulumPeer) => void;
+  t: Translate;
 }
 
 /** One peers/history/contacts/favorites table row, including Actions and Diagnostics cells. */
@@ -185,6 +199,8 @@ const PeerTableRow = memo(function PeerTableRow({
   onToggleFavorite,
   renderActionButtons,
   renderDiagnosticButtons,
+  transferMenuEnabled,
+  onOpenTransferMenu,
   t,
 }: PeerTableRowProps) {
   const peer = prepared.peer;
@@ -198,6 +214,16 @@ const PeerTableRow = memo(function PeerTableRow({
       onClick={() => {
         onPeerClick(peer.destination_hash);
       }}
+      onContextMenu={
+        transferMenuEnabled
+          ? (e) => {
+              e.preventDefault();
+              // Anchor at the name cell so the menu appears where the user right-clicked.
+              const anchor = e.currentTarget.querySelector('button') ?? e.currentTarget;
+              onOpenTransferMenu(anchor, peer);
+            }
+          : undefined
+      }
     >
       <td className="max-w-[10rem] truncate py-2 pr-2 pl-2 font-mono" title={peer.destination_hash}>
         <span className="inline-flex items-center gap-1.5">
@@ -215,6 +241,17 @@ const PeerTableRow = memo(function PeerTableRow({
               e.stopPropagation();
               onPeerClick(peer.destination_hash);
             }}
+            onKeyDown={
+              transferMenuEnabled
+                ? (e) => {
+                    if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenTransferMenu(e.currentTarget, peer);
+                    }
+                  }
+                : undefined
+            }
           >
             {displayLabel}
           </button>
@@ -322,7 +359,7 @@ function buildSourcePeerRows(
   }
   if (activeTab === 'contacts') {
     let rows = [...contacts.values()];
-    if (selectedGroupId != null && groupMemberIds?.size) {
+    if (selectedGroupId != null && groupMemberIds != null) {
       rows = rows.filter((c) => groupMemberIds.has(reticulumHashToNodeId(c.destination_hash)));
     }
     return rows;
@@ -330,7 +367,7 @@ function buildSourcePeerRows(
   return [...peers.values()];
 }
 
-export default function ReticulumPeerListPanel({
+function ReticulumPeerListPanel({
   isConnected,
   onPeerClick,
   selectedPeerHash = null,
@@ -347,28 +384,39 @@ export default function ReticulumPeerListPanel({
   contactGroupsEnabled = false,
   hasLxstVoice = false,
   hasLrgpGames = false,
+  isActive = true,
 }: ReticulumPeerListPanelProps) {
   const { t } = useTranslation();
   const { addToast } = useToast();
-  // Re-render when identity activity updates so Chat can enable after LXMF announce.
-  useReticulumIdentityActivityStore((s) => s.byDestination);
-  const peersRevision = useReticulumPeerStore((s) => s.peersRevision);
-  const peersSize = useReticulumPeerStore((s) => s.peers.size);
-  const contacts = useReticulumPeerStore((s) => s.contacts);
-  const history = useReticulumPeerStore((s) => s.history);
-  const peerAppearanceByHash = useReticulumPeerStore((s) => s.peerAppearanceByHash);
+  // Gate high-churn store subscriptions while parked off-tab / off-protocol so background
+  // announces do not re-render a hidden peer list.
+  useReticulumIdentityActivityStore((s) => (isActive ? s.byDestination : null));
+  const peersRevision = useReticulumPeerStore((s) => (isActive ? s.peersRevision : -1));
+  const peersSize = useReticulumPeerStore((s) => (isActive ? s.peers.size : 0));
+  const contacts = useReticulumPeerStore((s) => (isActive ? s.contacts : EMPTY_CONTACTS_MAP));
+  const history = useReticulumPeerStore((s) => (isActive ? s.history : EMPTY_CONTACTS_MAP));
+  const peerAppearanceByHash = useReticulumPeerStore((s) =>
+    isActive ? s.peerAppearanceByHash : EMPTY_APPEARANCES_MAP,
+  );
   const isContact = useReticulumPeerStore((s) => s.isContact);
-  const nomadNodes = useNomadNetworkStore((s) => s.nodes);
+  const nomadNodes = useNomadNetworkStore((s) => (isActive ? s.nodes : EMPTY_NOMAD_NODES_MAP));
+  const { openMenu: openTransferMenuRaw, menu: transferMenu } = useReticulumPeerTransferMenu();
+  // Peer rows belong to the Reticulum panel; resolve its identity once per render.
+  const reticulumIdentityId = getIdentityIdForProtocol('reticulum') ?? null;
 
   const handleToggleFavorite = useCallback(
     async (peer: ReticulumPeer) => {
       const nodeId = peerHashToNodeNum(peer.destination_hash);
       const nextFavorited = !peer.favorited;
-      if (onToggleFavorite) {
-        await onToggleFavorite(nodeId, nextFavorited);
-        return;
+      try {
+        if (onToggleFavorite) {
+          await onToggleFavorite(nodeId, nextFavorited);
+          return;
+        }
+        await useReticulumPeerStore.getState().toggleFavorite(peer.destination_hash, nextFavorited);
+      } catch (e) {
+        console.warn('mcL1656 [ReticulumPeerListPanel] toggle favorite ' + errLikeToLogString(e));
       }
-      await useReticulumPeerStore.getState().toggleFavorite(peer.destination_hash, nextFavorited);
     },
     [onToggleFavorite],
   );
@@ -391,11 +439,14 @@ export default function ReticulumPeerListPanel({
   const sortedRowsPrepGenRef = useRef(0);
 
   useEffect(() => {
+    if (!isActive) return;
     let cancelled = false;
-    void (async () => {
+    let loadSeq = 0;
+    const loadVerifiedHashes = async () => {
+      const seq = ++loadSeq;
       try {
         const rows = await window.electronAPI.db.getReticulumDestinations();
-        if (cancelled) return;
+        if (cancelled || seq !== loadSeq) return;
         const next = new Set<string>();
         for (const row of rows) {
           const r = row as {
@@ -417,11 +468,16 @@ export default function ReticulumPeerListPanel({
             errLikeToLogString(err),
         );
       }
-    })();
+    };
+    void loadVerifiedHashes();
+    const unsubscribe = subscribeReticulumDestinationVerificationChanged(() => {
+      void loadVerifiedHashes();
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
-  }, [peersRevision, contacts, history]);
+  }, [isActive]);
 
   const runForcedRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -463,11 +519,11 @@ export default function ReticulumPeerListPanel({
   }, [searchQuery]);
 
   useEffect(() => {
-    if (!isConnected) return;
+    if (!isActive || !isConnected) return;
     // Runtime already keeps the store warm via connect/poll/patches — avoid a live dump on open.
     if (useReticulumPeerStore.getState().peers.size > 0) return;
     void runSoftRefresh();
-  }, [isConnected, runSoftRefresh]);
+  }, [isActive, isConnected, runSoftRefresh]);
 
   const resolvePeerLabel = useCallback(
     (peer: ReticulumPeer) => {
@@ -478,7 +534,24 @@ export default function ReticulumPeerListPanel({
     [contactNodes, nomadNodes],
   );
 
+  const openTransferMenu = useCallback(
+    (anchor: HTMLElement, peer: ReticulumPeer) => {
+      // The menu keys saved addresses and chat shares by LXMF delivery hash. A destination with
+      // no resolvable LXMF aspect (missing_lxmf / invalid) must not fall back to its raw path
+      // hash — opening it would offer a transfer that can never resolve an rncp destination.
+      const resolved = resolveReticulumChatLxmfDestination(peer.destination_hash);
+      if (resolved.status !== 'ok') return;
+      openTransferMenuRaw(anchor, {
+        lxmfHash: resolved.hash,
+        label: resolvePeerLabel(peer),
+        identityId: reticulumIdentityId,
+      });
+    },
+    [openTransferMenuRaw, resolvePeerLabel, reticulumIdentityId],
+  );
+
   useEffect(() => {
+    if (!isActive) return;
     const gen = ++sortedRowsPrepGenRef.current;
     const run = () => {
       if (gen !== sortedRowsPrepGenRef.current) return;
@@ -529,6 +602,7 @@ export default function ReticulumPeerListPanel({
     history,
     debouncedSearchQuery,
     groupMemberIds,
+    isActive,
     peersRevision,
     peersSize,
     resolvePeerLabel,
@@ -547,6 +621,22 @@ export default function ReticulumPeerListPanel({
   });
   const virtualRows = rowVirtualizer.getVirtualItems();
   // Never fall back to mounting the full list while virtualizing (would hang at ~6k rows).
+  const hopValues = useMemo(
+    () => sortedRows.map((row) => row.hops).filter((hops) => hops >= 0),
+    [sortedRows],
+  );
+  const pathMediumLabels = useMemo(() => {
+    const labels: string[] = [];
+    for (const row of sortedRows) {
+      // Match hop histogram: only peers with a known hop count contribute to the medium pie.
+      if (row.hops < 0) continue;
+      const iface = row.peer.interface?.trim();
+      if (!iface) continue;
+      labels.push(formatReticulumViaBadgeLabel(classifyReticulumVia(iface)));
+    }
+    return labels;
+  }, [sortedRows]);
+
   const rowsForRender = shouldVirtualize
     ? virtualRows
     : sortedRows.map((row, index) => ({
@@ -820,339 +910,355 @@ export default function ReticulumPeerListPanel({
   );
 
   return (
-    <div data-panel-anchor="Nodes" className="flex h-full min-h-0 flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        {/* The count changes with the tab and the search, so it sits after the tab control, which
+    <ListWithInsights
+      detailPaneOpen={selectedPeerHash != null}
+      insights={<PeerHopsInsights hops={hopValues} mediums={pathMediumLabels} />}
+      list={
+        <div data-panel-anchor="Nodes" className="flex h-full min-h-0 flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            {/* The count changes with the tab and the search, so it sits after the tab control, which
             then never moves. */}
-        <h2 className="text-ink-200 text-base font-semibold">{t('peerListPanel.heading')}</h2>
-        <SegmentedControl
-          aria-label={t('peerListPanel.heading')}
-          value={activeTab}
-          onChange={(tab) => {
-            setActiveTab(tab);
-            if (tab === 'history') {
-              setSortKey('lastSeen');
-              setSortDir('desc');
-            }
-          }}
-          options={[
-            { value: 'peers', label: t('peerListPanel.tabPeers') },
-            { value: 'history', label: t('peerListPanel.tabHistory') },
-            { value: 'contacts', label: t('peerListPanel.tabContacts') },
-            { value: 'favorites', label: t('peerListPanel.tabFavorites') },
-          ]}
-        />
-        <span data-list-count="" className="text-muted font-mono text-sm">
-          ({sortedRows.length})
-        </span>
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            size="sm"
-            disabled={!isConnected || refreshing}
-            onClick={() => {
-              void runForcedRefresh();
-            }}
-            aria-label={t('common.refresh')}
-            icon={
-              <RefreshCw
-                className={`${ICON_SM_PLUS} ${refreshing ? 'animate-spin' : ''}`}
-                aria-hidden
-                size={14}
-              />
-            }
-          >
-            {t('common.refresh')}
-          </Button>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative w-full max-w-[18rem] min-w-[10rem] flex-1">
-          <Search
-            aria-hidden
-            className={`${ICON_MD} text-muted pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2`}
-            size={16}
-          />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-            }}
-            placeholder={t('peerListPanel.searchPlaceholder')}
-            aria-label={t('peerListPanel.searchAria')}
-            className={`${INPUT_CLASS} pl-8`}
-          />
-        </div>
-        {contactGroupsEnabled && activeTab === 'contacts' && onGroupChange ? (
-          <>
-            <div className="w-48">
-              <select
-                value={selectedGroupId ?? ''}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  onGroupChange(v ? Number(v) : null);
-                }}
-                className={SELECT_CLASS}
-                aria-label={t('peerListPanel.groupFilterAria')}
-              >
-                <option value="">{t('peerListPanel.allGroups')}</option>
-                {groups.map((g) => (
-                  <option key={g.group_id} value={g.group_id}>
-                    {g.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {onManageGroups ? (
-              <Button variant="ghost" size="sm" onClick={onManageGroups}>
-                {t('peerListPanel.manageGroups')}
-              </Button>
-            ) : null}
-          </>
-        ) : null}
-      </div>
-
-      {activeTab === 'peers' ? (
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex max-w-3xl min-w-0 flex-wrap items-center gap-2">
-            <div className="min-w-0 flex-1">
-              <input
-                type="text"
-                value={lookupInput}
-                onChange={(e) => {
-                  setLookupInput(e.target.value);
-                  if (lookupError) setLookupError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void lookupByHash();
-                  }
-                }}
-                placeholder={t('peerListPanel.lookupPlaceholder')}
-                aria-label={t('peerListPanel.lookupAria')}
-                aria-invalid={lookupError != null}
-                disabled={!isConnected || lookupBusy}
-                className={`${INPUT_CLASS} font-mono`}
-              />
-            </div>
-            <Button
-              size="sm"
-              disabled={!isConnected || lookupBusy || !lookupInput.trim()}
-              onClick={() => {
-                void lookupByHash();
+            <h2 className="text-ink-200 text-base font-semibold">{t('peerListPanel.heading')}</h2>
+            <SegmentedControl
+              aria-label={t('peerListPanel.heading')}
+              value={activeTab}
+              onChange={(tab) => {
+                setActiveTab(tab);
+                if (tab === 'history') {
+                  setSortKey('lastSeen');
+                  setSortDir('desc');
+                }
               }}
-              aria-label={t('peerListPanel.lookupSubmitAria')}
-            >
-              {t('peerListPanel.lookupSubmit')}
-            </Button>
-          </div>
-          <p className="text-muted text-xs">{t('peerListPanel.lookupHint')}</p>
-          {lookupError ? (
-            <p className="text-xs text-red-400" role="alert">
-              {lookupError}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-
-      <div
-        ref={tableScrollRef}
-        className="bg-deep-black border-ink-800 min-h-0 flex-1 overflow-auto rounded-xl border"
-      >
-        <table className="w-full min-w-160 text-left text-xs">
-          <thead className="bg-deep-black sticky top-0 z-10">
-            <tr className="text-muted border-ink-800 border-b">
-              <th className="py-2 pr-2 pl-2" aria-sort={ariaSortValue('name')}>
-                <button
-                  type="button"
-                  className="hover:text-ink-200"
-                  aria-label={t('peerListPanel.colName')}
-                  onClick={() => {
-                    toggleSort('name');
-                  }}
-                >
-                  {t('peerListPanel.colName')}
-                  <SortIndicator direction={sortDirection('name')} />
-                </button>
-              </th>
-              {activeTab === 'peers' ? (
-                <>
-                  <th className="py-2 pr-2">{t('peerListPanel.colContact')}</th>
-                  <th className="py-2 pr-2" aria-sort={ariaSortValue('hops')}>
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      aria-label={t('connectionPanel.reticulumPeers.hops')}
-                      onClick={() => {
-                        toggleSort('hops');
-                      }}
-                    >
-                      {t('connectionPanel.reticulumPeers.hops')}
-                      <SortIndicator direction={sortDirection('hops')} />
-                    </button>
-                  </th>
-                  <th className="py-2 pr-2" aria-sort={ariaSortValue('lastSeen')}>
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      aria-label={t('peerListPanel.colLastSeen')}
-                      onClick={() => {
-                        toggleSort('lastSeen');
-                      }}
-                    >
-                      {t('peerListPanel.colLastSeen')}
-                      <SortIndicator direction={sortDirection('lastSeen')} />
-                    </button>
-                  </th>
-                  <th
-                    className="hidden py-2 pr-2 sm:table-cell"
-                    aria-sort={ariaSortValue('interface')}
-                  >
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      aria-label={t('peerListPanel.colInterface')}
-                      onClick={() => {
-                        toggleSort('interface');
-                      }}
-                    >
-                      {t('peerListPanel.colInterface')}
-                      <SortIndicator direction={sortDirection('interface')} />
-                    </button>
-                  </th>
-                </>
-              ) : (
-                <>
-                  <th className="py-2 pr-2" aria-sort={ariaSortValue('lastSeen')}>
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      aria-label={t('peerListPanel.colLastHeard')}
-                      onClick={() => {
-                        toggleSort('lastSeen');
-                      }}
-                    >
-                      {t('peerListPanel.colLastHeard')}
-                      <SortIndicator direction={sortDirection('lastSeen')} />
-                    </button>
-                  </th>
-                  <th className="py-2 pr-2" aria-sort={ariaSortValue('hops')}>
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      aria-label={t('connectionPanel.reticulumPeers.hops')}
-                      onClick={() => {
-                        toggleSort('hops');
-                      }}
-                    >
-                      {t('connectionPanel.reticulumPeers.hops')}
-                      <SortIndicator direction={sortDirection('hops')} />
-                    </button>
-                  </th>
-                  <th className="py-2 pr-2" aria-sort={ariaSortValue('favorite')}>
-                    <button
-                      type="button"
-                      className="hover:text-ink-200"
-                      onClick={() => {
-                        toggleSort('favorite');
-                      }}
-                      aria-label={t('peerListPanel.colFavorite')}
-                    >
-                      <Star aria-hidden className="inline h-3.5 w-3.5 align-[-2px]" />
-                      <SortIndicator direction={sortDirection('favorite')} />
-                    </button>
-                  </th>
-                </>
-              )}
-              <th className="py-2 pr-2">{t('connectionPanel.reticulumPeers.actions')}</th>
-              <th className="py-2 pr-2">{t('peerListPanel.colDiagnostics')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shouldVirtualize && virtualRows.length > 0 ? (
-              <tr>
-                <td colSpan={tableColSpan} style={{ height: virtualRows[0]?.start ?? 0 }} />
-              </tr>
-            ) : null}
-            {sortedRows.length === 0 ? (
-              <tr>
-                <td colSpan={tableColSpan} className="text-muted px-2 py-8 text-center text-sm">
-                  {t(emptyKey)}
-                </td>
-              </tr>
-            ) : shouldVirtualize && virtualRows.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={tableColSpan}
-                  style={{
-                    height:
-                      rowVirtualizer.getTotalSize() ||
-                      sortedRows.length * RETICULUM_PEER_ROW_HEIGHT_PX,
-                  }}
-                />
-              </tr>
-            ) : (
-              rowsForRender.map((virtualRow) => {
-                const prepared = sortedRows[virtualRow.index];
-                if (!prepared) return null;
-                const peer = prepared.peer;
-                const busy = actionBusyHash === peer.destination_hash;
-                const iconMeta = peerAppearanceByHash.get(peer.destination_hash.toLowerCase());
-                const contacted = isContact(peer.destination_hash);
-                const verified = verifiedHashes.has(peer.destination_hash.toLowerCase());
-                const displayLabel =
-                  activeTab === 'peers' ? resolvePeerLabel(peer) : prepared.label;
-                return (
-                  <PeerTableRow
-                    key={peer.destination_hash}
-                    prepared={prepared}
-                    activeTab={activeTab}
-                    busy={busy}
-                    contacted={contacted}
-                    verified={verified}
-                    iconName={iconMeta?.icon_name}
-                    iconColor={iconMeta?.icon_color}
-                    displayLabel={displayLabel}
-                    selected={peer.destination_hash === selectedPeerHash}
-                    formatPeerActivity={formatPeerActivity}
-                    onPeerClick={onPeerClick}
-                    onToggleFavorite={(p) => {
-                      void handleToggleFavorite(p);
-                    }}
-                    renderActionButtons={renderActionButtons}
-                    renderDiagnosticButtons={renderDiagnosticButtons}
-                    t={t}
+              options={[
+                { value: 'peers', label: t('peerListPanel.tabPeers') },
+                { value: 'history', label: t('peerListPanel.tabHistory') },
+                { value: 'contacts', label: t('peerListPanel.tabContacts') },
+                { value: 'favorites', label: t('peerListPanel.tabFavorites') },
+              ]}
+            />
+            <span data-list-count="" className="text-muted font-mono text-sm">
+              ({sortedRows.length})
+            </span>
+            <div className="ml-auto flex items-center gap-2">
+              <ListInsightsToggle />
+              <Button
+                size="sm"
+                disabled={!isConnected || refreshing}
+                onClick={() => {
+                  void runForcedRefresh();
+                }}
+                aria-label={t('common.refresh')}
+                icon={
+                  <RefreshCw
+                    className={`${ICON_SM_PLUS} ${refreshing ? 'animate-spin' : ''}`}
+                    aria-hidden
+                    size={14}
                   />
-                );
-              })
-            )}
-            {shouldVirtualize && virtualRows.length > 0 ? (
-              <tr>
-                <td
-                  colSpan={tableColSpan}
-                  style={{
-                    height:
-                      rowVirtualizer.getTotalSize() -
-                      (virtualRows[virtualRows.length - 1]?.end ?? 0),
-                  }}
-                />
-              </tr>
-            ) : null}
-          </tbody>
-        </table>
-      </div>
+                }
+              >
+                {t('common.refresh')}
+              </Button>
+            </div>
+          </div>
 
-      {pathsDetailHash ? (
-        <ReticulumPeerPathsDetail
-          key={pathsDetailHash}
-          destinationHash={pathsDetailHash}
-          onClose={() => {
-            setPathsDetailHash(null);
-          }}
-        />
-      ) : null}
-    </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full max-w-[18rem] min-w-[10rem] flex-1">
+              <Search
+                aria-hidden
+                className={`${ICON_MD} text-muted pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2`}
+                size={16}
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                }}
+                placeholder={t('peerListPanel.searchPlaceholder')}
+                aria-label={t('peerListPanel.searchAria')}
+                className={`${INPUT_CLASS} pl-8`}
+              />
+            </div>
+            {contactGroupsEnabled && activeTab === 'contacts' && onGroupChange ? (
+              <>
+                <div className="w-48">
+                  <select
+                    value={selectedGroupId ?? ''}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      onGroupChange(v ? Number(v) : null);
+                    }}
+                    className={SELECT_CLASS}
+                    aria-label={t('peerListPanel.groupFilterAria')}
+                  >
+                    <option value="">{t('peerListPanel.allGroups')}</option>
+                    {groups.map((g) => (
+                      <option key={g.group_id} value={g.group_id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {onManageGroups ? (
+                  <Button variant="ghost" size="sm" onClick={onManageGroups}>
+                    {t('peerListPanel.manageGroups')}
+                  </Button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+
+          {activeTab === 'peers' ? (
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <div className="flex max-w-3xl min-w-0 flex-wrap items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <input
+                    type="text"
+                    value={lookupInput}
+                    onChange={(e) => {
+                      setLookupInput(e.target.value);
+                      if (lookupError) setLookupError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void lookupByHash();
+                      }
+                    }}
+                    placeholder={t('peerListPanel.lookupPlaceholder')}
+                    aria-label={t('peerListPanel.lookupAria')}
+                    aria-invalid={lookupError != null}
+                    disabled={!isConnected || lookupBusy}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  disabled={!isConnected || lookupBusy || !lookupInput.trim()}
+                  onClick={() => {
+                    void lookupByHash();
+                  }}
+                  aria-label={t('peerListPanel.lookupSubmitAria')}
+                >
+                  {t('peerListPanel.lookupSubmit')}
+                </Button>
+              </div>
+              <p className="text-muted text-xs">{t('peerListPanel.lookupHint')}</p>
+              {lookupError ? (
+                <p className="text-xs text-red-400" role="alert">
+                  {lookupError}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div
+            ref={tableScrollRef}
+            className="bg-deep-black border-ink-800 min-h-0 flex-1 overflow-auto rounded-xl border"
+          >
+            <table className="w-full min-w-160 text-left text-xs">
+              <thead className="bg-deep-black sticky top-0 z-10">
+                <tr className="text-muted border-ink-800 border-b">
+                  <th className="py-2 pr-2 pl-2" aria-sort={ariaSortValue('name')}>
+                    <button
+                      type="button"
+                      className="hover:text-ink-200"
+                      aria-label={t('peerListPanel.colName')}
+                      onClick={() => {
+                        toggleSort('name');
+                      }}
+                    >
+                      {t('peerListPanel.colName')}
+                      <SortIndicator direction={sortDirection('name')} />
+                    </button>
+                  </th>
+                  {activeTab === 'peers' ? (
+                    <>
+                      <th className="py-2 pr-2">{t('peerListPanel.colContact')}</th>
+                      <th className="py-2 pr-2" aria-sort={ariaSortValue('hops')}>
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          aria-label={t('connectionPanel.reticulumPeers.hops')}
+                          onClick={() => {
+                            toggleSort('hops');
+                          }}
+                        >
+                          {t('connectionPanel.reticulumPeers.hops')}
+                          <SortIndicator direction={sortDirection('hops')} />
+                        </button>
+                      </th>
+                      <th className="py-2 pr-2" aria-sort={ariaSortValue('lastSeen')}>
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          aria-label={t('peerListPanel.colLastSeen')}
+                          onClick={() => {
+                            toggleSort('lastSeen');
+                          }}
+                        >
+                          {t('peerListPanel.colLastSeen')}
+                          <SortIndicator direction={sortDirection('lastSeen')} />
+                        </button>
+                      </th>
+                      <th
+                        className="hidden py-2 pr-2 sm:table-cell"
+                        aria-sort={ariaSortValue('interface')}
+                      >
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          aria-label={t('peerListPanel.colInterface')}
+                          onClick={() => {
+                            toggleSort('interface');
+                          }}
+                        >
+                          {t('peerListPanel.colInterface')}
+                          <SortIndicator direction={sortDirection('interface')} />
+                        </button>
+                      </th>
+                    </>
+                  ) : (
+                    <>
+                      <th className="py-2 pr-2" aria-sort={ariaSortValue('lastSeen')}>
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          aria-label={t('peerListPanel.colLastHeard')}
+                          onClick={() => {
+                            toggleSort('lastSeen');
+                          }}
+                        >
+                          {t('peerListPanel.colLastHeard')}
+                          <SortIndicator direction={sortDirection('lastSeen')} />
+                        </button>
+                      </th>
+                      <th className="py-2 pr-2" aria-sort={ariaSortValue('hops')}>
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          aria-label={t('connectionPanel.reticulumPeers.hops')}
+                          onClick={() => {
+                            toggleSort('hops');
+                          }}
+                        >
+                          {t('connectionPanel.reticulumPeers.hops')}
+                          <SortIndicator direction={sortDirection('hops')} />
+                        </button>
+                      </th>
+                      <th className="py-2 pr-2" aria-sort={ariaSortValue('favorite')}>
+                        <button
+                          type="button"
+                          className="hover:text-ink-200"
+                          onClick={() => {
+                            toggleSort('favorite');
+                          }}
+                          aria-label={t('peerListPanel.colFavorite')}
+                        >
+                          <Star aria-hidden className="inline h-3.5 w-3.5 align-[-2px]" />
+                          <SortIndicator direction={sortDirection('favorite')} />
+                        </button>
+                      </th>
+                    </>
+                  )}
+                  <th className="py-2 pr-2">{t('connectionPanel.reticulumPeers.actions')}</th>
+                  <th className="py-2 pr-2">{t('peerListPanel.colDiagnostics')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shouldVirtualize && virtualRows.length > 0 ? (
+                  <tr>
+                    <td colSpan={tableColSpan} style={{ height: virtualRows[0]?.start ?? 0 }} />
+                  </tr>
+                ) : null}
+                {sortedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={tableColSpan} className="text-muted px-2 py-8 text-center text-sm">
+                      {t(emptyKey)}
+                    </td>
+                  </tr>
+                ) : shouldVirtualize && virtualRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={tableColSpan}
+                      style={{
+                        height:
+                          rowVirtualizer.getTotalSize() ||
+                          sortedRows.length * RETICULUM_PEER_ROW_HEIGHT_PX,
+                      }}
+                    />
+                  </tr>
+                ) : (
+                  rowsForRender.map((virtualRow) => {
+                    const prepared = sortedRows[virtualRow.index];
+                    if (!prepared) return null;
+                    const peer = prepared.peer;
+                    const busy = actionBusyHash === peer.destination_hash;
+                    const iconMeta = peerAppearanceByHash.get(peer.destination_hash.toLowerCase());
+                    const contacted = isContact(peer.destination_hash);
+                    const verified = verifiedHashes.has(peer.destination_hash.toLowerCase());
+                    const displayLabel =
+                      activeTab === 'peers' ? resolvePeerLabel(peer) : prepared.label;
+                    return (
+                      <PeerTableRow
+                        key={peer.destination_hash}
+                        prepared={prepared}
+                        activeTab={activeTab}
+                        busy={busy}
+                        contacted={contacted}
+                        verified={verified}
+                        iconName={iconMeta?.icon_name}
+                        iconColor={iconMeta?.icon_color}
+                        displayLabel={displayLabel}
+                        selected={peer.destination_hash === selectedPeerHash}
+                        formatPeerActivity={formatPeerActivity}
+                        onPeerClick={onPeerClick}
+                        onToggleFavorite={(p) => {
+                          void handleToggleFavorite(p);
+                        }}
+                        renderActionButtons={renderActionButtons}
+                        renderDiagnosticButtons={renderDiagnosticButtons}
+                        transferMenuEnabled={canOfferReticulumTransfer({
+                          surface: 'peer-list',
+                          isContact: contacted,
+                          isFavorite: Boolean(peer.favorited),
+                        })}
+                        onOpenTransferMenu={openTransferMenu}
+                        t={t}
+                      />
+                    );
+                  })
+                )}
+                {shouldVirtualize && virtualRows.length > 0 ? (
+                  <tr>
+                    <td
+                      colSpan={tableColSpan}
+                      style={{
+                        height:
+                          rowVirtualizer.getTotalSize() -
+                          (virtualRows[virtualRows.length - 1]?.end ?? 0),
+                      }}
+                    />
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+
+          {pathsDetailHash ? (
+            <ReticulumPeerPathsDetail
+              key={pathsDetailHash}
+              destinationHash={pathsDetailHash}
+              onClose={() => {
+                setPathsDetailHash(null);
+              }}
+            />
+          ) : null}
+          {transferMenu}
+        </div>
+      }
+    />
   );
 }
+
+export default memo(ReticulumPeerListPanel);

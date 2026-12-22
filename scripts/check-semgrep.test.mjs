@@ -5,6 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import {
+  buildCommunityRuleArgs,
+  buildCustomRuleArgs,
+  EXCLUDED_COMMUNITY_RULES,
+} from './check-semgrep.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK_SEMGREP = path.join(ROOT, 'scripts/check-semgrep.mjs');
 const SEMGREP_YML = path.join(ROOT, '.semgrep.yml');
@@ -28,7 +34,8 @@ describe('check:semgrep gate', () => {
     expect(ignore.status).toBe(1);
 
     const gitignore = fs.readFileSync(GITIGNORE, 'utf8');
-    expect(gitignore).not.toMatch(/semgrep/i);
+    // Ignore the policy file itself, but a nested fixtures-run directory is fine.
+    expect(gitignore).not.toMatch(/^\.?semgrep/m);
   });
 
   it('documents false-positive remediation in the wrapper and policy file', () => {
@@ -75,11 +82,32 @@ describe('check:semgrep gate', () => {
     expect(wrapper).toMatch(/--config',\s*'p\/javascript'/);
     expect(wrapper).toMatch(/--config',\s*'p\/nodejs'/);
     expect(wrapper).toMatch(/--config',\s*'p\/security-audit'/);
+    expect(wrapper).toMatch(/--config',\s*'p\/rust'/);
     expect(wrapper).toMatch(/--config',\s*'\.semgrep\.yml'/);
     const policy = fs.readFileSync(SEMGREP_YML, 'utf8');
     expect(policy).toMatch(/mesh-client-aes-gcm-auth-tag-length/);
     expect(policy).toMatch(/mesh-client-electron-node-integration-true/);
     expect(policy).toMatch(/mesh-client-no-weak-hash/);
     expect(policy).toMatch(/mesh-client-main-no-math-random/);
+  });
+
+  it('runs .semgrep.yml independently with --timeout-threshold 0 and excludes server-framework rules', () => {
+    const customArgs = buildCustomRuleArgs();
+    expect(customArgs).toContain('.semgrep.yml');
+    expect(customArgs).toContain('--timeout-threshold');
+    expect(customArgs[customArgs.indexOf('--timeout-threshold') + 1]).toBe('0');
+    expect(customArgs).toContain('--exclude=scripts/semgrep-tests');
+
+    const communityArgs = buildCommunityRuleArgs(true);
+    expect(communityArgs).toContain('--timeout-threshold');
+    expect(communityArgs[communityArgs.indexOf('--timeout-threshold') + 1]).toBe('0');
+    expect(communityArgs).toContain('--exclude=scripts/semgrep-tests');
+    expect(EXCLUDED_COMMUNITY_RULES).toContain(
+      'javascript.express.express-fs-filename.express-fs-filename',
+    );
+    expect(EXCLUDED_COMMUNITY_RULES).toContain('javascript.koa.net.got-url-koa.got-url-koa');
+    expect(communityArgs).toContain('--exclude-rule');
+    expect(communityArgs).toContain('reticulum-sidecar/target');
+    expect(communityArgs).toContain('.rsstack');
   });
 });

@@ -10,7 +10,7 @@ import type { MeshtasticLinkKeeperDeps } from './linkKeeper';
 import { meshtasticLinkKeeperDeps } from './linkKeeperDeps';
 import { MESHCORE_LINK_TARGET_SETTING } from './linkTargetStore';
 
-type SerialOpener = (portId: string, baudRate: number) => Promise<void>;
+export type SerialOpener = (portId: string, baudRate: number) => Promise<void>;
 
 export function mainMeshtasticLinkKeeperDeps(
   connectSerial?: SerialOpener,

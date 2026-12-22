@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import type { TFunction } from 'i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MESHCORE_SETUP_ABORT_MESSAGE } from './bleConnectErrors';
@@ -11,8 +10,9 @@ import {
   humanizeSerialError,
   isMeshtasticLocalAddress,
 } from './connectionPanelErrorHumanize';
+import type { Translate } from './translateTypes';
 
-function mockT(): TFunction {
+function mockT(): Translate {
   return ((key: string, opts?: Record<string, unknown>) => {
     if (key === 'connectionPanel.humanize.prefixedHint' && opts) {
       return `${opts.message as string} — ${opts.hint as string}`;
@@ -21,7 +21,17 @@ function mockT(): TFunction {
       return `${key}:${opts.message as string}`;
     }
     return key;
-  }) as TFunction;
+  }) as unknown as Translate;
+}
+
+/** Marks every key it translates, so a raw key passed through untranslated is visible. */
+function markT(): Translate {
+  return ((key: string, opts?: Record<string, unknown>) => {
+    if (key === 'connectionPanel.humanize.prefixedHint' && opts) {
+      return `${opts.message as string} — ${opts.hint as string}`;
+    }
+    return `T(${key})`;
+  }) as unknown as Translate;
 }
 
 function mockPlatform(platform: 'linux' | 'darwin' | 'win32'): void {
@@ -104,6 +114,23 @@ describe('humanizeSerialError', () => {
   it('returns raw message when no pattern matches', () => {
     mockPlatform('linux');
     expect(humanizeSerialError(new Error('unknown serial fault'), t)).toBe('unknown serial fault');
+  });
+
+  it.each(['win32', 'darwin', 'linux'] as const)(
+    'adds the USB firmware hint when a MeshCore radio does not answer on %s',
+    (platform) => {
+      mockPlatform(platform);
+      expect(humanizeSerialError(new Error('meshcore.errors.serialNoAnswer'), markT())).toBe(
+        'T(meshcore.errors.serialNoAnswer) — T(connectionPanel.humanize.serial.meshcoreUsbFirmwareHint)',
+      );
+    },
+  );
+
+  it('translates other MeshCore error keys instead of showing them raw', () => {
+    mockPlatform('darwin');
+    expect(humanizeSerialError(new Error('meshcore.errors.connectionFailed'), markT())).toBe(
+      'T(meshcore.errors.connectionFailed)',
+    );
   });
 
   it('uses in-app hold hint when another protocol still holds serial', () => {
@@ -198,6 +225,13 @@ describe('humanizeHttpError', () => {
     mockPlatform('linux');
     const mdnsNonWin = humanizeHttpError('meshtastic.local', new Error('weird failure'), t);
     expect(mdnsNonWin).toContain('suffixMdnsNonWindows');
+  });
+
+  it('translates MeshCore error keys from a TCP connect instead of showing them raw', () => {
+    mockPlatform('darwin');
+    expect(
+      humanizeHttpError('192.168.1.10', new Error('meshcore.errors.connectionFailed'), markT()),
+    ).toBe('T(meshcore.errors.connectionFailed)');
   });
 
   it('returns raw message for private-IP non-timeout errors (no Bonjour suffix)', () => {

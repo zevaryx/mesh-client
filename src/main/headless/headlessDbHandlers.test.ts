@@ -10,13 +10,21 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import {
+  OFFLINE_MESHCORE_IDENTITY_ID,
+  OFFLINE_MESHTASTIC_IDENTITY_ID,
+} from '../../shared/offlineProtocolIdentityIds';
+
 vi.mock('electron', async () => import('./electronShim'));
 
 const { configureHeadlessApp, ipcMain } = await import('./electronShim');
 const { HEADLESS_SENDER_URL, headlessIpcRegistry } = await import('./ipcRegistry');
 const { closeDatabase, initDatabase } = await import('../database');
+const { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } =
+  await import('../db-ipc-lifecycle');
 const { registerMeshtasticDbIpcHandlers } = await import('../ipc/db-meshtastic-handlers');
-const { registerMeshcoreDbIpcHandlers } = await import('../ipc/db-meshcore-handlers');
+const { registerIdentityHydrationIpc, registerMeshcoreDbIpcHandlers } =
+  await import('../ipc/db-meshcore-handlers');
 const { registerChatOutboxIpcHandlers } = await import('../ipc/chat-outbox-handlers');
 const { registerReticulumDbIpcHandlers } = await import('../ipc/reticulum-db-handlers');
 const { registerRrcDbIpcHandlers } = await import('../ipc/rrc-db-handlers');
@@ -43,16 +51,23 @@ describe('headless db:* handlers', () => {
     configureHeadlessApp({ dataDir, version: '0.0.0-test' });
     initDatabase();
     registerMeshtasticDbIpcHandlers();
-    await registerMeshcoreDbIpcHandlers();
+    registerMeshcoreDbIpcHandlers();
+    await registerIdentityHydrationIpc();
     registerChatOutboxIpcHandlers();
-    // The pre-existing modules take ipcMain injected; the shim's ipcMain is the registry.
-    const injected = { ipcMain } as unknown as Parameters<typeof registerRrcDbIpcHandlers>[0];
-    registerReticulumDbIpcHandlers(injected);
-    registerRrcDbIpcHandlers(injected);
-    registerEnvironmentTelemetryIpcHandlers({
+    // These modules take main's guard and database lifecycle injected, as on the desktop.
+    const deps = {
       ipcMain,
       assertIpcSender,
-    } as unknown as Parameters<typeof registerEnvironmentTelemetryIpcHandlers>[0]);
+      getDbForIpc,
+      finishDbIpcHandler,
+      finishDbIpcReadHandler,
+    };
+    const injected = deps as unknown as Parameters<typeof registerRrcDbIpcHandlers>[0] &
+      Parameters<typeof registerReticulumDbIpcHandlers>[0] &
+      Parameters<typeof registerEnvironmentTelemetryIpcHandlers>[0];
+    registerReticulumDbIpcHandlers(injected);
+    registerRrcDbIpcHandlers(injected);
+    registerEnvironmentTelemetryIpcHandlers(injected);
   });
 
   afterAll(() => {
@@ -89,12 +104,15 @@ describe('headless db:* handlers', () => {
 
     await invoke('db:saveMessage', {
       sender_id: 0x1234,
+      identity_id: OFFLINE_MESHTASTIC_IDENTITY_ID,
       sender_name: 'Base',
       payload: 'hello mesh',
       channel: 0,
       timestamp: 1_700_000_000_000,
     });
-    const messages = (await invoke('db:getMessages', 0)) as { payload: string }[];
+    const messages = (await invoke('db:getMessages', OFFLINE_MESHTASTIC_IDENTITY_ID, 0)) as {
+      payload: string;
+    }[];
     expect(messages.map((m) => m.payload)).toEqual(['hello mesh']);
   });
 
@@ -109,14 +127,19 @@ describe('headless db:* handlers', () => {
 
   it('round-trips MeshCore contacts', async () => {
     await invoke('db:saveMeshcoreContact', {
+      identity_id: OFFLINE_MESHCORE_IDENTITY_ID,
       node_id: 42,
       public_key: 'ab'.repeat(32),
       adv_name: 'Repeater',
       on_radio: 1,
     });
     // Counts only contacts currently stored on the radio.
-    await expect(invoke('db:getMeshcoreContactCount')).resolves.toBeGreaterThanOrEqual(1);
-    const contacts = (await invoke('db:getMeshcoreContacts')) as { adv_name: string }[];
+    await expect(
+      invoke('db:getMeshcoreContactCount', OFFLINE_MESHCORE_IDENTITY_ID),
+    ).resolves.toBeGreaterThanOrEqual(1);
+    const contacts = (await invoke('db:getMeshcoreContacts', OFFLINE_MESHCORE_IDENTITY_ID)) as {
+      adv_name: string;
+    }[];
     expect(contacts.map((c) => c.adv_name)).toContain('Repeater');
   });
 

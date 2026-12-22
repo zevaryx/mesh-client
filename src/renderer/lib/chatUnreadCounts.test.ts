@@ -70,6 +70,21 @@ describe('chatUnreadCounts', () => {
     expect(counts.size).toBe(0);
   });
 
+  it('excludes MeshCom ACK/REJ-shaped rows from unread counts', () => {
+    const counts = computeChannelUnreadCounts(
+      [
+        msg({ channel: 0, timestamp: 2000, payload: 'hello' }),
+        msg({ channel: 0, timestamp: 3000, payload: 'ack425' }),
+        msg({ channel: 0, timestamp: 4000, payload: 'OE1ABC-1 :ack042' }),
+        msg({ channel: 0, timestamp: 5000, payload: 'see log:ack42' }),
+      ],
+      {},
+      ownNodes,
+      'meshcom',
+    );
+    expect(counts.get(0)).toBe(2);
+  });
+
   it('ignores broadcast unread on channels not configured on the connected radio', () => {
     const counts = computeChannelUnreadCounts(
       [msg({ channel: 0, timestamp: 2000 }), msg({ channel: 1, timestamp: 3000 })],
@@ -102,6 +117,26 @@ describe('chatUnreadCounts', () => {
       { configuredChannelIndices: new Set([0]) },
     );
     expect(total).toBe(1);
+  });
+
+  it('counts unread on restored last-radio chips once configured indices are seeded', () => {
+    // Disconnected restore seeds configuredChannelIndices from the last radio's Chat chips.
+    const restoredChipIndices = new Set([0, 2]);
+    const counts = computeChannelUnreadCounts(
+      [
+        msg({ channel: 0, timestamp: 2000 }),
+        msg({ channel: 1, timestamp: 3000 }),
+        msg({ channel: 2, timestamp: 4000 }),
+      ],
+      {},
+      ownNodes,
+      'meshcore',
+      Date.now(),
+      { configuredChannelIndices: restoredChipIndices },
+    );
+    expect(counts.get(0)).toBe(1);
+    expect(counts.get(1)).toBeUndefined();
+    expect(counts.get(2)).toBe(1);
   });
 
   it('does not filter channels when configuredChannelIndices is empty', () => {
@@ -608,6 +643,36 @@ describe('chatViewKeyForMessage', () => {
       'dm:2',
     );
   });
+
+  it('MeshCom channel traffic with stray to is not a DM peer', () => {
+    const own = new Set([10]);
+    expect(
+      resolveChatDmPeer(msg({ channel: 0, sender_id: 10, to: 0xcd5305e1 }), own, 'meshcom'),
+    ).toBeUndefined();
+    expect(
+      resolveChatDmPeer(msg({ channel: 312, sender_id: 2, to: 0x62b42631 }), own, 'meshcom'),
+    ).toBeUndefined();
+    expect(chatViewKeyForMessage(msg({ channel: 0, sender_id: 2, to: 99 }), 'meshcom', own)).toBe(
+      'ch:0',
+    );
+  });
+
+  it('MeshCom channel -1 resolves DM peer from sender or destination', () => {
+    const own = new Set([10]);
+    expect(resolveChatDmPeer(msg({ channel: -1, sender_id: 2, to: 10 }), own, 'meshcom')).toBe(2);
+    expect(resolveChatDmPeer(msg({ channel: -1, sender_id: 10, to: 3 }), own, 'meshcom')).toBe(3);
+    expect(resolveChatDmPeer(msg({ channel: -1, sender_id: 2 }), own, 'meshcom')).toBe(2);
+    // Console `{CALL}text` attributes peer as both from and to — still a DM peer.
+    expect(resolveChatDmPeer(msg({ channel: -1, sender_id: 2, to: 2 }), own, 'meshcom')).toBe(2);
+  });
+
+  it('counts MeshCom channel and DM unread for the protocol badge', () => {
+    const messages = [
+      msg({ channel: 0, sender_id: 2, timestamp: 2000 }),
+      msg({ channel: -1, sender_id: 3, timestamp: 3000 }),
+    ];
+    expect(totalUnreadCount(messages, { 'ch:0': 1500, 'dm:3': 2500 }, ownNodes, 'meshcom')).toBe(2);
+  });
 });
 
 describe('hasAudibleBackgroundMessages', () => {
@@ -842,7 +907,7 @@ describe('unread by arrival', () => {
   // The read mark is the arrival time of the last line the user read.
   const readAt = now - 10 * 60_000;
 
-  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+  it.each(['meshtastic', 'meshcore', 'reticulum', 'meshcom'] as const)(
     'counts a %s channel line from a slow clock that arrived after the read mark',
     (protocol) => {
       const counts = computeChannelUnreadCounts(

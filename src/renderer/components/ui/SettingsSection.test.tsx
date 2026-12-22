@@ -72,6 +72,19 @@ describe('SettingsCollapsible', () => {
     expect(screen.getByText('Danger zone').closest('summary')?.className).toContain('text-red-300');
   });
 
+  it('uses orange warning chrome when variant is warning', () => {
+    const { container } = render(
+      <SettingsCollapsible title="Storage cleanup" variant="warning">
+        <button type="button">Clean up</button>
+      </SettingsCollapsible>,
+    );
+    const details = container.querySelector('details');
+    expect(details?.className).toContain('border-orange-900');
+    expect(screen.getByText('Storage cleanup').closest('summary')?.className).toContain(
+      'text-orange-300',
+    );
+  });
+
   it('notifies onToggle when opened', () => {
     const onToggle = vi.fn();
     const { container } = render(
@@ -84,6 +97,21 @@ describe('SettingsCollapsible', () => {
     details!.open = true;
     fireEvent(details!, new Event('toggle', { bubbles: true }));
     expect(onToggle).toHaveBeenCalledWith(true);
+  });
+
+  it('renders a docs link in the summary without toggling the section', () => {
+    const { container } = render(
+      <SettingsCollapsible title="Local API" docsHref="https://example.test/local-api/">
+        <p>Body</p>
+      </SettingsCollapsible>,
+    );
+    const link = screen.getByRole('link');
+    expect(link).toHaveAttribute('href', 'https://example.test/local-api/');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link.closest('details')).toBeNull();
+    expect(screen.getByText('Local API').closest('summary')).toHaveClass('pr-24');
+    fireEvent.click(link);
+    expect(container.querySelector('details')?.open).toBe(false);
   });
 
   it('forwards a ref to the details element', () => {

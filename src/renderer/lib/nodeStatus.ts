@@ -9,11 +9,6 @@ import {
   MESSAGE_TIMESTAMP_MAX_FUTURE_SKEW_SEC,
 } from '../../shared/messageTimestampSkew';
 
-export {
-  isUnreasonablyFutureMessageTimestampMs,
-  MESSAGE_TIMESTAMP_MAX_FUTURE_SKEW_SEC,
-} from '../../shared/messageTimestampSkew';
-
 // Time thresholds for node freshness
 const STALE_MS = 2 * 3_600_000; // 2 hours
 const OFFLINE_MS = 7 * 24 * 3_600_000; // 7 days
@@ -142,9 +137,10 @@ export function haversineDistanceKm(
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
+  const rawA =
     Math.sin(dLat / 2) ** 2 +
     Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  const a = Math.max(0, Math.min(1, rawA));
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 

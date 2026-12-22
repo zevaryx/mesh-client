@@ -21,7 +21,7 @@ import { finishDbIpcHandler, getDbForIpc } from '../db-ipc-lifecycle';
 import { formatDatabaseSchemaTooNewMessage, showFatalStartupError } from '../fatal-startup-dialog';
 import { formatGpxTracks, GPX_EXPORT_MAX_POINTS } from '../gpxExportFormat';
 import { createIpcRateLimiter } from '../ipcRateLimit';
-import { exportLogTo, getLogPath, sanitizeLogMessage } from '../log-service';
+import { exportLogTo, sanitizeLogMessage } from '../log-service';
 import { readMecpReceivedLogForExport } from '../mecp-received-log';
 import { readFileUpTo } from '../readFileUpTo';
 import { writeReticulumAttachmentCacheFile } from '../reticulum-attachment-store';
@@ -47,6 +47,70 @@ const CHAT_EXPORT_MAX_MESSAGES = 10_000;
 export interface FileDialogIpcDeps {
   /** Dialog parent; handlers return their "no window" result when it is null. */
   getMainWindow: () => BrowserWindow | null;
+}
+
+interface GpsHistoryRow {
+  node_id: number;
+  latitude: number;
+  longitude: number;
+  recorded_at: number;
+  source: string;
+}
+
+function parseGpsExportOptions(opts: unknown): { nodeId: number | undefined; sinceMs: number } {
+  const o = opts && typeof opts === 'object' ? (opts as Record<string, unknown>) : {};
+  const nodeId = typeof o.nodeId === 'number' && Number.isFinite(o.nodeId) ? o.nodeId : undefined;
+  const sinceMs =
+    typeof o.sinceMs === 'number' && Number.isFinite(o.sinceMs) && o.sinceMs >= 0 ? o.sinceMs : 0;
+  return { nodeId, sinceMs };
+}
+
+function queryGpsHistoryRows(
+  db: NonNullable<ReturnType<typeof getDbForIpc>>,
+  nodeId: number | undefined,
+  sinceMs: number,
+): GpsHistoryRow[] {
+  if (nodeId !== undefined) {
+    return db
+      .prepareOnce(
+        'SELECT node_id, latitude, longitude, recorded_at, source FROM position_history WHERE recorded_at >= ? AND node_id = ? ORDER BY recorded_at ASC LIMIT ?',
+      )
+      .all<GpsHistoryRow>(sinceMs, nodeId, GPX_EXPORT_MAX_POINTS);
+  }
+  return db
+    .prepareOnce(
+      'SELECT node_id, latitude, longitude, recorded_at, source FROM position_history WHERE recorded_at >= ? ORDER BY node_id, recorded_at ASC LIMIT ?',
+    )
+    .all<GpsHistoryRow>(sinceMs, GPX_EXPORT_MAX_POINTS);
+}
+
+function parseAttachmentSaveOptions(opts: unknown): {
+  fileName: string;
+  dataBase64: string;
+  promptSave: boolean;
+} {
+  if (!opts || typeof opts !== 'object') throw new Error('opts must be an object');
+  const o = opts as Record<string, unknown>;
+  return {
+    fileName: typeof o.fileName === 'string' ? path.basename(o.fileName) : 'attachment',
+    dataBase64: typeof o.dataBase64 === 'string' ? o.dataBase64 : '',
+    promptSave: o.promptSave !== false,
+  };
+}
+
+/** Save dialog for a chat attachment; null when cancelled or no window. */
+async function showAttachmentSaveDialog(
+  mainWindow: BrowserWindow | null,
+  fileName: string,
+): Promise<string | null> {
+  if (!mainWindow) return null;
+  const ext = path.extname(fileName) || '';
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save attachment',
+    defaultPath: fileName,
+    filters: ext ? [{ name: ext.slice(1), extensions: [ext.slice(1)] }] : undefined,
+  });
+  return result.canceled || !result.filePath ? null : result.filePath;
 }
 
 /** Register the file-dialog handlers. Channel name literals keep check:ipc-contract aligned. */
@@ -116,12 +180,7 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
         filters: [{ name: 'Log file', extensions: ['log', 'txt'] }],
       });
       if (!result.canceled && result.filePath) {
-        const src = getLogPath();
-        if (!fs.existsSync(src)) {
-          await fs.promises.writeFile(result.filePath, '', 'utf8');
-        } else {
-          await exportLogTo(result.filePath);
-        }
+        await exportLogTo(result.filePath);
         return result.filePath;
       }
       return null;
@@ -237,34 +296,12 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
   ipcMain.handle('gps:exportGpx', async (event, opts: unknown) => {
     const mainWindow = getMainWindow();
     if (!validateIpcSender(event)) throw new Error('IPC sender validation failed');
-    const o = opts && typeof opts === 'object' ? (opts as Record<string, unknown>) : {};
-    const nodeId = typeof o.nodeId === 'number' && Number.isFinite(o.nodeId) ? o.nodeId : undefined;
-    const sinceMs =
-      typeof o.sinceMs === 'number' && Number.isFinite(o.sinceMs) && o.sinceMs >= 0 ? o.sinceMs : 0;
+    const { nodeId, sinceMs } = parseGpsExportOptions(opts);
     try {
       const db = getDbForIpc('gps:exportGpx');
       if (!db) return { success: false, reason: 'no_db' as const };
       if (!mainWindow) return { success: false, reason: 'no_window' as const };
-      let rows: {
-        node_id: number;
-        latitude: number;
-        longitude: number;
-        recorded_at: number;
-        source: string;
-      }[];
-      if (nodeId !== undefined) {
-        rows = db
-          .prepareOnce(
-            'SELECT node_id, latitude, longitude, recorded_at, source FROM position_history WHERE recorded_at >= ? AND node_id = ? ORDER BY recorded_at ASC LIMIT ?',
-          )
-          .all(sinceMs, nodeId, GPX_EXPORT_MAX_POINTS) as typeof rows;
-      } else {
-        rows = db
-          .prepareOnce(
-            'SELECT node_id, latitude, longitude, recorded_at, source FROM position_history WHERE recorded_at >= ? ORDER BY node_id, recorded_at ASC LIMIT ?',
-          )
-          .all(sinceMs, GPX_EXPORT_MAX_POINTS) as typeof rows;
-      }
+      const rows = queryGpsHistoryRows(db, nodeId, sinceMs);
       if (rows.length === 0) return { success: false, reason: 'empty' as const };
       const result = await dialog.showSaveDialog(mainWindow, {
         title: 'Export GPX',
@@ -286,31 +323,15 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
   });
 
   ipcMain.handle('chat:saveReticulumAttachment', async (event, opts: unknown) => {
-    const mainWindow = getMainWindow();
     if (!validateIpcSender(event)) throw new Error('IPC sender validation failed');
-    if (!opts || typeof opts !== 'object') throw new Error('opts must be an object');
-    const o = opts as Record<string, unknown>;
-    const fileName = typeof o.fileName === 'string' ? path.basename(o.fileName) : 'attachment';
-    const dataBase64 = typeof o.dataBase64 === 'string' ? o.dataBase64 : '';
-    const promptSave = o.promptSave !== false;
+    const { fileName, dataBase64, promptSave } = parseAttachmentSaveOptions(opts);
     if (!dataBase64 || dataBase64.length > 16 * 1024 * 1024) {
       throw new Error('dataBase64 invalid or too large');
     }
     try {
       const buf = Buffer.from(dataBase64, 'base64');
       if (buf.length > 16 * 1024 * 1024) throw new Error('decoded attachment too large');
-      let targetPath: string;
-      if (promptSave) {
-        if (!mainWindow) return { success: false };
-        const ext = path.extname(fileName) || '';
-        const result = await dialog.showSaveDialog(mainWindow, {
-          title: 'Save attachment',
-          defaultPath: fileName,
-          filters: ext ? [{ name: ext.slice(1), extensions: [ext.slice(1)] }] : undefined,
-        });
-        if (result.canceled || !result.filePath) return { success: false };
-        targetPath = result.filePath;
-      } else {
+      if (!promptSave) {
         // Safe-receive: sanitised name, risky extensions quarantined, mode 0600, no overwrite.
         const written = await writeReticulumAttachmentCacheFile(
           path.join(app.getPath('userData'), 'reticulum', 'attachments'),
@@ -319,6 +340,8 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
         );
         return { success: true, path: written.path };
       }
+      const targetPath = await showAttachmentSaveDialog(getMainWindow(), fileName);
+      if (!targetPath) return { success: false };
       await fs.promises.writeFile(targetPath, buf);
       return { success: true, path: targetPath };
     } catch (err) {
@@ -415,6 +438,40 @@ export function registerFileDialogIpcHandlers({ getMainWindow }: FileDialogIpcDe
     } catch (err) {
       console.error(
         'mcL0132 [IPC] meshcore:openJsonFile failed:',
+        sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+      );
+      throw err;
+    }
+  });
+
+  ipcMain.handle('meshcom:openContactsImportFile', async (event) => {
+    assertIpcSender(event, 'meshcom:openContactsImportFile');
+    const mainWindow = getMainWindow();
+    try {
+      if (!mainWindow) return null;
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: 'Import MeshCom Contacts',
+        filters: [
+          { name: 'JSON / CSV', extensions: ['json', 'csv'] },
+          { name: 'JSON', extensions: ['json'] },
+          { name: 'CSV', extensions: ['csv'] },
+        ],
+        properties: ['openFile'],
+      });
+      if (result.canceled || result.filePaths.length === 0) return null;
+      const CONTACT_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
+      try {
+        const buf = await readFileUpTo(result.filePaths[0], CONTACT_IMPORT_MAX_BYTES);
+        return buf.toString('utf-8');
+      } catch (err) {
+        if (err instanceof Error && err.message === 'File too large') {
+          throw new Error('File too large (max 5 MB)');
+        }
+        throw err;
+      }
+    } catch (err) {
+      console.error(
+        'mcL1515 [IPC] meshcom:openContactsImportFile failed:',
         sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
       );
       throw err;

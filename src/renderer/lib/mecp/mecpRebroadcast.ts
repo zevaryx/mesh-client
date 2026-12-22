@@ -121,7 +121,7 @@ function pruneFingerprints(now: number): void {
   }
 }
 
-export function fingerprintKey(
+function fingerprintKey(
   payload: string,
   destProtocol: string,
   destChannel: number | string,
@@ -130,7 +130,7 @@ export function fingerprintKey(
 }
 
 /** Stable identity of an endpoint's destination (channel index, RRC room, or LXMF peer). */
-export function mecpEndpointKey(endpoint: MecpRebroadcastEndpoint): string | number {
+function mecpEndpointKey(endpoint: MecpRebroadcastEndpoint): string | number {
   if (endpoint.protocol === 'reticulum') {
     return endpoint.kind === 'rrc'
       ? `rrc:${endpoint.hubDestHash}:${endpoint.room.toLowerCase()}`
@@ -304,13 +304,10 @@ export async function executeMecpRebroadcast(
   const targets = resolveMecpRebroadcastTargets(candidate, rules);
   if (targets.length === 0) return targets;
 
-  const fromProtocol: 'meshtastic' | 'meshcore' | 'reticulum' =
-    candidate.protocol === 'meshcore' || candidate.protocol === 'reticulum'
-      ? candidate.protocol
-      : 'meshtastic';
   const notice = formatMecpRebroadcastNotice({
     senderLabel: candidate.senderLabel ?? 'unknown',
-    fromProtocol,
+    // Preserve MeshCom (and every other candidate protocol) in the bridge notice label.
+    fromProtocol: candidate.protocol,
     fromChannelName: candidate.sourceChannelName ?? 'unnamed',
   });
 

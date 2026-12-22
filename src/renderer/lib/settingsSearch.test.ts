@@ -1,10 +1,10 @@
-import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
 import en from '../locales/en/translation.json';
 import { computeTabMappings } from './appTabMappings';
 import type { LauncherSettingItem } from './launcherDestinations';
 import {
+  MESHCOM_CAPABILITIES,
   MESHCORE_CAPABILITIES,
   MESHTASTIC_CAPABILITIES,
   type ProtocolCapabilities,
@@ -21,8 +21,9 @@ import {
 } from './settingsSearch';
 import { SETTING_SEARCH_ENTRIES, SETTINGS_SEARCH_EXEMPT } from './settingsSearchEntries';
 import { TAB_SLOT_IDS, type TabSlotId } from './tabSlotIds';
+import type { Translate } from './translateTypes';
 
-const keyT = ((key: string) => key) as TFunction;
+const keyT = ((key: string) => key) as unknown as Translate;
 
 function lookupEn(key: string): unknown {
   let node: unknown = en;
@@ -38,10 +39,10 @@ function lookupEn(key: string): unknown {
 const enT = ((key: string) => {
   const value = lookupEn(key);
   return typeof value === 'string' ? value : key;
-}) as TFunction;
+}) as unknown as Translate;
 
 function contextFor(
-  protocol: 'meshtastic' | 'meshcore' | 'reticulum',
+  protocol: 'meshtastic' | 'meshcore' | 'reticulum' | 'meshcom',
   capabilities: ProtocolCapabilities,
 ): SettingsSearchContext {
   const mappings = computeTabMappings(keyT, protocol, capabilities);
@@ -55,6 +56,7 @@ const PROTOCOLS = [
   ['meshtastic', MESHTASTIC_CAPABILITIES],
   ['meshcore', MESHCORE_CAPABILITIES],
   ['reticulum', RETICULUM_CAPABILITIES],
+  ['meshcom', MESHCOM_CAPABILITIES],
 ] as const;
 
 function item(label: string, extra = ''): LauncherSettingItem {
@@ -150,7 +152,8 @@ describe('buildSettingSearchItems', () => {
   });
 
   it('strips count placeholders from labels', () => {
-    const t = ((key: string) => (key === 'x' ? 'Clear All Nodes ({{count}})' : key)) as TFunction;
+    const t = ((key: string) =>
+      key === 'x' ? 'Clear All Nodes ({{count}})' : key) as unknown as Translate;
     const [built] = buildSettingSearchItems(
       [{ id: 'app.a.b', slot: 'App', labelKey: 'x' }],
       { capabilities: MESHTASTIC_CAPABILITIES, visibleSlots: new Set<TabSlotId>(['App']) },
@@ -185,24 +188,76 @@ describe('registry visibility per protocol', () => {
     const meshtastic = ids('meshtastic', MESHTASTIC_CAPABILITIES);
     const meshcore = ids('meshcore', MESHCORE_CAPABILITIES);
     const reticulum = ids('reticulum', RETICULUM_CAPABILITIES);
+    const meshcom = ids('meshcom', MESHCOM_CAPABILITIES);
 
     expect(meshtastic.has('app.retention.meshtasticMessageCap')).toBe(true);
     expect(meshcore.has('app.retention.meshtasticMessageCap')).toBe(false);
     expect(reticulum.has('app.retention.meshtasticMessageCap')).toBe(false);
+    expect(meshcom.has('app.retention.meshtasticMessageCap')).toBe(false);
 
     expect(meshcore.has('app.retention.meshcoreMessageCap')).toBe(true);
     expect(meshtastic.has('app.retention.meshcoreMessageCap')).toBe(false);
+    expect(meshcom.has('app.retention.meshcoreMessageCap')).toBe(false);
+
+    expect(meshcom.has('app.retention.meshcomMessageCap')).toBe(true);
+    expect(meshcore.has('app.retention.meshcomMessageCap')).toBe(false);
+    expect(meshtastic.has('app.retention.meshcomMessageCap')).toBe(false);
 
     expect(reticulum.has('app.retention.reticulumMessageCap')).toBe(true);
     expect(meshcore.has('app.retention.reticulumMessageCap')).toBe(false);
+    expect(meshcom.has('app.retention.reticulumMessageCap')).toBe(false);
 
     expect(meshcore.has('app.floodAdvert.schedule')).toBe(true);
     expect(meshtastic.has('app.floodAdvert.schedule')).toBe(false);
+    expect(meshcom.has('app.floodAdvert.schedule')).toBe(false);
+
+    // MeshCom must not inherit Meshtastic-only LoRa/Danger/AutoTraceroute or MeshCore TCP/contact entries.
+    expect(meshcom.has('radio.user.longName')).toBe(false);
+    expect(meshcom.has('radio.lora.region')).toBe(false);
+    expect(meshcom.has('app.retention.neverAdvertisedContacts')).toBe(false);
+    expect(meshcom.has('app.danger.deleteContactsWithoutPubkeys')).toBe(false);
+    expect(meshcom.has('app.danger.clearGpsData')).toBe(false);
+    expect(meshcom.has('app.danger.deleteOldNodes')).toBe(false);
+    expect(meshcom.has('connection.radio.meshcoreHost')).toBe(false);
+    expect(meshcom.has('connection.radio.meshcorePort')).toBe(false);
+    expect(meshcom.has('diagnostics.display.autoTraceroute')).toBe(false);
+
+    // Meshtastic Danger Zone node pruners stay off MeshCore and Reticulum too.
+    expect(meshtastic.has('app.danger.clearGpsData')).toBe(true);
+    expect(meshcore.has('app.danger.clearGpsData')).toBe(false);
+    expect(reticulum.has('app.danger.clearGpsData')).toBe(false);
+    expect(reticulum.has('app.danger.clearAllNodes')).toBe(false);
 
     // Shared rows are listed everywhere the App panel is.
-    for (const set of [meshtastic, meshcore, reticulum]) {
+    for (const set of [meshtastic, meshcore, reticulum, meshcom]) {
       expect(set.has('app.appearance.reduceMotion')).toBe(true);
     }
+  });
+
+  it('finds MeshCom under Protocols and Map overlays/wardrive/elevation under App map settings', () => {
+    const items = buildSettingSearchItems(
+      SETTING_SEARCH_ENTRIES,
+      contextFor('meshtastic', MESHTASTIC_CAPABILITIES),
+      enT,
+    );
+    expect(findSettingMatches(items, 'meshcom').matches.map((m) => m.id)).toContain(
+      'app.protocols.enabled',
+    );
+    for (const q of ['overlay', 'wardrive', 'elevation']) {
+      expect(findSettingMatches(items, q).matches.map((m) => m.id)).toContain(
+        'app.mapFilter.section',
+      );
+    }
+    // MeshCom never shows duplicate "Cap stored messages" entries.
+    const meshcomItems = buildSettingSearchItems(
+      SETTING_SEARCH_ENTRIES,
+      contextFor('meshcom', MESHCOM_CAPABILITIES),
+      enT,
+    );
+    const capStoredLabel = lookupEn('appPanel.capStoredMessagesLabel');
+    const capStored = meshcomItems.filter((i) => i.label === capStoredLabel);
+    expect(capStored).toHaveLength(1);
+    expect(capStored[0]?.id).toBe('app.retention.meshcomMessageCap');
   });
 
   it('does not depend on connection state (context carries none)', () => {

@@ -41,8 +41,11 @@ export const GENERIC_CONTENT_SLOTS: readonly { slot: TabSlotId; reason: string }
   { slot: 'Chat', reason: 'Composer and channel list' },
   { slot: 'Friends', reason: 'Friends list / empty state' },
   { slot: 'Games', reason: 'LRGP game browser' },
-  { slot: 'RRC', reason: 'RRC hub/chat UI' },
+  { slot: 'RRC', reason: 'RRC chat UI' },
+  { slot: 'RrcHub', reason: 'RRC hub hosting controls' },
   { slot: 'NomadNetwork', reason: 'Nomad Network browser' },
+  { slot: 'Rngit', reason: 'rngit repositories client UI' },
+  { slot: 'RngitHost', reason: 'rngit node hosting controls' },
   { slot: 'Remote', reason: 'Remote/rnsh controls' },
   { slot: 'Nodes', reason: 'Node/contact/peer list' },
   { slot: 'Map', reason: 'Map shell or Leaflet canvas' },
@@ -51,11 +54,13 @@ export const GENERIC_CONTENT_SLOTS: readonly { slot: TabSlotId; reason: string }
   { slot: 'RoomServers', reason: 'Discovered room servers directory' },
   { slot: 'Incident', reason: 'Incident Command UI' },
   { slot: 'Sniffer', reason: 'Raw packet log table' },
+  { slot: 'ChannelData', reason: 'MeshCore channel data list or empty state' },
   { slot: 'RF', reason: 'RF histograms or empty state' },
   { slot: 'Graph', reason: 'Peer graph or empty state' },
   { slot: 'Topology', reason: 'Reticulum topology view' },
   { slot: 'TeamContacts', reason: 'Contact Cards list' },
   { slot: 'TeamRoster', reason: 'Team Roster list' },
+  { slot: 'Terminal', reason: 'MeshCore companion CLI terminal' },
 ];
 
 /** Every tab slot must appear in content anchors or the generic list. */

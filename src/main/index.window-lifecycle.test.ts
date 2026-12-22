@@ -207,21 +207,41 @@ describe('renderer origin recovery loads', () => {
 
 // ─── app lifecycle handlers ───────────────────────────────────────────────────
 
+/**
+ * Return the braced body that follows `signature`, so a refactor that moves a
+ * call out of a fixed character window does not fail a source contract.
+ */
+function extractBracedBody(source: string, signature: string): string {
+  const signatureIdx = source.indexOf(signature);
+  expect(signatureIdx).toBeGreaterThan(-1);
+  const open = source.indexOf('{', signatureIdx);
+  expect(open).toBeGreaterThan(-1);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open, i + 1);
+    }
+  }
+  return source.slice(open);
+}
+
 describe('app lifecycle handlers', () => {
   it("handles 'window-all-closed' to quit on non-darwin platforms", () => {
-    const handlerIdx = INDEX_SOURCE.indexOf("app.on('window-all-closed'");
-    expect(handlerIdx).toBeGreaterThan(-1);
-    const body = INDEX_SOURCE.slice(handlerIdx, handlerIdx + 700);
+    const body = extractBracedBody(INDEX_SOURCE, "app.on('window-all-closed'");
     // Must check platform before quitting (darwin keeps the process alive)
     expect(body).toContain("process.platform !== 'darwin'");
     expect(body).toContain('app.quit()');
   });
 
   it("handles 'activate' to recreate the window when no windows exist", () => {
-    const handlerIdx = INDEX_SOURCE.indexOf("app.on('activate'");
-    expect(handlerIdx).toBeGreaterThan(-1);
-    const body = INDEX_SOURCE.slice(handlerIdx, handlerIdx + 300);
-    expect(body).toContain('BrowserWindow.getAllWindows()');
+    expect(extractBracedBody(INDEX_SOURCE, "app.on('activate'")).toContain(
+      'showOrCreateMainWindow()',
+    );
+    expect(extractBracedBody(INDEX_SOURCE, 'function showOrCreateMainWindow()')).toContain(
+      'BrowserWindow.getAllWindows()',
+    );
   });
 
   it("handles 'before-quit' for graceful shutdown", () => {
@@ -391,10 +411,12 @@ describe('Web Serial window ownership', () => {
       Object.assign(new EventEmitter(), {
         hide: vi.fn(),
         minimize: vi.fn(),
+        isDestroyed: () => false,
         webContents: {
           session,
           mainFrame: { url: state.trustedRendererUrl },
           send: vi.fn(),
+          isDestroyed: () => false,
         },
       });
     const start = INDEX_SOURCE.indexOf('// ─── Web Serial: Port Selection');
@@ -417,7 +439,7 @@ describe('Web Serial window ownership', () => {
 
     const ipcStart = INDEX_SOURCE.indexOf('// ─── IPC: Serial port selected by user');
     const ipcEnd = INDEX_SOURCE.indexOf(
-      '// ─── IPC: Linux BlueZ pairing (D-Bus; see ipc/linux-bluetooth-handlers.ts)',
+      '// ─── IPC: Connection status tracking (module-scope',
       ipcStart,
     );
     expect(ipcStart).toBeGreaterThan(-1);

@@ -13,13 +13,37 @@
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { findPathReaderTests, readVitestTestSources } from './lib/test-path-readers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
 /** @typedef {'renderer-ui' | 'renderer-logic' | 'main'} VitestProject */
+
+/**
+ * Keep in sync with vitest.harness.mts NODE_WORKER_CPU_RATIO / MIN / MAX.
+ * Used only when pre-commit selects node-only projects (no renderer-ui).
+ */
+const PRECOMMIT_NODE_WORKER_CPU_RATIO = 0.75;
+const PRECOMMIT_MIN_VITEST_WORKERS = 2;
+const PRECOMMIT_MAX_VITEST_CPU_COUNT = 32;
+
+/**
+ * @param {number} [cpuCount]
+ * @returns {number}
+ */
+export function resolveNodeOnlyMaxWorkers(cpuCount = os.cpus().length) {
+  if (!Number.isFinite(cpuCount) || cpuCount <= 0) return PRECOMMIT_MIN_VITEST_WORKERS;
+  const boundedCpuCount = Math.min(cpuCount, PRECOMMIT_MAX_VITEST_CPU_COUNT);
+  return Math.max(
+    PRECOMMIT_MIN_VITEST_WORKERS,
+    Math.floor(boundedCpuCount * PRECOMMIT_NODE_WORKER_CPU_RATIO),
+  );
+}
 
 const SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const TEST_SIBLING_RE = /\.test\.(?:[cm]?[jt]sx?)$/i;
@@ -80,11 +104,30 @@ const SETTINGS_SEARCH_ENTRIES_LOADER_INPUTS = new Set([
 const SETTINGS_SEARCH_COMPONENT_RE = /^src\/renderer\/components\/.+\.tsx$/;
 const ENGLISH_LOCALE_PATH = 'src/renderer/locales/en/translation.json';
 
+/**
+ * The CodeQL workflow contract test parses `codeql.yaml` directly, so `vitest related` cannot
+ * reach it from the YAML change alone.
+ */
+export const CODEQL_WORKFLOW_TEST_PATH = 'scripts/codeql-workflow.test.mjs';
+const CODEQL_WORKFLOW_INPUTS = new Set(['.github/workflows/codeql.yaml']);
+
+/**
+ * Flatpak workflow contract tests parse `.github/workflows/flatpak.yaml` directly, so
+ * `vitest related` cannot reach them when only the YAML changes.
+ */
+export const FLATPAK_WORKFLOW_TEST_PATHS = [
+  'scripts/check-flatpak.test.mjs',
+  'scripts/privileged-workflow-boundary.test.mjs',
+  'scripts/run-act.test.mjs',
+];
+const FLATPAK_WORKFLOW_INPUTS = new Set(['.github/workflows/flatpak.yaml']);
+
 const FORCE_FULL_PATTERNS = [
   /^vitest\.config\./,
   /^vitest\.harness(\.|$)/,
   /^src\/renderer\/vitest\.setup/,
   /^src\/renderer\/vitest\.electronApiMock/,
+  /^scripts\/lib\/test-path-readers\.mjs$/,
   /^package\.json$/,
   /^pnpm-lock\.yaml$/,
   // Vendored Electron/pnpm pins: only reachable in CI, where the manifest-only skip is off.
@@ -202,6 +245,43 @@ export function appendSourcePolicyTestIfNeeded(relatedPaths) {
 }
 
 /**
+ * Source-reading contract tests read production files as text, so `vitest related` cannot
+ * discover them from imports. Map each source input to the guard that must run with it.
+ */
+export const SOURCE_READER_CONTRACT_TESTS = new Map([
+  ['src/main/log-service.ts', ['src/main/log-service.contract.test.ts']],
+  ['src/main/index.ts', ['src/main/index.window-lifecycle.test.ts']],
+  [
+    'reticulum-sidecar/src/gatt/linux_pairing.rs',
+    ['src/architecture/linuxPairingDeadlines.test.ts'],
+  ],
+  ['e2e/live-map-window.spec.ts', ['src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts']],
+  [
+    'src/renderer/components/map/LiveMapWindow.tsx',
+    ['src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts'],
+  ],
+  [
+    'src/renderer/components/map/LiveTrafficWindowSlot.tsx',
+    ['src/renderer/lib/map/liveMapWindowE2eCopy.contract.test.ts'],
+  ],
+]);
+
+/**
+ * Append source-reading contract guards when their source input is staged.
+ * @param {string[]} stagedPaths
+ * @param {string[]} relatedPaths
+ * @returns {string[]}
+ */
+export function appendSourceReaderContractTestsIfNeeded(stagedPaths, relatedPaths) {
+  const normalized = new Set(relatedPaths.map((p) => p.replace(/\\/g, '/')));
+  for (const [input, testPaths] of SOURCE_READER_CONTRACT_TESTS) {
+    if (!stagedPaths.some((p) => p.replace(/\\/g, '/') === input)) continue;
+    for (const testPath of testPaths) normalized.add(testPath);
+  }
+  return [...normalized].sort();
+}
+
+/**
  * Append the sidecar route/doc guard when its Rust or Markdown inputs are staged. Runs even
  * when nothing else is Vitest-relevant (docs-only or sidecar-only commits).
  * @param {string[]} stagedPaths
@@ -295,6 +375,38 @@ export function appendSettingsSearchEntriesLoaderTestIfNeeded(stagedPaths, relat
   );
   const out = new Set(relatedPaths.map((p) => p.replace(/\\/g, '/')));
   if (needsLoaderTest) out.add(SETTINGS_SEARCH_ENTRIES_LOADER_TEST_PATH);
+  return [...out].sort();
+}
+
+/**
+ * Append the CodeQL workflow contract test when the workflow YAML is staged.
+ * @param {string[]} stagedPaths
+ * @param {string[]} relatedPaths
+ * @returns {string[]}
+ */
+export function appendCodeqlWorkflowTestIfNeeded(stagedPaths, relatedPaths) {
+  const needsWorkflowTest = stagedPaths.some((p) =>
+    CODEQL_WORKFLOW_INPUTS.has(p.replace(/\\/g, '/')),
+  );
+  const out = new Set(relatedPaths.map((p) => p.replace(/\\/g, '/')));
+  if (needsWorkflowTest) out.add(CODEQL_WORKFLOW_TEST_PATH);
+  return [...out].sort();
+}
+
+/**
+ * Append the Flatpak workflow contract tests when the Flatpak workflow YAML is staged.
+ * @param {string[]} stagedPaths
+ * @param {string[]} relatedPaths
+ * @returns {string[]}
+ */
+export function appendFlatpakWorkflowTestsIfNeeded(stagedPaths, relatedPaths) {
+  const needsWorkflowTests = stagedPaths.some((p) =>
+    FLATPAK_WORKFLOW_INPUTS.has(p.replace(/\\/g, '/')),
+  );
+  const out = new Set(relatedPaths.map((p) => p.replace(/\\/g, '/')));
+  if (needsWorkflowTests) {
+    for (const testPath of FLATPAK_WORKFLOW_TEST_PATHS) out.add(testPath);
+  }
   return [...out].sort();
 }
 
@@ -399,7 +511,18 @@ export function planPrecommitTests(stagedPaths, { allowManifestOnlySkip = true }
             stagedPaths,
             appendSidecarRouteDocsTestIfNeeded(
               stagedPaths,
-              appendSourcePolicyTestIfNeeded(expandWithSiblingTests(stagedPaths)),
+              appendFlatpakWorkflowTestsIfNeeded(
+                stagedPaths,
+                appendCodeqlWorkflowTestIfNeeded(
+                  stagedPaths,
+                  appendSourcePolicyTestIfNeeded(
+                    appendSourceReaderContractTestsIfNeeded(
+                      stagedPaths,
+                      expandWithSiblingTests(stagedPaths),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -493,7 +616,25 @@ export function runPrecommitTests(stagedPaths, opts = {}) {
   const log = opts.log ?? ((msg) => console.error(msg));
   const plan = planPrecommitTests(stagedPaths);
 
-  if (plan.mode === 'skip') {
+  if (plan.mode === 'full') {
+    log('precommit-tests: full suite (vitest infra or dependency manifests staged)');
+    return runVitestArgv(['run', '--bail', '1'], opts);
+  }
+
+  // Source-reading contract tests import neither their target nor a sibling test,
+  // so `vitest related` misses them. Resolve tests that read a staged file by
+  // relative path (e.g. `join(__dirname, '../../main/tak-server-manager.ts')`).
+  // Docs/config-only commits keep the existing skip (no source to contract-check).
+  const relatedPaths =
+    plan.mode === 'related'
+      ? appendDiscoveredPathReaderTests(stagedPaths, plan.relatedPaths, log, opts.readTestSources)
+      : plan.relatedPaths;
+  if (relatedPaths === null) {
+    // Fail closed: a partial test listing could silently omit reader tests.
+    log('precommit-tests: full suite (test source listing failed for path-reader discovery)');
+    return runVitestArgv(['run', '--bail', '1'], opts);
+  }
+  if (relatedPaths.length === 0) {
     log(
       isManifestOnlyCommit(stagedPaths)
         ? 'precommit-tests: skip Vitest (manifest-only commit; PR CI runs the full suite)'
@@ -502,20 +643,59 @@ export function runPrecommitTests(stagedPaths, opts = {}) {
     return 0;
   }
 
-  if (plan.mode === 'full') {
-    log('precommit-tests: full suite (vitest infra or dependency manifests staged)');
-    return runVitestArgv(['run', '--bail', '1'], opts);
-  }
-
-  const projectArgs = plan.projects.flatMap((p) => ['--project', p]);
+  const projects = pickProjects(relatedPaths);
+  const projectArgs = projects.flatMap((p) => ['--project', p]);
+  // Node-only related runs are otherwise capped at the jsdom worker ratio because
+  // all projects share groupOrder 0 in vitest.config.mts. Raise workers when UI
+  // is not selected (memory-safe; same tests).
+  const workerArgs = projects.includes('renderer-ui')
+    ? []
+    : ['--maxWorkers', String(resolveNodeOnlyMaxWorkers())];
   log(
-    `precommit-tests: related (${plan.relatedPaths.length} file(s); projects: ${plan.projects.join(', ')})`,
+    `precommit-tests: related (${relatedPaths.length} file(s); projects: ${projects.join(', ')}${
+      workerArgs.length > 0 ? `; maxWorkers ${workerArgs[1]}` : ''
+    })`,
   );
   // Positional related files must NOT follow `--` (Vitest treats them as filters that way).
   return runVitestArgv(
-    ['related', '--run', '--bail', '1', '--passWithNoTests', ...projectArgs, ...plan.relatedPaths],
+    [
+      'related',
+      '--run',
+      '--bail',
+      '1',
+      '--passWithNoTests',
+      ...workerArgs,
+      ...projectArgs,
+      ...relatedPaths,
+    ],
     opts,
   );
+}
+
+/**
+ * Add tests that read a staged file by relative path. Returns `null` when the
+ * test sources cannot be read, so the caller can fail closed to the full suite
+ * instead of silently omitting reader tests.
+ * @param {string[]} stagedPaths
+ * @param {string[]} relatedPaths
+ * @param {(msg: string) => void} log
+ * @param {() => [string, string][] | null} [readSources]
+ * @returns {string[] | null}
+ */
+export function appendDiscoveredPathReaderTests(
+  stagedPaths,
+  relatedPaths,
+  log,
+  readSources = () => readVitestTestSources({ root: ROOT }),
+) {
+  const sources = readSources();
+  if (!sources) {
+    log('precommit-tests: cannot list test sources for path-reader discovery');
+    return null;
+  }
+  const readers = findPathReaderTests(stagedPaths, sources);
+  if (readers.length === 0) return relatedPaths;
+  return [...new Set([...relatedPaths, ...readers])].sort();
 }
 
 /**

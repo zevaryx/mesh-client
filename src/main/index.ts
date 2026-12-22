@@ -35,7 +35,6 @@ import {
 } from '../shared/closeToTray';
 import { docsSitePageUrl } from '../shared/docsSite';
 import { findLxmUrlInArgv, isForwardableMeshClientOpenUrl } from '../shared/meshClientDeepLink';
-import type { MeshProtocol } from '../shared/meshProtocol';
 import {
   DEFAULT_POWER_SAVE_MODE,
   normalizePowerSaveLinkType,
@@ -52,6 +51,8 @@ import {
   RENDERER_STORAGE_DELETION_SETTING_PREFIX,
 } from '../shared/rendererOrigin';
 import { parseRendererStorageDeletionState } from '../shared/rendererStorageIntent';
+import type { AppDataCleanupDeps, CleanupProgress } from './app-data-cleanup';
+import { bleCoexistenceCoordinator } from './ble-coexistence-coordinator';
 import { ensureCameraAccess, isAllowedCameraPrivacySettingsUrl } from './cameraAccess';
 import { showCrashReportDialog } from './crash-report-dialog';
 import {
@@ -62,7 +63,7 @@ import {
   isDatabaseSchemaTooNewError,
   isDatabaseSchemaUpgradeDeclinedError,
 } from './database';
-import { getDbForIpc } from './db-ipc-lifecycle';
+import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from './db-ipc-lifecycle';
 import { resetDurableRendererData, seedDurableRendererSettings } from './durableRendererSettings';
 import { formatDatabaseSchemaTooNewMessage, showFatalStartupError } from './fatal-startup-dialog';
 import { gattSidecarProxy } from './gatt-sidecar-proxy';
@@ -72,34 +73,49 @@ import {
 } from './harmlessSocketOptionError';
 import { validateHttpHost } from './httpHostValidation';
 import { seedIncidentsOn } from './incident-database';
-import { registerAiHandlers } from './ipc/ai-handlers';
+import { notifyAiStatusForCleanup, registerAiHandlers, stopAiForCleanup } from './ipc/ai-handlers';
 import { registerAppSettingsIpcHandlers } from './ipc/app-settings-handlers';
-import { registerBeaconIpcHandlers } from './ipc/beacon-handlers';
 import { registerChatContentIpcHandlers } from './ipc/chat-content-handlers';
 import { registerChatOutboxIpcHandlers } from './ipc/chat-outbox-handlers';
-import { registerMeshcoreDbIpcHandlers } from './ipc/db-meshcore-handlers';
+import {
+  registerIdentityHydrationIpc,
+  registerMeshcoreDbIpcHandlers,
+} from './ipc/db-meshcore-handlers';
 import {
   insertMeshtasticMessageRow,
   insertPositionHistoryRow,
   registerMeshtasticDbIpcHandlers,
   upsertMeshtasticNodeRow,
 } from './ipc/db-meshtastic-handlers';
-import { registerElevationIpcHandlers } from './ipc/elevation-handlers';
+import { registerDeviceBackupHandlers } from './ipc/device-backup-handlers';
+import {
+  clearRegisteredElevationCache,
+  registerElevationIpcHandlers,
+} from './ipc/elevation-handlers';
+import type {
+  EnvironmentTelemetryIpcDeps,
+  EnvironmentTelemetryIpcHandles,
+} from './ipc/environment-telemetry-handlers';
 import { registerFileDialogIpcHandlers } from './ipc/file-dialog-handlers';
 import { registerFlasherHandlers } from './ipc/flasher-handlers';
 import { registerGattIpcHandlers } from './ipc/gatt-handlers';
-import { registerGeoIpcHandlers } from './ipc/geo-handlers';
+import { registerGeoIpcHandlers } from './ipc/geo-ipc-loader';
 import { registerGpsIpcHandlers } from './ipc/gps-handlers';
-import { connectMeshtasticHttpFromMain, registerHttpBridgeIpcHandlers } from './ipc/http-bridge';
+import {
+  connectMeshtasticHttpFromMain,
+  registerHttpBridgeIpcHandlers,
+  stopHttpBridgePolling,
+} from './ipc/http-bridge';
 import { registerIncidentIpcHandlers } from './ipc/incident-handlers';
-import { registerLinuxBluetoothIpcHandlers } from './ipc/linux-bluetooth-handlers';
 import { registerLiveMapWindows } from './ipc/live-map-handlers';
+import type { connectTcpFromMain as ConnectTcpFromMain, TcpBridgeTap } from './ipc/loadTcpBridge';
 import { registerLogIpcHandlers } from './ipc/log-handlers';
 import { registerMapOverlayIpcHandlers } from './ipc/map-overlay-handlers';
+import type { MeshcomDbIpcDeps } from './ipc/meshcom-db-handlers';
 import { registerMqttIpcHandlers } from './ipc/mqtt-handlers';
+import { registerMtMcIdentityDbIpcHandlers } from './ipc/mt-mc-identity-db-handlers';
 import { registerNotificationSoundHandlers } from './ipc/notification-sound-handlers';
 import { registerOfflineMapsIpcHandlers } from './ipc/offline-maps-handlers';
-import { registerReticulumDbIpcHandlers } from './ipc/reticulum-db-handlers';
 import {
   IDLE_RETICULUM_STATUS,
   registerReticulumIpcHandlers,
@@ -111,14 +127,12 @@ import { registerScheduledBroadcastIpcHandlers } from './ipc/scheduled-broadcast
 import { registerSecureSecretsIpcHandlers } from './ipc/secure-secrets-handlers';
 import { registerServiceAnnouncementIpcHandlers } from './ipc/service-announcement-handlers';
 import { registerTakIpcHandlers } from './ipc/tak-handlers';
-import {
-  connectMeshtasticTcpFromMain,
-  destroyRegisteredTcpBridgeSockets,
-  registerTcpBridgeIpcHandlers,
-} from './ipc/tcp-bridge';
 import { registerTranslationHandlers } from './ipc/translation-handlers';
 import { registerWeatherIpcHandlers } from './ipc/weather-handlers';
+import { loadMeshcoreMqttAdapterClass, loadMeshcoreMqttPoolClass } from './loadMeshcoreMqttPool';
+import { loadMeshtasticFeedPoolClass } from './loadMeshtasticFeedPool';
 import { loadPaintTrayUnreadDot } from './loadTrayUnreadDot';
+import { configureUpdaterRuntime, getCheckNowFromMenu, initUpdater } from './loadUpdater';
 import {
   flushLogBeforeQuit,
   formatRuntimeLogTag,
@@ -130,10 +144,12 @@ import {
   setVerboseLoggingEnabled,
   VERBOSE_LOGGING_SETTING_KEY,
 } from './log-service';
-import { MeshcoreMqttAdapter } from './meshcore-mqtt-adapter';
+import { resetLogLineInterest } from './logLineInterest';
+import { clearMecpReceivedLog } from './mecp-received-log';
 import { loadDesktopMeshtasticHost } from './meshtastic-backend/desktopHostLoader';
 import { ensureMicrophoneAccess, isAllowedMicrophonePrivacySettingsUrl } from './microphoneAccess';
 import { MQTTManager } from './mqtt-manager';
+import { resetMqttBrokerRawInterest } from './mqttBrokerRawInterest';
 import { CustomMapSourceStore } from './offline-maps/custom-sources';
 import { CustomMapSourcesService } from './offline-maps/custom-sources-service';
 import { createMeshTilesProtocolHandler } from './offline-maps/protocol';
@@ -158,7 +174,6 @@ import { errorMessageText } from './sanitize-log-message';
 import { createTakServerHost, IDLE_TAK_STATUS, validateTakSettings } from './tak/tak-server-host';
 import type { TakServerManager } from './tak-server-manager';
 import { updateUnreadAppBadge } from './unreadAppBadge';
-import { getCheckNowFromMenu, initUpdater } from './updater';
 import { assertIpcSender, suspendIpcSender, validateIpcSender } from './validate-ipc-sender';
 import { createWeatherProtocolHandler } from './weather/weather-protocol';
 import {
@@ -245,11 +260,13 @@ const HELP_URL_DISCORD = 'https://discord.com/invite/McChKR5NpS';
 const WINDOW_STATE_PATH = path.join(app.getPath('userData'), 'window-state.json');
 
 const mqttManager = new MQTTManager();
-const meshcoreMqttAdapter = new MeshcoreMqttAdapter();
+/** Publish-only Meshtastic uplink feeds (e.g. Liam's map); the primary stays `mqttManager`. */
+const meshtasticFeedPool = new (loadMeshtasticFeedPoolClass())();
+/** Chat connection + publish-only analyzer feeds (N brokers). */
+const meshcoreMqttPool = new (loadMeshcoreMqttPoolClass())();
 /** MeshCom uses the same generic MQTT.js adapter; envelopes are MeshCore-specific and ignored. */
-const meshcomMqttAdapter = new MeshcoreMqttAdapter();
+const meshcomMqttAdapter = new (loadMeshcoreMqttAdapterClass())('meshcom');
 const takServerHost = createTakServerHost({ getMainWindow: () => mainWindow });
-const ensureTakServerManager = (): Promise<TakServerManager> => takServerHost.ensure();
 
 let reticulumSidecarManager: ReticulumSidecarManager | null = null;
 
@@ -263,11 +280,13 @@ function ensureReticulumSidecarManager(): ReticulumSidecarManager {
   }
   return reticulumSidecarManager;
 }
+const ensureTakServerManager = (): Promise<TakServerManager> => takServerHost.ensure();
 
 function isAnyMqttConnected(): boolean {
   return (
     mqttManager.getStatus() === 'connected' ||
-    meshcoreMqttAdapter.getStatus() === 'connected' ||
+    meshtasticFeedPool.isAnyConnected() ||
+    meshcoreMqttPool.isAnyConnected() ||
     meshcomMqttAdapter.getStatus() === 'connected'
   );
 }
@@ -310,7 +329,9 @@ function syncPowerSaveBlocker(): void {
 
 let mainWindow: BrowserWindow | null = null;
 /** Set when MeshCom UDP bridge sibling chunk loads (out of measured main budget). */
+let destroyRegisteredTcpBridgeSocketsRef: ((reason: string) => void) | null = null;
 let destroyRegisteredUdpBridgeSocketsRef: ((reason: string) => void) | null = null;
+let wadameshSessionsRef: EnvironmentTelemetryIpcHandles | null = null;
 let reloadMainRenderer: ((beforeLoad?: () => void) => Promise<void>) | null = null;
 let rendererLoadPromise: Promise<void> | null = null;
 let rendererMemoryAutoSampler: ReturnType<typeof createRendererMemoryAutoSampler> | null = null;
@@ -334,11 +355,25 @@ let shutdownDone = false;
 let quitMainInFlight = false;
 /** Last tray unread count for Dock/taskbar badge. */
 let lastTrayUnreadCount = 0;
+/** Last connection-attention latch for tray / dock chrome (ZapOff aggregate). */
+let lastTrayConnectionAttention = false;
 
 /**
  * Graceful main-process exit used by app:quit / app:relaunch.
  * Mirrors historical app:quit cleanup; optional relaunch schedules a new instance before exit.
  */
+/** Relaunch after quit, tolerating platforms where relaunch throws. */
+function relaunchMainApp(): void {
+  try {
+    app.relaunch();
+  } catch (e: unknown) {
+    console.debug(
+      '[main/index] catch:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+  }
+}
+
 async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void> {
   if (quitMainInFlight) return;
   quitMainInFlight = true;
@@ -362,70 +397,94 @@ async function quitMainProcess(opts: { relaunch?: boolean } = {}): Promise<void>
 
     await shutdownAppResources();
 
-    destroyRegisteredTcpBridgeSockets('quitMainProcess TCP socket destroy (ignored)');
+    stopHttpBridgePolling();
+    destroyRegisteredTcpBridgeSocketsRef?.('quitMainProcess TCP socket destroy (ignored)');
     meshtasticDesktopBackend?.dispose();
     destroyRegisteredUdpBridgeSocketsRef?.('quitMainProcess UDP socket destroy (ignored)');
+    wadameshSessionsRef?.closeWadameshSessionsForQuit();
     stopPowerSaveBlocker();
 
     tray?.destroy();
     tray = null;
-    if (opts.relaunch) {
-      app.relaunch();
+    if (opts.relaunch) relaunchMainApp();
+    // Close windows gracefully so renderer beforeunload can drain pending writes while SQLite is still open.
+    // will-quit closes the database. app.exit() would skip that drain.
+    const win = mainWindow;
+    if (win && !win.isDestroyed()) {
+      win.close();
+      // Bounded fallback if a wedged renderer blocks window close indefinitely.
+      setTimeout(() => {
+        if (!win.isDestroyed()) win.destroy();
+        app.quit();
+      }, 5000).unref();
     }
-    app.exit(0);
+    app.quit();
   } catch (err) {
     console.error(
       'mcL0041 [main] quitMainProcess failed:',
       sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
     );
-    if (opts.relaunch) {
-      try {
-        app.relaunch();
-      } catch (e: unknown) {
-        console.debug(
-          '[main/index] catch:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-      }
-    }
+    shutdownDone = true;
+    if (opts.relaunch) relaunchMainApp();
     app.quit();
   }
 }
 
-/** Stop network services, flush logs, and close SQLite before process exit. */
+let shutdownResourcesPromise: Promise<void> | null = null;
+let beforeQuitInFlight = false;
+
+/** Stop network services and flush logs. SQLite stays open until will-quit. */
 async function shutdownAppResources(): Promise<void> {
   if (shutdownDone) return;
+  if (shutdownResourcesPromise) {
+    await shutdownResourcesPromise;
+    return;
+  }
   isQuitting = true;
-  try {
-    takServerHost.get()?.stop();
-    takServerHost.get()?.stopRemote();
-  } catch (err) {
-    console.debug(
-      '[main] TAK server stop during shutdown (ignored):',
-      err instanceof Error ? err.message : err,
-    ); // log-injection-ok internal cleanup
-  }
-  try {
-    await reticulumSidecarManager?.stop({ forQuit: true });
-  } catch (err) {
-    console.debug(
-      '[main] Reticulum sidecar stop during shutdown (ignored):',
-      err instanceof Error ? err.message : err,
-    ); // log-injection-ok internal cleanup
-  }
-  try {
-    mqttManager.disconnect();
-    meshcoreMqttAdapter.disconnect();
-    meshcomMqttAdapter.disconnect();
-  } catch (err) {
-    console.debug(
-      '[main] MQTT disconnect during shutdown (ignored):',
-      err instanceof Error ? err.message : err,
-    ); // log-injection-ok internal library error during cleanup
-  }
-  await flushLogBeforeQuit();
-  closeDatabase();
-  shutdownDone = true;
+  shutdownResourcesPromise = (async () => {
+    stopHttpBridgePolling();
+    try {
+      takServerHost.get()?.stop();
+      takServerHost.get()?.stopRemote();
+    } catch (err) {
+      console.debug(
+        '[main] TAK server stop during shutdown (ignored):',
+        err instanceof Error ? err.message : err,
+      ); // log-injection-ok internal cleanup
+    }
+    try {
+      await reticulumSidecarManager?.stop({ forQuit: true });
+    } catch (err) {
+      console.debug(
+        '[main] Reticulum sidecar stop during shutdown (ignored):',
+        err instanceof Error ? err.message : err,
+      ); // log-injection-ok internal cleanup
+    }
+    try {
+      mqttIpc.flushNodeUpdates();
+    } catch (err) {
+      console.debug(
+        '[main] MQTT node-update coalesce flush during shutdown (ignored):',
+        err instanceof Error ? err.message : err,
+      ); // log-injection-ok internal cleanup
+    }
+    try {
+      mqttManager.disconnect();
+      meshtasticFeedPool.disconnect();
+      meshcoreMqttPool.disconnect();
+      meshcomMqttAdapter.disconnect();
+    } catch (err) {
+      console.debug(
+        '[main] MQTT disconnect during shutdown (ignored):',
+        err instanceof Error ? err.message : err,
+      ); // log-injection-ok internal library error during cleanup
+    }
+    await flushLogBeforeQuit();
+    shutdownDone = true;
+  })().finally(() => {
+    if (!shutdownDone) shutdownResourcesPromise = null;
+  });
+  await shutdownResourcesPromise;
 }
 
 /** powerSaveBlocker ID while a device is connected; null when not active. */
@@ -520,19 +579,6 @@ function clearLastSerialPortDiscovery(): void {
   lastSerialPortIds.clear();
   lastSerialPortsById.clear();
 }
-
-// Bluetooth pairing state (Linux only — setBluetoothPairingHandler)
-// Electron's Response type requires confirmed: boolean, pin is optional
-interface BluetoothPairingResponse {
-  confirmed: boolean;
-  pin?: string;
-}
-let pendingPairingCallback: ((response: BluetoothPairingResponse) => void) | null = null;
-let pendingPairingRetryCount = 0;
-/** Which BLE stack is connecting; MeshCore must not auto-use Meshtastic default PIN on first pairing. */
-let blePairingSessionKind: MeshProtocol = 'meshtastic';
-
-// Noble BLE pairing state (Win32 — no Chromium pairing handler available)
 
 let hasInstalledOsmReferrerHook = false;
 const OSM_HTTP_REFERRER = 'https://meshtastic-client.app/';
@@ -674,20 +720,19 @@ function buildTrayIcon(hasUnread: boolean): Electron.NativeImage {
   }
 }
 
-function setupTray(window: BrowserWindow) {
+function setupTray() {
+  if (tray && !tray.isDestroyed()) return;
   try {
     tray = new Tray(buildTrayIcon(false));
     tray.setToolTip('Mesh-Client');
     tray.on('click', () => {
-      window.show();
-      window.focus();
+      showOrCreateMainWindow();
     });
     trayContextMenu = Menu.buildFromTemplate([
       {
         label: 'Show Mesh-Client',
         click: () => {
-          window.show();
-          window.focus();
+          showOrCreateMainWindow();
         },
       },
       { type: 'separator' },
@@ -701,14 +746,7 @@ function setupTray(window: BrowserWindow) {
       {
         label: 'Quit',
         click: () => {
-          isQuitting = true;
-          mqttManager.disconnect();
-          meshcoreMqttAdapter.disconnect();
-          meshcomMqttAdapter.disconnect();
-          meshtasticDeviceConnected = false;
-          meshcoreDeviceConnected = false;
-          mainWindow?.destroy();
-          app.quit();
+          void quitMainProcess();
         },
       },
     ]);
@@ -987,7 +1025,8 @@ function setupAppMenu() {
             click: () => {
               isQuitting = true;
               mqttManager.disconnect();
-              meshcoreMqttAdapter.disconnect();
+              meshtasticFeedPool.disconnect();
+              meshcoreMqttPool.disconnect();
               meshcomMqttAdapter.disconnect();
               app.quit();
             },
@@ -1013,7 +1052,8 @@ function setupAppMenu() {
             click: () => {
               isQuitting = true;
               mqttManager.disconnect();
-              meshcoreMqttAdapter.disconnect();
+              meshtasticFeedPool.disconnect();
+              meshcoreMqttPool.disconnect();
               meshcomMqttAdapter.disconnect();
               app.quit();
             },
@@ -1048,6 +1088,34 @@ function setupAppMenu() {
  * macOS: native checker; still ensure the session flag is on. Re-run after load in case
  * dictionary lists populate asynchronously.
  */
+function pickSpellcheckerLanguages(available: string[], locale: string): string[] {
+  // Normalize codes for matching (both sides to hyphens) but pass original codes through.
+  const normAvailable = available.map((c) => c.replace(/_/g, '-'));
+  const loc = locale.replace(/_/g, '-');
+  const picked: string[] = [];
+
+  const exactIdx = normAvailable.indexOf(loc);
+  if (exactIdx !== -1) picked.push(available[exactIdx]);
+  const region = loc.split(/[-_]/)[0];
+  if (region) {
+    for (let i = 0; i < available.length; i++) {
+      const normCode = normAvailable[i];
+      if (
+        (normCode === region || normCode.startsWith(`${region}-`)) &&
+        !picked.includes(available[i])
+      ) {
+        picked.push(available[i]);
+      }
+    }
+  }
+  if (picked.length === 0) {
+    const enIdx = normAvailable.indexOf('en-US');
+    if (enIdx !== -1) picked.push(available[enIdx]);
+  }
+  if (picked.length === 0) picked.push(available[0]);
+  return picked.slice(0, 3);
+}
+
 function configureRendererSpellcheck(sess: Session): void {
   try {
     sess.setSpellCheckerEnabled(true);
@@ -1057,39 +1125,7 @@ function configureRendererSpellcheck(sess: Session): void {
       console.warn('mcL0058 [main] spellcheck: no dictionaries listed yet (retry after load)');
       return;
     }
-    // Normalize codes for matching (both sides to hyphens) but pass original
-    // codes to setSpellCheckerLanguages.
-    const normAvailable = available.map((c) => c.replace(/_/g, '-'));
-    const loc = app.getLocale().replace(/_/g, '-');
-    const picked: string[] = [];
-
-    const exactIdx = normAvailable.indexOf(loc);
-    if (exactIdx !== -1) {
-      picked.push(available[exactIdx]);
-    }
-    const region = loc.split(/[-_]/)[0];
-    if (region) {
-      for (let i = 0; i < available.length; i++) {
-        const normCode = normAvailable[i];
-        if (
-          (normCode === region || normCode.startsWith(`${region}-`)) &&
-          !picked.includes(available[i])
-        ) {
-          picked.push(available[i]);
-        }
-      }
-    }
-    if (picked.length === 0) {
-      const enIdx = normAvailable.indexOf('en-US');
-      if (enIdx !== -1) {
-        picked.push(available[enIdx]);
-      }
-    }
-    if (picked.length === 0) {
-      picked.push(available[0]);
-    }
-
-    sess.setSpellCheckerLanguages(picked.slice(0, 3));
+    sess.setSpellCheckerLanguages(pickSpellcheckerLanguages(available, app.getLocale()));
   } catch (e) {
     console.warn(
       'mcL0059 [main] configureRendererSpellcheck',
@@ -1170,7 +1206,7 @@ function readCloseToTrayEnabled(): boolean {
   try {
     const row = getDatabase()
       .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-      .get(CLOSE_TO_TRAY_SETTING_KEY) as { value: string } | undefined;
+      .get<{ value: string }>(CLOSE_TO_TRAY_SETTING_KEY);
     return closeToTrayEnabledFromStored(row?.value);
   } catch (e) {
     console.debug(
@@ -1190,7 +1226,7 @@ function readPowerSaveMode(): PowerSaveMode {
   try {
     const row = getDatabase()
       .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-      .get(PREVENT_SLEEP_SETTING_KEY) as { value: string } | undefined;
+      .get<{ value: string }>(PREVENT_SLEEP_SETTING_KEY);
     return powerSaveModeFromStored(row?.value);
   } catch (e) {
     console.debug(
@@ -1276,6 +1312,13 @@ function createWindow() {
   });
 
   configureRendererSpellcheck(win.webContents.session);
+  // Reset after a committed main-frame navigation. did-start-navigation also fires for
+  // navigations that are later cancelled; did-navigate only runs once the load commits.
+  // Same-document hash changes use did-navigate-in-page and do not clear interest.
+  win.webContents.on('did-navigate', () => {
+    resetLogLineInterest();
+    resetMqttBrokerRawInterest();
+  });
   win.webContents.on('did-finish-load', () => {
     retryRendererSpellcheck(win.webContents.session);
     flushPendingOpenUrl();
@@ -1301,7 +1344,8 @@ function createWindow() {
   // ─── Web Serial: Port Selection ────────────────────────────────────
   // Electron requires this handler for navigator.serial.requestPort()
   // to work. Without it, the Web Serial API throws.
-  const serialSession = win.webContents.session;
+  const winContents = win.webContents;
+  const serialSession = winContents.session;
   const handleSelectSerialPort = (
     event: ElectronEvent,
     portList: SerialPort[],
@@ -1309,10 +1353,22 @@ function createWindow() {
     callback: (portId: string) => void,
   ): void => {
     event.preventDefault();
-    if (
-      requestingContents !== win.webContents ||
-      !isAllowedRendererNavigation(trustedRendererUrl, requestingContents.mainFrame.url)
-    ) {
+    // Session-scoped handlers outlive the window; never dereference a destroyed WebContents.
+    try {
+      if (
+        winContents.isDestroyed() ||
+        requestingContents !== winContents ||
+        requestingContents.isDestroyed() ||
+        !isAllowedRendererNavigation(trustedRendererUrl, requestingContents.mainFrame.url)
+      ) {
+        callback('');
+        return;
+      }
+    } catch (e: unknown) {
+      console.debug(
+        '[IPC] select-serial-port origin check failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
       callback('');
       return;
     }
@@ -1354,16 +1410,27 @@ function createWindow() {
       ]),
     );
     // Send port list to renderer for selection
-    mainWindow?.webContents.send(
-      'serial-ports-discovered',
-      portList.map((p) => ({
-        portId: p.portId,
-        displayName: p.displayName || p.portName || `Port ${p.portId}`,
-        portName: p.portName || '',
-        vendorId: p.vendorId,
-        productId: p.productId,
-      })),
-    );
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(
+          'serial-ports-discovered',
+          portList.map((p) => ({
+            portId: p.portId,
+            displayName: p.displayName || p.portName || `Port ${p.portId}`,
+            portName: p.portName || '',
+            vendorId: p.vendorId,
+            productId: p.productId,
+          })),
+        );
+      }
+    } catch (e: unknown) {
+      console.debug(
+        '[IPC] serial-ports-discovered send failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      callback('');
+      return;
+    }
   };
   serialSession.on('select-serial-port', handleSelectSerialPort);
   win.once('closed', () => {
@@ -1381,119 +1448,104 @@ function createWindow() {
     callback('');
   });
 
-  // ─── Legacy Chromium pairing callback ─────────────────────────────────
-  // Retained for compatibility; active LoRa GATT pairing uses the native sidecar.
-  mainWindow.webContents.session.setBluetoothPairingHandler((details, callback) => {
-    console.debug('[main] bluetooth-pairing-request:', details.pairingKind, details.deviceId);
-
-    if (details.pairingKind === 'providePin') {
-      // Meshtastic devices use fixed PIN 123456. MeshCore uses a random PIN shown on the device.
-      // Only auto-submit 123456 for Meshtastic; MeshCore must prompt on first PIN request.
-      if (blePairingSessionKind === 'meshtastic' && pendingPairingRetryCount === 0) {
-        console.debug(
-          '[main] bluetooth-pairing: auto-providing default PIN (Meshtastic attempt 1)',
-        );
-        pendingPairingRetryCount++;
-        callback({ pin: '123456', confirmed: true });
-        return;
-      }
-
-      console.debug(
-        '[main] bluetooth-pairing: prompting user for PIN',
-        blePairingSessionKind === 'meshcore'
-          ? '(MeshCore or Meshtastic retry)'
-          : '(Meshtastic retry)',
-      );
-
-      if (!mainWindow || mainWindow.isDestroyed()) {
-        console.warn('mcL0063 [main] bluetooth-pairing: mainWindow unavailable — aborting pairing');
-        callback({ confirmed: false });
-        return;
-      }
-
-      const pairingTimeoutId = setTimeout(() => {
-        if (pendingPairingCallback) {
-          console.warn(
-            'mcL0064 [main] bluetooth-pairing: PIN prompt timed out after 120s — aborting',
-          );
-          pendingPairingCallback({ pin: '', confirmed: false });
-          pendingPairingCallback = null;
-          pendingPairingRetryCount = 0;
-        }
-      }, 120_000);
-
-      pendingPairingCallback = (response: BluetoothPairingResponse) => {
-        clearTimeout(pairingTimeoutId);
-        callback(response);
-        pendingPairingCallback = null;
-      };
-      mainWindow.webContents.send('bluetooth-pin-required', {
-        deviceId: details.deviceId,
-      });
-    } else if (details.pairingKind === 'confirmPin') {
-      // Device shows a PIN, user must confirm it matches
-      console.debug('[main] bluetooth-pairing: confirming PIN match');
-      callback({ confirmed: true });
-    } else if (details.pairingKind === 'confirm') {
-      // Just confirm without PIN
-      console.debug('[main] bluetooth-pairing: confirming pairing');
-      callback({ confirmed: true });
-    } else {
-      // Unknown pairing kind - log and confirm
-      console.debug('[main] bluetooth-pairing: unknown kind, confirming', details.pairingKind);
-      callback({ confirmed: true });
-    }
-  });
-
   const permissionLog = new PermissionDecisionLogger();
+  // Session-scoped handlers outlive this window. Read only captured values plus guarded
+  // WebContents APIs; touching the window's webContents after close throws
+  // "Object has been destroyed" from Chromium's callback (see #1641).
+  const sameRendererContents = (contents: WebContents | null | undefined): boolean =>
+    contents === winContents;
+  const requestingFrameUrl = (
+    contents: WebContents | null | undefined,
+    requestUrl: string | undefined,
+  ): string => {
+    if (requestUrl) return requestUrl;
+    try {
+      if (contents && !contents.isDestroyed()) return contents.mainFrame.url;
+    } catch (e: unknown) {
+      console.debug(
+        '[main] permission requesting frame url failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
+    return '';
+  };
+  const rendererContentsAvailable = (): boolean => !winContents.isDestroyed();
+
   // Allow serial, geolocation, and media (camera / future live audio). Deny web-app-installation etc.
-  mainWindow.webContents.session.setPermissionCheckHandler(
+  serialSession.setPermissionCheckHandler(
     (requestingContents, permission, requestingOrigin, details) => {
-      const trusted = isAllowedRendererPermission({
-        rendererUrl: trustedRendererUrl,
-        sameWebContents: requestingContents === win.webContents,
-        isMainFrame: details.isMainFrame,
-        requestingUrl: details.requestingUrl ?? requestingContents?.mainFrame.url,
-        requestingOrigin,
-      });
-      const granted =
-        trusted &&
-        (permission === 'serial' ||
-          permission === 'geolocation' ||
-          permission === 'media' ||
-          permission === 'notifications');
-      permissionLog.log('checkHandler', permission, granted);
-      return granted;
+      try {
+        if (!rendererContentsAvailable()) return false;
+        const trusted = isAllowedRendererPermission({
+          rendererUrl: trustedRendererUrl,
+          sameWebContents: sameRendererContents(requestingContents),
+          isMainFrame: details.isMainFrame,
+          requestingUrl: requestingFrameUrl(requestingContents, details.requestingUrl),
+          requestingOrigin,
+        });
+        const granted =
+          trusted &&
+          (permission === 'serial' ||
+            permission === 'geolocation' ||
+            permission === 'media' ||
+            permission === 'notifications');
+        permissionLog.log('checkHandler', permission, granted);
+        return granted;
+      } catch (e: unknown) {
+        console.debug(
+          '[main] permission check handler failed ' +
+            sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+        );
+        return false;
+      }
     },
   );
 
   // Grant geolocation (browser GPS fallback), media (camera QR; microphone reserved for future LXST)
   // and notifications (renderer `new Notification` for chat / node / ops / MECP alerts).
-  mainWindow.webContents.session.setPermissionRequestHandler(
-    (requestingContents, permission, callback, details) => {
+  serialSession.setPermissionRequestHandler((requestingContents, permission, callback, details) => {
+    try {
+      if (!rendererContentsAvailable()) {
+        callback(false);
+        return;
+      }
       const trusted = isAllowedRendererPermission({
         rendererUrl: trustedRendererUrl,
-        sameWebContents: requestingContents === win.webContents,
+        sameWebContents: sameRendererContents(requestingContents),
         isMainFrame: details.isMainFrame,
-        requestingUrl: details.requestingUrl,
+        requestingUrl: requestingFrameUrl(requestingContents, details.requestingUrl),
       });
       const grant =
         trusted &&
         (permission === 'geolocation' || permission === 'media' || permission === 'notifications');
       permissionLog.log('requestHandler', permission, grant);
       callback(grant);
-    },
-  );
+    } catch (e: unknown) {
+      console.debug(
+        '[main] permission request handler failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      callback(false);
+    }
+  });
 
   // ─── Device permission (serial / HID / USB only) ───────────────────
   // setDevicePermissionHandler covers navigator.serial / hid / usb — not Bluetooth.
   // Bluetooth uses select-bluetooth-device above. Without a handler, Chromium can
   // show a blank overlay for device permission prompts.
-  mainWindow.webContents.session.setDevicePermissionHandler((details) => {
-    return (
-      details.deviceType === 'serial' &&
-      isAllowedRendererDeviceOrigin(trustedRendererUrl, details.origin)
-    );
+  serialSession.setDevicePermissionHandler((details) => {
+    try {
+      return (
+        details.deviceType === 'serial' &&
+        isAllowedRendererDeviceOrigin(trustedRendererUrl, details.origin)
+      );
+    } catch (e: unknown) {
+      console.debug(
+        '[main] device permission handler failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+      return false;
+    }
   });
 
   if (!hasInstalledOsmReferrerHook) {
@@ -1510,6 +1562,9 @@ function createWindow() {
 
   // ─── Renderer crash / load failure detection ──────────────────────
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    // Drop stale +1 from the dead renderer; survivors remount after reload.
+    resetLogLineInterest();
+    resetMqttBrokerRawInterest();
     if (details.reason === 'clean-exit' || isQuitting) {
       return;
     }
@@ -1576,7 +1631,7 @@ function createWindow() {
       readStorageDeletionStates: () => {
         const rows = getDatabase()
           .prepareOnce('SELECT key, value FROM app_settings WHERE key LIKE ?')
-          .all(`${RENDERER_STORAGE_DELETION_SETTING_PREFIX}%`) as { key: string; value: string }[];
+          .all<{ key: string; value: string }>(`${RENDERER_STORAGE_DELETION_SETTING_PREFIX}%`);
         return Object.fromEntries(
           rows
             .filter((row) => isRendererStorageDeletionSetting(row.key))
@@ -1605,6 +1660,7 @@ function createWindow() {
         });
         win.webContents.session.flushStorageData();
         await win.webContents.session.clearCache();
+        await wadameshSessionsRef?.clearWadameshSessions();
       },
       resetDurableStorage: () => {
         resetDurableRendererData(getDatabase());
@@ -1653,7 +1709,7 @@ function createWindow() {
       await win.loadURL(resolved.url);
     }
     if (win.isDestroyed()) return;
-    // One start baseline + 2h cadence after the trusted app URL (not about:blank repair loads).
+    // One start baseline + ~15 min cadence after the trusted app URL (not about:blank repair loads).
     const loadedUrl = win.webContents.getURL();
     if (loadedUrl && loadedUrl !== 'about:blank' && !loadedUrl.startsWith('data:')) {
       rendererMemoryAutoSampler?.stop();
@@ -1693,6 +1749,18 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    // Session handlers capture this window; clear them so a later Chromium callback cannot
+    // dereference the destroyed window (#1641). createWindow re-registers on the next open.
+    try {
+      serialSession.setPermissionCheckHandler(null);
+      serialSession.setPermissionRequestHandler(null);
+      serialSession.setDevicePermissionHandler(null);
+    } catch (e: unknown) {
+      console.debug(
+        '[main] session handler cleanup failed ' +
+          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+      );
+    }
     rendererMemoryAutoSampler?.stop();
     rendererMemoryAutoSampler = null;
     setMainWindow(null);
@@ -1729,9 +1797,7 @@ function createWindow() {
     refreshUnreadAppBadge();
   });
 
-  setupTray(mainWindow);
-
-  initUpdater(mainWindow);
+  setupTray();
 
   if (!offlineTileCache) {
     offlineTileCache = createTileCache(app.getPath('userData'));
@@ -1739,10 +1805,10 @@ function createWindow() {
     customMapSources = new CustomMapSourcesService(
       new CustomMapSourceStore(path.join(app.getPath('userData'), 'offline-maps')),
       () => offlineTileCache,
-      async () => {
+      async (kind: 'mbtiles' | 'pmtiles') => {
         const opts: Electron.OpenDialogOptions = {
           properties: ['openFile'],
-          filters: [{ name: 'MBTiles', extensions: ['mbtiles'] }],
+          filters: [{ name: kind === 'pmtiles' ? 'PMTiles' : 'MBTiles', extensions: [kind] }],
         };
         const result = mainWindow
           ? await dialog.showOpenDialog(mainWindow, opts)
@@ -1787,31 +1853,39 @@ let _cachedTrayIconRead: Electron.NativeImage | null = null;
 let _lastTrayUnreadVariant: boolean | null = null;
 function refreshUnreadAppBadge(): void {
   try {
-    updateUnreadAppBadge(lastTrayUnreadCount, {
-      platform: process.platform,
-      initializeNotifications: () => {
-        // OS-specific: Electron 44 initializes UNUserNotificationCenter and requests
-        // badge authorization here. setBadge alone does not request permission.
-        // https://github.com/electron/electron/blob/v44.1.1/shell/browser/notifications/mac/notification_presenter_mac.mm
-        Notification.isSupported();
+    updateUnreadAppBadge(
+      lastTrayUnreadCount,
+      {
+        platform: process.platform,
+        initializeNotifications: () => {
+          // OS-specific: Electron 44 initializes UNUserNotificationCenter and requests
+          // badge authorization here. setBadge alone does not request permission.
+          // https://github.com/electron/electron/blob/v44.1.1/shell/browser/notifications/mac/notification_presenter_mac.mm
+          Notification.isSupported();
+        },
+        suppressDockBadge: () => false,
+        setDockBadge: (text) => {
+          app.dock?.setBadge(text);
+        },
+        setLauncherBadge: (count) => {
+          app.setBadgeCount(count);
+        },
+        setTaskbarBadge: (count) => {
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          if (count > 0) {
+            _cachedBadgeIcon ??= nativeImage.createFromBuffer(buildBadgePng());
+            const description =
+              lastTrayUnreadCount > 0
+                ? `${lastTrayUnreadCount} unread messages`
+                : 'Connection needs attention';
+            mainWindow.setOverlayIcon(_cachedBadgeIcon, description);
+          } else {
+            mainWindow.setOverlayIcon(null, '');
+          }
+        },
       },
-      suppressDockBadge: () => false,
-      setDockBadge: (text) => {
-        app.dock?.setBadge(text);
-      },
-      setLauncherBadge: (count) => {
-        app.setBadgeCount(count);
-      },
-      setTaskbarBadge: (count) => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (count > 0) {
-          _cachedBadgeIcon ??= nativeImage.createFromBuffer(buildBadgePng());
-          mainWindow.setOverlayIcon(_cachedBadgeIcon, `${count} unread messages`);
-        } else {
-          mainWindow.setOverlayIcon(null, '');
-        }
-      },
-    });
+      { connectionAttention: lastTrayConnectionAttention },
+    );
   } catch (e) {
     console.error(
       'mcL0068 [main] app unread badge update failed:',
@@ -1820,20 +1894,39 @@ function refreshUnreadAppBadge(): void {
   }
 }
 
-ipcMain.on('set-tray-unread', (event, count: unknown) => {
+function parseTrayUnreadPayload(payload: unknown): {
+  unread: number;
+  connectionAttention: boolean;
+} {
+  if (payload != null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const record = payload as { unread?: unknown; connectionAttention?: unknown };
+    const unread = Math.max(0, Math.min(Math.floor(Number(record.unread)) || 0, 99999));
+    return {
+      unread,
+      connectionAttention: record.connectionAttention === true,
+    };
+  }
+  return {
+    unread: Math.max(0, Math.min(Math.floor(Number(payload)) || 0, 99999)),
+    connectionAttention: false,
+  };
+}
+
+ipcMain.on('set-tray-unread', (event, payload: unknown) => {
   if (!validateIpcSender(event)) {
     console.warn('mcL0069 [IPC] set-tray-unread: unauthorized sender');
     return;
   }
   try {
-    const n = Math.max(0, Math.min(Math.floor(Number(count)) || 0, 99999));
+    const { unread: n, connectionAttention } = parseTrayUnreadPayload(payload);
     lastTrayUnreadCount = n;
+    lastTrayConnectionAttention = connectionAttention;
     refreshUnreadAppBadge();
-    const hasUnread = n > 0;
-    if (_lastTrayUnreadVariant !== hasUnread) {
-      _lastTrayUnreadVariant = hasUnread;
+    const showDot = n > 0 || connectionAttention;
+    if (_lastTrayUnreadVariant !== showDot) {
+      _lastTrayUnreadVariant = showDot;
       let img: NativeImage;
-      if (hasUnread) {
+      if (showDot) {
         _cachedTrayIconUnread ??= buildTrayIcon(true);
         img = _cachedTrayIconUnread;
       } else {
@@ -1842,7 +1935,15 @@ ipcMain.on('set-tray-unread', (event, count: unknown) => {
       }
       tray?.setImage(img);
     }
-    tray?.setToolTip(hasUnread ? `Mesh-Client (${n} unread)` : 'Mesh-Client');
+    let tooltip = 'Mesh-Client';
+    if (n > 0 && connectionAttention) {
+      tooltip = `Mesh-Client (${n} unread, connection needs attention)`;
+    } else if (n > 0) {
+      tooltip = `Mesh-Client (${n} unread)`;
+    } else if (connectionAttention) {
+      tooltip = 'Mesh-Client (connection needs attention)';
+    }
+    tray?.setToolTip(tooltip);
   } catch (e) {
     console.error(
       'mcL0070 [main] tray unread update failed:',
@@ -1927,53 +2028,6 @@ ipcMain.on('serial-port-cancelled', (event) => {
   clearLastSerialPortDiscovery();
 });
 
-// ─── IPC: Linux BlueZ pairing (D-Bus; see ipc/linux-bluetooth-handlers.ts) ──
-registerLinuxBluetoothIpcHandlers();
-
-// ─── IPC: Provide Bluetooth PIN (Linux) ───────────────────────────────
-ipcMain.on('bluetooth-provide-pin', (event, pin: unknown) => {
-  if (!validateIpcSender(event)) {
-    console.warn('mcL0076 [IPC] bluetooth-provide-pin: unauthorized sender');
-    return;
-  }
-  if (!pendingPairingCallback) {
-    console.warn('mcL0077 [IPC] bluetooth-provide-pin: no pending pairing callback');
-    return;
-  }
-  const pinStr = typeof pin === 'string' ? pin : '';
-  console.debug('[IPC] bluetooth-provide-pin:', pinStr.length > 0 ? '****' : '(empty)');
-  pendingPairingCallback({ pin: pinStr, confirmed: pinStr.length > 0 });
-  pendingPairingCallback = null;
-  // Reset retry count so next pairing starts fresh
-  pendingPairingRetryCount = 0;
-});
-
-// ─── IPC: Cancel Bluetooth pairing (Linux) ────────────────────────────
-ipcMain.on('bluetooth-cancel-pairing', (event) => {
-  if (!validateIpcSender(event)) {
-    console.warn('mcL0078 [IPC] bluetooth-cancel-pairing: unauthorized sender');
-    return;
-  }
-  if (pendingPairingCallback) {
-    console.debug('[IPC] bluetooth-cancel-pairing: cancelling');
-    pendingPairingCallback({ pin: '', confirmed: false }); // confirmed: false cancels
-    pendingPairingCallback = null;
-  }
-  // Reset retry count so next pairing starts fresh
-  pendingPairingRetryCount = 0;
-});
-
-// ─── IPC: Reset BLE pairing retry count (Linux) ───────────────────────────
-// Called when starting a new BLE connection so the first pairing attempt uses the default PIN
-ipcMain.on('ble-reset-pairing-retry-count', (event, sessionKind?: unknown) => {
-  if (!validateIpcSender(event)) {
-    console.warn('mcL0079 [IPC] ble-reset-pairing-retry-count: unauthorized sender');
-    return;
-  }
-  pendingPairingRetryCount = 0;
-  blePairingSessionKind = sessionKind === 'meshcore' ? 'meshcore' : 'meshtastic';
-});
-
 // ─── IPC: Connection status tracking (module-scope, not per-window) ─
 ipcMain.on('device-connected', (event, source: unknown, connectionType: unknown) => {
   if (!validateIpcSender(event)) {
@@ -2010,12 +2064,18 @@ ipcMain.on('device-disconnected', (event, source: unknown) => {
 // ─── Meshtastic background ingest (opt-in) ─────────────────────────
 // Stores Meshtastic TCP chat, nodes, positions and telemetry in a utilityProcess while the
 // window's renderer is not decoding.
+/** Opens a TCP link from the main process, once sibling `tcp-bridge.js` has registered. */
+let connectTcpFromMain: typeof ConnectTcpFromMain | null = null;
 const meshtasticDesktopBackend = loadDesktopMeshtasticHost()?.startDesktopMeshtasticBackend({
   getDb: () => getDbForIpc('meshtastic-backend'),
   insertMessage: insertMeshtasticMessageRow,
   upsertNode: upsertMeshtasticNodeRow,
   insertPosition: insertPositionHistoryRow,
-  connectTcp: connectMeshtasticTcpFromMain,
+  // The TCP bridge is a sibling bundle registered later in startup (`onConnectFromMain`).
+  connectTcp: (host: string, port: number) =>
+    connectTcpFromMain
+      ? connectTcpFromMain('meshtastic', host, port)
+      : Promise.reject(new Error('meshtastic:tcp bridge not registered')),
   connectHttp: connectMeshtasticHttpFromMain,
   getMainWindow: () => mainWindow,
   // Its Meshtastic BLE session feeds the ingest too (desktop only).
@@ -2030,33 +2090,51 @@ registerGattIpcHandlers({
 });
 
 // ─── MQTT: event forwarding + IPC (ipc/mqtt-handlers.ts) ─────────────
-registerMqttIpcHandlers({
+const mqttIpc = registerMqttIpcHandlers({
   mqttManager,
-  meshcoreMqttAdapter,
+  meshtasticFeedPool,
+  meshcoreMqttPool,
   meshcomMqttAdapter,
   getMainWindow: () => mainWindow,
   getTakServerManager: () => takServerHost.get(),
   onStatusChange: syncPowerSaveBlocker,
 });
+// Event-driven BLE coexistence: a Reticulum scan lease or RNode bond recovery releasing the
+// adapter wakes busy-retrying reconnects immediately (no blind poll wait).
+const sendBleCoexistenceReleased = (reason: 'scan' | 'rnode-bond-recovery'): void => {
+  mainWindow?.webContents.send('bleCoexistence:released', { reason });
+};
+bleCoexistenceCoordinator.onScanReleased(() => {
+  sendBleCoexistenceReleased('scan');
+});
+gattSidecarProxy.on('rnodeBondRecoveryCleared', () => {
+  sendBleCoexistenceReleased('rnode-bond-recovery');
+});
 
 registerGeoIpcHandlers();
-registerBeaconIpcHandlers();
-registerLiveMapWindows({
+const popOutWindowDeps = {
   getMainWindow: () => mainWindow,
   preloadPath: path.join(__dirname, '../preload/index.js'),
   iconPath: getAppIconPath(),
-  statePath: path.join(app.getPath('userData'), 'live-map-window-state.json'),
   allowDevServer: !app.isPackaged,
   openExternal: openExternalHttpOrHttpsIfExternal,
+};
+registerLiveMapWindows({
+  ...popOutWindowDeps,
+  statePath: path.join(app.getPath('userData'), 'live-map-window-state.json'),
+});
+void registerSatellitePanelWindows({
+  ...popOutWindowDeps,
+  statePath: path.join(app.getPath('userData'), 'satellite-panel-window-state.json'),
+  validateIpcSender,
 });
 registerGpsIpcHandlers();
 registerNotificationSoundHandlers();
 const disposeAi = registerAiHandlers({
   getSetting: (key) =>
-    (
-      getDatabase().prepareOnce('SELECT value FROM app_settings WHERE key = ?').get(key) as
-        { value: string } | undefined
-    )?.value,
+    getDatabase()
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get<{ value: string }>(key)?.value,
   setSetting: (key, value) => {
     getDatabase()
       .prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)')
@@ -2070,10 +2148,9 @@ app.on('before-quit', () => {
 app.on('before-quit', disposeAi);
 const disposeTranslation = registerTranslationHandlers({
   getSetting: (key) =>
-    (
-      getDatabase().prepareOnce('SELECT value FROM app_settings WHERE key = ?').get(key) as
-        { value: string } | undefined
-    )?.value,
+    getDatabase()
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get<{ value: string }>(key)?.value,
   setSetting: (key, value) => {
     getDatabase()
       .prepareOnce('INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)')
@@ -2107,7 +2184,7 @@ ipcMain.handle('notify:message', (event, title: unknown, body: unknown) => {
 });
 
 // ─── IPC: Main-owned secure secret storage ─────────────────────────
-registerSecureSecretsIpcHandlers({ getDatabase });
+const secureSecretStore = registerSecureSecretsIpcHandlers({ getDatabase });
 
 // ─── IPC: Login item (launch at startup) ───────────────────────────
 ipcMain.handle('app:getProcessUptimeSec', (event) => {
@@ -2226,6 +2303,21 @@ ipcMain.handle('app:showEmojiPanel', (event) => {
 
 const CLIPBOARD_WRITE_TEXT_MAX_CHARS = 256 * 1024;
 
+ipcMain.handle('clipboard:readText', async (event) => {
+  if (!validateIpcSender(event)) {
+    throw new Error('IPC sender validation failed');
+  }
+  try {
+    return await clipboard.readText();
+  } catch (e: unknown) {
+    console.debug(
+      '[main] clipboard readText failed ' +
+        sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+    return '';
+  }
+});
+
 ipcMain.handle('clipboard:writeText', async (event, text: unknown) => {
   if (!validateIpcSender(event)) {
     throw new Error('IPC sender validation failed');
@@ -2309,10 +2401,20 @@ ipcMain.handle('app:relaunch', async (event) => {
 
 // ─── IPC: SQLite db:* (shared with the headless server) ─────────────
 registerMeshtasticDbIpcHandlers();
-void registerMeshcoreDbIpcHandlers();
+registerMeshcoreDbIpcHandlers();
 
 // ─── IPC: file-dialog handlers (export / import; ipc/file-dialog-handlers.ts) ─
 registerFileDialogIpcHandlers({ getMainWindow: () => mainWindow });
+
+// ─── IPC: Database operations ──────────────────────────────────────
+registerMtMcIdentityDbIpcHandlers({
+  ipcMain,
+  assertIpcSender: (event, channel) => {
+    assertIpcSender(event as Parameters<typeof assertIpcSender>[0], channel);
+  },
+  getDbForIpc,
+  finishDbIpcHandler,
+});
 
 // ─── IPC: Clear Chromium session data (BLE cache, cookies, etc.) ──
 ipcMain.handle('session:clearData', async (event) => {
@@ -2378,19 +2480,6 @@ registerChatContentIpcHandlers();
 // ─── IPC: Chat outbox ─────────────────────────────────────────────────
 registerChatOutboxIpcHandlers();
 
-// ─── IPC: Contact groups ──────────────────────────────────────────────────────
-
-// ─── MeshCore Path History ───────────────────────────────────────────────
-
-// ─── MeshCore / Meshtastic TCP bridges ─────────────────────────────
-// Independent sockets (two createTcpBridge instances). writeMissing is the
-// only protocol fork: MeshCore rejects; Meshtastic returns 'no-socket'.
-registerTcpBridgeIpcHandlers({
-  getMainWindow: () => mainWindow,
-  validateHost: validateHttpHost,
-  meshtasticTap: meshtasticDesktopBackend?.taps.tcp,
-});
-
 // ─── Meshtastic HTTP bridge ─────────────────────────────────────────
 registerHttpBridgeIpcHandlers({
   getMainWindow: () => mainWindow,
@@ -2404,13 +2493,14 @@ registerTakIpcHandlers({
   validateTakSettings,
 });
 
+registerDeviceBackupHandlers(ipcMain);
+
 registerReticulumIpcHandlers({
   idleStatus: IDLE_RETICULUM_STATUS,
   ensureManager: ensureReticulumSidecarManager,
   getManager: () => reticulumSidecarManager,
   getMainWindow: () => mainWindow,
 });
-registerReticulumDbIpcHandlers({ ipcMain });
 registerRrcDbIpcHandlers({ ipcMain });
 registerReticulumIdentityIpcHandlers({ ipcMain });
 
@@ -2467,6 +2557,531 @@ app.on('child-process-gone', (_event, details) => {
   );
 });
 
+async function registerMeshcomDbIpcWithFallback(): Promise<void> {
+  // Production ships `meshcom-db-handlers.js` beside index.js (out of measured budget).
+  try {
+    const meshcomDbMod = (
+      process.env.VITEST
+        ? await import('./ipc/meshcom-db-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'meshcom-db-handlers.js')).href)
+    ) as {
+      registerMeshcomDbIpcHandlers: (deps: MeshcomDbIpcDeps) => void;
+    };
+    // Main's guard + DB lifecycle: sibling must not ship its own session:clearData or dbClosed.
+    meshcomDbMod.registerMeshcomDbIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      getDbForIpc,
+      finishDbIpcHandler,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL0143 [main] meshcom-db IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+    const meshcomDbFallbackMod = (
+      process.env.VITEST
+        ? await import('./ipc/meshcom-db-handlers-fallback')
+        : await import(pathToFileURL(path.join(__dirname, 'meshcom-db-handlers-fallback.js')).href)
+    ) as {
+      registerMeshcomDbIpcFallbackHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => void;
+    };
+    meshcomDbFallbackMod.registerMeshcomDbIpcFallbackHandlers({ ipcMain, assertIpcSender });
+  }
+}
+
+async function registerReticulumDbIpcWithFallback(): Promise<void> {
+  // Production ships `reticulum-db-handlers.js` beside index.js (out of measured budget).
+  try {
+    const reticulumDbMod = (
+      process.env.VITEST
+        ? await import('./ipc/reticulum-db-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'reticulum-db-handlers.js')).href)
+    ) as {
+      registerReticulumDbIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        getDbForIpc: typeof getDbForIpc;
+        finishDbIpcHandler: typeof finishDbIpcHandler;
+      }) => void;
+    };
+    // Main's guard + DB lifecycle: sibling must not ship its own session:clearData or dbClosed.
+    reticulumDbMod.registerReticulumDbIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      getDbForIpc,
+      finishDbIpcHandler,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1554 [main] reticulum-db IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+    const reticulumDbFallbackMod = (
+      process.env.VITEST
+        ? await import('./ipc/reticulum-db-handlers-fallback')
+        : await import(
+            pathToFileURL(path.join(__dirname, 'reticulum-db-handlers-fallback.js')).href
+          )
+    ) as {
+      registerReticulumDbIpcFallbackHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => void;
+    };
+    reticulumDbFallbackMod.registerReticulumDbIpcFallbackHandlers({ ipcMain, assertIpcSender });
+  }
+}
+
+let disposeLocalApiIpc: (() => void) | null = null;
+
+app.on('before-quit', () => {
+  disposeLocalApiIpc?.();
+  disposeLocalApiIpc = null;
+});
+
+async function registerLocalApiIpcWithFallback(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/local-api-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'local-api-handlers.js')).href)
+    ) as {
+      registerLocalApiIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        validateIpcSender: typeof validateIpcSender;
+        getDatabase: typeof getDatabase;
+        secureSecrets: typeof secureSecretStore;
+        getMainWindow: () => BrowserWindow | null;
+        getAppVersion: () => string;
+        isRadioConnected: () => boolean;
+      }) => () => void;
+    };
+    disposeLocalApiIpc = mod.registerLocalApiIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      validateIpcSender,
+      getDatabase,
+      secureSecrets: secureSecretStore,
+      getMainWindow: () => mainWindow,
+      getAppVersion: () => app.getVersion(),
+      isRadioConnected: () => {
+        const retStatus = reticulumSidecarManager?.getStatus();
+        return meshtasticDeviceConnected || meshcoreDeviceConnected || Boolean(retStatus?.running);
+      },
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1524 [main] local-api IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+async function registerMeshProfileIpcWithFallback(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/mesh-profile-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'mesh-profile-handlers.js')).href)
+    ) as {
+      registerMeshProfileHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: (event: unknown, channel: string) => void;
+        getDatabase: typeof getDatabase;
+        finishDbIpcHandler: typeof finishDbIpcHandler;
+      }) => void;
+    };
+    mod.registerMeshProfileHandlers({
+      ipcMain,
+      assertIpcSender: (event, channel) => {
+        assertIpcSender(event as Parameters<typeof assertIpcSender>[0], channel);
+      },
+      getDatabase,
+      finishDbIpcHandler,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1532 [main] mesh-profile IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+async function registerWardriveIpcWithFallback(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/wardrive-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'wardrive-handlers.js')).href)
+    ) as {
+      registerWardriveHandlers: (
+        ipc: typeof ipcMain,
+        deps: {
+          getDatabase: () => ReturnType<typeof getDatabase>;
+          getMainWindow: () => BrowserWindow | null;
+          assertIpcSender: typeof assertIpcSender;
+        },
+      ) => void;
+    };
+    mod.registerWardriveHandlers(ipcMain, {
+      getDatabase: () => {
+        const db = getDbForIpc('wardrive:start');
+        if (!db) throw new Error('Database not ready');
+        return db;
+      },
+      getMainWindow: () => mainWindow,
+      // Main's guard: the sibling bundle's own copy would miss the session:clearData fence.
+      assertIpcSender,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1531 [main] wardrive IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+    const fallbackMod = (
+      process.env.VITEST
+        ? await import('./ipc/wardrive-handlers-fallback')
+        : await import(pathToFileURL(path.join(__dirname, 'wardrive-handlers-fallback.js')).href)
+    ) as {
+      registerWardriveIpcFallbackHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => void;
+    };
+    fallbackMod.registerWardriveIpcFallbackHandlers({ ipcMain, assertIpcSender });
+  }
+}
+async function registerTeamRosterIpcWithFallback(): Promise<void> {
+  // Production ships `team-roster-handlers.js` beside index.js (out of measured budget).
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/team-roster-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'team-roster-handlers.js')).href)
+    ) as {
+      registerTeamRosterIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        getDatabase: typeof getDatabase;
+      }) => void;
+    };
+    mod.registerTeamRosterIpcHandlers({ ipcMain, assertIpcSender, getDatabase });
+  } catch (err: unknown) {
+    console.error(
+      'mcL0141 [main] team-roster IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+    const fallbackMod = (
+      process.env.VITEST
+        ? await import('./ipc/team-roster-handlers-fallback')
+        : await import(pathToFileURL(path.join(__dirname, 'team-roster-handlers-fallback.js')).href)
+    ) as {
+      registerTeamRosterIpcFallbackHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => void;
+    };
+    fallbackMod.registerTeamRosterIpcFallbackHandlers({ ipcMain, assertIpcSender });
+  }
+}
+
+async function registerBeaconIpc(): Promise<void> {
+  // Production ships `beacon-handlers.js` beside index.js (out of measured budget). No fallback:
+  // if it fails to load, beacon invokes reject and the regional map shows its error state.
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/beacon-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'beacon-handlers.js')).href)
+    ) as {
+      registerBeaconIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => void;
+    };
+    mod.registerBeaconIpcHandlers({ ipcMain, assertIpcSender });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1549 [main] beacon IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+/**
+ * Connection troubleshooter preflight (read-only probes). Ships as sibling
+ * `connection-preflight-handlers.js`. A load failure only disables the on-demand probes;
+ * the renderer reports the preflight as unavailable and the inline causes still show.
+ */
+async function registerConnectionPreflightIpc(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/connection-preflight-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'connection-preflight-handlers.js')).href)
+    ) as {
+      registerConnectionPreflightIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        probeBleAdapter: () => Promise<{ ok: boolean; code: string }>;
+      }) => void;
+    };
+    mod.registerConnectionPreflightIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      probeBleAdapter: () => gattSidecarProxy.adapterAvailability(),
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1573 [main] connection preflight IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+/**
+ * Panel pop-out windows (map, chat, rooms, RRC, Nomad). Ships as sibling
+ * `satellite-panel-handlers.js` so the handlers stay out of measured `index.js`.
+ */
+async function registerSatellitePanelWindows(deps: {
+  getMainWindow: () => BrowserWindow | null;
+  preloadPath: string;
+  iconPath?: string;
+  statePath: string;
+  allowDevServer: boolean;
+  openExternal: (currentUrl: string, targetUrl: string) => boolean;
+  validateIpcSender: typeof validateIpcSender;
+}): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/satellite-panel-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'satellite-panel-handlers.js')).href)
+    ) as {
+      registerSatellitePanelHandlers: (windowDeps: typeof deps) => void;
+    };
+    mod.registerSatellitePanelHandlers(deps);
+  } catch (err: unknown) {
+    console.error(
+      'mcL1616 [satellite-panel] register failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+/**
+ * Renderer heap snapshot (Support memory card). Ships as sibling `heap-snapshot-handlers.js`.
+ * A load failure only disables the capture button; the invoke rejects and Support shows it.
+ */
+async function registerHeapSnapshotIpc(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/heap-snapshot-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'heap-snapshot-handlers.js')).href)
+    ) as {
+      registerHeapSnapshotIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        getUserDataPath: () => string;
+        getRendererMemoryBytes: (webContents: Electron.WebContents) => number | undefined;
+        showItemInFolder: (fullPath: string) => void;
+      }) => void;
+    };
+    mod.registerHeapSnapshotIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      getUserDataPath: () => app.getPath('userData'),
+      getRendererMemoryBytes: (webContents) =>
+        rendererProcessMemoryBytes(app.getAppMetrics(), webContents.getOSProcessId()),
+      showItemInFolder: (fullPath) => {
+        shell.showItemInFolder(fullPath);
+      },
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1578 [main] heap snapshot IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+/**
+ * Storage-cleanup scan/delete IPC. Ships as sibling `app-data-cleanup-handlers.js` to stay out
+ * of the measured main bundle.
+ */
+async function clearRrcHubAuditForCleanup(): Promise<CleanupProgress | undefined> {
+  const storageDir = path.join(app.getPath('userData'), 'reticulum', 'storage');
+  const auditPath = path.join(storageDir, 'rrc_hub_audit.json');
+  let size = 0;
+  try {
+    const stat = await fs.promises.lstat(auditPath);
+    if (stat.isFile() && !stat.isSymbolicLink()) size = stat.size;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { bytesFreed: 0, itemsRemoved: 0, failedCount: 0 };
+    }
+    throw err;
+  }
+  const manager = reticulumSidecarManager;
+  const status = manager?.getStatus();
+  if (manager && (status?.running === true || status?.processRunning === true)) {
+    const result = (await manager.proxyDelete('/api/v1/rrc/hub/audit')) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!result?.ok) throw new Error(result?.error ?? 'RRC hub audit clear failed');
+  } else {
+    await fs.promises.rm(auditPath, { force: true });
+  }
+  return { bytesFreed: size, itemsRemoved: size > 0 ? 1 : 0, failedCount: 0 };
+}
+
+async function registerAppDataCleanupIpc(): Promise<void> {
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/app-data-cleanup-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'app-data-cleanup-handlers.js')).href)
+    ) as {
+      registerAppDataCleanupIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        cleanup: AppDataCleanupDeps;
+      }) => void;
+    };
+    mod.registerAppDataCleanupIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      cleanup: {
+        getUserDataPath: () => app.getPath('userData'),
+        getCrashDumpsPath: () => app.getPath('crashDumps'),
+        getBrowserSession: () =>
+          mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.session : null,
+        getAppPath: () => app.getAppPath(),
+        getResourcesPath: () => process.resourcesPath,
+        isPackaged: () => app.isPackaged,
+        stopAiHelpers: stopAiForCleanup,
+        notifyAiChanged: notifyAiStatusForCleanup,
+        clearElevationCache: clearRegisteredElevationCache,
+        clearMecpAuditLog: clearMecpReceivedLog,
+        clearRrcHubAuditLog: clearRrcHubAuditForCleanup,
+      },
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1640 [main] app data cleanup IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+async function registerReachCheckIpc(): Promise<void> {
+  // Production ships `reach-check-handlers.js` beside index.js (out of measured budget). No fallback:
+  // if it fails to load, renderer invokes reject and the reach check reports the server unreachable.
+  try {
+    const mod = (
+      process.env.VITEST
+        ? await import('./ipc/reach-check-handlers')
+        : await import(pathToFileURL(path.join(__dirname, 'reach-check-handlers.js')).href)
+    ) as {
+      registerReachCheckIpcHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+        isPackaged: boolean;
+      }) => void;
+    };
+    mod.registerReachCheckIpcHandlers({ ipcMain, assertIpcSender, isPackaged: app.isPackaged });
+  } catch (err: unknown) {
+    console.error(
+      'mcL1548 [main] reach check IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+async function registerEnvironmentTelemetryIpcWithFallback(): Promise<void> {
+  // Production ships `environment-telemetry-handlers.js` beside index.js (out of measured budget).
+  try {
+    const envTelMod = (
+      process.env.VITEST
+        ? await import('./ipc/environment-telemetry-handlers')
+        : await import(
+            pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers.js')).href
+          )
+    ) as {
+      registerEnvironmentTelemetryIpcHandlers: (
+        deps: EnvironmentTelemetryIpcDeps,
+      ) => EnvironmentTelemetryIpcHandles;
+    };
+    // Main's guard + DB lifecycle: sibling must not bundle its own SQLite singleton.
+    wadameshSessionsRef = envTelMod.registerEnvironmentTelemetryIpcHandlers({
+      ipcMain,
+      assertIpcSender,
+      getDbForIpc,
+      finishDbIpcHandler,
+      finishDbIpcReadHandler,
+    });
+  } catch (err: unknown) {
+    console.error(
+      'mcL0142 [main] environment-telemetry IPC registration failed:',
+      sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
+    );
+    const envTelFallbackMod = (
+      process.env.VITEST
+        ? await import('./ipc/environment-telemetry-handlers-fallback')
+        : await import(
+            pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers-fallback.js')).href
+          )
+    ) as {
+      registerEnvironmentTelemetryIpcFallbackHandlers: (deps: {
+        ipcMain: typeof ipcMain;
+        assertIpcSender: typeof assertIpcSender;
+      }) => EnvironmentTelemetryIpcHandles;
+    };
+    wadameshSessionsRef = envTelFallbackMod.registerEnvironmentTelemetryIpcFallbackHandlers({
+      ipcMain,
+      assertIpcSender,
+    });
+  }
+}
+
+function registerLxmProtocolClient(): string | null | undefined {
+  // Register lxm:// deep links (dev + packaged). OS-specific: argv in defaultApp.
+  if (process.defaultApp) {
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient('lxm', process.execPath, [path.resolve(process.argv[1])]);
+    }
+  } else {
+    app.setAsDefaultProtocolClient('lxm');
+  }
+  const coldStartUrl = findLxmUrlInArgv(process.argv);
+  return coldStartUrl;
+}
+
+function loadVerboseLoggingSetting(): void {
+  try {
+    const verboseRow = getDatabase()
+      .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
+      .get<{ value: string }>(VERBOSE_LOGGING_SETTING_KEY);
+    if (verboseRow?.value === '1' || process.env.MESH_CLIENT_VERBOSE_LOG === '1') {
+      setVerboseLoggingEnabled(true);
+    } else {
+      setVerboseLoggingEnabled(false);
+    }
+  } catch (e: unknown) {
+    console.warn(
+      'mcL0140 [main] verboseLogging setting load failed:',
+      sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
+    );
+  }
+}
+
 void app
   .whenReady()
   .then(async () => {
@@ -2483,151 +3098,73 @@ void app
         );
       }
 
-      // Register lxm:// deep links (dev + packaged). OS-specific: argv in defaultApp.
-      if (process.defaultApp) {
-        if (process.argv.length >= 2) {
-          app.setAsDefaultProtocolClient('lxm', process.execPath, [path.resolve(process.argv[1])]);
-        }
-      } else {
-        app.setAsDefaultProtocolClient('lxm');
-      }
-      const coldStartUrl = findLxmUrlInArgv(process.argv);
-      if (coldStartUrl) pendingOpenUrl = coldStartUrl;
-
       initDatabase();
-      try {
-        const verboseRow = getDatabase()
-          .prepareOnce('SELECT value FROM app_settings WHERE key = ?')
-          .get(VERBOSE_LOGGING_SETTING_KEY) as { value: string } | undefined;
-        if (verboseRow?.value === '1' || process.env.MESH_CLIENT_VERBOSE_LOG === '1') {
-          setVerboseLoggingEnabled(true);
-        } else {
-          setVerboseLoggingEnabled(false);
-        }
-      } catch (e: unknown) {
-        console.warn(
-          'mcL0140 [main] verboseLogging setting load failed:',
-          sanitizeLogMessage(e instanceof Error ? e.message : String(e)),
-        );
-      }
+      loadVerboseLoggingSetting();
+      await Promise.all([
+        registerIdentityHydrationIpc(),
+        registerLocalApiIpcWithFallback(),
+        registerMeshProfileIpcWithFallback(),
+        registerTeamRosterIpcWithFallback(),
+        registerWardriveIpcWithFallback(),
+        registerEnvironmentTelemetryIpcWithFallback(),
+        registerMeshcomDbIpcWithFallback(),
+        registerReticulumDbIpcWithFallback(),
+        registerReachCheckIpc(),
+        registerConnectionPreflightIpc(),
+        registerBeaconIpc(),
+        registerHeapSnapshotIpc(),
+        registerAppDataCleanupIpc(),
+        (
+          (process.env.VITEST
+            ? import('./ipc/loadTcpBridge')
+            : import(pathToFileURL(path.join(__dirname, 'loadTcpBridge.js')).href)) as Promise<{
+            loadTcpBridge: (deps: {
+              dirname: string;
+              getMainWindow: () => BrowserWindow | null;
+              validateHost: typeof validateHttpHost;
+              assertIpcSender: typeof assertIpcSender;
+              meshtasticTap?: TcpBridgeTap | undefined;
+              onConnectFromMain?: (connect: typeof ConnectTcpFromMain) => void;
+            }) => Promise<((reason: string) => void) | null>;
+          }>
+        ).then(async (loadTcpBridgeMod) => {
+          destroyRegisteredTcpBridgeSocketsRef = await loadTcpBridgeMod.loadTcpBridge({
+            dirname: __dirname,
+            getMainWindow: () => mainWindow,
+            validateHost: validateHttpHost,
+            assertIpcSender,
+            meshtasticTap: meshtasticDesktopBackend?.taps.tcp,
+            onConnectFromMain: (connect) => {
+              connectTcpFromMain = connect;
+            },
+          });
+        }),
+        (
+          (process.env.VITEST
+            ? import('./ipc/loadMeshcomUdpBridge')
+            : import(
+                pathToFileURL(path.join(__dirname, 'loadMeshcomUdpBridge.js')).href
+              )) as Promise<{
+            loadMeshcomUdpBridge: (deps: {
+              dirname: string;
+              getMainWindow: () => BrowserWindow | null;
+              validateHost: typeof validateHttpHost;
+              assertIpcSender: typeof assertIpcSender;
+            }) => Promise<((reason: string) => void) | null>;
+          }>
+        ).then(async (loadUdpBridgeMod) => {
+          destroyRegisteredUdpBridgeSocketsRef = await loadUdpBridgeMod.loadMeshcomUdpBridge({
+            dirname: __dirname,
+            getMainWindow: () => mainWindow,
+            validateHost: validateHttpHost,
+            assertIpcSender,
+          });
+        }),
+      ]);
+      const coldStartUrl = registerLxmProtocolClient();
+      if (coldStartUrl) pendingOpenUrl = coldStartUrl;
       registerIncidentIpcHandlers();
       registerScheduledBroadcastIpcHandlers();
-      // Production ships `team-roster-handlers.js` beside index.js (out of measured budget).
-      try {
-        const mod = (
-          process.env.VITEST
-            ? await import('./ipc/team-roster-handlers')
-            : await import(pathToFileURL(path.join(__dirname, 'team-roster-handlers.js')).href)
-        ) as {
-          registerTeamRosterIpcHandlers: (deps: {
-            ipcMain: typeof ipcMain;
-            assertIpcSender: typeof assertIpcSender;
-            getDatabase: typeof getDatabase;
-          }) => void;
-        };
-        mod.registerTeamRosterIpcHandlers({ ipcMain, assertIpcSender, getDatabase });
-      } catch (err: unknown) {
-        console.error(
-          'mcL0141 [main] team-roster IPC registration failed:',
-          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
-        );
-        const fallbackMod = (
-          process.env.VITEST
-            ? await import('./ipc/team-roster-handlers-fallback')
-            : await import(
-                pathToFileURL(path.join(__dirname, 'team-roster-handlers-fallback.js')).href
-              )
-        ) as {
-          registerTeamRosterIpcFallbackHandlers: (deps: {
-            ipcMain: typeof ipcMain;
-            assertIpcSender: typeof assertIpcSender;
-          }) => void;
-        };
-        fallbackMod.registerTeamRosterIpcFallbackHandlers({ ipcMain, assertIpcSender });
-      }
-      // Production ships `environment-telemetry-handlers.js` beside index.js (out of measured budget).
-      try {
-        const envTelMod = (
-          process.env.VITEST
-            ? await import('./ipc/environment-telemetry-handlers')
-            : await import(
-                pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers.js')).href
-              )
-        ) as {
-          registerEnvironmentTelemetryIpcHandlers: (deps: {
-            ipcMain: typeof ipcMain;
-            assertIpcSender: typeof assertIpcSender;
-          }) => void;
-        };
-        envTelMod.registerEnvironmentTelemetryIpcHandlers({ ipcMain, assertIpcSender });
-      } catch (err: unknown) {
-        console.error(
-          'mcL0142 [main] environment-telemetry IPC registration failed:',
-          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
-        );
-        const envTelFallbackMod = (
-          process.env.VITEST
-            ? await import('./ipc/environment-telemetry-handlers-fallback')
-            : await import(
-                pathToFileURL(path.join(__dirname, 'environment-telemetry-handlers-fallback.js'))
-                  .href
-              )
-        ) as {
-          registerEnvironmentTelemetryIpcFallbackHandlers: (deps: {
-            ipcMain: typeof ipcMain;
-            assertIpcSender: typeof assertIpcSender;
-          }) => void;
-        };
-        envTelFallbackMod.registerEnvironmentTelemetryIpcFallbackHandlers({
-          ipcMain,
-          assertIpcSender,
-        });
-      }
-      // Production ships `meshcom-db-handlers.js` beside index.js (out of measured budget).
-      try {
-        const meshcomDbMod = (
-          process.env.VITEST
-            ? await import('./ipc/meshcom-db-handlers')
-            : await import(pathToFileURL(path.join(__dirname, 'meshcom-db-handlers.js')).href)
-        ) as {
-          registerMeshcomDbIpcHandlers: (deps: { ipcMain: typeof ipcMain }) => void;
-        };
-        meshcomDbMod.registerMeshcomDbIpcHandlers({ ipcMain });
-      } catch (err: unknown) {
-        console.error(
-          'mcL0143 [main] meshcom-db IPC registration failed:',
-          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
-        );
-        const meshcomDbFallbackMod = (
-          process.env.VITEST
-            ? await import('./ipc/meshcom-db-handlers-fallback')
-            : await import(
-                pathToFileURL(path.join(__dirname, 'meshcom-db-handlers-fallback.js')).href
-              )
-        ) as {
-          registerMeshcomDbIpcFallbackHandlers: (deps: {
-            ipcMain: typeof ipcMain;
-            assertIpcSender: typeof assertIpcSender;
-          }) => void;
-        };
-        meshcomDbFallbackMod.registerMeshcomDbIpcFallbackHandlers({ ipcMain, assertIpcSender });
-      }
-      const loadUdpBridgeMod = (
-        process.env.VITEST
-          ? await import('./ipc/loadMeshcomUdpBridge')
-          : await import(pathToFileURL(path.join(__dirname, 'loadMeshcomUdpBridge.js')).href)
-      ) as {
-        loadMeshcomUdpBridge: (deps: {
-          dirname: string;
-          getMainWindow: () => BrowserWindow | null;
-          validateHost: typeof validateHttpHost;
-        }) => Promise<((reason: string) => void) | null>;
-      };
-      destroyRegisteredUdpBridgeSocketsRef = await loadUdpBridgeMod.loadMeshcomUdpBridge({
-        dirname: __dirname,
-        getMainWindow: () => mainWindow,
-        validateHost: validateHttpHost,
-      });
       protocol.handle(
         RENDERER_SCHEME,
         createRendererOriginProtocolHandler({
@@ -2644,6 +3181,8 @@ void app
         app.dock?.setIcon(iconPath);
       }
       meshtasticDesktopBackend?.start();
+      configureUpdaterRuntime({ getDatabase, assertIpcSender });
+      initUpdater(() => mainWindow);
       // Window first — TAK restore is not required for first paint.
       createWindow();
 
@@ -2676,7 +3215,8 @@ void app
         console.debug('[main] System suspending');
         rendererHeartbeatWatchdog.clearResumeWatchdog();
         mqttManager.handlePowerSuspend();
-        meshcoreMqttAdapter.handlePowerSuspend();
+        meshtasticFeedPool.handlePowerSuspend();
+        meshcoreMqttPool.handlePowerSuspend();
         meshcomMqttAdapter.handlePowerSuspend();
         mainWindow?.webContents.send('power:suspend');
       });
@@ -2715,18 +3255,7 @@ void app
     }
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        try {
-          createWindow();
-        } catch (error) {
-          console.error(
-            'mcL0149 [main] Window creation error:',
-            sanitizeLogMessage(errorMessageText(error)),
-          );
-        }
-      } else {
-        mainWindow?.show(); // Restore hidden window on dock click
-      }
+      showOrCreateMainWindow();
     });
   })
   .catch((error: unknown) => {
@@ -2741,6 +3270,25 @@ void app
     app.quit();
   });
 
+function showOrCreateMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+  if (BrowserWindow.getAllWindows().length === 0) {
+    try {
+      createWindow();
+    } catch (error) {
+      console.error(
+        'mcL0149 [main] Window creation error:',
+        sanitizeLogMessage(error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+}
+
 app.on('before-quit', (event) => {
   rendererHeartbeatWatchdog.stopStallWatchdog();
   rendererHeartbeatWatchdog.clearResumeWatchdog();
@@ -2753,6 +3301,10 @@ app.on('before-quit', (event) => {
   isQuitting = true;
   gattSidecarProxy.setQuitting();
   event.preventDefault();
+  if (beforeQuitInFlight || quitMainInFlight) {
+    return;
+  }
+  beforeQuitInFlight = true;
   void (async () => {
     try {
       await gattSidecarProxy.disconnectAll();
@@ -2769,7 +3321,7 @@ app.on('before-quit', (event) => {
       } catch (err) {
         console.error(
           'mcL0152 [main] shutdownAppResources failed before quit:',
-          sanitizeLogMessage(errorMessageText(err)),
+          sanitizeLogMessage(err instanceof Error ? err.message : String(err)),
         );
       }
       app.quit();
@@ -2783,6 +3335,8 @@ app.on('will-quit', (event) => {
     console.debug(
       `[main] will-quit userInitiated=${isQuitting} shutdownDone=${shutdownDone} uptimeSec=${Math.floor(process.uptime())}`,
     );
+    // beforeunload has already run, so the renderer sync drain saw an open database.
+    closeDatabase();
     await Promise.race([
       flushLogBeforeQuit(),
       new Promise<void>((resolve) => {
@@ -2808,7 +3362,8 @@ app.on('will-quit', (event) => {
     }
     try {
       mqttManager.disconnect();
-      meshcoreMqttAdapter.disconnect();
+      meshtasticFeedPool.disconnect();
+      meshcoreMqttPool.disconnect();
       meshcomMqttAdapter.disconnect();
     } catch (err) {
       console.debug(
@@ -2816,9 +3371,11 @@ app.on('will-quit', (event) => {
         err instanceof Error ? err.message : err,
       ); // log-injection-ok internal library error during cleanup
     }
-    destroyRegisteredTcpBridgeSockets('TCP socket destroy during will-quit (ignored)');
+    stopHttpBridgePolling();
+    destroyRegisteredTcpBridgeSocketsRef?.('TCP socket destroy during will-quit (ignored)');
     meshtasticDesktopBackend?.dispose();
     destroyRegisteredUdpBridgeSocketsRef?.('UDP socket destroy during will-quit (ignored)');
+    wadameshSessionsRef?.closeWadameshSessionsForQuit();
     stopPowerSaveBlocker();
     tray?.destroy();
     tray = null;

@@ -12,6 +12,7 @@ import {
   YAxis,
 } from 'recharts';
 
+import { useChartTheme } from '@/renderer/lib/charts';
 import {
   environmentReadingCsvCells,
   environmentTelemetryCsvHeaders,
@@ -24,6 +25,13 @@ import {
   useEnvironmentTelemetryStore,
 } from '@/renderer/stores/environmentTelemetryStore';
 import { useIdentityStore } from '@/renderer/stores/identityStore';
+import { panelDocsUrl } from '@/shared/docsSite';
+import {
+  ENVIRONMENT_TELEMETRY_DEDUP_WINDOW_MS,
+  type EnvironmentReading,
+  environmentReadingsEqual,
+  sanitizeEnvironmentReading,
+} from '@/shared/environmentTelemetry';
 
 import { downloadBlob } from '../lib/downloadBlob';
 import { meshcoreFloodSendPercent } from '../lib/meshcore/meshcoreFloodSendPercent';
@@ -36,10 +44,13 @@ import type {
 } from '../lib/types';
 import { useTimeFormatStore } from '../stores/timeFormatStore';
 import CayenneTelemetrySection from './CayenneTelemetrySection';
+import { PacketStatsCharts } from './charts/PacketStatsCharts';
 import EnvironmentTelemetryCharts from './EnvironmentTelemetryCharts';
 import { HelpTooltip } from './HelpTooltip';
 import RefreshButton from './RefreshButton';
 import SignalMeter from './SignalMeter';
+import { DocsSiteLink } from './ui/DocsSiteLink';
+import { PersistedCollapsible } from './ui/PersistedCollapsible';
 
 const SIGNAL_SNR_COLOR = 'var(--color-orange-400)';
 const SIGNAL_RSSI_COLOR = 'var(--color-blue-400)';
@@ -60,7 +71,7 @@ function formatChartValue(value: number | undefined, fallback: string): string {
   return value === undefined ? fallback : String(value);
 }
 
-interface Props {
+export interface Props {
   telemetry: TelemetryPoint[];
   signalTelemetry: TelemetryPoint[];
   /** Session stream kept for CSV merge; charts read the persisted store. */
@@ -87,6 +98,7 @@ interface Props {
 export default function TelemetryPanel({
   telemetry,
   signalTelemetry,
+  environmentTelemetry,
   useFahrenheit,
   onToggleFahrenheit,
   onRefresh,
@@ -100,6 +112,7 @@ export default function TelemetryPanel({
   const { t } = useTranslation();
   const parentIconTrigger = useParentIconTrigger();
   const use24HourTime = useTimeFormatStore((s) => s.use24HourTime);
+  const { theme, tooltip, tick } = useChartTheme();
   const protocol = capabilities?.protocol ?? 'meshtastic';
   const showEnvironment = capabilities?.hasEnvironmentTelemetry !== false;
   const showPacketStats = capabilities?.hasRfStats === true && meshcorePacketStats != null;
@@ -110,6 +123,8 @@ export default function TelemetryPanel({
     selectEnvironmentNodes(s, protocol, identityId),
   );
   const hasEnvHistory = envNodes.size > 0;
+  const hasEnvSession = environmentTelemetry.length > 0;
+  const hasEnvData = hasEnvHistory || hasEnvSession;
 
   const chartData = useMemo(
     () =>
@@ -151,7 +166,7 @@ export default function TelemetryPanel({
   });
 
   const handleExportCsv = useCallback(() => {
-    if (telemetry.length === 0 && signalTelemetry.length === 0 && !hasEnvHistory) return;
+    if (telemetry.length === 0 && signalTelemetry.length === 0 && !hasEnvData) return;
 
     function escapeCsvCell(v: string | number | undefined): string {
       const s = String(v ?? '');
@@ -182,20 +197,50 @@ export default function TelemetryPanel({
       ...envPadding,
     ]);
     const envRows: string[][] = [];
+    const seenEnvKeys = new Set<string>();
+    const pushEnvRow = (timestamp: number, nodeId: number, reading: EnvironmentReading) => {
+      envRows.push([
+        escapeCsvCell(new Date(timestamp).toISOString()),
+        escapeCsvCell('environment'),
+        escapeCsvCell(nodeId),
+        escapeCsvCell(''),
+        escapeCsvCell(''),
+        escapeCsvCell(''),
+        escapeCsvCell(''),
+        ...environmentReadingCsvCells(reading, escapeCsvCell),
+      ]);
+    };
+    interface StoredEnvPoint {
+      t: number;
+      reading: EnvironmentReading;
+    }
+    const storedEnvByNode = new Map<number, StoredEnvPoint[]>();
     for (const [nodeId, series] of envNodes) {
+      const stored: StoredEnvPoint[] = [];
       for (const p of series) {
-        const reading = p.reading;
-        envRows.push([
-          escapeCsvCell(new Date(p.t).toISOString()),
-          escapeCsvCell('environment'),
-          escapeCsvCell(nodeId),
-          escapeCsvCell(''),
-          escapeCsvCell(''),
-          escapeCsvCell(''),
-          escapeCsvCell(''),
-          ...environmentReadingCsvCells(reading, escapeCsvCell),
-        ]);
+        seenEnvKeys.add(`${nodeId}:${p.t}`);
+        stored.push({ t: p.t, reading: p.reading });
+        pushEnvRow(p.t, nodeId, p.reading);
       }
+      storedEnvByNode.set(nodeId, stored);
+    }
+    for (const point of environmentTelemetry) {
+      const key = `${point.nodeNum}:${point.timestamp}`;
+      if (seenEnvKeys.has(key)) continue;
+      const reading = sanitizeEnvironmentReading(point);
+      if (!reading) continue;
+      seenEnvKeys.add(key);
+      // The store persists its own write clock; match the same acquisition by reading within
+      // the store's dedup window when the two timestamps differ.
+      const represented = storedEnvByNode
+        .get(point.nodeNum)
+        ?.some(
+          (stored) =>
+            Math.abs(stored.t - point.timestamp) <= ENVIRONMENT_TELEMETRY_DEDUP_WINDOW_MS &&
+            environmentReadingsEqual(stored.reading, reading),
+        );
+      if (represented) continue;
+      pushEnvRow(point.timestamp, point.nodeNum, reading);
     }
     const rows = [...batteryRows, ...signalRows, ...envRows].sort((a, b) =>
       a[0].localeCompare(b[0]),
@@ -205,13 +250,14 @@ export default function TelemetryPanel({
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     downloadBlob(blob, `mesh-client-telemetry-${new Date().toISOString().slice(0, 10)}.csv`);
-  }, [telemetry, signalTelemetry, envNodes, hasEnvHistory]);
+  }, [telemetry, signalTelemetry, environmentTelemetry, envNodes, hasEnvData]);
 
   return (
     <div data-panel-anchor="Telemetry" className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-ink-200 text-xl font-semibold">{t('telemetryPanel.title')}</h2>
+          <DocsSiteLink href={panelDocsUrl('telemetry', protocol)} />
           {showLiveSignalMeter && <SignalMeter rssi={latestSignal?.rssi} snr={latestSignal?.snr} />}
         </div>
         <div className="flex items-center gap-2">
@@ -226,7 +272,7 @@ export default function TelemetryPanel({
               {useFahrenheit ? t('telemetryPanel.tempUnitF') : t('telemetryPanel.tempUnitC')}
             </button>
           ) : null}
-          {(telemetry.length > 0 || signalTelemetry.length > 0 || hasEnvHistory) && (
+          {(telemetry.length > 0 || signalTelemetry.length > 0 || hasEnvData) && (
             <button
               type="button"
               onClick={handleExportCsv}
@@ -250,7 +296,7 @@ export default function TelemetryPanel({
 
       {telemetry.length === 0 &&
       signalTelemetry.length === 0 &&
-      !hasEnvHistory &&
+      !hasEnvData &&
       !showPacketStats &&
       !showEnvironment ? (
         <div className="text-muted py-12 text-center">
@@ -262,20 +308,20 @@ export default function TelemetryPanel({
         <>
           {/* Battery / Voltage Chart */}
           {hasBatteryData && (
-            <div className="bg-deep-black rounded-lg p-4">
-              <h3 className="text-muted mb-3 text-sm font-medium">
-                {t('telemetryPanel.sectionBatteryVoltage')}
-              </h3>
+            <PersistedCollapsible
+              sectionId="telemetry.battery"
+              title={t('telemetryPanel.sectionBatteryVoltage')}
+            >
               <div role="img" aria-label={batteryChartAria}>
                 <ResponsiveContainer width="100%" height={250}>
                   <LineChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#364156" />
-                    <XAxis dataKey="time" stroke="#65738c" tick={{ fontSize: 11 }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={theme.border} />
+                    <XAxis dataKey="time" stroke={theme.muted} tick={tick} />
                     <YAxis
                       yAxisId="battery"
                       domain={[0, 100]}
                       stroke="#3b82f6"
-                      tick={{ fontSize: 11 }}
+                      tick={tick}
                       label={{
                         value: '%',
                         angle: -90,
@@ -288,7 +334,7 @@ export default function TelemetryPanel({
                       orientation="right"
                       domain={[3.0, 4.5]}
                       stroke="#8b5cf6"
-                      tick={{ fontSize: 11 }}
+                      tick={tick}
                       label={{
                         value: 'V',
                         angle: 90,
@@ -296,13 +342,7 @@ export default function TelemetryPanel({
                         style: { fill: '#8b5cf6' },
                       }}
                     />
-                    <Tooltip
-                      contentStyle={{
-                        background: '#19212d',
-                        border: '1px solid #364156',
-                        borderRadius: '8px',
-                      }}
-                    />
+                    <Tooltip {...tooltip} />
                     <Legend />
                     <Line
                       yAxisId="battery"
@@ -327,24 +367,24 @@ export default function TelemetryPanel({
                   </LineChart>
                 </ResponsiveContainer>
               </div>
-            </div>
+            </PersistedCollapsible>
           )}
 
           {/* Signal Quality Chart */}
           {hasSignalData && (
-            <div className="bg-deep-black rounded-lg p-4">
-              <h3 className="text-muted mb-3 text-sm font-medium">
-                {t('telemetryPanel.sectionSignalQuality')}
-              </h3>
+            <PersistedCollapsible
+              sectionId="telemetry.signal"
+              title={t('telemetryPanel.sectionSignalQuality')}
+            >
               <div role="img" aria-label={signalChartAria}>
                 <ResponsiveContainer width="100%" height={250}>
                   <LineChart data={signalChartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#364156" />
-                    <XAxis dataKey="time" stroke="#65738c" tick={{ fontSize: 11 }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={theme.border} />
+                    <XAxis dataKey="time" stroke={theme.muted} tick={tick} />
                     <YAxis
                       yAxisId="snr"
                       stroke={SIGNAL_SNR_COLOR}
-                      tick={{ fontSize: 11 }}
+                      tick={tick}
                       label={{
                         value: 'dB',
                         angle: -90,
@@ -356,7 +396,7 @@ export default function TelemetryPanel({
                       yAxisId="rssi"
                       orientation="right"
                       stroke={SIGNAL_RSSI_COLOR}
-                      tick={{ fontSize: 11 }}
+                      tick={tick}
                       label={{
                         value: 'dBm',
                         angle: 90,
@@ -364,13 +404,7 @@ export default function TelemetryPanel({
                         style: { fill: SIGNAL_RSSI_COLOR },
                       }}
                     />
-                    <Tooltip
-                      contentStyle={{
-                        background: '#19212d',
-                        border: '1px solid #364156',
-                        borderRadius: '8px',
-                      }}
-                    />
+                    <Tooltip {...tooltip} />
                     <Legend />
                     <Line
                       yAxisId="snr"
@@ -395,7 +429,7 @@ export default function TelemetryPanel({
                   </LineChart>
                 </ResponsiveContainer>
               </div>
-            </div>
+            </PersistedCollapsible>
           )}
 
           {showEnvironment ? (
@@ -411,72 +445,33 @@ export default function TelemetryPanel({
           ) : null}
 
           {/* MeshCore Packet Stats Chart */}
-          {showPacketStats && (
+          {showPacketStats && meshcorePacketStats != null && (
             <div className="bg-deep-black rounded-lg p-4">
               <h3 className="text-muted mb-3 text-sm font-medium">
                 {t('telemetryPanel.sectionPacketsMeshCore')}
               </h3>
-              <div className="mb-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-                <div className="text-center">
-                  <div className="text-2xl font-semibold text-cyan-400">
-                    {meshcorePacketStats.sent}
+              <PacketStatsCharts stats={meshcorePacketStats} />
+              {(() => {
+                const floodPct = meshcoreFloodSendPercent(
+                  meshcorePacketStats.nSentFlood,
+                  meshcorePacketStats.nSentDirect,
+                );
+                if (floodPct === null) return null;
+                return (
+                  <div className="text-muted mt-2 inline-flex items-center gap-1 text-xs">
+                    <span className="text-ink-200 font-medium">{floodPct}%</span>
+                    <span>{t('telemetryPanel.statFloodPercent')}</span>
+                    <HelpTooltip
+                      text={t('telemetryPanel.statFloodPercentHint')}
+                      ariaLabel={t('telemetryPanel.statFloodPercentHintAria')}
+                    />
                   </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statSent')}</div>
-                </div>
-                <div className="text-center">
-                  <div className="text-2xl font-semibold text-purple-400">
-                    {meshcorePacketStats.recv}
-                  </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statReceived')}</div>
-                </div>
-                <div className="text-center">
-                  <div className="text-lg font-semibold text-cyan-600">
-                    {meshcorePacketStats.nSentFlood}
-                  </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statFlood')}</div>
-                </div>
-                <div className="text-center">
-                  <div className="text-lg font-semibold text-cyan-600">
-                    {meshcorePacketStats.nSentDirect}
-                  </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statDirect')}</div>
-                </div>
-                {(() => {
-                  const floodPct = meshcoreFloodSendPercent(
-                    meshcorePacketStats.nSentFlood,
-                    meshcorePacketStats.nSentDirect,
-                  );
-                  if (floodPct === null) return null;
-                  return (
-                    <div className="text-center">
-                      <div className="text-lg font-semibold text-cyan-600">{floodPct}%</div>
-                      <div className="text-muted inline-flex items-center justify-center gap-1 text-xs">
-                        <span>{t('telemetryPanel.statFloodPercent')}</span>
-                        <HelpTooltip
-                          text={t('telemetryPanel.statFloodPercentHint')}
-                          ariaLabel={t('telemetryPanel.statFloodPercentHintAria')}
-                        />
-                      </div>
-                    </div>
-                  );
-                })()}
-                <div className="text-center">
-                  <div className="text-lg font-semibold text-purple-600">
-                    {meshcorePacketStats.nRecvFlood}
-                  </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statFlood')}</div>
-                </div>
-                <div className="text-center">
-                  <div className="text-lg font-semibold text-purple-600">
-                    {meshcorePacketStats.nRecvDirect}
-                  </div>
-                  <div className="text-muted text-xs">{t('telemetryPanel.statDirect')}</div>
-                </div>
-              </div>
+                );
+              })()}
             </div>
           )}
 
-          <div className="text-ink-600 text-center text-xs">
+          <div className="text-muted text-center text-xs">
             {t('telemetryPanel.footerBattery', { count: telemetry.length })} &nbsp;·&nbsp;{' '}
             {t('telemetryPanel.footerSignal', { count: signalTelemetry.length })}
             {hasEnvHistory ? (

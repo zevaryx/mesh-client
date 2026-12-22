@@ -1,12 +1,12 @@
 # rsReticulum / rsLXMF overlays
 
-Patches applied on top of [ratspeak/rsReticulum](https://github.com/ratspeak/rsReticulum) / [ratspeak/rsLXMF](https://github.com/ratspeak/rsLXMF) checkouts for mesh-client `rns-stack` builds (`.rsstack/rsNomad` from [Colorado-Mesh/rsNomad](https://github.com/Colorado-Mesh/rsNomad) is also required for Nomad hosting; no mesh-client overlay today). Checkouts live in the repo-local `.rsstack/` gitignored workspace, keeping a standalone `rsReticulum` mirror (if present) pristine.
+Patches applied on top of [ratspeak/rsReticulum](https://github.com/ratspeak/rsReticulum) / [ratspeak/rsLXMF](https://github.com/ratspeak/rsLXMF) checkouts for mesh-client `rns-stack` builds (`.rsstack/rsNomad` from [Colorado-Mesh/rsNomad](https://github.com/Colorado-Mesh/rsNomad) is also required for Nomad hosting and carries the active `rsNomad-picker-pinned-roots.patch` overlay below). Checkouts live in the repo-local `.rsstack/` gitignored workspace, keeping a standalone `rsReticulum` mirror (if present) pristine.
 
 By default `scripts/clone-ratspeak-stack.sh` verifies the reviewed full SHAs in `../ratspeak-stack-pins.env` and then applies these overlays (fails loud if a pin cannot be fetched or a patch will not apply). A manual local bisect requires the relevant `RS_*_REF` plus `MESH_CLIENT_ALLOW_RATSPEAK_REF_OVERRIDE=1`; CI and release builds reject overrides. Per-overlay **Base commit** tables below record regeneration baselines. Update the authoritative pin manifest only through a reviewed dependency change after the full-feature sidecar checks pass.
 
 The repo-root `flake.nix` uses the same pins and runs every script in `scripts/lib/ratspeak-overlay-apply-list.sh`, so register new overlays there and nowhere else. In the Nix build the apply scripts run in an offline sandbox, against single-commit `git init` snapshots of each checkout, with no upstream history or remotes. Apply scripts must not fetch or rely on upstream commit ancestry.
 
-Open upstream feature PRs that mesh-client needs before they land on `main` (for example [rsReticulum#26](https://github.com/ratspeak/rsReticulum/pull/26) ReplyFile, [rsLXMF#7](https://github.com/ratspeak/rsLXMF/pull/7) multi-file attachments) are carried as **overlays** below — same apply path as other patches. `pnpm run update` tracks them in `RATSPEAK_PATCH_ENTRIES` and reports upstream changes, but an upstream merge alone never authorizes removing an overlay. First advance the authoritative pin to a reviewed full SHA that contains the replacement, rerun the full-feature sidecar checks with the remaining overlays, and include the pin bump and overlay removal in the same reviewed change. Colorado-Mesh/rsNomad uses its reviewed pin with **no** mesh-client overlay (NomadNet `/media` is already upstream).
+Open upstream feature PRs that mesh-client needs before they land on `main` (for example [rsReticulum#26](https://github.com/ratspeak/rsReticulum/pull/26) ReplyFile, [rsLXMF#7](https://github.com/ratspeak/rsLXMF/pull/7) multi-file attachments) are carried as **overlays** below — same apply path as other patches. `pnpm run update` tracks them in `RATSPEAK_PATCH_ENTRIES` and reports upstream changes, but an upstream merge alone never authorizes removing an overlay. First advance the authoritative pin to a reviewed full SHA that contains the replacement, rerun the full-feature sidecar checks with the remaining overlays, and include the pin bump and overlay removal in the same reviewed change. Colorado-Mesh/rsNomad uses its reviewed pin with the **`rsNomad-picker-pinned-roots.patch`** overlay below (NomadNet `/media` is already upstream); keep it until the reviewed pin has equivalent handle-relative content-root resolution and the content-store replacement-race test.
 
 Every **Sunset** section below inherits that rule: keep the overlay until `ratspeak-stack-pins.env` is reviewed and advanced to a commit that contains the equivalent behavior. Do not build or regenerate against a floating branch tip.
 
@@ -53,7 +53,7 @@ Carry [ratspeak/rsReticulum#26](https://github.com/ratspeak/rsReticulum/pull/26)
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `14241a383910e6ee7665303eff1e7c8d98957cc0` (`ratspeak/rsReticulum` v1.4.0; PR #26 diff rebased onto upstream's let-chain `fetch_spec` block) |
+| **Base commit** | `bff4d6384df2842bc0fd08d6048be19c8b6fc4c4` (`ratspeak/rsReticulum` v1.6.1; upstream already has ReplyFile/ReplyWithResource, overlay keeps filename metadata helper + 4-arg handler identity) |
 | **Upstream PR** | https://github.com/ratspeak/rsReticulum/pull/26 |
 
 **Adds (8 files):**
@@ -140,7 +140,7 @@ Skip macOS/iOS VPN tunnel interfaces (`utun*`, `ipsec*`, `ppp*`) for AutoInterfa
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `9928abed269a83ec5a7ef165ff1142d938cad706` |
+| **Base commit** | `0b7c207b8b5b0f2430f6d85d5ba90766b712b798` (`ratspeak/rsReticulum` v1.6.0; AutoInterface split into `auto/`, beacon backoff adapts to `beacon_gap`) |
 | **Upstream PR** | https://github.com/ratspeak/rsReticulum/pull/11 |
 
 **Modifies (1 file):**
@@ -312,7 +312,7 @@ Carry [ratspeak/rsLXMF#7](https://github.com/ratspeak/rsLXMF/pull/7) on the revi
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `b21732352bcf72b7ca955bbe4cab9ea95d64c6fc` (`ratspeak/rsLXMF` v1.5.0; PR #7 diff with README hunk rebased onto upstream's `LxMessageDraft` paragraph) |
+| **Base commit** | `c85e55ca2f1a4d923d884e4c129181abbc9f8e88` (`ratspeak/rsLXMF` v1.5.2; PR #7 diff rebased onto upstream's `set_media_field` attachment writer, with the canonical-encoding test moved to `FileAttachmentsListRef`) |
 | **Upstream PR** | https://github.com/ratspeak/rsLXMF/pull/7 |
 
 **Adds (2 files):**
@@ -339,47 +339,9 @@ git -C .rsstack/rsLXMF apply --check \
 
 After [ratspeak/rsLXMF#7](https://github.com/ratspeak/rsLXMF/pull/7) merges, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch, `scripts/apply-rsLXMF-file-attachments-list.sh`, the apply-list entry, or the `RATSPEAK_PATCH_ENTRIES` row.
 
-## rsLXMF-propagation-sync-peering.patch
+## Removed: rsLXMF-propagation-sync-peering.patch
 
-Carries [ratspeak/rsLXMF#4](https://github.com/ratspeak/rsLXMF/pull/4) (`42bb87d`) on top of upstream's LinkIdentify (`set_identity` / `send_identify`): `configure_peering` plus an empty-peering-key stamp before `/offer` (PNs with `peering_cost > 0` otherwise answer `ErrorInvalidKey`), a `set_local_identity` alias, and sticky `last_offer_error` / `last_establish_error` / `last_finished_ok` diagnostics. An invalid LRPROOF only records `LrproofInvalid` and stays `Establishing` (upstream `invalid_sync_lrproof_allows_later_valid_interface_binding`); `ErrorThrottled` / `ErrorNoAccess` keep upstream's `Throttled` / `NoAccess` states and the one-shot identify retry.
-
-| Field | Value |
-| ----- | ----- |
-| **Base commit** | `b21732352bcf72b7ca955bbe4cab9ea95d64c6fc` (`ratspeak/rsLXMF` v1.5.0) + `rsLXMF-file-attachments-list.patch` |
-| **Upstream PR** | https://github.com/ratspeak/rsLXMF/pull/4 |
-
-**Modifies (1 file):**
-
-- `crates/lxmf-core/src/propagation_sync.rs` — peering material, `/offer` peering-key stamp, sticky diagnostics. Apply script no-ops when `fn configure_peering(` is already present.
-
-### Apply locally
-
-From mesh-client repo root (`.rsstack/rsLXMF` required):
-
-```bash
-./scripts/apply-rsLXMF-propagation-sync-peering.sh
-```
-
-`clone-ratspeak-stack.sh` and `ensure-rsReticulum-patches.sh` invoke this automatically.
-
-### Regenerate
-
-```bash
-cd .rsstack/rsLXMF
-source ../../reticulum-sidecar/ratspeak-stack-pins.env
-git fetch origin "${RS_LXMF_PIN}" pull/4/head
-git reset --hard "${RS_LXMF_PIN}" && git clean -fd
-git apply ../../reticulum-sidecar/patches/rsLXMF-file-attachments-list.patch
-git add -A && git -c user.name=x -c user.email=x@x commit -qm tmp-base
-git cherry-pick -n FETCH_HEAD   # resolve toward v1.5.0 APIs, keep identify + stamp before /offer
-git diff HEAD -- crates/lxmf-core/src/propagation_sync.rs \
-  > ../../reticulum-sidecar/patches/rsLXMF-propagation-sync-peering.patch
-git reset --hard "${RS_LXMF_PIN}"
-```
-
-### Sunset
-
-After [ratspeak/rsLXMF#4](https://github.com/ratspeak/rsLXMF/pull/4) merges, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
+Sunset on rsLXMF [v1.6.1](https://github.com/ratspeak/rsLXMF/releases/tag/v1.6.1) (`86b65cd`). `PropagationSyncTask` is gone; `PeerSync` identifies on a runtime Link and offers the caller-supplied `OutboundOfferPolicy` peering key. The sidecar already generates that key before `/offer` and maps `PeerSyncTerminalState` into the sticky offer/establish diagnostics. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
 ## rsLXMF-propagation-node-policy-setters.patch
 
@@ -447,42 +409,9 @@ From mesh-client repo root (`.rsstack/rsLXMF` required; apply policy-setters fir
 
 After upstream grows an equivalent deferred-load API, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
 
-## rsLXMF-link-delivery-has-pending-to.patch
+## Removed: rsLXMF-link-delivery-has-pending-to.patch
 
-Expose `LinkDeliveryManager::has_pending_to` so the sidecar can serialize packed Propagated deposits (and propagation sync) against an in-flight Link to the same PN. The reviewed rsLXMF pin only has `delivery_link_available` (reusable idle link), which is the wrong predicate for one-shot packed sessions.
-
-| Field | Value |
-| ----- | ----- |
-| **Base commit** | reviewed `RS_LXMF_PIN` at regeneration time |
-| **Upstream PR** | (none yet — mesh-client local API) |
-
-**Modifies (1 file):**
-
-- `crates/lxmf-core/src/link_delivery.rs` — `has_pending_to(&[u8; 16]) -> bool`
-
-### Apply locally
-
-```bash
-./scripts/apply-rsLXMF-link-delivery-has-pending-to.sh
-```
-
-`clone-ratspeak-stack.sh` and `ensure-rsReticulum-patches.sh` invoke this automatically.
-
-### Regenerate
-
-```bash
-cd .rsstack/rsLXMF
-source ../../reticulum-sidecar/ratspeak-stack-pins.env
-git fetch origin "${RS_LXMF_PIN}"
-git reset --hard "${RS_LXMF_PIN}" && git clean -fd
-# apply local has_pending_to edit, then:
-git diff -- crates/lxmf-core/src/link_delivery.rs \
-  > ../../reticulum-sidecar/patches/rsLXMF-link-delivery-has-pending-to.patch
-```
-
-### Sunset
-
-After upstream ships `has_pending_to` (or an equivalent), advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
+Sunset on rsLXMF [v1.6.1](https://github.com/ratspeak/rsLXMF/releases/tag/v1.6.1) (`86b65cd`). `LinkDeliveryManager` is gone; `DeliveryLinks` exposes `direct_link_snapshot`, `backchannel_link_snapshot`, and `propagation_link_state`. The sidecar serializes PN deposits from those snapshots plus its own `pending_pn_deposits`. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
 ## rsReticulum-path-medium-slots.patch
 
@@ -490,7 +419,7 @@ Ranked multi-path slots (up to 3 per destination) plus global / per-peer RF-vs-n
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `5e35c9f9d9f4` (`ratspeak/rsReticulum` v1.5.1) + prior mesh-client overlays through discovery-announce-egress |
+| **Base commit** | `96bd7b27d713` (`ratspeak/rsReticulum` v1.5.2) + prior mesh-client overlays through discovery-announce-egress |
 | **Upstream PR** | none yet (mesh-client-local) |
 
 **Touches:** `constants.rs`, `path_table.rs`, `messages.rs`, `actor/{inbound,mod,rpc,outbound,persistence}.rs`
@@ -580,74 +509,17 @@ Sunset when [ratspeak/rsReticulum#22](https://github.com/ratspeak/rsReticulum/is
 
 Sunset when [ratspeak/rsReticulum#24](https://github.com/ratspeak/rsReticulum/issues/24) landed in rsReticulum [v1.4.0](https://github.com/ratspeak/rsReticulum/releases/tag/v1.4.0) (`799e946` — *transport: repair discovery and bound background radio admission*). Upstream keeps learned mesh announces out of the ordinary RNode control/data backlog with announce admission, bitrate-aware `ANNOUNCE_CAP` spacing, and generation-specific ownership, so the local `iface_is_rf_sink` skip in `broadcast_announce_on_interfaces` is no longer needed. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
-## rsLXMF-propagation-client-abort-transfer.patch
+## Removed: rsLXMF-propagation-client-abort-transfer.patch
 
-Adds `PropagationClient::abort_transfer` so Cancel / mid-transfer abort leaves the client **Idle**. Without it, a cancelled Sync can leave `/get` stuck busy and the next Sync returns `PROPAGATION_RETRIEVE_BUSY` forever (or Auto falsely concludes there are no PNs).
+Sunset on rsLXMF [v1.6.1](https://github.com/ratspeak/rsLXMF/releases/tag/v1.6.1) (`86b65cd`). Upstream `PropagationClient::cancel_download` closes the Link and returns the client to Idle. Sidecar `PropagationBridge::cancel_client_download` calls `cancel_download`. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
-| Field | Value |
-| ----- | ----- |
-| **Base commit** | `f9ed81e` (`ratspeak/rsLXMF` `origin/main`) |
-| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsLXMF) |
+## Removed: rsLXMF-propagation-client-lrproof-diagnostics.patch
 
-**Touches:** rsLXMF `PropagationClient` (abort in-flight list/get transfer → Idle)
+Sunset on rsLXMF [v1.6.1](https://github.com/ratspeak/rsLXMF/releases/tag/v1.6.1) (`86b65cd`). Runtime Links report `NoPath`, `LinkFailed`, `NoIdentityReceived`, and `NoAccess` as first-class client states. The sidecar maps those states onto the existing sticky establish-error strings. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
-### Apply locally
+## Removed: rsLXMF-propagation-client-link-hops.patch
 
-```bash
-./scripts/apply-rsLXMF-propagation-client-abort-transfer.sh
-```
-
-Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`. Sidecar `PropagationBridge::cancel_client_download` must call `abort_transfer`.
-
-### Sunset
-
-After upstream rsLXMF exposes equivalent abort/cancel mid-transfer cleanup, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
-
-## rsLXMF-propagation-client-lrproof-diagnostics.patch
-
-Adds sticky `last_establish_error` on `PropagationClient` so client `/get` Sync surfaces `LrproofIdentityMissing`, `LrproofInvalid`, and `LrproofInvalidKey` instead of a generic `NoLinkProof` (parity with peer `/offer` via `rsLXMF-propagation-sync-peering.patch`). An invalid LRPROOF only records `LrproofInvalid` and keeps the client `LinkEstablishing`, so a later valid proof can still bind (upstream `invalid_client_lrproof_allows_later_valid_binding_before_lrrtt`).
-
-| Field | Value |
-| ----- | ----- |
-| **Base commit** | `b21732352bcf72b7ca955bbe4cab9ea95d64c6fc` (v1.5.0) after other rsLXMF overlays (incl. abort-transfer) |
-| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsLXMF) |
-
-**Touches:** rsLXMF `PropagationClient` (`drain_events` / `handle_link_proof` establish diagnostics)
-
-### Apply locally
-
-```bash
-./scripts/apply-rsLXMF-propagation-client-lrproof-diagnostics.sh
-```
-
-Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`. Sidecar `PropagationBridge::poll_client_download` reads `client.last_establish_error()`.
-
-### Sunset
-
-After upstream rsLXMF exposes equivalent PropagationClient LRPROOF diagnostics, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
-
-## rsLXMF-propagation-client-link-hops.patch
-
-Path-scales Link initiator hops on `PropagationClient::start_download_with_limit` (stored as `link_hops` and used by `establish_link` once the path wait resolves; was hard-coded `hops=1` → 6s establish) and stamps `LinkEstablishTimeout` when the Link closes with `CloseReason::Timeout` during `LinkEstablishing` without a prior LRPROOF sticky error. Sidecar passes Nomad-style TCP hop floors (`propagation_link_initiator_hops`) so multi-hop TCP/RMAP Sync is not false-`NoLinkProof`.
-
-| Field | Value |
-| ----- | ----- |
-| **Base commit** | `b21732352bcf72b7ca955bbe4cab9ea95d64c6fc` (v1.5.0) after `rsLXMF-propagation-client-lrproof-diagnostics` |
-| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsLXMF) |
-
-**Touches:** rsLXMF `PropagationClient` (`start_download_with_limit` hops arg; `tick` Closed(Timeout) → `LinkEstablishTimeout`)
-
-### Apply locally
-
-```bash
-./scripts/apply-rsLXMF-propagation-client-link-hops.sh
-```
-
-Must run after `apply-rsLXMF-propagation-client-lrproof-diagnostics.sh`. Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`.
-
-### Sunset
-
-After upstream rsLXMF accepts path-scaled initiator hops and a distinct establish-timeout sticky error, advance `RS_LXMF_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
+Sunset on rsLXMF [v1.6.1](https://github.com/ratspeak/rsLXMF/releases/tag/v1.6.1) (`86b65cd`). Runtime Links take Python's establishment timeout from the path table, so the sidecar hop-floor argument is unused. Tracked entry removed from `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh` after pin-based sunset confirmation.
 
 ## Removed: rsLXMF-propagation-client-request-resource.patch
 
@@ -699,24 +571,24 @@ Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRI
 
 After upstream rsReticulum exposes equivalent host-RSSI caching for connected BLE RNodes, advance `RS_RETICULUM_PIN` through review to a full SHA containing it and pass the full-feature checks before removing this patch or its apply step.
 
-## rsReticulum-btleplug-0.13.5.patch
+## rsReticulum-btleplug-0.13.6.patch
 
-Bump `rns-interface`'s exact crates.io pin `btleplug = "=0.13.4"` → `"=0.13.5"`. mesh-client Windows LoRa GATT (`btleplug_win`) and rsReticulum BLE share the same crates.io package name, so the exact pin blocked `cargo update` from taking the latest 0.13.x.
+Bump `rns-interface`'s exact crates.io pin `btleplug = "=0.13.4"` → `"=0.13.6"`. mesh-client Windows LoRa GATT (`btleplug_win`) and rsReticulum BLE share the same crates.io package name, so the exact pin blocked `cargo update` from taking the latest 0.13.x.
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `5976f6bccef81851d3186e889e5924665283f21c` (`ratspeak/rsReticulum` reviewed pin / `origin/main` at overlay creation) |
+| **Base commit** | `0b7c207b8b5b0f2430f6d85d5ba90766b712b798` (`ratspeak/rsReticulum` v1.6.0) |
 | **Upstream PR** | none yet (ask ratspeak/rsReticulum to float or bump the exact pin) |
 
 ```bash
-./scripts/apply-rsReticulum-btleplug-0.13.5.sh
+./scripts/apply-rsReticulum-btleplug-0.13.6.sh
 ```
 
-Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`. Keep mesh-client `reticulum-sidecar/Cargo.toml` `btleplug_win` on the same 0.13.5.
+Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`. Keep mesh-client `reticulum-sidecar/Cargo.toml` `btleplug_win` on the same 0.13.6.
 
 ### Sunset
 
-After upstream rsReticulum pins `btleplug` to `=0.13.5` (or a caret that allows latest 0.13.x) on the reviewed `RS_RETICULUM_PIN`, remove this overlay and its apply step in the same change.
+After upstream rsReticulum pins `btleplug` to `=0.13.6` (or a caret that allows latest 0.13.x) on the reviewed `RS_RETICULUM_PIN`, remove this overlay and its apply step in the same change.
 
 ## rsReticulum-response-resource-window-fast.patch
 
@@ -757,7 +629,7 @@ Preserves picker handle aliases through rsNomad page/file storage reads, writes,
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `47b5604a0e5a8af14c07727790e3dac177df2ea6` (`Colorado-Mesh/rsNomad` default-branch tip after visitors / executable-pages work) |
+| **Base commit** | `9bb1b5a6cb7d91677b3926f482879437d600b0c5` (`Colorado-Mesh/rsNomad` default-branch tip; the `shutdown` half is upstream, only `paths.rs` is carried) |
 | **Upstream PR** | none yet (mesh-client-local) |
 
 ```bash
@@ -776,10 +648,16 @@ Moves RNCP receive policy ahead of Resource acceptance. The listener requires an
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | `5976f6bccef81851d3186e889e5924665283f21c` (`ratspeak/rsReticulum` v1.5.0) after the other rsReticulum overlays |
+| **Base commit** | `bff4d6384df2842bc0fd08d6048be19c8b6fc4c4` (`ratspeak/rsReticulum` v1.6.1) after the other rsReticulum overlays |
 | **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsReticulum) |
 
-**Touches:** `crates/rns-runtime/src/rncp.rs`, `crates/rns-runtime/src/link_manager.rs`, `crates/rns-tools/src/commands/rncp.rs`, the generated API snapshots for earlier stacked overlays, and `api/stability.json`
+**Touches:** `crates/rns-runtime/src/rncp.rs`, `crates/rns-runtime/src/link_manager.rs`, `crates/rns-tools/src/commands/rncp.rs`, `api/snapshots/rns-runtime.txt`, and `api/stability.json`
+
+The admission types and their listener/fetch wiring are one unit: a patch that
+adds only the API and tests compiles but silently loses the receive policy.
+After regenerating, run `pnpm run check:ratspeak-overlays` (denies dead code and
+unused imports/variables in the `.rsstack` workspaces) and the full-feature
+sidecar checks.
 
 ### Apply locally
 
@@ -793,21 +671,74 @@ Listed last in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_
 
 When upstream rsReticulum provides equivalent pre-advertisement identity, byte, concurrency, and reservation limits plus an application-owned payload handoff, remove this patch and its apply step.
 
-## rsNomad-request-outcome-reply-value.patch
+## rsReticulum-nonexpanded-discovery-stamps.patch
 
-Migrate Nomad page/file/media handlers from `RequestOutcome::Reply` / `ReplyFile { data, auto_compress, … }` to rsReticulum **1.5** `ReplyValue` and `ReplyFile { source, metadata }` (`Cursor` as `ResourceSource`). Apply **after** picker-pinned-roots.
+Generates interface-discovery stamps over the non-expanded workblock (the info hash itself), as RNS 1.6.2 does, while still validating the legacy 20-round form from 1.6.1 and earlier. Discovery stamps are refreshed per interface, so the non-expanded search is also materially cheaper.
 
 | Field | Value |
 | ----- | ----- |
-| **Base commit** | reviewed `RS_NOMAD_PIN` after `rsNomad-picker-pinned-roots` |
-| **Upstream PR** | none yet (mesh-client-local; watch Colorado-Mesh/rsNomad) |
-
-### Apply locally
+| **Base commit** | `5e35c9f9d9f40d44846aaa5e11009e03490511d3` (`ratspeak/rsReticulum` v1.5.1) |
+| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsReticulum) |
+| **Touches** | `crates/rns-transport/src/discovery/constants.rs`, `crates/rns-transport/src/discovery/stamper.rs` |
 
 ```bash
-./scripts/apply-rsNomad-request-outcome-reply-value.sh
+./scripts/apply-rsReticulum-nonexpanded-discovery-stamps.sh
 ```
+
+Remove once the reviewed rsReticulum pin generates discovery stamps over the non-expanded workblock and RNS 1.6.3 drops legacy acceptance.
+
+## rsReticulum-ratkey-rsa-0.10.patch
+
+Moves `rns-ratkey` (YubiKey/Nitrokey attestation-chain verification) from `rsa` 0.9 to **0.10.0**, the first release patched for the RSA Marvin Attack advisory ([Dependabot #252](https://github.com/Colorado-Mesh/mesh-client/security/dependabot/252)). `rsa` 0.10 pulls in `x509-cert` 0.3, `der` 0.8, `const-oid` 0.10 and `sha2` 0.11 (digest 0.11): RSA verification uses a renamed `sha2_rsa` dependency (`sha2` 0.11 with `oid`) while the workspace keeps `sha2` 0.10 for `hkdf` 0.12; `rsa` needs the `pkcs1v15` feature; `Certificate` / `TbsCertificate` fields become accessor methods; the synthetic-chain test fixtures use a small `BuilderProfile` because x509-cert 0.3 removed the `Profile` enum.
+
+| Field | Value |
+| ----- | ----- |
+| **Base commit** | `5e35c9f9d9f40d44846aaa5e11009e03490511d3` (`ratspeak/rsReticulum` v1.5.1) |
+| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsReticulum) |
+| **Touches** | `crates/rns-ratkey/Cargo.toml`, `crates/rns-ratkey/src/attestation.rs` |
+
+```bash
+./scripts/apply-rsReticulum-ratkey-rsa-0.10.sh
+```
+
+Listed in `scripts/lib/ratspeak-overlay-apply-list.sh` and `RATSPEAK_PATCH_ENTRIES` in `scripts/update.sh`.
 
 ### Sunset
 
-When Colorado-Mesh/rsNomad lands equivalent ReplyValue / ReplyFile `source` API against rsReticulum 1.5, advance `RS_NOMAD_PIN` and remove this overlay.
+Remove once the reviewed rsReticulum pin depends on `rsa` >= 0.10.0 (and no longer `0.9`).
+
+## rsLXMF-nonexpanded-stamp-generation.patch
+
+Generates LXMF message, propagation-node, and peering stamps over non-expanded workblocks (LXMF 1.3.2), while still validating the legacy expanded forms from LXMF 1.3.1 and earlier. Reports `LXMF 1.3.2` in propagation-node announces. The mesh-client sidecar already reads the same constants, so its direct peering-stamp generation follows automatically.
+
+| Field | Value |
+| ----- | ----- |
+| **Base commit** | `70fa2242119857c63c2132ec0e36d731dd364d39` (`ratspeak/rsLXMF` v1.5.1) after the other rsLXMF overlays |
+| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsLXMF) |
+| **Touches** | `crates/lxmf-core/src/constants.rs`, `discovery_stamper.rs`, `message.rs`, `propagation_node.rs`, `propagation_store_v2/recovery.rs`, `router.rs`, `stamper.rs` |
+
+```bash
+./scripts/apply-rsLXMF-nonexpanded-stamp-generation.sh
+```
+
+Remove once the reviewed rsLXMF pin follows LXMF 1.3.2 generation (non-expanded) while keeping legacy validation.
+
+## rsLXMF-peer-sync-offer-answered.patch
+
+Adds `PeerSyncEvent::OfferAnswered` after the peer answers `/offer`, including handler-level refusals, and still sends `/offer` when the local inventory is empty. The sidecar `/offer` capability probe treats that event as proof the handler exists; link establishment alone is not enough.
+
+| Field | Value |
+| ----- | ----- |
+| **Base commit** | `86b65cd` (`ratspeak/rsLXMF` v1.6.1) after the other rsLXMF overlays |
+| **Upstream PR** | none yet (mesh-client-local; watch ratspeak/rsLXMF) |
+| **Touches** | `crates/lxmf-core/src/propagation_sync.rs`, `propagation_peering.rs` |
+
+```bash
+./scripts/apply-rsLXMF-peer-sync-offer-answered.sh
+```
+
+Remove once the reviewed rsLXMF pin emits an `/offer` answered event and still probes `/offer` on empty inventory.
+
+## Removed: rsNomad-request-outcome-reply-value.patch
+
+Sunset with the `1bbbbac` rsNomad pin, whose identity-aware handler update already uses `RequestOutcome::ReplyBytes` / `ReplyFile { source, metadata }` against rsReticulum 1.5.1.

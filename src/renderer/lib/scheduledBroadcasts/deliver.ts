@@ -25,6 +25,7 @@ import {
 } from '../chatComposerLimits';
 import { withChatOutboxDrainLock } from '../chatOutboxDrain';
 import { errLikeToLogString } from '../errLikeToLogString';
+import { isIdentityChannelSendBlockedUntilLiveDump } from '../liveChannelDumpGate';
 import { resolveMeshcoreRoomNodeId } from '../meshcoreRoomNodeLookup';
 import { recordMeshcoreSend } from '../meshcoreSendRateNotice';
 import { withMeshtasticTextSendPacing } from '../meshtasticTextSendPacing';
@@ -43,7 +44,7 @@ import {
 import { isScheduledBroadcastIdentityConnected } from './identityLabel';
 import { resolveChannelTargetIndex } from './resolveChannelTarget';
 
-export type ScheduledBroadcastFailReason =
+type ScheduledBroadcastFailReason =
   | 'not-connected'
   | 'text-too-long'
   | 'deferred'
@@ -51,6 +52,7 @@ export type ScheduledBroadcastFailReason =
   | 'room-login-required'
   | 'rrc-not-connected'
   | 'channel-missing'
+  | 'channel-dump-pending'
   | 'send-failed';
 
 /** Run-level reasons (no per-target result exists). */
@@ -73,7 +75,7 @@ export interface RrcHubRoomState {
 }
 
 export interface DeliverDeps {
-  sendChat: (identityId: IdentityId, request: ChatSendRequest) => string | undefined;
+  sendChat: (identityId: IdentityId, request: ChatSendRequest) => string | null | undefined;
   waitForSettlement: (
     identityId: IdentityId,
     messageId: string,
@@ -85,6 +87,8 @@ export interface DeliverDeps {
   getRrcHubRoomState: (hubDestHash: string, room: string) => RrcHubRoomState;
   joinRrcRoom: (hubDestHash: string, room: string) => Promise<{ ok: boolean }>;
   isIdentityConnected: (identityId: IdentityId) => boolean;
+  /** Same live-dump gate Chat uses; channel TX waits until the radio table is ready. */
+  isChannelSendBlockedUntilDump?: (identityId: IdentityId) => boolean;
   /** Resolve a MeshCore room's live node id from the node store; undefined when unknown. */
   resolveRoomNodeId: (identityId: IdentityId, roomPubKeyHex: string) => number | undefined;
   /** Wire sender name used to size the MeshCore channel `Name: ` prefix. */
@@ -129,7 +133,7 @@ function defaultGetRrcHubRoomState(hubDestHash: string, room: string): RrcHubRoo
   };
 }
 
-export function createDefaultDeliverDeps(): DeliverDeps {
+function createDefaultDeliverDeps(): DeliverDeps {
   return {
     sendChat: sendChatOnIdentity,
     waitForSettlement: waitForChatSettlement,
@@ -138,6 +142,7 @@ export function createDefaultDeliverDeps(): DeliverDeps {
     joinRrcRoom: (hubDestHash, room) =>
       window.electronAPI.reticulum.rrc.join({ hub_dest_hash: hubDestHash, room }),
     isIdentityConnected: defaultIsIdentityConnected,
+    isChannelSendBlockedUntilDump: isIdentityChannelSendBlockedUntilLiveDump,
     resolveRoomNodeId: defaultResolveRoomNodeId,
     getSenderDisplayName: defaultGetSenderDisplayName,
     now: () => Date.now(),
@@ -158,6 +163,8 @@ function drainProtocolFor(target: ScheduledBroadcastTarget): MeshProtocol {
     case 'meshcore-channel':
     case 'meshcore-room':
       return 'meshcore';
+    case 'meshcom-channel':
+      return 'meshcom';
     case 'rrc-room':
       return 'reticulum';
   }
@@ -175,30 +182,41 @@ async function sendChannel(
 ): Promise<Attempt> {
   const { identityId } = target;
   const isMeshtastic = target.kind === 'meshtastic-channel';
+  const isMeshcom = target.kind === 'meshcom-channel';
   if (!deps.isIdentityConnected(identityId)) return fail('not-connected');
+  if (deps.isChannelSendBlockedUntilDump?.(identityId) === true)
+    return fail('channel-dump-pending');
 
   const resolved = resolveChannelTargetIndex(target);
   if (!resolved.ok) return fail(resolved.reason);
 
   const limit = isMeshtastic
     ? getComposerPayloadLimit({ protocol: 'meshtastic' })
-    : getComposerPayloadLimit({
-        protocol: 'meshcore',
-        composerContext: 'channel',
-        // Unknown name → reserve the maximum so a long name can never overflow the wire.
-        senderDisplayName:
-          deps.getSenderDisplayName(identityId) || 'x'.repeat(MESHCORE_MAX_NAME_LEN),
-      });
+    : isMeshcom
+      ? getComposerPayloadLimit({
+          protocol: 'meshcom',
+          // Validate against the EXTUDP cap (150) so a saved slot cannot overflow whichever
+          // transport later delivers it; GRC/ALL address overhead is charged here too.
+          meshcomWireDest: resolved.channelIndex === 0 ? '*' : String(resolved.channelIndex),
+          meshcomCapExtUdp: true,
+        })
+      : getComposerPayloadLimit({
+          protocol: 'meshcore',
+          composerContext: 'channel',
+          // Unknown name → reserve the maximum so a long name can never overflow the wire.
+          senderDisplayName:
+            deps.getSenderDisplayName(identityId) || 'x'.repeat(MESHCORE_MAX_NAME_LEN),
+        });
   if (countMessageWireBytes(text) > limit) return fail('text-too-long');
 
   const request: ChatSendRequest = { text, channelIndex: resolved.channelIndex };
-  const send = (): string | undefined => deps.sendChat(identityId, request);
+  const send = (): string | null | undefined => deps.sendChat(identityId, request);
   const messageId = isMeshtastic ? await withMeshtasticTextSendPacing(send) : send();
   if (messageId == null) return fail('send-failed');
 
   const ok = await deps.waitForSettlement(identityId, messageId, deps.settleTimeoutMs);
   if (!ok) return fail('send-failed');
-  if (!isMeshtastic) recordMeshcoreSend(deps.now());
+  if (!isMeshtastic && !isMeshcom) recordMeshcoreSend(deps.now());
   return OK;
 }
 
@@ -274,6 +292,7 @@ async function deliverToTarget(
       switch (target.kind) {
         case 'meshtastic-channel':
         case 'meshcore-channel':
+        case 'meshcom-channel':
           return sendChannel(target, text, deps);
         case 'meshcore-room':
           return sendMeshcoreRoom(target, text, deps);
@@ -294,7 +313,10 @@ function summarize(results: ScheduledBroadcastTargetResult[]): DeliverResult['ou
   // Nothing went on air: only "couldn't try" reasons → skipped; any real attempt failure → failed.
   const attempted = results.some(
     (r) =>
-      r.reason !== 'not-connected' && r.reason !== 'deferred' && r.reason !== 'rrc-not-connected',
+      r.reason !== 'not-connected' &&
+      r.reason !== 'deferred' &&
+      r.reason !== 'rrc-not-connected' &&
+      r.reason !== 'channel-dump-pending',
   );
   return attempted ? 'failed' : 'skipped';
 }

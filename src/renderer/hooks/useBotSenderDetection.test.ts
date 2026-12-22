@@ -1,6 +1,7 @@
 import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { MAX_BOT_SCAN_SEEN_KEYS } from '../lib/sessionMemoryCaps';
 import type { ChatMessage, MeshProtocol } from '../lib/types';
 import { useBotSendersStore } from '../stores/botSendersStore';
 import { scanForBotSenders, useBotSenderDetection } from './useBotSenderDetection';
@@ -55,6 +56,15 @@ describe('scanForBotSenders', () => {
     scanForBotSenders(messages, seen, 99, onBot);
     expect(onBot.mock.calls).toEqual([[11]]);
   });
+
+  it('bounds the seen set across rolling message windows', () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < MAX_BOT_SCAN_SEEN_KEYS + 50; i += 1) {
+      seen.add(`stale:${i}:1`);
+    }
+    scanForBotSenders([msg(999_999, 10, 'hello')], seen, 99, vi.fn());
+    expect(seen.size).toBeLessThanOrEqual(MAX_BOT_SCAN_SEEN_KEYS);
+  });
 });
 
 describe('useBotSenderDetection', () => {
@@ -95,5 +105,17 @@ describe('useBotSenderDetection', () => {
 
     rerender({ m: { ...initial, meshcore: [msg(2, 7, BOT_REPLY)] } });
     expect(useBotSendersStore.getState().senders.meshcore.has(7)).toBe(true);
+
+    // Same length+tail: a new messages object identity alone must not force another scan.
+    const before = useBotSendersStore.getState().senders.meshtastic.size;
+    rerender({
+      m: {
+        meshtastic: [...initial.meshtastic],
+        meshcore: [msg(2, 7, BOT_REPLY)],
+        reticulum: [],
+        meshcom: [],
+      },
+    });
+    expect(useBotSendersStore.getState().senders.meshtastic.size).toBe(before);
   });
 });

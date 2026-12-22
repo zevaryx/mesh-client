@@ -280,12 +280,31 @@ describe('useReticulumRuntime background resume refresh', () => {
       'One coalesced full refresh when the window becomes visible',
     );
     expect(resumeStart).toBeGreaterThan(-1);
-    const resumeBody = SOURCE.slice(resumeStart, resumeStart + 2000);
+    const resumeBody = SOURCE.slice(resumeStart, resumeStart + 2400);
     expect(resumeBody).toMatch(
       /onRefresh:\s*\(\)\s*=>\s*\{[\s\S]*?shouldRunReticulumExpensiveBackgroundWork\(\)/,
     );
+    expect(resumeBody).toContain('isReticulumProtocolVisible()');
+    expect(resumeBody).toContain('shouldRunReticulumForegroundResumeRefresh()');
     expect(resumeBody).toContain('rearmLocalInterfacePollRef.current?.({ skipDiagnostics: true })');
     expect(SOURCE).toContain('!opts?.skipDiagnostics');
+  });
+
+  it('does not register duplicate inline announce/peers_updated/stack_restart_requested handlers', () => {
+    const announceMatches = SOURCE.match(/evt\.type === 'announce\.received'/g) ?? [];
+    const peersMatches = SOURCE.match(/evt\.type === 'peers_updated'/g) ?? [];
+    const restartMatches = SOURCE.match(/evt\.type === 'stack_restart_requested'/g) ?? [];
+    expect(announceMatches).toHaveLength(1);
+    expect(peersMatches).toHaveLength(1);
+    expect(restartMatches).toHaveLength(1);
+  });
+
+  it('skips scheduled full peer refreshes while hidden and gates off-protocol diagnostics', () => {
+    const start = SOURCE.indexOf('const scheduleFullPeerRefresh = useCallback(');
+    expect(start).toBeGreaterThan(-1);
+    const body = SOURCE.slice(start, start + 1200);
+    expect(body).toContain('shouldRunReticulumExpensiveBackgroundWork()');
+    expect(body).toContain('isReticulumProtocolVisible()');
   });
 });
 
@@ -309,7 +328,7 @@ describe('useReticulumRuntime chat LXMF send timeout wiring', () => {
 describe('useReticulumRuntime outbound delivery persistence', () => {
   it('persists Completes/Fails via applyReticulumOutboundDeliveryStatus', () => {
     expect(SOURCE).toMatch(
-      /evt\.type === 'lxmf_outbound_status'[\s\S]*?applyReticulumOutboundDeliveryStatus\(identityId, p\.message_hash, p\.status,\s*\{\s*sentVia: p\.sent_via,\s*deliveryMethod: p\.delivery_method,\s*deliveryAttempts: p\.delivery_attempts,\s*error: p\.error,\s*\}\)/,
+      /evt\.type === 'lxmf_outbound_status'[\s\S]*?const activeIdentityId = identityIdRef\.current;[\s\S]*?applyReticulumOutboundDeliveryStatus\(activeIdentityId, p\.message_hash, p\.status,\s*\{\s*sentVia: p\.sent_via,\s*deliveryMethod: p\.delivery_method,\s*deliveryAttempts: p\.delivery_attempts,\s*error: p\.error,\s*\}\)/,
     );
   });
 
@@ -371,13 +390,14 @@ describe('useReticulumRuntime outbound delivery persistence', () => {
 
   it('guards queueStatus updates with queueRefreshGeneration across disconnect', () => {
     expect(SOURCE).toContain('queueRefreshGenerationRef');
+    // Each refresh takes a new monotonic id so only the latest write may land.
     expect(SOURCE).toMatch(
-      /const refreshLocalInterfacesFromSidecar = useCallback\(async \(\) => \{[\s\S]*?const generation = queueRefreshGenerationRef\.current;[\s\S]*?if \(generation !== queueRefreshGenerationRef\.current\)/,
+      /const refreshLocalInterfacesFromSidecar = useCallback\(async \(\) => \{[\s\S]*?const generation = \+\+queueRefreshGenerationRef\.current;[\s\S]*?if \(generation !== queueRefreshGenerationRef\.current\)/,
     );
     expect(SOURCE).toMatch(
-      /const generation = queueRefreshGenerationRef\.current;[\s\S]*?if \(cancelled \|\| generation !== queueRefreshGenerationRef\.current\)/,
+      /const generation = \+\+queueRefreshGenerationRef\.current;[\s\S]*?if \(cancelled\) return;[\s\S]*?generation !== queueRefreshGenerationRef\.current[\s\S]*?scheduleNextPoll/,
     );
-    // Disconnect + tearDown bump generation before clearing queue state.
+    // Disconnect + tearDown also bump generation before clearing queue state.
     const bumps = SOURCE.match(/queueRefreshGenerationRef\.current \+= 1/g) ?? [];
     expect(bumps.length).toBeGreaterThanOrEqual(2);
     const disconnectBody = extractUseCallbackBody(SOURCE, 'disconnect');

@@ -299,7 +299,7 @@ export class MeshtasticBackendIngest {
       this.sinks.onCaughtUp(count);
     } catch (err) {
       console.warn(
-        'mcL1547 [meshtastic-backend] caught-up notify failed',
+        'mcL9040 [meshtastic-backend] caught-up notify failed',
         sanitizeLogMessage(errorMessageText(err)),
       );
     }
@@ -310,7 +310,7 @@ export class MeshtasticBackendIngest {
       this.sinks.writeToRadio(frame);
     } catch (err) {
       console.warn(
-        'mcL1548 [meshtastic-backend] write to radio failed',
+        'mcL9041 [meshtastic-backend] write to radio failed',
         sanitizeLogMessage(errorMessageText(err)),
       );
     }
@@ -452,7 +452,7 @@ export class MeshtasticBackendIngest {
         this.persistedWhileDetached += 1;
       } catch (err) {
         console.warn(
-          'mcL1549 [meshtastic-backend] persist %s failed',
+          'mcL9042 [meshtastic-backend] persist %s failed',
           record.kind,
           sanitizeLogMessage(errorMessageText(err)),
         );

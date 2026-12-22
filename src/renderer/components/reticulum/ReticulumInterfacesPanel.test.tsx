@@ -141,6 +141,49 @@ describe('ReticulumInterfacesPanel', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows bitrate and host TX queue fill on RF rows only, flagging a nearly full queue', async () => {
+    const { container } = render(
+      <ReticulumInterfacesPanel
+        {...defaultProps}
+        interfaces={[
+          {
+            id: 'rnode-rf',
+            name: 'My RNode',
+            type: 'rnode',
+            enabled: true,
+            status: 'up',
+            serial_port: '/dev/ttyUSB0',
+            bandwidth: 125_000,
+            spreading_factor: 7,
+            coding_rate: 5,
+            tx_queue_used: 60,
+            tx_queue_max: 64,
+          },
+          {
+            id: 'tcp-hub',
+            name: 'Hub',
+            type: 'tcp',
+            enabled: true,
+            status: 'up',
+            host: 'hub.example.org',
+            port: 4965,
+            tx_queue_used: 1,
+            tx_queue_max: 64,
+          },
+        ]}
+      />,
+    );
+    const detail = screen.getByTestId('reticulum-rf-detail-rnode-rf');
+    expect(
+      within(detail).getByText('connectionPanel.reticulumInterfaces.rfBitrate'),
+    ).toBeInTheDocument();
+    expect(
+      within(detail).getByText('connectionPanel.reticulumInterfaces.rfTxQueueNearlyFull'),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('reticulum-rf-detail-tcp-hub')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
   it('links to the Reticulum backbone directory in the Interfaces body (not nested in summary)', async () => {
     const { container } = render(<ReticulumInterfacesPanel {...defaultProps} />);
     const link = screen.getByRole('link', {
@@ -1208,6 +1251,138 @@ describe('ReticulumInterfacesPanel', () => {
     expect(document.getElementById('edit-advanced-ttp-tcp')).toHaveValue('forward_interval = 300');
   });
 
+  it('clears a catalog-only extra_config key instead of restoring the stored value', async () => {
+    const user = userEvent.setup();
+    const proxyPut = vi.fn().mockResolvedValue({ ok: true });
+    window.electronAPI.reticulum.proxyPut = proxyPut;
+
+    render(
+      <ReticulumInterfacesPanel
+        {...defaultProps}
+        interfaces={[
+          {
+            id: 'backbone-1',
+            name: 'Listener',
+            type: 'backbone',
+            enabled: true,
+            status: 'up',
+            port: 4242,
+            mode: 'gateway',
+            extra_config: { listen_on: '0.0.0.0', client_limit: '250' },
+          },
+        ]}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.edit' }),
+    );
+    // The Advanced editor no longer duplicates catalog-owned keys.
+    expect(document.getElementById('edit-advanced-backbone-1')).toHaveValue('');
+    const clientLimit = document.getElementById(
+      'edit-iface-backbone-1-client_limit',
+    ) as HTMLInputElement | null;
+    expect(clientLimit).toBeTruthy();
+    await user.clear(clientLimit!);
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.saveEdit' }),
+    );
+
+    await waitFor(() => {
+      expect(proxyPut).toHaveBeenCalledWith(
+        '/api/v1/interfaces/backbone-1',
+        expect.objectContaining({
+          port: 4242,
+          extra_config: { listen_on: '0.0.0.0' },
+        }),
+      );
+    });
+  });
+
+  it('rejects Advanced entries for catalog-managed keys', async () => {
+    const user = userEvent.setup();
+    const proxyPut = vi.fn().mockResolvedValue({ ok: true });
+    window.electronAPI.reticulum.proxyPut = proxyPut;
+    addToastMock.mockClear();
+
+    render(
+      <ReticulumInterfacesPanel
+        {...defaultProps}
+        interfaces={[
+          {
+            id: 'backbone-1',
+            name: 'Listener',
+            type: 'backbone',
+            enabled: true,
+            status: 'up',
+            port: 4242,
+            mode: 'gateway',
+            extra_config: { listen_on: '0.0.0.0' },
+          },
+        ]}
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.edit' }),
+    );
+    const advanced = document.getElementById('edit-advanced-backbone-1');
+    expect(advanced).toBeTruthy();
+    await user.clear(advanced!);
+    await user.type(advanced!, 'client_limit = 5');
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.saveEdit' }),
+    );
+
+    expect(proxyPut).not.toHaveBeenCalled();
+    expect(
+      addToastMock.mock.calls.some(([message]) =>
+        String(message).startsWith(
+          'connectionPanel.reticulumInterfaces.advancedCatalogKeyReserved',
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('sends an explicit empty host when a Backbone target_host is cleared', async () => {
+    const user = userEvent.setup();
+    const proxyPut = vi.fn().mockResolvedValue({ ok: true });
+    window.electronAPI.reticulum.proxyPut = proxyPut;
+
+    render(
+      <ReticulumInterfacesPanel
+        {...defaultProps}
+        interfaces={[
+          {
+            id: 'backbone-2',
+            name: 'Remote',
+            type: 'backbone',
+            enabled: true,
+            status: 'up',
+            host: 'backbone.example.com',
+            port: 4242,
+            mode: 'boundary',
+          },
+        ]}
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.edit' }),
+    );
+    const targetHost = document.getElementById('edit-iface-backbone-2-target_host');
+    expect(targetHost).toBeTruthy();
+    await user.clear(targetHost!);
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.saveEdit' }),
+    );
+
+    await waitFor(() => {
+      expect(proxyPut).toHaveBeenCalledWith(
+        '/api/v1/interfaces/backbone-2',
+        expect.objectContaining({ host: '' }),
+      );
+    });
+  });
+
   it('includes IFAC and extra_config in edit save patch', async () => {
     const user = userEvent.setup();
     const proxyPut = vi.fn().mockResolvedValue({ ok: true });
@@ -1262,6 +1437,55 @@ describe('ReticulumInterfacesPanel', () => {
             forward_interval: '300',
             max_distance: '50',
           },
+        }),
+      );
+    });
+  });
+
+  it('RET-29: sends empty string (not null) when clearing IFAC network_name and passphrase on edit', async () => {
+    const user = userEvent.setup();
+    const proxyPut = vi.fn().mockResolvedValue({ ok: true });
+    vi.mocked(window.electronAPI.reticulum.proxyPut).mockImplementation(proxyPut);
+
+    render(
+      <ReticulumInterfacesPanel
+        {...defaultProps}
+        interfaces={[
+          {
+            id: 'hub-ifac',
+            name: 'Hub IFAC',
+            type: 'tcp',
+            enabled: true,
+            status: 'up',
+            host: 'example.org',
+            port: 4242,
+            mode: 'boundary',
+            network_name: 'secret_net',
+            passphrase: 'secret_pass',
+          },
+        ]}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.edit' }),
+    );
+    const networkInput = document.getElementById('edit-ifac-hub-ifac-network-name');
+    const passphraseInput = document.getElementById('edit-ifac-hub-ifac-passphrase');
+    expect(networkInput).toBeTruthy();
+    expect(passphraseInput).toBeTruthy();
+    await user.clear(networkInput!);
+    await user.clear(passphraseInput!);
+    await user.click(
+      screen.getByRole('button', { name: 'connectionPanel.reticulumInterfaces.saveEdit' }),
+    );
+
+    await waitFor(() => {
+      expect(proxyPut).toHaveBeenCalledWith(
+        '/api/v1/interfaces/hub-ifac',
+        expect.objectContaining({
+          network_name: '',
+          passphrase: '',
         }),
       );
     });

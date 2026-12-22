@@ -1,11 +1,11 @@
-import type { TFunction } from 'i18next';
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { decodeTakPacket, type TakPacketSummary } from '@/renderer/lib/meshtastic/takPacketDecode';
 import type { ProtocolCapabilities } from '@/renderer/lib/radio/BaseRadioProvider';
 import { useRadioProvider } from '@/renderer/lib/radio/providerFactory';
 import { MS_PER_MINUTE } from '@/renderer/lib/timeConstants';
+import type { Translate } from '@/renderer/lib/translateTypes';
 import { TAK_DOCS_URL } from '@/shared/docsSite';
 import { formatMeshtasticNodeId } from '@/shared/nodeNameUtils';
 import type { TAKSettings } from '@/shared/tak-types';
@@ -22,13 +22,13 @@ import TakUnitFiltersSection from './TakUnitFiltersSection';
 import { INPUT_BOX_CLASS } from './ui/formClasses';
 import { SettingsSection } from './ui/SettingsSection';
 
-interface AtakMessage {
+export interface AtakMessage {
   from: number;
   data: Uint8Array;
   timestamp: number;
 }
 
-function formatDuration(connectedAt: number, t: TFunction): string {
+function formatDuration(connectedAt: number, t: Translate): string {
   const ms = Date.now() - connectedAt;
   const s = Math.floor(ms / 1000);
   if (s < 60) return t('takServerPanel.durationSec', { s });
@@ -39,7 +39,7 @@ function formatDuration(connectedAt: number, t: TFunction): string {
 }
 
 /** One-line description of the newest ATAK packet from a node. */
-function formatTakSummary(summary: TakPacketSummary, t: TFunction): string {
+function formatTakSummary(summary: TakPacketSummary, t: Translate): string {
   const parts: string[] = [];
   if (summary.callsign !== undefined) parts.push(summary.callsign);
   if (summary.cotType !== undefined) parts.push(summary.cotType);
@@ -54,14 +54,14 @@ function formatTakSummary(summary: TakPacketSummary, t: TFunction): string {
   return parts.length > 0 ? parts.join(' · ') : t('takServerPanel.atakUndecodable');
 }
 
-function formatTimeAgo(ts: number, t: TFunction): string {
+function formatTimeAgo(ts: number, t: Translate): string {
   if (!ts) return '—';
   const diff = Date.now() - ts;
   if (diff < MS_PER_MINUTE) return t('common.justNow');
   return t('common.minutesAgo', { count: Math.floor(diff / MS_PER_MINUTE) });
 }
 
-interface Props {
+export interface Props {
   atakMessages?: Map<number, AtakMessage[]>;
   capabilities?: ProtocolCapabilities;
   /** Meshtastic identity whose channels may be served to TAK. */
@@ -87,6 +87,7 @@ export default function TakServerPanel({
     status,
     clients,
     settings,
+    settingsLoaded,
     isLoading,
     error,
     start,
@@ -100,6 +101,16 @@ export default function TakServerPanel({
   const [localRequireCert, setLocalRequireCert] = useState(settings.requireClientCert);
   const [localAutoStart, setLocalAutoStart] = useState(settings.autoStart);
   const [packageGenerated, setPackageGenerated] = useState(false);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    // Sync the form once persisted settings arrive from main.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setLocalPort(String(settings.port));
+    setLocalServerName(settings.serverName);
+    setLocalRequireCert(settings.requireClientCert);
+    setLocalAutoStart(settings.autoStart);
+  }, [settings, settingsLoaded]);
   // Applies at once, running or not: main sounds or cancels ATAK's alarm as it changes.
   const mecpAlarm = useTakRelayPrefsStore((s) => s.mecpAlarm);
   const setMecpAlarm = useTakRelayPrefsStore((s) => s.setMecpAlarm);
@@ -136,7 +147,8 @@ export default function TakServerPanel({
 
   const handleGeneratePackage = async () => {
     setPackageGenerated(false);
-    await generateDataPackage();
+    const ok = await generateDataPackage();
+    if (!ok) return;
     setPackageGenerated(true);
     setTimeout(() => {
       setPackageGenerated(false);
@@ -212,7 +224,7 @@ export default function TakServerPanel({
               onChange={(e) => {
                 setLocalPort(e.target.value);
               }}
-              disabled={status.running || isLoading}
+              disabled={status.running || isLoading || !settingsLoaded}
               className={`${INPUT_BOX_CLASS} w-32`}
             />
             {localPort !== '' && !portValid && (
@@ -232,7 +244,7 @@ export default function TakServerPanel({
               onChange={(e) => {
                 setLocalServerName(e.target.value);
               }}
-              disabled={status.running || isLoading}
+              disabled={status.running || isLoading || !settingsLoaded}
               className={`${INPUT_BOX_CLASS} w-full max-w-xs`}
             />
           </div>
@@ -245,7 +257,7 @@ export default function TakServerPanel({
               onChange={(e) => {
                 setLocalRequireCert(e.target.checked);
               }}
-              disabled={status.running || isLoading}
+              disabled={status.running || isLoading || !settingsLoaded}
               className="border-ink-600 rounded disabled:opacity-50"
             />
             <label htmlFor={`${id}-cert`} className="text-ink-300 cursor-pointer text-sm">
@@ -261,6 +273,7 @@ export default function TakServerPanel({
               onChange={(e) => {
                 setLocalAutoStart(e.target.checked);
               }}
+              disabled={!settingsLoaded || isLoading}
               className="accent-brand-green"
             />
             <label htmlFor={`${id}-autostart`} className="text-ink-300 cursor-pointer text-sm">
@@ -295,7 +308,9 @@ export default function TakServerPanel({
             <button
               type="button"
               onClick={handleStart}
-              disabled={isLoading || !portValid || localServerName.trim().length === 0}
+              disabled={
+                !settingsLoaded || isLoading || !portValid || localServerName.trim().length === 0
+              }
               className="bg-brand-green hover:bg-brand-green/90 text-app-bg rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50"
             >
               {isLoading ? t('takServerPanel.starting') : t('takServerPanel.startServer')}

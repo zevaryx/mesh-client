@@ -96,6 +96,35 @@ const COUNTRY_ALIASES: Record<string, string> = {
   england: 'GB',
   scotland: 'GB',
   wales: 'GB',
+  deutschland: 'DE',
+  osterreich: 'AT',
+  schweiz: 'CH',
+  suisse: 'CH',
+  svizzera: 'CH',
+  espana: 'ES',
+  brasil: 'BR',
+  italia: 'IT',
+  polska: 'PL',
+  nederland: 'NL',
+  belgie: 'BE',
+  belgique: 'BE',
+  portugal: 'PT',
+  suomi: 'FI',
+  sverige: 'SE',
+  norge: 'NO',
+  danmark: 'DK',
+  // Normalized endonyms (diacritics stripped by normalizePlaceToken).
+  zhongguo: 'CN',
+  nihon: 'JP',
+  nippon: 'JP',
+  hanguk: 'KR',
+  india: 'IN',
+  aotearoa: 'NZ',
+  'south africa': 'ZA',
+  // CJK / Hangul short forms — keys must match normalizePlaceToken (NFKD) for lookup.
+  [normalizePlaceToken('中国')]: 'CN',
+  [normalizePlaceToken('日本')]: 'JP',
+  [normalizePlaceToken('한국')]: 'KR',
 };
 
 /** True when a qualifier names this place's country or first-level admin area. */
@@ -159,4 +188,24 @@ export function searchGazetteer(
 
 export function gazetteerLabel(place: GazetteerPlace): string {
   return [place.name, place.admin1Name, place.country].filter(Boolean).join(', ');
+}
+
+/** Nearest populated place to a coordinate, worldwide (GeoNames table). */
+export function nearestGazetteerPlace(
+  index: GazetteerIndex,
+  lat: number,
+  lon: number,
+): { place: GazetteerPlace; distanceKm: number } | null {
+  let best: GazetteerPlace | null = null;
+  let bestKm = Number.POSITIVE_INFINITY;
+  for (const places of index.byName.values()) {
+    for (const place of places) {
+      const km = haversineKm(lat, lon, place.lat, place.lon);
+      if (km < bestKm) {
+        best = place;
+        bestKm = km;
+      }
+    }
+  }
+  return best ? { place: best, distanceKm: bestKm } : null;
 }

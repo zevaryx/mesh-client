@@ -1,7 +1,8 @@
 import { serializeMeshcoreUserMessage } from './meshcore/meshcoreMessageI18n';
 import { MESHCORE_OWNER_INFO_MAX_BYTES } from './meshcoreOwnerInfoConstants';
 
-export type InfraConfigSection = 'identity' | 'radio' | 'routing' | 'scope' | 'room';
+export type InfraConfigSection =
+  'identity' | 'radio' | 'routing' | 'scope' | 'security' | 'gps' | 'room';
 export type InfraConfigValues = Partial<Record<InfraConfigKey, string>>;
 export type InfraConfigKey =
   | 'name'
@@ -18,7 +19,12 @@ export type InfraConfigKey =
   | 'advert.interval'
   | 'flood.advert.interval'
   | 'flood.max'
+  | 'advert.loc'
   | 'region.default'
+  | 'ro.password'
+  | 'gps.period'
+  | 'gps.firstfix'
+  | 'gps.fence'
   | 'allow.read.only'
   | 'guest.password';
 
@@ -31,6 +37,10 @@ export interface InfraConfigField {
   integer?: boolean;
   maxBytes?: number;
   options?: string[];
+  /** Override `get <key>` (v1.19 GPS commands are `gps period`, not `get gps.period`). */
+  getCommand?: string;
+  /** Override `set <key> <value>`. */
+  setCommand?: (value: string) => string;
 }
 
 export const INFRA_CONFIG_FIELDS: Record<InfraConfigSection, InfraConfigField[]> = {
@@ -89,6 +99,52 @@ export const INFRA_CONFIG_FIELDS: Record<InfraConfigSection, InfraConfigField[]>
       max: 64,
       integer: true,
     },
+    {
+      key: 'advert.loc',
+      label: 'infraConfig.advertLoc',
+      type: 'select',
+      options: ['none', 'share', 'prefs'],
+    },
+  ],
+  security: [
+    {
+      key: 'ro.password',
+      label: 'infraConfig.readOnlyPassword',
+      type: 'password',
+      maxBytes: 15,
+    },
+  ],
+  gps: [
+    {
+      key: 'gps.period',
+      label: 'infraConfig.gpsPeriod',
+      type: 'number',
+      min: 0,
+      max: 604800,
+      integer: true,
+      getCommand: 'gps period',
+      setCommand: (value) => `gps period ${Number(value)}`,
+    },
+    {
+      key: 'gps.firstfix',
+      label: 'infraConfig.gpsFirstFix',
+      type: 'number',
+      min: 0,
+      max: 86400,
+      integer: true,
+      getCommand: 'gps firstfix',
+      setCommand: (value) => `gps firstfix ${Number(value)}`,
+    },
+    {
+      key: 'gps.fence',
+      label: 'infraConfig.gpsFence',
+      type: 'number',
+      min: 0,
+      max: 20000000,
+      integer: true,
+      getCommand: 'gps fence',
+      setCommand: (value) => `gps fence ${Number(value)}`,
+    },
   ],
   scope: [{ key: 'region.default', label: 'infraConfig.defaultScope', type: 'text', maxBytes: 30 }],
   room: [
@@ -117,7 +173,7 @@ function assertCurrent(isCurrent: InfraConfigIsCurrent): void {
 }
 
 export function isInfraConfigUnsupportedReply(response: string): boolean {
-  return /^(?:\?\?:|err - \?\?|unknown (?:command|config)|error[: ,]+unsupported)/i.test(
+  return /^(?:\?\?:|err - \?\?|unknown (?:command|config)|error[: ,]+unsupported|error[:, ]+gps (?:provider not found|guard not supported))/i.test(
     response.trim(),
   );
 }
@@ -140,17 +196,21 @@ function sectionReads(section: InfraConfigSection): ConfigRead[] {
       { command: 'get radio', keys: RADIO_KEYS },
       { command: 'get tx', keys: ['tx'] },
     ];
-  return INFRA_CONFIG_FIELDS[section].map(({ key }) => ({ command: `get ${key}`, keys: [key] }));
+  return INFRA_CONFIG_FIELDS[section].map(({ key, getCommand }) => ({
+    command: getCommand ?? `get ${key}`,
+    keys: [key],
+  }));
 }
 
-function parseRead(read: ConfigRead, response: string): InfraConfigValues {
-  if (read.command === 'region default') {
-    const match = /^default scope is (\S+)$/i.exec(response.trim().replace(/^>\s*/, ''));
-    if (!match) throw configError('infraConfig.invalidReply');
-    const value = match[1] === '<null>' ? '' : match[1];
-    validateInfraConfigValue(INFRA_CONFIG_FIELDS.scope[0], value);
-    return { 'region.default': value };
-  }
+function parseRegionDefault(response: string): InfraConfigValues {
+  const match = /^default scope is (\S+)$/i.exec(response.trim().replace(/^>\s*/, ''));
+  if (!match) throw configError('infraConfig.invalidReply');
+  const value = match[1] === '<null>' ? '' : match[1];
+  validateInfraConfigValue(INFRA_CONFIG_FIELDS.scope[0], value);
+  return { 'region.default': value };
+}
+
+function parseKeyedValues(read: ConfigRead, response: string): InfraConfigValues {
   if (!response.trimStart().startsWith('>')) throw configError('infraConfig.invalidReply');
   const body = response.trimStart();
   const value = body.startsWith('> ') ? body.slice(2) : body.slice(1);
@@ -160,20 +220,52 @@ function parseRead(read: ConfigRead, response: string): InfraConfigValues {
   read.keys.forEach((key, index) => {
     values[key] = parts[index];
   });
-  for (const field of Object.values(INFRA_CONFIG_FIELDS).flat()) {
-    const current = values[field.key];
-    if (current === undefined || field.type === 'text' || field.type === 'password') continue;
-    if (field.type === 'boolean' && !['on', 'off'].includes(current))
-      throw configError('infraConfig.invalidReply');
-    if (field.type === 'select') {
-      const option = field.options?.find((item) => Number(item) === Number(current));
-      if (!current || option === undefined) throw configError('infraConfig.invalidReply');
-      values[field.key] = option;
-    }
-    if (field.type === 'number' && (!current || !Number.isFinite(Number(current))))
-      throw configError('infraConfig.invalidReply');
-  }
+  normalizeParsedValues(values);
   return values;
+}
+
+function normalizeParsedField(
+  field: InfraConfigField,
+  current: string | undefined,
+): string | undefined {
+  if (current === undefined || field.type === 'text' || field.type === 'password') return undefined;
+  if (field.type === 'boolean') {
+    if (!['on', 'off'].includes(current)) throw configError('infraConfig.invalidReply');
+    return undefined;
+  }
+  if (field.type === 'select') {
+    const numeric = current.trim() !== '' && Number.isFinite(Number(current));
+    const option = field.options?.find(
+      (item) => item === current || (numeric && Number(item) === Number(current)),
+    );
+    if (!current || option === undefined) throw configError('infraConfig.invalidReply');
+    return option;
+  }
+  if (!current || !Number.isFinite(Number(current))) {
+    throw configError('infraConfig.invalidReply');
+  }
+  return undefined;
+}
+
+function normalizeParsedValues(values: InfraConfigValues): void {
+  for (const field of Object.values(INFRA_CONFIG_FIELDS).flat()) {
+    const normalized = normalizeParsedField(field, values[field.key]);
+    if (normalized !== undefined) values[field.key] = normalized;
+  }
+}
+
+function parseRead(read: ConfigRead, response: string): InfraConfigValues {
+  if (read.command === 'region default') return parseRegionDefault(response);
+  if (read.keys.length === 1) {
+    const key = read.keys[0];
+    if (key === 'gps.period' || key === 'gps.firstfix' || key === 'gps.fence') {
+      // `> 0 (continuous)`, `> 0 (no limit)` or `> <seconds|metres>`
+      const match = /^>\s*(-?\d+)/.exec(response.trim());
+      if (!match) throw configError('infraConfig.invalidReply');
+      return { [key]: match[1] };
+    }
+  }
+  return parseKeyedValues(read, response);
 }
 
 export async function readInfraConfig(
@@ -193,32 +285,56 @@ export async function readInfraConfig(
   return { values, unavailable };
 }
 
-export function validateInfraConfigValue(field: InfraConfigField, value: string): void {
-  if (/[\r\n\0]/.test(value)) throw configError('infraConfig.invalidValue');
-  if (field.maxBytes != null && new TextEncoder().encode(value).length > field.maxBytes)
+function hasControlChars(value: string): boolean {
+  return /[\r\n\0]/.test(value);
+}
+
+function exceedsMaxBytes(field: InfraConfigField, value: string): boolean {
+  return field.maxBytes != null && new TextEncoder().encode(value).length > field.maxBytes;
+}
+
+function violatesInfraKeyRules(field: InfraConfigField, value: string): boolean {
+  if (field.key === 'name' && (!value.trim() || /[[\]\\:,?*]/.test(value))) return true;
+  if (field.key === 'region.default' && value !== '' && !/^#?[\p{L}\p{N}_-]+$/u.test(value)) {
+    return true;
+  }
+  return false;
+}
+
+function isInvalidInfraNumber(field: InfraConfigField, value: string): boolean {
+  const number = Number(value);
+  if (
+    !value.trim() ||
+    !Number.isFinite(number) ||
+    (field.integer && !Number.isInteger(number)) ||
+    (field.min != null && number < field.min) ||
+    (field.max != null && number > field.max)
+  ) {
+    return true;
+  }
+  if (field.key === 'flood.advert.interval' && number > 0 && number < 3) return true;
+  if (field.key === 'advert.interval' && (number % 2 !== 0 || (number > 0 && number < 60))) {
+    return true;
+  }
+  return false;
+}
+
+function validateInfraConfigValue(field: InfraConfigField, value: string): void {
+  if (
+    hasControlChars(value) ||
+    exceedsMaxBytes(field, value) ||
+    violatesInfraKeyRules(field, value)
+  ) {
     throw configError('infraConfig.invalidValue');
-  if (field.key === 'name' && (!value.trim() || /[[\]\\:,?*]/.test(value)))
+  }
+  if (field.type === 'boolean' && !['on', 'off'].includes(value)) {
     throw configError('infraConfig.invalidValue');
-  if (field.key === 'region.default' && value !== '' && !/^#?[\p{L}\p{N}_-]+$/u.test(value))
+  }
+  if (field.type === 'select' && !field.options?.includes(value)) {
     throw configError('infraConfig.invalidValue');
-  if (field.type === 'boolean' && !['on', 'off'].includes(value))
+  }
+  if (field.type === 'number' && isInvalidInfraNumber(field, value)) {
     throw configError('infraConfig.invalidValue');
-  if (field.type === 'select' && !field.options?.includes(value))
-    throw configError('infraConfig.invalidValue');
-  if (field.type === 'number') {
-    const number = Number(value);
-    if (
-      !value.trim() ||
-      !Number.isFinite(number) ||
-      (field.integer && !Number.isInteger(number)) ||
-      (field.min != null && number < field.min) ||
-      (field.max != null && number > field.max)
-    )
-      throw configError('infraConfig.invalidValue');
-    if (field.key === 'flood.advert.interval' && number > 0 && number < 3)
-      throw configError('infraConfig.invalidValue');
-    if (field.key === 'advert.interval' && (number % 2 !== 0 || (number > 0 && number < 60)))
-      throw configError('infraConfig.invalidValue');
   }
 }
 
@@ -281,7 +397,8 @@ export async function applyInfraConfig(
         read: { command: 'get radio', keys: RADIO_KEYS },
       });
     }
-    for (const { key, type } of changed) {
+    for (const field of changed) {
+      const { key, type } = field;
       if (section === 'radio' && RADIO_KEYS.includes(key)) continue;
       if (key === 'region.default') {
         writes.push({
@@ -291,8 +408,10 @@ export async function applyInfraConfig(
         continue;
       }
       writes.push({
-        command: `set ${key} ${type === 'number' ? Number(edited[key]) : (edited[key] ?? '')}`,
-        read: { command: `get ${key}`, keys: [key] },
+        command:
+          field.setCommand?.(edited[key] ?? '') ??
+          `set ${key} ${type === 'number' ? Number(edited[key]) : (edited[key] ?? '')}`,
+        read: { command: field.getCommand ?? `get ${key}`, keys: [key] },
       });
     }
     for (const { command, read } of writes) {

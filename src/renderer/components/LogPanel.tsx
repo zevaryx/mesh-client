@@ -14,14 +14,10 @@ import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
 
 import type { LogEntry } from '../../shared/electron-api.types';
 import { formatLogTimeOfDay } from '../../shared/formatLogTimestamp';
-import {
-  isAppLogLine,
-  isDeviceLogLine,
-  isOwnedByOther,
-  isProtocolExclusiveAppLogLine,
-} from '../../shared/logProtocolScope';
+import { isAppLogLine, isDeviceLogLine, isOwnedByOther } from '../../shared/logProtocolScope';
 import { parseStoredJson } from '../lib/parseStoredJson';
 import type { MeshProtocol } from '../lib/types';
+import { ConnectionDebugCaptureControl } from './ConnectionDebugCaptureControl';
 import LogAnalyzeModal from './LogAnalyzeModal';
 
 const LOG_LEVEL_FILTERS_KEY = 'mesh-client:logLevelFilters';
@@ -85,10 +81,6 @@ export function isDeviceEntry(entry: LogEntry, protocol?: MeshProtocol): boolean
 }
 
 /** App-panel tags scoped to one protocol tab (not device/SDK traffic). */
-export function isProtocolExclusiveAppEntry(entry: LogEntry, protocol: MeshProtocol): boolean {
-  return isProtocolExclusiveAppLogLine(entry, protocol);
-}
-
 /** True when the line belongs to a protocol other than the active tab. */
 export function isOwnedByOtherProtocol(entry: LogEntry, activeProtocol: MeshProtocol): boolean {
   return isOwnedByOther(entry, activeProtocol);
@@ -140,7 +132,7 @@ function persistPanelWidth(w: number): void {
   }
 }
 
-type LogPanelVariant = 'sidebar' | 'overlay';
+export type LogPanelVariant = 'sidebar' | 'overlay';
 
 export default function LogPanel({
   variant = 'sidebar',
@@ -176,6 +168,9 @@ export default function LogPanel({
     let offLine: (() => void) | null = null;
     let offVerbose: (() => void) | null = null;
     let cancelled = false;
+    void window.electronAPI.log.setLineInterest(1).catch((e: unknown) => {
+      console.debug('[LogPanel] setLineInterest failed: ' + errLikeToLogString(e));
+    });
     void (async () => {
       try {
         const recent = await window.electronAPI.log.getRecentLines();
@@ -208,6 +203,9 @@ export default function LogPanel({
       cancelled = true;
       offLine?.();
       offVerbose?.();
+      void window.electronAPI.log.setLineInterest(-1).catch((e: unknown) => {
+        console.debug('[LogPanel] clearLineInterest failed: ' + errLikeToLogString(e));
+      });
     };
   }, []);
 
@@ -401,6 +399,7 @@ export default function LogPanel({
               {t('logPanel.verboseLoggingOn')}
             </p>
           ) : null}
+          <ConnectionDebugCaptureControl />
         </div>
         <div className="border-ink-700 flex items-center gap-2 border-t pt-2">
           <span className="text-muted text-2xs">{t('logPanel.source')}</span>

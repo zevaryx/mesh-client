@@ -6,6 +6,7 @@
  */
 import type { NodeSqliteDB } from '../db-compat';
 import { getDbForIpc } from '../db-ipc-lifecycle';
+import { activeHistoryIdentityId } from '../historyIdentity';
 import type { TcpBridgeTap } from '../ipc/tcp-bridge';
 import {
   MeshcoreBackground,
@@ -31,9 +32,9 @@ export function storedMeshcoreContactByPrefix(
   const row = db
     .prepareOnce(
       "SELECT node_id, COALESCE(NULLIF(TRIM(nickname), ''), adv_name) AS name, contact_type " +
-        "FROM meshcore_contacts WHERE LOWER(public_key) LIKE ? || '%' LIMIT 1",
+        "FROM meshcore_contacts WHERE identity_id = ? AND LOWER(public_key) LIKE ? || '%' LIMIT 1",
     )
-    .get(prefixHex) as
+    .get(activeHistoryIdentityId(db, 'meshcore'), prefixHex) as
     { node_id: number; name: string | null; contact_type: number | null } | undefined;
   if (!row) return null;
   return { nodeId: row.node_id >>> 0, name: row.name, contactType: row.contact_type ?? 0 };
@@ -46,7 +47,9 @@ export function startMeshcoreBackground(opts: {
   const background = new MeshcoreBackground({
     persist: (row) => {
       const db = getDbForIpc('meshcore-backend:persist');
-      return db ? persistMeshcoreMessage(db, row).changes > 0 : false;
+      if (!db) return false;
+      const identity_id = activeHistoryIdentityId(db, 'meshcore');
+      return persistMeshcoreMessage(db, { ...row, identity_id }).changes > 0;
     },
     contactByPrefix: (prefixHex) =>
       storedMeshcoreContactByPrefix(getDbForIpc('meshcore-backend:contacts'), prefixHex),

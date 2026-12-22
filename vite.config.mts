@@ -98,6 +98,7 @@ export default defineConfig({
         index: path.resolve(import.meta.dirname, 'src/renderer/index.html'),
         migration: path.resolve(import.meta.dirname, 'src/renderer/migration.html'),
         liveMap: path.resolve(import.meta.dirname, 'src/renderer/live-map.html'),
+        satellitePanel: path.resolve(import.meta.dirname, 'src/renderer/satellite-panel.html'),
       },
       output: {
         codeSplitting: {
@@ -106,6 +107,22 @@ export default defineConfig({
               name: 'react',
               test: /node_modules[\\/](react-dom|react)([\\/]|$)/,
               priority: 40,
+            },
+            {
+              // lucide-react-motion ships one 2.7 MB barrel module (every icon is defined at
+              // top level, so unused icons cannot tree-shake). Its own chunk keeps it out of
+              // `connection-runtime` and parallel-loads it with the shell.
+              name: 'lucide-motion',
+              test: /node_modules[\\/]lucide-react-motion/,
+              priority: 32,
+            },
+            {
+              // Motion 14 (motion-dom + framer-motion) is imported by the connect/status
+              // icons; left in `connection-runtime` it pushed that chunk past the 1200 kB
+              // advisory after the 12 -> 14 upgrade. Split it into its own parallel chunk.
+              name: 'motion',
+              test: /node_modules[\\/](motion|motion-dom|motion-utils|framer-motion)([\\/]|$)/,
+              priority: 35,
             },
             {
               name: 'recharts',
@@ -139,15 +156,74 @@ export default defineConfig({
               priority: 30,
             },
             {
-              // Keep MeshCom runtime shell out of App-*.js (1000 kB entry budget).
-              name: 'meshcom-runtime',
-              test: /[\\/](useMeshcomRuntime|openMeshComTransport|useMeshcomDeviceCommands|meshcomSession|meshcomProtocolLoader|meshcomIdentitySignature)\.[tj]sx?$/,
+              // Shared connect/protocol stack. Name must not contain a protocol token —
+              // Electron console sourceId is the chunk filename, and log protocol stamping
+              // falls back to LOG_SOURCE_PROTOCOL_RE on that path.
+              name: 'connection-runtime',
+              test: /[\\/](ConnectionDriver|protocolRegistry|MeshCoreProtocol|MeshCoreTransport|MeshtasticProtocol)\.[tj]sx?$/,
+              priority: 25,
+            },
+            {
+              // The MeshCore runtime shell alone is the largest single renderer module; keeping
+              // it in its own chunk keeps every protocol chunk under the 1200 kB advisory limit.
+              name: 'protocol-runtimes-config',
+              test: /[\\/]runtime[\\/]useMeshcoreRuntime\.ts$/,
+              priority: 23,
+            },
+            {
+              // Keep the per-protocol runtime shells out of App-*.js (1000 kB entry budget).
+              // They are needed at startup, but as a separate chunk they load in parallel and
+              // keep App parseable without the ~550 kB of runtime code.
+              name: 'protocol-runtimes',
+              test: /[\\/]runtime[\\/](useMeshtasticRuntime|useReticulumRuntime)\.ts$/,
+              priority: 22,
+            },
+            {
+              // Keep AI summary orchestration out of App-*.js (1000 kB entry budget).
+              name: 'ai-summary',
+              test: /[\\/](aiSummaryStore|aiSummaryPrompt|aiFollowUpPrompt|aiFollowUpContext|aiFollowUpFocus|aiMultiPassSummary|aiSummaryScope)\.[tj]sx?$/,
+              priority: 21,
+            },
+            {
+              // Keep chat outbox/ack plumbing out of App-*.js (1000 kB entry budget).
+              name: 'chat-runtime',
+              test: /[\\/](useChatOutbox|networkAckAwait|unifiedInbox|chatMqttHybridSend|autoResendController)\.[tj]sx?$/,
+              priority: 21,
+            },
+            {
+              // Keep peer transport/voice helpers out of App-*.js (1000 kB entry budget).
+              name: 'peer-network',
+              test: /[\\/]lib[\\/]reticulum[\\/]/,
+              priority: 21,
+            },
+            {
+              // Keep emergency/MECP handling out of App-*.js (1000 kB entry budget).
+              name: 'emergency',
+              test: /[\\/](useMecpAlertWatcher|mecpRebroadcast|mecpComposeRoles|mecpBlockStore|mecpAckTracker)\.[tj]sx?$/,
+              priority: 21,
+            },
+            {
+              // Keep TAK relay helpers out of App-*.js (1000 kB entry budget).
+              name: 'tak-relay',
+              test: /(?:[\\/]lib[\\/]tak[\\/].*|[\\/](?:useTakInboundChat|takNodeFeed)\.[tj]sx?)$/,
+              priority: 21,
+            },
+            {
+              // Keep shell widgets / startup helpers out of App-*.js (1000 kB entry budget).
+              name: 'app-widgets',
+              test: /[\\/](FirstRunProtocolPicker|FirmwareUpdateNotifier|GlobalInstantTooltip|GlobalScanQrControl|HelpTooltip|InactiveProtocolNotifier|LanguageSelector|MeshcoreFloodAdvertHeaderButton|MeshcoreWaitingMessagesHeaderIndicator|ProtocolAutoConnectCoordinator|ProtocolSwitcher|RadioChatSyncButton|RemoteAdminErrorNotifier|ReticulumPeerDetailErrorBoundary|ReticulumStackAutostartCoordinator|ReticulumTxBufferingHeaderIndicator|RetryableLazy|ScanQrDisclosure|ServiceAnnouncementStrip|UpdateStatusIndicator|UnseenEmergencyBanner|ConfirmModal|AppRail|BottomNav|QuitButton|SectionHeader|useRrcStartupAutoConnect|useTakServer|useTakNodeReplicator|useOperationalAlerts|useProtocolRfAutoConnect|useProtocolConnection|useContactGroups|useMeshClientDeepLink|useEmergencyOutboxDrain|firmwareCheck|meshcoreRegionDiscovery|meshcoreRegionDiscoveryStorage|protocolRuntimeAdapters|connectionHistoryStorage|connectionHeaderStatus|connectionPanelLabels|appTabMappings|lazyTabPanels|chatSignalReport|globalInstantTooltip|deviceFirmwareBoards|meshcomCallsignWatchlist)\.[tj]sx?$/,
+              priority: 21,
+            },
+            {
+              // Keep chat weather-forecast parsing out of App-*.js (1000 kB entry budget).
+              name: 'weather-forecast',
+              test: /[\\/](weatherForecastParse|weatherForecastIngest|weatherForecastStore|weatherForecastArea|useWeatherForecastIngest)\.[tj]sx?$/,
               priority: 20,
             },
             {
-              // Headless web UI shell (phone layout, cross-tab shared session): same reason.
-              name: 'web-ui',
-              test: /[\\/]src[\\/]renderer[\\/](mobile[\\/][^\\/]+|hooks[\\/]useHeadlessSharedSession|lib[\\/]headlessSharedSession)\.[tj]sx?$/,
+              // Keep MeshCom runtime shell out of App-*.js (1000 kB entry budget).
+              name: 'meshcom-runtime',
+              test: /[\\/](useMeshcomRuntime|openMeshComTransport|useMeshcomDeviceCommands|meshcomSession|meshcomProtocolLoader|meshcomIdentitySignature)\.[tj]sx?$/,
               priority: 20,
             },
           ],

@@ -213,7 +213,7 @@ describe('ReticulumNetworkPanel', () => {
     });
   });
 
-  it('defaults stamp toggles off and link MTU discovery on, and saves them with a restart toast', async () => {
+  it('defaults stamping on but enforcement off, and saves toggles with a restart toast', async () => {
     const user = userEvent.setup();
     render(
       <ToastProvider>
@@ -230,7 +230,8 @@ describe('ReticulumNetworkPanel', () => {
     const linkMtu = screen.getByRole('checkbox', {
       name: 'networkPanel.reticulumStackSettings.linkMtuDiscoveryAria',
     });
-    expect(enableStamping).not.toBeChecked();
+    // Fixture omits enable_stamping -> defaults on (Reticulum 1.6.1+ emission).
+    expect(enableStamping).toBeChecked();
     expect(enforceStamps).not.toBeChecked();
     expect(linkMtu).toBeChecked();
 
@@ -247,7 +248,7 @@ describe('ReticulumNetworkPanel', () => {
 
     await waitFor(() => {
       expect(window.electronAPI.reticulum.proxyPut).toHaveBeenCalledWith('/api/v1/stack/settings', {
-        enable_stamping: true,
+        enable_stamping: false,
         enforce_stamps: true,
         link_mtu_discovery: false,
       });
@@ -255,6 +256,51 @@ describe('ReticulumNetworkPanel', () => {
     expect(
       await screen.findByText('networkPanel.reticulumStackSettings.stampMtuRestartRequired'),
     ).toBeInTheDocument();
+  });
+
+  it('saves the duplicate-hashlist cap and shows live transport tables', async () => {
+    window.electronAPI.reticulum.proxyGet = vi.fn().mockImplementation((path: string) => {
+      if (path === '/api/v1/stack/settings') {
+        return Promise.resolve({ hashlist_maxsize: 0 });
+      }
+      if (path === '/api/v1/diagnostics') {
+        return Promise.resolve({
+          tables: {
+            path_table: 12,
+            announce_table: 3,
+            held_announces: 1,
+            link_table: 2,
+            reverse_table: 4,
+            packet_hashlist: 55,
+            packet_hashlist_max: 1_000,
+          },
+        });
+      }
+      return Promise.resolve({});
+    });
+    const user = userEvent.setup();
+    render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+
+    expect(await screen.findByTestId('reticulum-transport-tables')).toHaveTextContent(
+      'networkPanel.reticulumStackSettings.transportTables',
+    );
+    const input = screen.getByRole('spinbutton', {
+      name: 'networkPanel.reticulumStackSettings.hashlistMaxsizeAria',
+    });
+    await user.clear(input);
+    await user.type(input, '250000');
+    const saveBtn = await screen.findByRole('button', {
+      name: 'networkPanel.reticulumStackSettings.save',
+    });
+    await waitFor(() => {
+      expect(saveBtn).not.toBeDisabled();
+    });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(window.electronAPI.reticulum.proxyPut).toHaveBeenCalledWith('/api/v1/stack/settings', {
+        hashlist_maxsize: 250_000,
+      });
+    });
   });
 
   it('skips stack settings PUT when the form is unchanged', async () => {
@@ -402,6 +448,149 @@ describe('ReticulumNetworkPanel', () => {
     ).toBeInTheDocument();
   });
 
+  it('serializes identity generate and disables other identity actions while in flight', async () => {
+    identityState.lxmf_hash = '';
+    const user = userEvent.setup();
+    let resolveGenerate: ((value: unknown) => void) | undefined;
+    const proxyPost = vi.fn().mockImplementation((path: string) => {
+      if (path === '/api/v1/identity/generate') {
+        return new Promise((resolve) => {
+          resolveGenerate = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    window.electronAPI.reticulum.proxyPost = proxyPost;
+    render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+
+    const generateBtn = await screen.findByRole('button', {
+      name: 'connectionPanel.reticulumIdentity.generate',
+    });
+    const importBtn = screen.getByRole('button', {
+      name: 'connectionPanel.reticulumIdentity.import',
+    });
+    await user.click(generateBtn);
+    await waitFor(() => {
+      expect(proxyPost).toHaveBeenCalledTimes(1);
+    });
+    expect(generateBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+    await user.click(importBtn);
+    expect(proxyPost).toHaveBeenCalledTimes(1);
+
+    resolveGenerate?.({ ok: true, mnemonic: 'test mnemonic' });
+    await waitFor(() => {
+      expect(generateBtn).not.toBeDisabled();
+    });
+  });
+
+  it('gates stack settings controls until the baseline snapshot has loaded', async () => {
+    let resolveSettings: ((value: unknown) => void) | undefined;
+    window.electronAPI.reticulum.proxyGet = vi.fn().mockImplementation((path: string) => {
+      if (path === '/api/v1/stack/settings') {
+        return new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+
+    const enableTransport = await screen.findByRole('checkbox', {
+      name: 'networkPanel.reticulumStackSettings.enableTransport',
+    });
+    expect(enableTransport).toBeDisabled();
+    const retry = screen.getByRole('button', { name: 'common.retry' });
+    expect(retry).toBeDisabled();
+    resolveSettings?.({
+      enable_transport: true,
+      share_instance: false,
+      loglevel: 4,
+    });
+    await waitFor(() => {
+      expect(enableTransport).not.toBeDisabled();
+    });
+    expect(screen.queryByRole('button', { name: 'common.retry' })).not.toBeInTheDocument();
+    expect(enableTransport).toBeChecked();
+  });
+
+  it('offers retry after the initial stack settings load fails', async () => {
+    const user = userEvent.setup();
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    let calls = 0;
+    window.electronAPI.reticulum.proxyGet = vi.fn().mockImplementation((path: string) => {
+      if (path === '/api/v1/stack/settings') {
+        calls += 1;
+        if (calls === 1) return Promise.reject(new Error('proxy down'));
+        return Promise.resolve({
+          enable_transport: true,
+          share_instance: false,
+          loglevel: 3,
+        });
+      }
+      return Promise.resolve({});
+    });
+    try {
+      render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+      await waitFor(() => {
+        expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('stack settings proxy down'));
+      });
+      const retry = screen.getByRole('button', { name: 'common.retry' });
+      await user.click(retry);
+      const enableTransport = screen.getByRole('checkbox', {
+        name: 'networkPanel.reticulumStackSettings.enableTransport',
+      });
+      await waitFor(() => {
+        expect(enableTransport).not.toBeDisabled();
+      });
+      expect(enableTransport).toBeChecked();
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('disables Retry while a retry request is pending', async () => {
+    const user = userEvent.setup();
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    let calls = 0;
+    let resolveRetry: ((value: unknown) => void) | undefined;
+    window.electronAPI.reticulum.proxyGet = vi.fn().mockImplementation((path: string) => {
+      if (path === '/api/v1/stack/settings') {
+        calls += 1;
+        if (calls === 1) return Promise.reject(new Error('proxy down'));
+        return new Promise((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+    try {
+      render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+      await waitFor(() => {
+        expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('stack settings proxy down'));
+      });
+      const retry = screen.getByRole('button', { name: 'common.retry' });
+      expect(retry).toBeEnabled();
+      await user.click(retry);
+      expect(retry).toBeDisabled();
+      expect(calls).toBe(2);
+      resolveRetry?.({
+        enable_transport: true,
+        share_instance: false,
+        loglevel: 3,
+      });
+      const enableTransport = screen.getByRole('checkbox', {
+        name: 'networkPanel.reticulumStackSettings.enableTransport',
+      });
+      await waitFor(() => {
+        expect(enableTransport).not.toBeDisabled();
+      });
+      expect(enableTransport).toBeChecked();
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
   it('shows replace confirm when importing private key over existing identity', async () => {
     const user = userEvent.setup();
     window.electronAPI.reticulum.proxyPost = vi.fn().mockResolvedValue({
@@ -413,7 +602,8 @@ describe('ReticulumNetworkPanel', () => {
     const textarea = await screen.findByLabelText(
       'connectionPanel.reticulumIdentity.importPrivateKeyLabel',
     );
-    await user.type(textarea, 'aa'.repeat(64));
+    await user.click(textarea);
+    await user.paste('aa'.repeat(64));
     await user.click(screen.getByText('connectionPanel.reticulumIdentity.importPrivateKey'));
 
     expect(
@@ -701,5 +891,87 @@ describe('ReticulumNetworkPanel', () => {
         'networkPanel.reticulumConfigValidate.failed:{"message":"spawn failed"}',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('opens and scrolls Propagation nodes into view when propagationSectionOpenKey increments', async () => {
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, 'scrollIntoView')
+      .mockImplementation(() => {});
+    try {
+      const { rerender } = render(
+        <ReticulumNetworkPanel
+          connecting={false}
+          onStartStack={async () => {}}
+          propagationSectionOpenKey={0}
+        />,
+      );
+      const summary = await screen.findByText('connectionPanel.reticulumPropagation.title');
+      const details = summary.closest('details');
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+
+      rerender(
+        <ReticulumNetworkPanel
+          connecting={false}
+          onStartStack={async () => {}}
+          propagationSectionOpenKey={1}
+        />,
+      );
+      await waitFor(() => {
+        const reopened = screen
+          .getByText('connectionPanel.reticulumPropagation.title')
+          .closest('details');
+        expect(reopened?.open).toBe(true);
+        expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+      });
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  });
+
+  it('RET-30: retains imported private key file contentBase64 across replace confirmation modal', async () => {
+    const user = userEvent.setup();
+    const fakeKeyBase64 = Buffer.from(new Uint8Array(64).fill(0x41)).toString('base64');
+    window.electronAPI.reticulum.showIdentityImportDialog = vi.fn().mockResolvedValue({
+      contentBase64: fakeKeyBase64,
+    });
+    const proxyPost = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: 'identity_already_configured' })
+      .mockResolvedValueOnce({ ok: true });
+    vi.mocked(window.electronAPI.reticulum.proxyPost).mockImplementation(proxyPost);
+
+    render(<ReticulumNetworkPanel connecting={false} onStartStack={async () => {}} />);
+
+    // Open Identity section / Import controls if collapsible, then click Import Private Key File.
+    const importBtn = await screen.findByRole('button', {
+      name: 'connectionPanel.reticulumIdentity.importPrivateKeyFromFile',
+    });
+    await user.click(importBtn);
+
+    await waitFor(() => {
+      expect(proxyPost).toHaveBeenCalledWith(
+        '/api/v1/identity/import-private',
+        expect.objectContaining({
+          private_key: fakeKeyBase64,
+          replace: false,
+        }),
+      );
+    });
+
+    const confirmBtn = await screen.findByRole('button', {
+      name: 'connectionPanel.reticulumIdentity.replaceIdentityConfirmAction',
+    });
+    await user.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(proxyPost).toHaveBeenCalledWith(
+        '/api/v1/identity/import-private',
+        expect.objectContaining({
+          private_key: fakeKeyBase64,
+          replace: true,
+        }),
+      );
+    });
   });
 });

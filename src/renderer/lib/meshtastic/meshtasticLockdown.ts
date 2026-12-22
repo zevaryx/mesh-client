@@ -33,6 +33,7 @@ export function encodeMeshtasticLockdownAuth(auth: MeshtasticLockdownAuthRequest
   const msg = create(Admin.AdminMessageSchema, {
     payloadVariant: {
       case: 'lockdownAuth',
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Meshtastic AdminMessage marks one payloadVariant arm deprecated; this case is not it and typescript-eslint 8.74 cannot narrow by case
       value: {
         // `passphrase` is a bytes field; the firmware compares the UTF-8 encoding.
         passphrase: new TextEncoder().encode(auth.passphrase),
@@ -72,7 +73,7 @@ const LOCKDOWN_STATE_NAMES = new Map<number, MeshtasticLockdownState>(
   ]),
 );
 
-type Listener = (status: MeshtasticLockdownStatus | null) => void;
+export type Listener = (status: MeshtasticLockdownStatus | null) => void;
 
 let current: MeshtasticLockdownStatus | null = null;
 const listeners = new Set<Listener>();

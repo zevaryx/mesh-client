@@ -10,9 +10,61 @@ import { MESH_PROTOCOL_SET } from '../../shared/meshProtocol';
 import { outboxIdentityIdForInsert } from '../chatOutboxIdentity';
 import { finishDbIpcHandler, finishDbIpcReadHandler, getDbForIpc } from '../db-ipc-lifecycle';
 import { assertIpcSender } from '../validate-ipc-sender';
+import { assertValidationRules } from './db-ipc-validation';
 
 const OUTBOX_VALID_PROTOCOLS = MESH_PROTOCOL_SET;
 const OUTBOX_VALID_STATUSES = new Set(['queued', 'sending', 'blocked', 'failed']);
+
+function validateOutboxAddEntry(entry: unknown): Record<string, unknown> {
+  if (!entry || typeof entry !== 'object') throw new Error('chat:outbox:add: invalid entry');
+  const e = entry as Record<string, unknown>;
+  assertValidationRules([
+    [
+      typeof e.protocol === 'string' && OUTBOX_VALID_PROTOCOLS.has(e.protocol),
+      'chat:outbox:add: invalid protocol',
+    ],
+    [typeof e.viewKey === 'string', 'chat:outbox:add: invalid viewKey'],
+    [typeof e.channel === 'number', 'chat:outbox:add: invalid channel'],
+    [
+      typeof e.payload === 'string' && !(e.payload.length === 0 || e.payload.length > 2048),
+      'chat:outbox:add: invalid payload',
+    ],
+  ]);
+  return e;
+}
+
+interface OutboxStatusUpdate {
+  id: number;
+  status: string;
+  error: string | null;
+  nextRetryAt: number | null;
+  attemptCount: number | undefined;
+}
+
+function parseOutboxStatusUpdate(args: {
+  id: unknown;
+  status: unknown;
+  error: unknown;
+  nextRetryAt: unknown;
+  attemptCount: unknown;
+}): OutboxStatusUpdate {
+  if (typeof args.id !== 'number' || !Number.isInteger(args.id)) {
+    throw new Error('chat:outbox:updateStatus: invalid id');
+  }
+  if (typeof args.status !== 'string' || !OUTBOX_VALID_STATUSES.has(args.status)) {
+    throw new Error('chat:outbox:updateStatus: invalid status');
+  }
+  return {
+    id: args.id,
+    status: args.status,
+    error: typeof args.error === 'string' ? args.error : null,
+    nextRetryAt: typeof args.nextRetryAt === 'number' ? args.nextRetryAt : null,
+    attemptCount:
+      typeof args.attemptCount === 'number' && Number.isInteger(args.attemptCount)
+        ? args.attemptCount
+        : undefined,
+  };
+}
 
 /** Register the `chat:outbox:*` handlers. Channel name literals keep check:ipc-contract aligned. */
 export function registerChatOutboxIpcHandlers(): void {
@@ -26,7 +78,7 @@ export function registerChatOutboxIpcHandlers(): void {
       if (!db) return [];
       const rows = db
         .prepareOnce('SELECT * FROM chat_outbox WHERE protocol = ? ORDER BY created_at ASC')
-        .all(protocol) as Record<string, unknown>[];
+        .all<Record<string, unknown>>(protocol);
       return rows.map(rowToOutboxEntry);
     } catch (err) {
       return finishDbIpcReadHandler('chat:outbox:list', err, []);
@@ -36,14 +88,7 @@ export function registerChatOutboxIpcHandlers(): void {
   ipcMain.handle('chat:outbox:add', (event, entry: unknown) => {
     try {
       assertIpcSender(event, 'chat:outbox:add');
-      if (!entry || typeof entry !== 'object') throw new Error('chat:outbox:add: invalid entry');
-      const e = entry as Record<string, unknown>;
-      if (typeof e.protocol !== 'string' || !OUTBOX_VALID_PROTOCOLS.has(e.protocol))
-        throw new Error('chat:outbox:add: invalid protocol');
-      if (typeof e.viewKey !== 'string') throw new Error('chat:outbox:add: invalid viewKey');
-      if (typeof e.channel !== 'number') throw new Error('chat:outbox:add: invalid channel');
-      if (typeof e.payload !== 'string' || e.payload.length === 0 || e.payload.length > 2048)
-        throw new Error('chat:outbox:add: invalid payload');
+      const e = validateOutboxAddEntry(entry);
       const now = Date.now();
       const db = getDbForIpc('chat:outbox:add');
       if (!db) throw new Error('chat:outbox:add: database closed');
@@ -75,7 +120,8 @@ export function registerChatOutboxIpcHandlers(): void {
         );
       const row = db
         .prepareOnce('SELECT * FROM chat_outbox WHERE id = ?')
-        .get(result.lastInsertRowid) as Record<string, unknown>;
+        .get<Record<string, unknown>>(result.lastInsertRowid);
+      if (!row) throw new Error('chat:outbox:add: inserted row missing');
       return rowToOutboxEntry(row);
     } catch (err) {
       finishDbIpcHandler('chat:outbox:add', err);
@@ -94,34 +140,25 @@ export function registerChatOutboxIpcHandlers(): void {
     ) => {
       try {
         assertIpcSender(event, 'chat:outbox:updateStatus');
-        if (typeof id !== 'number' || !Number.isInteger(id))
-          throw new Error('chat:outbox:updateStatus: invalid id');
-        if (typeof status !== 'string' || !OUTBOX_VALID_STATUSES.has(status))
-          throw new Error('chat:outbox:updateStatus: invalid status');
+        const update = parseOutboxStatusUpdate({ id, status, error, nextRetryAt, attemptCount });
         const db = getDbForIpc('chat:outbox:updateStatus');
         if (!db) return;
-        if (typeof attemptCount === 'number' && Number.isInteger(attemptCount)) {
+        if (update.attemptCount !== undefined) {
           db.prepareOnce(
             'UPDATE chat_outbox SET status = ?, error = ?, next_retry_at = ?, attempt_count = ?, updated_at = ? WHERE id = ?',
           ).run(
-            status,
-            typeof error === 'string' ? error : null,
-            typeof nextRetryAt === 'number' ? nextRetryAt : null,
-            attemptCount,
+            update.status,
+            update.error,
+            update.nextRetryAt,
+            update.attemptCount,
             Date.now(),
-            id,
+            update.id,
           );
-        } else {
-          db.prepareOnce(
-            'UPDATE chat_outbox SET status = ?, error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?',
-          ).run(
-            status,
-            typeof error === 'string' ? error : null,
-            typeof nextRetryAt === 'number' ? nextRetryAt : null,
-            Date.now(),
-            id,
-          );
+          return;
         }
+        db.prepareOnce(
+          'UPDATE chat_outbox SET status = ?, error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?',
+        ).run(update.status, update.error, update.nextRetryAt, Date.now(), update.id);
       } catch (err) {
         finishDbIpcHandler('chat:outbox:updateStatus', err);
       }
@@ -133,11 +170,20 @@ export function registerChatOutboxIpcHandlers(): void {
       assertIpcSender(event, 'chat:outbox:remove');
       if (typeof id !== 'number' || !Number.isInteger(id))
         throw new Error('chat:outbox:remove: invalid id');
-      const db = getDbForIpc('chat:outbox:remove');
-      if (!db) return;
+    } catch (err) {
+      finishDbIpcHandler('chat:outbox:remove', err);
+      throw err;
+    }
+    const db = getDbForIpc('chat:outbox:remove');
+    if (!db) {
+      // Renderer's discard() contract must reject when deletion cannot be persisted.
+      throw new Error('chat:outbox:remove: database unavailable');
+    }
+    try {
       db.prepareOnce('DELETE FROM chat_outbox WHERE id = ?').run(id);
     } catch (err) {
       finishDbIpcHandler('chat:outbox:remove', err);
+      throw err;
     }
   });
 }

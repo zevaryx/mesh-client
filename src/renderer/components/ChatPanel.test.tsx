@@ -893,7 +893,7 @@ describe('ChatPanel accessibility', () => {
     expect(screen.getByRole('button', { name: 'Alice 1' })).toBeInTheDocument();
     await user.click(screen.getByTitle('Close DM'));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Alice 1' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Alice/ })).not.toBeInTheDocument();
     });
 
     rerender(
@@ -946,7 +946,7 @@ describe('ChatPanel accessibility', () => {
       </ToastProvider>,
     );
 
-    expect(screen.getByRole('button', { name: 'Alice 2' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Alice' })).toBeInTheDocument();
   });
 
   it('shows close button for inferred DM tabs in MeshCore', () => {
@@ -1682,10 +1682,14 @@ describe('ChatPanel scroll pinning', () => {
         initialDmTarget: view === 'dm' ? 2 : undefined,
         ownNodeIds: [1],
       };
-      const makeViewMessage = (index: number): ChatMessage => ({
-        ...makeMsg(index),
-        ...(view === 'dm' ? { channel: -1, to: 1 } : {}),
-      });
+      const makeViewMessage = (index: number): ChatMessage => {
+        const msg = makeMsg(index);
+        if (view === 'dm') {
+          msg.channel = -1;
+          msg.to = 1;
+        }
+        return msg;
+      };
       let messages = Array.from({ length: 5 }, (_, i) => makeViewMessage(i));
       const { container, rerender } = render(
         <ToastProvider>
@@ -1702,7 +1706,7 @@ describe('ChatPanel scroll pinning', () => {
         stream.scrollTop = 1600 - distance;
         fireEvent.scroll(stream);
         mockScrollToEnd.mockClear();
-        messages = [...messages, makeViewMessage(messages.length)];
+        messages = messages.concat(makeViewMessage(messages.length));
         rerender(
           <ToastProvider>
             <ChatPanel {...props} messages={messages} />
@@ -1720,7 +1724,7 @@ describe('ChatPanel scroll pinning', () => {
       stream.scrollTop = 1600 - 2;
       fireEvent.scroll(stream);
       mockScrollToEnd.mockClear();
-      messages = [...messages, makeViewMessage(messages.length)];
+      messages = messages.concat(makeViewMessage(messages.length));
       rerender(
         <ToastProvider>
           <ChatPanel {...props} messages={messages} />
@@ -2791,7 +2795,7 @@ describe('ChatPanel unread watermarks', () => {
     });
   });
 
-  it('keeps dismissed DM tab visible while unread remains', async () => {
+  it('closes unread DM tab and clears its unread badge on explicit close (CHAT-10)', async () => {
     const user = userEvent.setup();
     const ts = Date.now();
     render(
@@ -2837,8 +2841,12 @@ describe('ChatPanel unread watermarks', () => {
     expect(screen.getByRole('button', { name: 'Alice 1' })).toBeInTheDocument();
     await user.click(screen.getByTitle('Close DM'));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Alice 1' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Alice/ })).not.toBeInTheDocument();
     });
+    const savedLastRead = JSON.parse(
+      localStorage.getItem('mesh-client:lastRead:meshcore') ?? '{}',
+    ) as Record<string, number>;
+    expect(savedLastRead['dm:2']).toBeGreaterThanOrEqual(ts);
   });
 
   it('does not count MeshCore unread on unconfigured zero-PSK channel slots', () => {
@@ -3993,7 +4001,9 @@ describe('ChatPanel tapback reaction picker', () => {
       await waitFor(() => {
         expect(onReact).toHaveBeenCalledWith('👍', 42, 0);
       });
-      expect(screen.queryByRole('textbox', { name: 'Add reaction' })).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.queryByRole('textbox', { name: 'Add reaction' })).not.toBeInTheDocument();
+      });
     },
   );
 
@@ -4102,7 +4112,48 @@ describe('ChatPanel tapback reaction picker', () => {
       await waitFor(() => {
         expect(onReact).toHaveBeenCalledWith('👍', 42, 0);
       });
-      expect(composeTextarea()).toBe(document.activeElement);
+      await waitFor(() => {
+        expect(composeTextarea()).toBe(document.activeElement);
+      });
+    },
+  );
+
+  it.each([
+    ['darwin', 'meshtastic'] as const,
+    ['darwin', 'meshcore'] as const,
+    ['win32', 'meshtastic'] as const,
+    ['win32', 'meshcore'] as const,
+  ])(
+    'swallows a duplicate native emoji insertion without leaking into the composer (%s, %s)',
+    async (platform, protocol) => {
+      // Chromium can deliver the OS emoji-picker insertion twice (see crbug 40794925).
+      vi.mocked(window.electronAPI.getPlatform).mockReturnValue(platform);
+      const onReact = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...defaultProps}
+            protocol={protocol}
+            onReact={onReact}
+            messages={[{ ...baseMessage, packetId: 42 }]}
+          />
+        </ToastProvider>,
+      );
+      await user.click(screen.getByTitle('React'));
+      const hidden = reactionHiddenInput();
+      hidden.value = '👍';
+      fireEvent.input(hidden);
+      // Duplicate delivery for the same pick, still focused on the capture input.
+      hidden.value = '👍';
+      fireEvent.input(hidden);
+      await waitFor(() => {
+        expect(onReact).toHaveBeenCalledTimes(1);
+      });
+      await waitFor(() => {
+        expect(composeTextarea()).toHaveValue('');
+        expect(composeTextarea()).toBe(document.activeElement);
+      });
     },
   );
 
@@ -4365,6 +4416,95 @@ describe('ChatPanel tapback reaction picker', () => {
     await waitFor(() => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
+  });
+});
+
+describe('ChatPanel MeshCom reactions', () => {
+  it('disables React with an explicit unsupported reason', async () => {
+    vi.mocked(window.electronAPI.getPlatform).mockReturnValue('darwin');
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ChatPanel
+          protocol="meshcom"
+          messages={[
+            {
+              sender_id: 2,
+              sender_name: 'Alice',
+              payload: 'hello',
+              channel: 0,
+              timestamp: Date.now() - 1000,
+              status: 'acked',
+            },
+          ]}
+          channels={[{ index: 0, name: 'All' }]}
+          myNodeNum={1}
+          onSend={vi.fn().mockResolvedValue(undefined)}
+          onReact={vi.fn().mockResolvedValue(undefined)}
+          onResend={vi.fn()}
+          onNodeClick={vi.fn()}
+          isConnected
+          nodes={new Map()}
+          isActive
+        />
+      </ToastProvider>,
+    );
+    const reason = 'Reactions are not supported on MeshCom. Send the emoji as a message instead.';
+    const react = screen.getByRole('button', { name: reason });
+    expect(react).toBeDisabled();
+    await user.click(react);
+    expect(window.electronAPI.showEmojiPanel).not.toHaveBeenCalled();
+  });
+});
+
+describe('ChatPanel direct message label', () => {
+  it('uses the full MeshCom callsign instead of the truncated short name', () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          protocol="meshcom"
+          messages={[
+            {
+              sender_id: 7,
+              sender_name: 'DO9E',
+              payload: 'hello',
+              channel: 0,
+              timestamp: Date.now() - 1000,
+              status: 'acked',
+            },
+          ]}
+          channels={[{ index: 0, name: 'All' }]}
+          myNodeNum={1}
+          onSend={vi.fn().mockResolvedValue(undefined)}
+          onReact={vi.fn().mockResolvedValue(undefined)}
+          onResend={vi.fn()}
+          onNodeClick={vi.fn()}
+          isConnected
+          nodes={
+            new Map([
+              [
+                7,
+                {
+                  node_id: 7,
+                  long_name: 'DO9EE-20',
+                  short_name: 'DO9E',
+                  hw_model: '',
+                  snr: 0,
+                  battery: 0,
+                  last_heard: Date.now(),
+                  latitude: null,
+                  longitude: null,
+                },
+              ],
+            ])
+          }
+          isActive
+        />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByTitle('Direct message DO9EE-20')).toBeInTheDocument();
+    expect(screen.getByLabelText('Direct message DO9EE-20')).toBeInTheDocument();
   });
 });
 
@@ -4840,6 +4980,95 @@ describe('ChatPanel — draft persistence', () => {
     );
     expect(getComposer()).toHaveValue('keep me');
     expect(getComposer()).not.toBeDisabled();
+  });
+
+  it.each(['meshtastic', 'meshcore', 'meshcom'] as const)(
+    'keeps %s channel send read-only until the live dump arrives, without blocking DMs',
+    async (protocol) => {
+      const user = userEvent.setup();
+      const onSend = vi.fn().mockResolvedValue(undefined);
+      const channelView = render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            protocol={protocol}
+            isConnected
+            onSend={onSend}
+            channelSendBlockedUntilDump
+          />
+        </ToastProvider>,
+      );
+      expect(getComposer()).toBeDisabled();
+      expect(
+        screen.getByText(/Waiting for this radio’s channel list — channel messages are read-only/),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+      expect(onSend).not.toHaveBeenCalled();
+      channelView.unmount();
+
+      const dmOnSend = vi.fn().mockResolvedValue(undefined);
+      render(
+        <ToastProvider>
+          <ChatPanel
+            {...baseProps}
+            protocol={protocol}
+            isConnected
+            onSend={dmOnSend}
+            channelSendBlockedUntilDump
+            initialDmTarget={2}
+            nodes={
+              new Map([
+                [
+                  2,
+                  {
+                    node_id: 2,
+                    long_name: 'Bob',
+                    short_name: 'Bob',
+                    hw_model: '',
+                    snr: 0,
+                    battery: 0,
+                    last_heard: Date.now(),
+                    latitude: null,
+                    longitude: null,
+                  },
+                ],
+              ])
+            }
+          />
+        </ToastProvider>,
+      );
+      expect(getComposer()).not.toBeDisabled();
+    },
+  );
+
+  it('keeps MeshCore weather-view channel send read-only until the live dump arrives', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...baseProps}
+          protocol="meshcore"
+          isConnected
+          channelSendBlockedUntilDump
+          messages={[
+            makeMsg({
+              sender_id: 7,
+              sender_name: 'WxBot',
+              payload: 'Good morning Visalia: Clear. 60F now. Hi 93/Lo 65',
+              packetId: 11,
+            }),
+          ]}
+        />
+      </ToastProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: /Weather view/ }));
+    expect(getComposer()).toBeDisabled();
+    expect(
+      screen.getByText(/Waiting for this radio’s channel list — channel messages are read-only/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTitle('Wait for this radio’s channel list before sending on a channel.'),
+    ).toBeDisabled();
   });
 
   it('preserves unsent input when switching channels', async () => {
@@ -7069,6 +7298,23 @@ describe('ChatPanel — Option B bubbles and toolbar', () => {
     }
   });
 
+  it('draws a MeshCom from:0 optimistic row on the outgoing side', async () => {
+    render(
+      <ToastProvider>
+        <ChatPanel
+          {...baseProps}
+          protocol="meshcom"
+          messages={[
+            makeMsg({ sender_id: 0, sender_name: '', payload: 'from me', timestamp: Date.now() }),
+          ]}
+        />
+      </ToastProvider>,
+    );
+    const outgoing = (await screen.findByText('from me')).closest('.rounded-xl');
+    expect(outgoing?.className).toContain('bg-chat-outgoing-bg');
+    expect(outgoing?.className).toContain('rounded-tr-sm');
+  });
+
   it('adds extra space where the sender changes', async () => {
     const now = Date.now();
     render(
@@ -7784,6 +8030,99 @@ describe('ChatPanel removing a MeshCore channel (#1077)', () => {
       expect(row?.contains(screen.getByRole('dialog', { name: 'Add Channel' }))).toBe(false);
       await user.click(screen.getByRole('button', { name: 'Remove #test' }));
       expect(row?.contains(screen.getByRole('alertdialog', { name: 'Remove #test?' }))).toBe(false);
+    });
+
+    it('clears the active DM conversation after confirmation from the toolbar', async () => {
+      const user = userEvent.setup();
+      const onClearDmMessages = vi.fn().mockResolvedValue(undefined);
+      renderPanel({
+        messages: [dmFromAlice],
+        nodes: new Map([[2, alice]]),
+        onClearDmMessages,
+      } as Partial<ReturnType<typeof baseProps>>);
+
+      // Not shown while viewing a group channel.
+      expect(screen.queryByRole('button', { name: 'Clear messages' })).toBeNull();
+
+      await user.click(screen.getByRole('button', { name: /^Alice/ }));
+      await screen.findByText('Private hello');
+
+      const row = screen.getByTestId('chat-conversation-row').parentElement;
+      const clearBtn = screen.getByRole('button', { name: 'Clear messages' });
+      await user.click(clearBtn);
+      const dialog = screen.getByRole('alertdialog', { name: 'Clear messages with Alice?' });
+      expect(row?.contains(dialog)).toBe(false);
+      expect(onClearDmMessages).not.toHaveBeenCalled();
+
+      await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByRole('alertdialog', { name: 'Clear messages with Alice?' })).toBeNull();
+
+      await user.click(clearBtn);
+      await user.click(
+        within(screen.getByRole('alertdialog', { name: 'Clear messages with Alice?' })).getByRole(
+          'button',
+          { name: 'Clear messages' },
+        ),
+      );
+      await waitFor(() => {
+        expect(onClearDmMessages).toHaveBeenCalledWith(2);
+      });
+    });
+
+    it('drops a retained search-result focus row after clearing the DM', async () => {
+      const user = userEvent.setup();
+      let rerenderFn: ((ui: React.ReactElement) => void) | null = null;
+      const focusedDm: ChatMessage = {
+        ...dmFromAlice,
+        id: 9001,
+        packetId: 9001,
+        payload: 'Older search hit',
+        timestamp: dmFromAlice.timestamp - 60_000,
+      };
+      const base = {
+        ...baseProps(),
+        messages: [dmFromAlice],
+        nodes: new Map([[2, alice]]),
+        initialDmTarget: 2,
+        initialMessageFocus: {
+          protocol: 'meshcore' as const,
+          timestamp: focusedDm.timestamp,
+          packetId: 9001,
+          dbId: 9001,
+          focusRow: focusedDm,
+        },
+        onClearDmMessages: vi.fn().mockImplementation(() => {
+          rerenderFn?.(
+            <ToastProvider>
+              <ChatPanel
+                {...base}
+                messages={[]}
+                initialDmTarget={null}
+                initialMessageFocus={null}
+              />
+            </ToastProvider>,
+          );
+          return Promise.resolve();
+        }),
+      };
+      const rendered = render(
+        <ToastProvider>
+          <ChatPanel {...base} />
+        </ToastProvider>,
+      );
+      rerenderFn = rendered.rerender;
+
+      await screen.findByText('Older search hit');
+      await user.click(screen.getByRole('button', { name: 'Clear messages' }));
+      await user.click(
+        within(screen.getByRole('alertdialog', { name: 'Clear messages with Alice?' })).getByRole(
+          'button',
+          { name: 'Clear messages' },
+        ),
+      );
+      await waitFor(() => {
+        expect(screen.queryByText('Older search hit')).toBeNull();
+      });
     });
 
     it('opens the clear messages confirm outside the faded channel row', async () => {

@@ -111,7 +111,7 @@ export class MeshcoreTcpMux {
       const queued = this.queue.filter((c) => c.sessionId === sessionId).length;
       if (queued >= MAX_QUEUED_PER_SESSION) {
         console.warn(
-          `mcL1539 [meshcore-mux] session ${String(sessionId)}: command queue full; dropped`,
+          `mcL9032 [meshcore-mux] session ${String(sessionId)}: command queue full; dropped`,
         );
         continue;
       }
@@ -175,7 +175,7 @@ export class MeshcoreTcpMux {
       this.deps.writeToRadio(next.frame);
     } catch (err) {
       console.warn(
-        'mcL1540 [meshcore-mux] write to radio failed',
+        'mcL9033 [meshcore-mux] write to radio failed',
         sanitizeLogMessage(errorMessageText(err)),
       );
       this.finish();

@@ -1,15 +1,16 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 
 import { sanitizeLogMessage } from '@/main/sanitize-log-message';
 
 import { connectionDriver } from '../../lib/drivers/ConnectionDriver';
 import { errLikeToLogString } from '../../lib/errLikeToLogString';
 import type { MeshcomDeviceSettingsSnapshot } from '../../lib/meshcom/meshcomDeviceSettings';
+import { isMeshcomLinkUsable } from '../../lib/meshcom/meshcomLinkUsable';
 import type { MeshComDeviceHandle } from '../../lib/protocols/MeshComProtocol';
 import type { IdentityId } from '../../lib/types';
 
 export interface MeshcomDeviceCommandsActions {
-  /** True when the active MeshCom link is Serial or BLE. */
+  /** True when the active MeshCom link supports device `--` commands. */
   available: boolean;
   transport: MeshComDeviceHandle['transport'] | null;
   /** Last settings snapshot read from the radio (null until first refresh). */
@@ -21,9 +22,17 @@ export interface MeshcomDeviceCommandsActions {
   refreshSettings(): Promise<MeshcomDeviceSettingsSnapshot | null>;
 }
 
+/** Transports that carry the MeshCom console / APP command channel. */
+function meshcomDeviceCommandTransport(
+  value: string | null | undefined,
+): 'serial' | 'ble' | 'netconsole' | null {
+  if (value === 'serial' || value === 'ble' || value === 'netconsole') return value;
+  return null;
+}
+
 export interface UseMeshcomDeviceCommandsDeps {
   resolveIdentityId: () => IdentityId;
-  /** Current connection transport from runtime state (udp/tcp/serial/ble). */
+  /** Current connection transport from runtime state (udp/tcp/serial/ble/netconsole). */
   connectionType: string | null | undefined;
   /** Called when a settings refresh yields a callsign / operator name. */
   onSettings?: (snap: MeshcomDeviceSettingsSnapshot) => void;
@@ -53,13 +62,17 @@ export function useMeshcomDeviceCommands(
     handle: null,
     snap: null,
   });
+  // Bumped on successful `run` so an in-flight settings read that started before a
+  // mutating command (e.g. `--setgrc`) cannot commit a stale snapshot afterward.
+  const settingsGenerationRef = useRef(0);
 
   const transport = useMemo((): MeshComDeviceHandle['transport'] | null => {
     if (
       connectionType === 'serial' ||
       connectionType === 'ble' ||
       connectionType === 'udp' ||
-      connectionType === 'tcp'
+      connectionType === 'tcp' ||
+      connectionType === 'netconsole'
     ) {
       return connectionType;
     }
@@ -67,7 +80,7 @@ export function useMeshcomDeviceCommands(
     return handle?.transport ?? null;
   }, [connectionType, resolveIdentityId]);
 
-  const available = transport === 'serial' || transport === 'ble';
+  const available = meshcomDeviceCommandTransport(transport) != null;
   const identityId = resolveIdentityId();
   const settingsKey = connectionSettingsKey(identityId, transport);
   const activeHandle = connectionDriver.getHandle(identityId) as MeshComDeviceHandle | null;
@@ -90,6 +103,7 @@ export function useMeshcomDeviceCommands(
         await import('../../lib/meshcom/meshcomDeviceCommands');
       try {
         const result = await sendMeshcomDeviceCommand(handle, command);
+        settingsGenerationRef.current += 1;
         console.debug(
           '[useMeshcomDeviceCommands] sent ' +
             sanitizeLogMessage(formatMeshcomDeviceCommandForLog(result.command)),
@@ -109,14 +123,14 @@ export function useMeshcomDeviceCommands(
   );
 
   const settimeNow = useCallback(async () => {
-    const { buildMeshcomSettimeCommand } = await import('../../lib/meshcom/meshcomCommandWire');
+    const { buildMeshcomSettimeCommand } = await import('../../lib/meshcom/meshcomDeviceCommands');
     return run(buildMeshcomSettimeCommand());
   }, [run]);
 
   const refreshSettings = useCallback(async (): Promise<MeshcomDeviceSettingsSnapshot | null> => {
     const refreshIdentityId = resolveIdentityId();
     const handle = connectionDriver.getHandle(refreshIdentityId) as MeshComDeviceHandle | null;
-    if (!handle || (handle.transport !== 'serial' && handle.transport !== 'ble')) {
+    if (!handle || meshcomDeviceCommandTransport(handle.transport) == null) {
       setSettingsByConnection({
         key: connectionSettingsKey(refreshIdentityId, handle?.transport ?? null),
         handle: null,
@@ -124,8 +138,14 @@ export function useMeshcomDeviceCommands(
       });
       return null;
     }
+    // Link already lost / reconnecting: a settings read would only fail; the reconnect re-reads.
+    if (!isMeshcomLinkUsable(refreshIdentityId)) {
+      console.debug('[useMeshcomDeviceCommands] settings refresh skipped — link not connected');
+      return null;
+    }
     const startedTransport = handle.transport;
     const startedKey = connectionSettingsKey(refreshIdentityId, startedTransport);
+    const startedGeneration = settingsGenerationRef.current;
     try {
       const { refreshMeshcomDeviceSettings } =
         await import('../../lib/meshcom/refreshMeshcomDeviceSettings');
@@ -139,13 +159,21 @@ export function useMeshcomDeviceCommands(
         current !== handle ||
         current.transport !== startedTransport
       ) {
-        if (!current || (current.transport !== 'serial' && current.transport !== 'ble')) {
+        if (!current || meshcomDeviceCommandTransport(current.transport) == null) {
           setSettingsByConnection({
             key: connectionSettingsKey(currentIdentity, current?.transport ?? null),
             handle: null,
             snap: null,
           });
         }
+        return null;
+      }
+      // A successful device command ran while this read was in flight — keep the
+      // published listen list / UI until a refresh that started after that command.
+      if (settingsGenerationRef.current !== startedGeneration) {
+        console.debug(
+          '[useMeshcomDeviceCommands] settings refresh discarded — superseded by device command',
+        );
         return null;
       }
       setSettingsByConnection({ key: startedKey, handle, snap });
@@ -156,6 +184,14 @@ export function useMeshcomDeviceCommands(
       );
       return snap;
     } catch (e) {
+      if (!isMeshcomLinkUsable(refreshIdentityId)) {
+        // The link dropped while the read was in flight; reconnect handles recovery.
+        console.debug(
+          '[useMeshcomDeviceCommands] settings refresh aborted by link loss ' +
+            errLikeToLogString(e),
+        );
+        return null;
+      }
       console.warn(
         'mcL0700 [useMeshcomDeviceCommands] settings refresh failed ' + errLikeToLogString(e),
       );

@@ -401,6 +401,55 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(useNodeStore.getState().nodes[ID_MT][1]).toBeUndefined();
   });
 
+  it('still applies startup messages when a nodes-only load starts during the snapshot', async () => {
+    type HydrationSnap = Awaited<
+      ReturnType<typeof window.electronAPI.db.getMeshtasticIdentityHydration>
+    >;
+    let resolveStartup!: (snap: HydrationSnap) => void;
+    const startupSnap = new Promise<HydrationSnap>((resolve) => {
+      resolveStartup = resolve;
+    });
+    vi.spyOn(window.electronAPI.db, 'getMeshtasticIdentityHydration').mockImplementation(
+      () => startupSnap,
+    );
+    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
+
+    const startup = hydrateIdentityStoresFromDb('meshtastic', ID_MT, {
+      nodes: true,
+      messages: true,
+    });
+    await hydrateIdentityStoresFromDb('meshtastic', ID_MT, {
+      nodes: true,
+      messages: false,
+    });
+    resolveStartup({
+      nodes: [],
+      meshcoreContacts: [],
+      messages: [
+        {
+          id: 7,
+          sender_id: 1,
+          sender_name: 'A',
+          payload: 'kept',
+          channel: 0,
+          timestamp: 1000,
+          packetId: null,
+          status: 'acked',
+          error: null,
+          emoji: null,
+          replyId: null,
+          to: undefined,
+          mqttStatus: null,
+          receivedVia: null,
+        },
+      ],
+    });
+    await startup;
+    expect(
+      Object.values(useMessageStore.getState().messages[ID_MT] ?? {}).map((row) => row.payload),
+    ).toContain('kept');
+  });
+
   it('drops a stale MeshCore full hydration when a newer one finishes first', async () => {
     upsertMessageRecordsForIdentity(ID_MC, [
       {
@@ -986,6 +1035,57 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(nodes[0]?.reticulumDestinationHash).toBe(upper.toLowerCase());
   });
 
+  it('keeps Reticulum destination hydration when a messages-only load overlaps it', async () => {
+    const validHash = 'c'.repeat(32);
+    type DestinationRows = Awaited<
+      ReturnType<typeof window.electronAPI.db.getReticulumDestinations>
+    >;
+    let resolveDestinations!: (rows: DestinationRows) => void;
+    const pendingDestinations = new Promise<DestinationRows>((resolve) => {
+      resolveDestinations = resolve;
+    });
+    vi.spyOn(window.electronAPI.db, 'getReticulumDestinations').mockReturnValue(
+      pendingDestinations,
+    );
+    vi.spyOn(window.electronAPI.db, 'getReticulumMessages').mockResolvedValue([]);
+
+    const startup = hydrateIdentityStoresFromDb('reticulum', ID_RT, {
+      nodes: true,
+      messages: true,
+    });
+    await hydrateIdentityStoresFromDb('reticulum', ID_RT, { nodes: false, messages: true });
+    resolveDestinations([{ destination_hash: validHash, display_name: 'Peer', last_heard: 1000 }]);
+    await startup;
+
+    const nodes = Object.values(useNodeStore.getState().nodes[ID_RT] ?? {});
+    expect(nodes.some((node) => node.reticulumDestinationHash === validHash)).toBe(true);
+  });
+
+  it('preserves live Reticulum messages in upsert mode and replaces them in replace mode', async () => {
+    upsertMessageRecordsForIdentity(ID_RT, [
+      {
+        id: 'live-rt',
+        from: 1,
+        to: 0,
+        payload: 'live',
+        channelIndex: 0,
+        timestamp: 1,
+      },
+    ]);
+    vi.spyOn(window.electronAPI.db, 'getReticulumDestinations').mockResolvedValue([]);
+    vi.spyOn(window.electronAPI.db, 'getReticulumMessages').mockResolvedValue([]);
+
+    await hydrateIdentityStoresFromDb('reticulum', ID_RT, { nodes: false, messages: true });
+    expect(useMessageStore.getState().messages[ID_RT]['live-rt'].payload).toBe('live');
+
+    await hydrateIdentityStoresFromDb('reticulum', ID_RT, {
+      nodes: false,
+      messages: true,
+      messagesMode: 'replace',
+    });
+    expect(Object.keys(useMessageStore.getState().messages[ID_RT] ?? {})).not.toContain('live-rt');
+  });
+
   it('upsertNodeRecordsForIdentity merges large batches in one store update', () => {
     const records = Array.from({ length: 350 }, (_, i) => ({
       nodeId: i + 1,
@@ -998,5 +1098,15 @@ describe('hydrateIdentityStoresFromDb', () => {
     expect(Object.keys(byId)).toHaveLength(350);
     expect(byId[1].hwModel).toBe('Repeater');
     expect(byId[2].hwModel).toBe('Chat');
+  });
+
+  it('records hydrate:* renderer timing sample', async () => {
+    const { clearRendererTimings, getRendererTimingsSnapshot } = await import('./rendererTimings');
+    clearRendererTimings();
+    vi.spyOn(window.electronAPI.db, 'getNodes').mockResolvedValue([]);
+    await hydrateIdentityStoresFromDb('meshtastic', ID_MT, { messages: false });
+    expect(getRendererTimingsSnapshot().samples.some((s) => s.name === 'hydrate:meshtastic')).toBe(
+      true,
+    );
   });
 });

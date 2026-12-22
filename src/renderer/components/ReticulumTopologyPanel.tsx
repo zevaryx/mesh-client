@@ -32,13 +32,21 @@ import {
   topologyGraphVisibleNodeCap,
   topologyHopFilterOptions,
 } from '@/renderer/lib/topologyGraphLimits';
+import {
+  clampTopologyMaxHops,
+  readTopologyMaxHops,
+  writeTopologyMaxHops,
+} from '@/renderer/lib/topologyMaxHopsStorage';
 import { runTopologyBuild } from '@/renderer/lib/workers/runTopologyBuild';
+import { RETICULUM_TOPOLOGY_DOCS_URL } from '@/shared/docsSite';
 import type { ReticulumPeerWireRow } from '@/shared/reticulum-types';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { useNomadNetworkStore } from '../stores/nomadNetworkStore';
 import { resolveReticulumPeerLabel, useReticulumPeerStore } from '../stores/reticulumPeerStore';
 import { TopologyHopFilterControls } from './TopologyHopFilterControls';
 import { TopologyVisibleLimitNote } from './TopologyVisibleLimitNote';
+import { DocsSiteLink } from './ui/DocsSiteLink';
 
 function enrichTopologyPeers(peers: ReticulumPeerWireRow[]): ReticulumPeerWireRow[] {
   const storePeers = useReticulumPeerStore.getState().peers;
@@ -202,7 +210,7 @@ function InterfaceGlyph({
   }
 }
 
-interface ReticulumTopologyPanelProps {
+export interface ReticulumTopologyPanelProps {
   onPeerClick?: (peerHash: string) => void;
 }
 
@@ -228,9 +236,15 @@ export default function ReticulumTopologyPanel({ onPeerClick }: ReticulumTopolog
   });
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [maxHops, setMaxHops] = useState<number | null>(null);
-  const [rfOnly, setRfOnly] = useState(false);
   const hopOptions = useMemo(() => topologyHopFilterOptions(128), []);
+  const [maxHops, setMaxHops] = useState<number | null>(() =>
+    clampTopologyMaxHops(readTopologyMaxHops('reticulum'), topologyHopFilterOptions(128)),
+  );
+  const handleMaxHopsChange = useCallback((next: number | null) => {
+    setMaxHops(next);
+    writeTopologyMaxHops('reticulum', next);
+  }, []);
+  const [rfOnly, setRfOnly] = useState(false);
   const maxHopsRef = useRef(maxHops);
   const rfOnlyRef = useRef(rfOnly);
   useLayoutEffect(() => {
@@ -528,6 +542,7 @@ export default function ReticulumTopologyPanel({ onPeerClick }: ReticulumTopolog
     <div data-panel-anchor="Topology" className="flex h-full flex-col">
       <div className="text-ink-400 flex flex-wrap items-center gap-4 px-4 py-2 text-xs">
         <span className="text-ink-300 font-medium">{t('reticulumTopology.title')}</span>
+        <DocsSiteLink href={RETICULUM_TOPOLOGY_DOCS_URL} />
         <button
           type="button"
           className="text-yellow-400 hover:underline"
@@ -539,7 +554,7 @@ export default function ReticulumTopologyPanel({ onPeerClick }: ReticulumTopolog
         </button>
         <TopologyHopFilterControls
           maxHops={maxHops}
-          onMaxHopsChange={setMaxHops}
+          onMaxHopsChange={handleMaxHopsChange}
           maxHopsFilterLabel={t('reticulumTopology.maxHopsFilter')}
           maxHopsAllLabel={t('reticulumTopology.maxHopsAll')}
           maxHopsOptionLabel={(hops) => t('reticulumTopology.maxHopsOption', { count: hops })}
@@ -686,7 +701,10 @@ export default function ReticulumTopologyPanel({ onPeerClick }: ReticulumTopolog
                     stroke={node.online ? '#22c55e' : '#ef4444'}
                     strokeWidth={1.5}
                   />
-                  <InterfaceGlyph glyph={glyph} ariaLabel={t(interfaceGlyphAriaKey(glyph))} />
+                  <InterfaceGlyph
+                    glyph={glyph}
+                    ariaLabel={t(asAppTranslationKey(interfaceGlyphAriaKey(glyph)))}
+                  />
                   <text
                     y={r + 12}
                     textAnchor="middle"
@@ -706,6 +724,12 @@ export default function ReticulumTopologyPanel({ onPeerClick }: ReticulumTopolog
                 key={node.id}
                 transform={`translate(${node.x},${node.y})`}
                 onClick={() => onPeerClick?.(node.id)}
+                onKeyDown={(e) => {
+                  if (onPeerClick && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    onPeerClick(node.id);
+                  }
+                }}
                 style={{ cursor: onPeerClick ? 'pointer' : undefined }}
                 role={onPeerClick ? 'button' : undefined}
                 tabIndex={onPeerClick ? 0 : undefined}

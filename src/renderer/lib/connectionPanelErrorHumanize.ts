@@ -1,5 +1,4 @@
-import type { TFunction } from 'i18next';
-
+import type { Translate } from '@/renderer/lib/translateTypes';
 import {
   isMdnsConnectHost,
   parseConnectHostPort,
@@ -14,6 +13,7 @@ import {
   isReticulumSidecarResolveErrorMessage,
 } from './bleConnectErrors';
 import { isDeviceChooserCancel } from './deviceChooserCancel';
+import { asAppTranslationKey } from './i18nKeys';
 import { isMeshcoreI18nKey } from './meshcore/meshcoreMessageI18n';
 import {
   bleOwnerI18nKey,
@@ -67,7 +67,8 @@ export interface HumanizeSerialErrorOptions {
   inAppHolders?: readonly MeshProtocol[];
 }
 
-function inAppSerialHoldHint(holders: readonly MeshProtocol[], t: TFunction): string {
+/** Localized “X still has a USB serial connection…” for connect errors and Connecting banners. */
+export function inAppSerialHoldHint(holders: readonly MeshProtocol[], t: Translate): string {
   const names = holders
     .map((p) => t(`connectionPanel.bleOwner.${p}`))
     .filter((name) => typeof name === 'string' && name.length > 0);
@@ -77,11 +78,19 @@ function inAppSerialHoldHint(holders: readonly MeshProtocol[], t: TFunction): st
 
 export function humanizeSerialError(
   err: unknown,
-  t: TFunction,
+  t: Translate,
   options?: HumanizeSerialErrorOptions,
 ): string {
   if (isDeviceChooserCancel(err)) return '';
   const msg = err instanceof Error ? err.message : String(err);
+  if (msg === 'meshcore.errors.serialNoAnswer') {
+    // MeshCore-specific: companion firmware ships as separate Bluetooth and USB builds.
+    return t('connectionPanel.humanize.prefixedHint', {
+      message: t(msg),
+      hint: t('connectionPanel.humanize.serial.meshcoreUsbFirmwareHint'),
+    });
+  }
+  if (isMeshcoreI18nKey(msg)) return t(asAppTranslationKey(msg));
   const platform = runtimePlatform();
   const inAppHolders = options?.inAppHolders ?? [];
   if (/access denied|permission|not allowed/i.test(msg)) {
@@ -149,13 +158,14 @@ export function humanizeSerialError(
   return msg;
 }
 
-export function humanizeHttpError(address: string, err: unknown, t: TFunction): string {
+export function humanizeHttpError(address: string, err: unknown, t: Translate): string {
   // Same contract as humanizeBleError: intentional MeshCore setup supersede/cancel is not a
   // user-facing HTTP/TCP failure — do not attach Bonjour/LAN network hints.
   if (isMeshcoreSetupAbortError(err)) {
     return '';
   }
   const msg = err instanceof Error ? err.message : String(err);
+  if (isMeshcoreI18nKey(msg)) return t(asAppTranslationKey(msg));
   // Bonjour / "try the IP" copy only for real mDNS hosts. Do not switch to isLocalConnectHost —
   // #610 did and showed meshtastic.local Bonjour advice for MeshCore TCP private IPs.
   const isMdns = isMeshtasticLocalAddress(address);
@@ -190,7 +200,7 @@ export function humanizeHttpError(address: string, err: unknown, t: TFunction): 
   return msg;
 }
 
-export function humanizeBleError(err: unknown, t: TFunction): string {
+export function humanizeBleError(err: unknown, t: Translate): string {
   if (isMeshcoreSetupAbortError(err)) {
     return '';
   }
@@ -209,7 +219,7 @@ export function humanizeBleError(err: unknown, t: TFunction): string {
             }
           })();
   if (isMeshcoreI18nKey(msg)) {
-    return t(msg);
+    return t(asAppTranslationKey(msg));
   }
   const platform = runtimePlatform();
   const isWindows = platform === 'win32';
@@ -242,7 +252,7 @@ export function humanizeBleError(err: unknown, t: TFunction): string {
     const ownerMatch = /already in use by (\S+)/i.exec(msg);
     const rawOwner = ownerMatch?.[1] ?? '';
     const ownerKey = rawOwner ? bleOwnerI18nKey(rawOwner as BlePeripheralOwner) : null;
-    const ownerLabel = ownerKey ? t(ownerKey) : t('common.unknown');
+    const ownerLabel = ownerKey ? t(asAppTranslationKey(ownerKey)) : t('common.unknown');
     return t('connectionPanel.humanize.ble.sameDeviceConflict', { owner: ownerLabel });
   }
   if (msg.includes('Bluetooth adapter not found') || msg.includes('adapter is not available')) {
@@ -335,7 +345,7 @@ export function humanizeBleError(err: unknown, t: TFunction): string {
   return msg;
 }
 
-export function humanizeReticulumSidecarError(err: unknown, t: TFunction): string {
+export function humanizeReticulumSidecarError(err: unknown, t: Translate): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('RETICULUM_CARGO_MISSING') || /cargo.*not found/i.test(msg)) {
     return t('connectionPanel.reticulumSidecarCargoMissing');

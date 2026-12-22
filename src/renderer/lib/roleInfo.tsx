@@ -18,7 +18,9 @@ import { useTranslation } from 'react-i18next';
 
 import { useIconTrigger } from '@/renderer/lib/icons/iconMotionContext';
 
-interface RoleInfo {
+import { asAppTranslationKey } from './i18nKeys';
+
+export interface RoleInfo {
   labelKey: string;
   labelParams?: Record<string, string | number>;
   colorClass: string;
@@ -72,7 +74,7 @@ export function getRoleInfo(role: number | undefined): RoleInfo {
   };
 }
 
-export function RoleIcon({ role }: { role: number | undefined }) {
+function RoleIcon({ role }: { role: number | undefined }) {
   const trigger = useIconTrigger();
   const p = { 'aria-hidden': true as const, className: 'w-3.5 h-3.5', trigger, size: 14 };
 
@@ -120,14 +122,14 @@ export function RoleDisplay({ role }: { role: number | undefined }) {
         className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium ${info.badgeClass}`}
       >
         <RoleIcon role={role} />
-        {t(info.labelKey, info.labelParams ?? undefined)}
+        {t(asAppTranslationKey(info.labelKey), info.labelParams ?? {})}
       </span>
     );
   }
   return (
     <span className={`inline-flex items-center gap-1 text-xs ${info.colorClass}`}>
       <RoleIcon role={role} />
-      {t(info.labelKey, info.labelParams ?? undefined)}
+      {t(asAppTranslationKey(info.labelKey), info.labelParams ?? {})}
     </span>
   );
 }

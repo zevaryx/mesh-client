@@ -93,7 +93,7 @@ export async function openSerialDevice(
     stream = new tty.ReadStream(fd);
   } catch (err) {
     fs.close(fd, (closeErr) => {
-      if (closeErr) console.warn('mcL1527 [serial] close after failed open:', closeErr.code);
+      if (closeErr) console.warn('mcL9020 [serial] close after failed open:', closeErr.code);
     });
     throw err;
   }
@@ -113,7 +113,7 @@ export async function openSerialDevice(
     if (!ownsFd) return;
     void writes.then(() => {
       fs.close(fd, (err) => {
-        if (err) console.warn('mcL1528 [serial] closing the device failed:', err.code);
+        if (err) console.warn('mcL9021 [serial] closing the device failed:', err.code);
       });
     });
   };

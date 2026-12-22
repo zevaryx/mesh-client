@@ -6,7 +6,9 @@ import {
   getCapabilityUnavailableReason,
 } from '@/renderer/lib/radio/capabilityUnavailable';
 
-interface Props {
+import { asAppTranslationKey } from '../lib/i18nKeys';
+
+export interface Props {
   feature: CapabilityFeatureId;
   capabilities?: ProtocolCapabilities;
   /** Handler for the action is not wired even if the capability flag is on. */
@@ -38,7 +40,7 @@ export default function CapabilityUnavailableHint({
       data-capability-unavailable={feature}
       className={className ?? 'text-ink-300 text-xs'}
     >
-      {t(reason.reasonKey)}
+      {t(asAppTranslationKey(reason.reasonKey))}
     </p>
   );
 }

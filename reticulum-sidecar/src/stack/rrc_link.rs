@@ -13,7 +13,7 @@ use rns_runtime::destination_resolver::DestinationResolveOptions;
 use rns_runtime::link_session::LinkSessionResourceOffer;
 use rns_runtime::link_session::{
     LinkSession, LinkSessionCloseReason, LinkSessionConfig, LinkSessionError, LinkSessionEvent,
-    discover_destination,
+    PacketAdmission, discover_destination,
 };
 use rns_transport::messages::{
     PathTableRpcEntry, TransportMessage, TransportQuery, TransportQueryResponse,
@@ -30,7 +30,7 @@ use super::path_failover::{
 const PATH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Match rrc-web / rrcd default max_resource_bytes (256 KiB).
-const MAX_RRC_RESOURCE_BYTES: usize = 262_144;
+pub(crate) const MAX_RRC_RESOURCE_BYTES: usize = 262_144;
 /// Match rrcd default max_pending and session `pending_resources` queue cap.
 pub(crate) const MAX_CONCURRENT_RRC_RESOURCES: usize = 8;
 
@@ -155,6 +155,25 @@ pub fn rrc_link_proof_timeout_log_fields(
     format!("hub={dest_hex} iface={iface} hops={hops:?} via={via} path_refresh={path_refresh:?}")
 }
 
+fn build_rrc_link_session_config(
+    dest_hash: [u8; 16],
+    pubkey: [u8; 64],
+    hops: u8,
+) -> LinkSessionConfig {
+    LinkSessionConfig {
+        destination_hash: dest_hash,
+        remote_public_key: pubkey,
+        hops,
+        establishment_timeout: HANDSHAKE_TIMEOUT,
+        client_label: "rrc.link".into(),
+        identify: true,
+        track_phy_stats: false,
+        proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
+        resource_dir: None,
+        inbound_reassembly_limit: Some(MAX_RRC_RESOURCE_BYTES),
+    }
+}
+
 pub async fn open_rrc_link_with_path_refresh(
     transport_tx: mpsc::Sender<TransportMessage>,
     identity: Identity,
@@ -169,20 +188,34 @@ pub async fn open_rrc_link_with_path_refresh(
         .map_err(map_link_session_error)?;
     let pubkey = entry.public_key.ok_or(RrcLinkError::PubkeyNotDiscovered)?;
     let link_hops = rrc_reconnect_hops(hops, Some(&route));
+    open_rrc_link_with_pubkey(transport_tx, identity, dest_hash, pubkey, link_hops, route).await
+}
 
-    let config = LinkSessionConfig {
-        destination_hash: dest_hash,
-        remote_public_key: pubkey,
-        hops: link_hops,
-        establishment_timeout: HANDSHAKE_TIMEOUT,
-        client_label: "rrc.link".into(),
-        identify: true,
-        track_phy_stats: false,
-        proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
-        resource_dir: None,
-        // None = no inbound reassembly cap (rns-protocol is not a direct crate dep).
-        inbound_reassembly_limit: None,
+/// Open a local hosted hub Link using its known identity public key, skipping
+/// path-table discovery. Used when Mesh Client connects to its own RRC hub.
+pub async fn open_local_rrc_link(
+    transport_tx: mpsc::Sender<TransportMessage>,
+    identity: Identity,
+    dest_hash: [u8; 16],
+    pubkey: [u8; 64],
+) -> Result<(RrcLinkHandle, RrcResolvedRoute), RrcLinkError> {
+    let route = RrcResolvedRoute {
+        hops: 1,
+        iface: None,
+        via: None,
     };
+    open_rrc_link_with_pubkey(transport_tx, identity, dest_hash, pubkey, 1, route).await
+}
+
+async fn open_rrc_link_with_pubkey(
+    transport_tx: mpsc::Sender<TransportMessage>,
+    identity: Identity,
+    dest_hash: [u8; 16],
+    pubkey: [u8; 64],
+    link_hops: u8,
+    route: RrcResolvedRoute,
+) -> Result<(RrcLinkHandle, RrcResolvedRoute), RrcLinkError> {
+    let config = build_rrc_link_session_config(dest_hash, pubkey, link_hops);
 
     let session = LinkSession::connect(transport_tx, identity, config)
         .await
@@ -207,7 +240,15 @@ pub async fn open_rrc_link_with_path_refresh(
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(RrcLinkCommand::Send(plaintext, reply)) => {
-                            let result = match handle.send_packet(plaintext).await {
+                            // RRC payloads are application-framed and their delivery is not
+                            // tracked by a Reticulum receipt; skip the pending-proof table
+                            // (rsReticulum 1.5.2 `send_packet_without_receipt`) and report a
+                            // full-queue drop instead of silently keeping the Link.
+                            let result = match handle.send_packet_without_receipt(plaintext).await
+                            {
+                                Ok(PacketAdmission::Dropped) => {
+                                    Err(RrcLinkError::SendNotAccepted("queue full"))
+                                }
                                 Ok(_) => Ok(()),
                                 Err(e) => Err(map_link_session_error(e)),
                             };
@@ -293,6 +334,16 @@ pub async fn open_rrc_link_with_path_refresh(
                                 let _permit = permit;
                                 match inbound.concluded().await {
                                     Ok(received) => {
+                                        if received.data.is_empty()
+                                            || received.data.len() > MAX_RRC_RESOURCE_BYTES
+                                        {
+                                            warn!(
+                                                bytes = received.data.len(),
+                                                limit = MAX_RRC_RESOURCE_BYTES,
+                                                "rrc inbound resource exceeded size limit; dropping"
+                                            );
+                                            return;
+                                        }
                                         let _ = tx
                                             .send(RrcLinkEvent::ResourcePayload {
                                                 data: received.data,
@@ -1463,5 +1514,11 @@ mod tests {
             path_failover::MAX_VIA_FAILOVERS
         ));
         assert!(!should_apply_rrc_path_failover(&empty, 0));
+    }
+
+    #[test]
+    fn rrc_link_session_config_enforces_inbound_reassembly_limit() {
+        let cfg = build_rrc_link_session_config([0x11; 16], [0x22; 64], 2);
+        assert_eq!(cfg.inbound_reassembly_limit, Some(MAX_RRC_RESOURCE_BYTES));
     }
 }

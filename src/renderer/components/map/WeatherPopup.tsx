@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Popup, useMapEvents } from 'react-leaflet';
+import { Area, CartesianGrid, ComposedChart, Line, Tooltip, XAxis, YAxis } from 'recharts';
 
+import { ChartFrame } from '@/renderer/components/charts/ChartFrame';
+import { hourlyForecastSeries, useChartTheme } from '@/renderer/lib/charts';
 import { errLikeToLogString } from '@/renderer/lib/errLikeToLogString';
-import { formatDisplayDateTime } from '@/renderer/lib/formatDisplayTime';
+import { formatDisplayDateTime, formatDisplayTime } from '@/renderer/lib/formatDisplayTime';
 import { isMapChromeClick } from '@/renderer/lib/map/isMapChromeClick';
+import type { Translate } from '@/renderer/lib/translateTypes';
+import {
+  useDisplayUnitsStore,
+  weatherTempUnitFromStore,
+} from '@/renderer/stores/displayUnitsStore';
 import { useInternetWeatherStore } from '@/renderer/stores/internetWeatherStore';
 import { useMapToolStore } from '@/renderer/stores/mapToolStore';
-import {
-  useTemperatureUnitStore,
-  weatherTempUnitFromStore,
-} from '@/renderer/stores/temperatureUnitStore';
 import { useTimeFormatStore } from '@/renderer/stores/timeFormatStore';
 import { type WeatherPointForecast, WMO_WEATHER_CODES } from '@/shared/weather/types';
 import {
@@ -21,6 +25,8 @@ import {
   tempUnitLabel,
 } from '@/shared/weather/units';
 
+import { asAppTranslationKey } from '../../lib/i18nKeys';
+
 type LoadState =
   | { status: 'idle' }
   | { status: 'loading'; lat: number; lon: number }
@@ -30,12 +36,13 @@ type LoadState =
 export function WeatherPopup(): React.JSX.Element | null {
   const { t } = useTranslation();
   const enabled = useInternetWeatherStore((s) => s.enabled);
-  const useFahrenheit = useTemperatureUnitStore((s) => s.useFahrenheit);
-  const tempUnit = weatherTempUnitFromStore(useFahrenheit);
-  const windUnit = useInternetWeatherStore((s) => s.windUnit);
-  const precipUnit = useInternetWeatherStore((s) => s.precipUnit);
+  const temperature = useDisplayUnitsStore((s) => s.units.temperature);
+  const tempUnit = weatherTempUnitFromStore(temperature);
+  const windUnit = useDisplayUnitsStore((s) => s.units.wind);
+  const precipUnit = useDisplayUnitsStore((s) => s.units.precip);
   const measureActive = useMapToolStore((s) => s.measureActive);
   const profileActive = useMapToolStore((s) => s.profileActive);
+  const sitePlannerActive = useMapToolStore((s) => s.sitePlannerActive);
   const use24h = useTimeFormatStore((s) => s.use24HourTime);
   const [state, setState] = useState<LoadState>({ status: 'idle' });
   const draggedRef = useRef(false);
@@ -79,7 +86,8 @@ export function WeatherPopup(): React.JSX.Element | null {
       }, 0);
     },
     click: (e) => {
-      if (!enabled || measureActive || profileActive || draggedRef.current) return;
+      if (!enabled || measureActive || profileActive || sitePlannerActive || draggedRef.current)
+        return;
       if (isMapChromeClick(e.originalEvent)) return;
       const { lat, lng: lon } = e.latlng;
       requestForecast(lat, lon);
@@ -162,8 +170,18 @@ function ForecastBody({
   windUnit: 'kmh' | 'mph' | 'ms' | 'kn';
   precipUnit: 'mm' | 'in';
   use24h: boolean;
-  t: (key: string, opts?: Record<string, unknown>) => string;
+  t: Translate;
 }): React.JSX.Element {
+  const { theme, tooltip, tick } = useChartTheme();
+  const hourlyRows = useMemo(
+    () =>
+      hourlyForecastSeries(forecast.hourly, tempUnit, precipUnit).map((point) => ({
+        ...point,
+        label: formatDisplayTime(point.timeMs, { use24Hour: use24h }),
+      })),
+    [forecast.hourly, precipUnit, tempUnit, use24h],
+  );
+  const showHourlyChart = hourlyRows.some((row) => row.temp != null || row.precip != null);
   const c = forecast.current;
   const codeKey =
     c?.weatherCode != null ? (WMO_WEATHER_CODES[c.weatherCode] ?? 'unknown') : 'unknown';
@@ -184,7 +202,7 @@ function ForecastBody({
         <span className="text-title font-semibold">
           {temp != null ? `${roundDisplay(temp, 0)}${tempUnitLabel(tempUnit)}` : '—'}
         </span>
-        <span>{t(`internetWeather.conditions.${codeKey}`)}</span>
+        <span>{t(asAppTranslationKey(`internetWeather.conditions.${codeKey}`))}</span>
       </div>
       {feels != null ? (
         <div className="text-ink-300">
@@ -252,6 +270,60 @@ function ForecastBody({
             ? `${roundDisplay(Math.min(...temps), 0)}–${roundDisplay(Math.max(...temps), 0)}${tempUnitLabel(tempUnit)}, ${maxPrecipProb}%`
             : '—'}
         </div>
+        {showHourlyChart ? (
+          <ChartFrame
+            ariaLabel={t('charts.weatherHourlyAria')}
+            title={t('charts.weatherHourlyTitle')}
+            size="compact"
+            className="mt-1"
+          >
+            <ComposedChart data={hourlyRows} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke={theme.border} />
+              <XAxis dataKey="label" tick={tick} minTickGap={28} interval="preserveStartEnd" />
+              <YAxis yAxisId="temp" tick={tick} width={32} />
+              <YAxis yAxisId="precip" orientation="right" tick={tick} width={28} />
+              <Tooltip
+                {...tooltip}
+                formatter={(value, _name, item) => {
+                  const key =
+                    item && typeof item === 'object' && 'dataKey' in item ? item.dataKey : '';
+                  const n = typeof value === 'number' ? value : Number(value);
+                  if (key === 'temp') {
+                    return [
+                      `${roundDisplay(n, 0)}${tempUnitLabel(tempUnit)}`,
+                      t('charts.temperature'),
+                    ];
+                  }
+                  return [
+                    `${roundDisplay(n, precipUnit === 'in' ? 2 : 1)} ${t(
+                      precipUnit === 'in' ? 'internetWeather.unitIn' : 'internetWeather.unitMm',
+                    )}`,
+                    t('charts.precipitation'),
+                  ];
+                }}
+              />
+              <Area
+                yAxisId="precip"
+                type="monotone"
+                dataKey="precip"
+                name={t('charts.precipitation')}
+                stroke={theme.indigo}
+                fill={theme.indigo}
+                fillOpacity={0.25}
+                connectNulls
+              />
+              <Line
+                yAxisId="temp"
+                type="monotone"
+                dataKey="temp"
+                name={t('charts.temperature')}
+                stroke={theme.accent}
+                dot={false}
+                connectNulls
+              />
+            </ComposedChart>
+          </ChartFrame>
+        ) : null}
       </div>
       <div>
         <div className="text-ink-300 mb-1 font-medium">{t('internetWeather.next7d')}</div>
@@ -264,7 +336,7 @@ function ForecastBody({
             return (
               <li key={d.dateIso} className="flex justify-between gap-2">
                 <span>{d.dateIso}</span>
-                <span>{t(`internetWeather.conditions.${dCode}`)}</span>
+                <span>{t(asAppTranslationKey(`internetWeather.conditions.${dCode}`))}</span>
                 <span>
                   {hi != null ? roundDisplay(hi, 0) : '—'} /{' '}
                   {lo != null ? roundDisplay(lo, 0) : '—'}

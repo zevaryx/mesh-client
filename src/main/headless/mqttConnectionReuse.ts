@@ -7,21 +7,21 @@
 import type { MQTTSettings, MQTTStatus } from '../../renderer/lib/types';
 
 export function createMqttConnectionReuse(): (
-  protocol: 'meshtastic' | 'meshcore' | 'meshcom',
+  connection: string,
   settings: MQTTSettings,
   status: MQTTStatus,
 ) => boolean {
   const lastKey = new Map<string, string>();
-  return (protocol, settings, status) => {
+  return (connection, settings, status) => {
     const key = JSON.stringify(settings);
     const live = status === 'connected' || status === 'connecting';
-    if (live && lastKey.get(protocol) === key) {
+    if (live && lastKey.get(connection) === key) {
       console.debug(
-        `[headless] mqtt:connect (${protocol}): same settings, keeping the live connection`,
+        `[headless] mqtt:connect (${connection}): same settings, keeping the live connection`,
       );
       return true;
     }
-    lastKey.set(protocol, key);
+    lastKey.set(connection, key);
     return false;
   };
 }

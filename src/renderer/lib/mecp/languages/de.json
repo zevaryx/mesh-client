@@ -1,4 +1,28 @@
 {
+  "language": "de",
+  "language_name": "Deutsch",
+  "language_name_en": "German",
+  "language_name_latin": "Deutsch",
+  "flag_emoji": "🇩🇪",
+  "text_direction": "ltr",
+  "severities": {
+    "0": {
+      "local": "MAYDAY",
+      "label": "MAYDAY / Lebensbedrohlich"
+    },
+    "1": {
+      "local": "DRINGEND",
+      "label": "DRINGEND / Zeitkritisch"
+    },
+    "2": {
+      "local": "SICHERHEIT",
+      "label": "SICHERHEIT / Wichtig"
+    },
+    "3": {
+      "local": "ROUTINE",
+      "label": "ROUTINE / Normal"
+    }
+  },
   "categories": {
     "M": {
       "name": "Medizin",
@@ -66,6 +90,10 @@
     "M14": "Personen lebend gefunden",
     "M15": "Gebiet durchsucht, keine Opfer",
     "M16": "Medizinischer Versorgungsabwurf benötigt",
+    "M17": "Hitzschlag",
+    "M18": "Schlaganfall",
+    "M19": "Kopfverletzung",
+    "M20": "Medizinische Evakuierung benötigt",
     "T01": "Straße blockiert",
     "T02": "Brücke zerstört",
     "T03": "Gebäude eingestürzt",
@@ -83,18 +111,24 @@
     "T15": "Chemieunfall / Gefahrgut",
     "T16": "Verkehrsunfall",
     "T17": "Fahrzeugbrand",
+    "T18": "Bahnstreckenschaden / Entgleisung",
+    "T19": "Damm beschädigt / eingestürzt",
+    "T20": "Stromleitung / Mast umgestürzt",
     "W01": "Sturm im Anmarsch",
     "W02": "Sicht null",
     "W03": "Extreme Kälte",
     "W04": "Extreme Hitze",
     "W05": "Luftqualität gefährlich",
     "W06": "Tsunami- / Sturmflutwarnung",
+    "W07": "Tornado",
+    "W08": "Tropischer Wirbelsturm / Hurrikan",
     "S01": "Brauche Wasser",
     "S02": "Brauche Nahrung",
     "S03": "Brauche Medikamente",
     "S04": "Brauche Batterie / Strom",
     "S05": "Brauche Treibstoff",
     "S06": "Brauche Werkzeug / Ausrüstung",
+    "S07": "Brauche Unterkunft / Platz für [N] Pers.",
     "P01": "Gestrandet / festsitzend",
     "P02": "Evakuierung Richtung",
     "P03": "Vor Ort verschanzt",
@@ -121,6 +155,7 @@
     "D02": "Dies ist ein Test",
     "D03": "Ende der Übung",
     "D04": "Vorherige ignorieren — irrtümlich gesendet",
+    "D05": "Ende des Tests",
     "L01": "Bier / Getränke",
     "L02": "Kaffee",
     "L03": "Essen fertig",
@@ -159,5 +194,9 @@
     "B01": "Automatisches Notsignal aktiv — Absender möglicherweise nicht ansprechbar",
     "B02": "Leuchtfeuer bestätigt — Senderate reduzieren",
     "B03": "Leuchtfeuer abbrechen — mir geht es gut"
-  }
+  },
+  "ui": {
+    "unknown_code": "Unbekannter Code"
+  },
+  "deprecations": {}
 }

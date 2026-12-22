@@ -14,6 +14,7 @@ import {
   parseReticulumIconAppearanceFromPayload,
   type ReticulumIconAppearanceWire,
 } from '@/renderer/lib/reticulum/reticulumIconAppearance';
+import { queueReticulumInboundAck } from '@/renderer/lib/reticulum/reticulumInboundAck';
 import {
   mergeReticulumIngestRecord,
   type ReticulumIngestMergeContext,
@@ -22,12 +23,11 @@ import {
   normalizeReticulumMessageHash,
   reticulumMessageHashesEqual,
 } from '@/renderer/lib/reticulum/reticulumMessageHash';
-import { reticulumDbRowToMessageRecord } from '@/renderer/lib/storeRecordAdapters';
 import { relayDirectMessageToTak } from '@/renderer/lib/tak/takDirectMessages';
 import type { IdentityId } from '@/renderer/lib/types';
-import { useBlockStore } from '@/renderer/stores/blockStore';
+import { isCorrelatedReticulumContactBlocked } from '@/renderer/stores/mecpBlockStore';
 import type { MessageRecord, MessageStatus } from '@/renderer/stores/messageStore';
-import { addMessage, upsertMessage, useMessageStore } from '@/renderer/stores/messageStore';
+import { upsertMessage, useMessageStore } from '@/renderer/stores/messageStore';
 import { upsertNodeRecordsForIdentity, useNodeStore } from '@/renderer/stores/nodeStore';
 import {
   reticulumContactToNodeRecordPreservingLabel,
@@ -40,6 +40,10 @@ import {
   reticulumRealDisplayName,
   sanitizeReticulumDisplayName,
 } from '@/shared/reticulumDisplayName';
+import {
+  RETICULUM_MESSAGE_ID_MAX_CHARS,
+  RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS,
+} from '@/shared/reticulumMessageSaveLimits';
 
 export interface ReticulumLxmfPayload {
   sender_hash?: string;
@@ -211,14 +215,17 @@ function payloadToMessageRecord(
   };
 }
 
+/** LXMF sender hash on the Reticulum contact blocklist (Peer details / Settings). */
+export function isReticulumLxmfSenderBlocked(senderHash: string | null | undefined): boolean {
+  return isCorrelatedReticulumContactBlocked(senderHash);
+}
+
 export function ingestReticulumLxmfPayload(
   identityId: IdentityId,
   p: ReticulumLxmfPayload,
   ctx: ReticulumIngestMergeContext = {},
 ): boolean {
-  if (p.sender_hash && useBlockStore.getState().isBlocked(p.sender_hash, 'reticulum')) {
-    return false;
-  }
+  if (isReticulumLxmfSenderBlocked(p.sender_hash)) return false;
   const record = payloadToMessageRecord(p, identityId);
   if (!record) return false;
   // Either level can miss: no messages yet for the identity, or none with this id.
@@ -240,14 +247,41 @@ export function ingestReticulumLxmfPayload(
   return true;
 }
 
-export async function persistReticulumMessageToDb(
+/** Rows a `db:saveReticulumMessage` call wrote; 0 when the database was closed. */
+function storedRowCount(result: unknown): number {
+  if (result == null || typeof result !== 'object') return 0;
+  const changes = (result as { changes?: unknown }).changes;
+  return typeof changes === 'number' ? changes : 0;
+}
+
+/**
+ * Tell the sidecar the app has handled an inbound message (stored it, or dropped it on purpose),
+ * so `local-prop` mail it holds for the app can leave its local store.
+ */
+function confirmInboundToSidecar(p: ReticulumLxmfPayload): void {
+  if (p.direction === 'inbound' && p.message_hash) queueReticulumInboundAck(p.message_hash);
+}
+
+/**
+ * Whether `db:saveReticulumMessage` can ever store this message. It refuses text or a sender id
+ * past the shared limits outright, so such a save is never worth waiting for.
+ */
+function fitsReticulumMessageTable(p: ReticulumLxmfPayload): boolean {
+  return (
+    (p.text?.length ?? 0) <= RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS &&
+    (p.sender_hash?.length ?? 0) <= RETICULUM_MESSAGE_ID_MAX_CHARS
+  );
+}
+
+/** Save an ingested message; true only when the database wrote its row. */
+async function persistReticulumMessageToDb(
   identityId: IdentityId,
   p: ReticulumLxmfPayload,
   attachmentPath?: string | null,
   replacesMessageHash?: string | null,
   attachmentsJson?: string | null,
-): Promise<void> {
-  if (!p.text || !p.sender_hash) return;
+): Promise<boolean> {
+  if (!p.text || !p.sender_hash) return false;
   const timestamp = p.timestamp ?? Date.now();
   const messageHash =
     p.message_hash ?? computeReticulumMessageHash(p.sender_hash, timestamp, p.text);
@@ -255,7 +289,7 @@ export async function persistReticulumMessageToDb(
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Identity bucket may be absent at runtime.
   const receivedAt = useMessageStore.getState().messages[identityId]?.[messageHash]?.receivedAt;
   try {
-    await window.electronAPI.db.saveReticulumMessage({
+    const result: unknown = await window.electronAPI.db.saveReticulumMessage({
       identity_id: identityId,
       sender_id: p.sender_hash,
       sender_name: p.sender_name ?? p.sender_hash.slice(0, 12),
@@ -273,8 +307,10 @@ export async function persistReticulumMessageToDb(
       ...(attachmentsJson ? { attachments_json: attachmentsJson } : {}),
       ...(p.audio?.mode != null ? { audio_mode: p.audio.mode } : {}),
     });
+    return storedRowCount(result) > 0;
   } catch (e) {
     console.warn('mcL0852 [reticulumIngest] save message ' + errLikeToLogString(e));
+    return false;
   }
 }
 
@@ -364,7 +400,7 @@ export async function persistReticulumContactFromPayload(p: ReticulumLxmfPayload
 }
 
 /** Persist peer avatar from LXMF FIELD_ICON_APPEARANCE (MeshChat wire compat). */
-export async function persistReticulumIconFromPayload(p: ReticulumLxmfPayload): Promise<void> {
+async function persistReticulumIconFromPayload(p: ReticulumLxmfPayload): Promise<void> {
   if (!p.sender_hash || p.direction === 'outbound') return;
   const appearance = parseReticulumIconAppearanceFromPayload(p);
   if (!appearance || isDefaultReticulumProfileIcon(appearance.icon_name, appearance.icon_color)) {
@@ -389,38 +425,42 @@ export function ingestReticulumLxmfPayloadWithSideEffects(
 ): boolean {
   // The sidecar always sends `timestamp`. A payload without one gets a single time here, so the
   // stored row and the saved row share one hash and the store's receipt.
+  // A blocked sender leaves no trace: no peer icon, DB row, or history stamp. The drop is on
+  // purpose, so the sidecar may stop holding the message.
+  if (isReticulumLxmfSenderBlocked(payload.sender_hash)) {
+    confirmInboundToSidecar(payload);
+    return false;
+  }
   const p = payload.timestamp == null ? { ...payload, timestamp: Date.now() } : payload;
   void persistReticulumIconFromPayload(p);
   const ingested = ingestReticulumLxmfPayload(identityId, p, ctx);
-  if (!ingested) return false;
-  void persistReticulumMessageToDb(
-    identityId,
-    p,
-    ctx.attachmentPath,
-    ctx.replacesMessageHash,
-    ctx.attachments?.length ? JSON.stringify(ctx.attachments) : null,
-  );
+  if (!ingested) {
+    // Nothing the app can store (no text or sender); the sidecar need not hold it either.
+    confirmInboundToSidecar(p);
+    return false;
+  }
+  if (fitsReticulumMessageTable(p)) {
+    // Confirmed only once its row is written: a failed save leaves the sidecar's copy for later.
+    void persistReticulumMessageToDb(
+      identityId,
+      p,
+      ctx.attachmentPath,
+      ctx.replacesMessageHash,
+      ctx.attachments?.length ? JSON.stringify(ctx.attachments) : null,
+    ).then((stored) => {
+      if (stored) confirmInboundToSidecar(p);
+    });
+  } else {
+    // No retry can store this row, and waiting for one would keep the sidecar's copy in its store
+    // for good. It is confirmed now and shown for this session only, as before the app waited.
+    console.warn(
+      `mcL1612 [reticulumIngest] message too long to save (text ${String(p.text?.length ?? 0)} of ${String(RETICULUM_MESSAGE_PAYLOAD_MAX_CHARS)}, sender id ${String(p.sender_hash?.length ?? 0)} of ${String(RETICULUM_MESSAGE_ID_MAX_CHARS)}); shown until restart`,
+    );
+    confirmInboundToSidecar(p);
+  }
   // History stamp only — Contacts require explicit Save as contact.
   void persistReticulumHistoryFromPayload(p, identityId);
   return true;
-}
-
-export function ingestReticulumDbRows(
-  identityId: IdentityId,
-  rows: {
-    sender_id: string;
-    sender_name?: string | null;
-    payload: string;
-    timestamp: number;
-    to_hash?: string | null;
-    reply_to_hash?: string | null;
-    message_hash?: string | null;
-    received_via?: string | null;
-  }[],
-): void {
-  for (const row of rows) {
-    addMessage(identityId, reticulumDbRowToMessageRecord(row));
-  }
 }
 
 function mapMessageStatusToDeliveryStatus(status: MessageStatus): string {

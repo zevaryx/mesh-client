@@ -59,7 +59,8 @@ describe('headless electron shim coverage', () => {
           missing.push(`${file}: ${name}`);
           continue;
         }
-        for (const m of source.matchAll(/\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)/g)) {
+        const code = source.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+        for (const m of code.matchAll(/\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)/g)) {
           if (m[1] !== name) continue;
           const member = m[2] ?? '';
           if ((target as Record<string, unknown>)[member] === undefined) {

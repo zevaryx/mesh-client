@@ -7,10 +7,10 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
-import { type TAKServerStatus, type TAKSettings } from '../../shared/tak-types';
+import type { TAKServerStatus, TAKSettings } from '../../shared/tak-types';
 import { sanitizeLogMessage } from '../log-service';
 import type { RendererPushTarget } from '../rendererPushTarget';
-import { type TakServerManager } from '../tak-server-manager';
+import type { TakServerManager } from '../tak-server-manager';
 import { canAutoConnectTakRemote, loadTakRemoteSettings } from './remote-settings';
 
 /** TAK status before the lazy-loaded `TakServerManager` module is imported. */

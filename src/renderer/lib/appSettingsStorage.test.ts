@@ -1,20 +1,25 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   APP_SETTINGS_STORAGE_KEY,
   getAppSettingsRaw,
+  getMeshcoreReachCheckServerUrl,
   getOperationalAlertSettings,
   isReticulumAutoResendOnAnnounceEnabled,
   isRrcUnreadAllRoomMessagesEnabled,
+  isSarnegComposeEnabled,
+  isSarnegIncidentAutoDecode,
   isShareMyLocationEnabled,
   MECP_REPEAT_ALERT_MAX_MINUTES,
   mergeAppSetting,
   mergeAppSettingsPartial,
   migrateLegacyAppSettingsIfNeeded,
   setAppSettingsRaw,
+  setMeshcoreReachCheckServerUrl,
   setReticulumAutoResendOnAnnounceEnabled,
 } from './appSettingsStorage';
 import { canTransmitLocation } from './locationTransmit';
+import { mockConsoleWarn } from './vitestConsoleMock';
 
 const LEGACY_KEY = 'mesh-client:adminSettings';
 
@@ -69,6 +74,28 @@ describe('appSettingsStorage', () => {
   ])('mecpStandingAlertEnabled for %j is %s (off by default)', (stored, expected) => {
     localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(stored));
     expect(getOperationalAlertSettings().mecpStandingAlertEnabled).toBe(expected);
+  });
+
+  it.each([
+    [undefined, false],
+    [{}, false],
+    [{ sarnegComposeEnabled: true }, true],
+    [{ sarnegComposeEnabled: false }, false],
+    [{ sarnegComposeEnabled: 'yes' }, false],
+  ])('sarnegComposeEnabled for %j is %s (off by default)', (stored, expected) => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(stored ?? {}));
+    expect(isSarnegComposeEnabled()).toBe(expected);
+  });
+
+  it.each([
+    [undefined, false],
+    [{}, false],
+    [{ sarnegIncidentAutoDecode: true }, true],
+    [{ sarnegIncidentAutoDecode: false }, false],
+    [{ sarnegIncidentAutoDecode: 'yes' }, false],
+  ])('sarnegIncidentAutoDecode for %j is %s (off by default)', (stored, expected) => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(stored ?? {}));
+    expect(isSarnegIncidentAutoDecode()).toBe(expected);
   });
 
   it('mergeAppSetting migrates legacy then merges', () => {
@@ -171,6 +198,56 @@ describe('appSettingsStorage', () => {
   });
 });
 
+describe('MeshCore reach check server address', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('is blank by default', () => {
+    expect(getMeshcoreReachCheckServerUrl()).toBe('');
+  });
+
+  it('stores and returns the saved origin', () => {
+    expect(setMeshcoreReachCheckServerUrl('https://rangecheck.example.org')).toBe(true);
+    expect(getMeshcoreReachCheckServerUrl()).toBe('https://rangecheck.example.org');
+    expect(JSON.parse(getAppSettingsRaw() ?? '{}')).toMatchObject({
+      meshcoreReachCheckServerUrl: 'https://rangecheck.example.org',
+    });
+  });
+
+  it('clears the address with an empty string', () => {
+    setMeshcoreReachCheckServerUrl('https://rangecheck.example.org');
+    setMeshcoreReachCheckServerUrl('');
+    expect(getMeshcoreReachCheckServerUrl()).toBe('');
+  });
+
+  it('reads a stored value that is not a string as blank', () => {
+    mergeAppSetting('meshcoreReachCheckServerUrl', 42, 'test');
+    expect(getMeshcoreReachCheckServerUrl()).toBe('');
+  });
+
+  it('reports a save that storage refused and keeps the earlier address', () => {
+    setMeshcoreReachCheckServerUrl('https://rangecheck.example.org');
+    const warn = mockConsoleWarn();
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === APP_SETTINGS_STORAGE_KEY) {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
+      originalSetItem(key, value);
+    });
+    try {
+      expect(setMeshcoreReachCheckServerUrl('https://healthcheck.example.net')).toBe(false);
+      expect(setItem).toHaveBeenCalledWith(APP_SETTINGS_STORAGE_KEY, expect.any(String));
+    } finally {
+      setItem.mockRestore();
+      warn.restore();
+    }
+    expect(getMeshcoreReachCheckServerUrl()).toBe('https://rangecheck.example.org');
+    expect(setMeshcoreReachCheckServerUrl('https://healthcheck.example.net')).toBe(true);
+  });
+});
+
 describe('location sharing opt-in defaults and migration', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -201,7 +278,7 @@ describe('fresh location transmission consent', () => {
   beforeEach(() => {
     localStorage.clear();
   });
-  it.each(['meshtastic', 'meshcore', 'reticulum'] as const)(
+  it.each(['meshtastic', 'meshcore', 'reticulum', 'meshcom'] as const)(
     'requires explicit opt-in for %s, retaining it across reads',
     (protocol) => {
       expect(isShareMyLocationEnabled()).toBe(false);

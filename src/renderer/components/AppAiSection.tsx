@@ -29,6 +29,7 @@ import {
 import { AI_CATCH_UP_DOCS_URL } from '@/shared/docsSite';
 import { MS_PER_SECOND } from '@/shared/timeConstants';
 
+import { asAppTranslationKey } from '../lib/i18nKeys';
 import { Button } from './ui/Button';
 import { DocsSiteLink } from './ui/DocsSiteLink';
 import { CHECKBOX_CLASS, INPUT_BOX_CLASS, SELECT_BOX_CLASS } from './ui/formClasses';
@@ -133,13 +134,16 @@ export function AppAiSection() {
     }
   };
   const insecureKey = (() => {
+    if (!baseUrl.trim()) return false;
     try {
       const url = new URL(baseUrl);
+      const savedBase = status?.baseUrl.trim() ?? '';
       const savedKey =
         apiKey === undefined &&
         status?.hasApiKey &&
         engine === status.engine &&
-        url.href.replace(/\/+$/, '') === new URL(status.baseUrl).href.replace(/\/+$/, '');
+        savedBase !== '' &&
+        url.href.replace(/\/+$/, '') === new URL(savedBase).href.replace(/\/+$/, '');
       if (!apiKey && !savedKey) return false;
       const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       return (
@@ -149,9 +153,8 @@ export function AppAiSection() {
         !/^127\.\d+\.\d+\.\d+$/.test(host) &&
         !/^::ffff:7f[0-9a-f]{2}:/i.test(host)
       );
-    } catch (e: unknown) {
-      console.debug('[renderer/components/AppAiSection] catch:', e);
-
+    } catch {
+      // catch-no-log-ok incomplete AI endpoint drafts are not insecure-key warnings
       return false;
     }
   })();
@@ -279,7 +282,11 @@ export function AppAiSection() {
                   {status.mlxHelperStatus === 'unavailable' && status.mlxHelperReason && (
                     <div className="space-y-2">
                       <p role="status" className="text-muted text-xs">
-                        {t(`aiSummary.mlxHelperReason.${status.mlxHelperReason}`)}
+                        {t(
+                          asAppTranslationKey(
+                            `aiSummary.mlxHelperReason.${status.mlxHelperReason}`,
+                          ),
+                        )}
                       </p>
                       <Button
                         size="sm"
@@ -295,7 +302,13 @@ export function AppAiSection() {
                               next.mlxHelperStatus === 'unavailable' &&
                               next.mlxHelperReason
                             ) {
-                              setNotice(t(`aiSummary.mlxHelperReason.${next.mlxHelperReason}`));
+                              setNotice(
+                                t(
+                                  asAppTranslationKey(
+                                    `aiSummary.mlxHelperReason.${next.mlxHelperReason}`,
+                                  ),
+                                ),
+                              );
                             } else {
                               setNotice(t('aiSummary.settingsError'));
                             }

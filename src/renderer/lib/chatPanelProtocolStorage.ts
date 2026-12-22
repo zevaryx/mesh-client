@@ -414,44 +414,6 @@ export function saveMutedViews(protocol: MeshProtocol, views: Set<string>): void
   }
 }
 
-const WEATHER_MARKED_SENDERS_MAX = 500;
-
-/** Load sender node ids the user marked as weather posters for this protocol. */
-export function loadWeatherMarkedSenders(protocol: MeshProtocol): Set<number> {
-  try {
-    const raw = localStorage.getItem(`mesh-client:weatherMarkedSenders:${protocol}`);
-    if (!raw) return new Set();
-    const parsed = parseStoredJson<unknown>(raw, 'ChatPanel weatherMarkedSenders');
-    if (Array.isArray(parsed)) {
-      return new Set(
-        parsed.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0),
-      );
-    }
-  } catch (e) {
-    console.debug(
-      '[chatPanelProtocolStorage] loadWeatherMarkedSenders failed ' + errLikeToLogString(e),
-    );
-  }
-  return new Set();
-}
-
-/** Persist weather-marked sender ids for this protocol (newest kept when over the cap). */
-export function saveWeatherMarkedSenders(
-  protocol: MeshProtocol,
-  senders: ReadonlySet<number>,
-): void {
-  try {
-    localStorage.setItem(
-      `mesh-client:weatherMarkedSenders:${protocol}`,
-      JSON.stringify([...senders].slice(-WEATHER_MARKED_SENDERS_MAX)),
-    );
-  } catch (e) {
-    console.debug(
-      '[chatPanelProtocolStorage] saveWeatherMarkedSenders failed ' + errLikeToLogString(e),
-    );
-  }
-}
-
 const mutedViewsSubscribers = new Set<(protocol: MeshProtocol) => void>();
 
 export function notifyMutedViewsChanged(protocol: MeshProtocol): void {
@@ -651,6 +613,7 @@ export function subscribePersistedLastRead(listener: (protocol: MeshProtocol) =>
 
 const MESHCORE_LAST_READ_SANITIZED_KEY = 'mesh-client:lastReadSanitized:meshcore';
 const RETICULUM_LAST_READ_SANITIZED_KEY = 'mesh-client:lastReadSanitized:reticulum';
+const MESHCOM_LAST_READ_SANITIZED_KEY = 'mesh-client:lastReadSanitized:meshcom';
 
 export function roomsLastReadStorageKey(): string {
   return 'mesh-client:roomsLastRead:meshcore';
@@ -762,6 +725,24 @@ export function getSanitizedMeshcoreChatLastRead(
   return sanitizeMeshcoreChatLastRead(loadPersistedLastReadInitial('meshcore'), messages);
 }
 
+/** Clamp MeshCom chat last-read watermarks that exceed message times or client clock. */
+export function sanitizeMeshcomChatLastRead(
+  persisted: Readonly<Record<string, number>>,
+  messages: readonly ChatLastReadSanitizeMessage[],
+  ownNodeIds: ReadonlySet<number> = new Set(),
+): Record<string, number> {
+  const maxByKey = maxMessageTimestampByViewKey(messages, 'meshcom', ownNodeIds);
+  return sanitizeViewKeyLastRead(persisted, maxByKey);
+}
+
+/** Ongoing sanitize for MeshCom chat lastRead (sidebar/tray badges). */
+export function getSanitizedMeshcomChatLastRead(
+  messages: readonly ChatLastReadSanitizeMessage[],
+  ownNodeIds: ReadonlySet<number>,
+): Record<string, number> {
+  return sanitizeMeshcomChatLastRead(loadPersistedLastReadInitial('meshcom'), messages, ownNodeIds);
+}
+
 /** Clamp Reticulum LXMF chat last-read watermarks that exceed message times or client clock. */
 export function sanitizeReticulumChatLastRead(
   persisted: Readonly<Record<string, number>>,
@@ -805,6 +786,34 @@ export function ensureMeshcoreChatLastReadSanitized(
   } catch (e) {
     console.debug(
       '[chatPanelProtocolStorage] set meshcore lastRead sanitized flag failed ' +
+        errLikeToLogString(e),
+    );
+  }
+  return sanitized;
+}
+
+/** Persist MeshCom chat lastRead when sanitize adjusts watermarks (e.g. after upgrade). */
+export function ensureMeshcomChatLastReadSanitized(
+  messages: readonly ChatLastReadSanitizeMessage[],
+  ownNodeIds: ReadonlySet<number>,
+): Record<string, number> {
+  const loaded = loadPersistedLastReadInitial('meshcom');
+  const sanitized = sanitizeMeshcomChatLastRead(loaded, messages, ownNodeIds);
+  if (sanitized !== loaded) {
+    try {
+      savePersistedLastRead('meshcom', sanitized);
+    } catch (e) {
+      console.debug(
+        '[chatPanelProtocolStorage] persist sanitized meshcom lastRead failed ' +
+          errLikeToLogString(e),
+      );
+    }
+  }
+  try {
+    localStorage.setItem(MESHCOM_LAST_READ_SANITIZED_KEY, '1');
+  } catch (e) {
+    console.debug(
+      '[chatPanelProtocolStorage] set meshcom lastRead sanitized flag failed ' +
         errLikeToLogString(e),
     );
   }
@@ -963,6 +972,39 @@ export function removePersistedLastReadForChannel(protocol: MeshProtocol, channe
     console.debug(
       '[chatPanelProtocolStorage] removePersistedLastReadForChannel failed ' +
         errLikeToLogString(e),
+    );
+  }
+}
+
+/** Remove persisted last-read watermarks for one cleared DM conversation. */
+export function removePersistedLastReadForDm(
+  protocol: MeshProtocol,
+  peerNodeIds: readonly number[],
+): void {
+  const dropKeys = new Set<string>();
+  for (const id of peerNodeIds) {
+    if (Number.isInteger(id) && id > 0) {
+      dropKeys.add(`dm:${id >>> 0}`);
+    }
+  }
+  if (dropKeys.size === 0) return;
+  const loaded = loadPersistedLastReadInitial(protocol);
+  let changed = false;
+  const next: Record<string, number> = {};
+  for (const [key, value] of Object.entries(loaded)) {
+    if (dropKeys.has(key)) {
+      changed = true;
+      continue;
+    }
+    next[key] = value;
+  }
+  if (!changed) return;
+  try {
+    savePersistedLastRead(protocol, next);
+    notifyPersistedLastReadChanged(protocol);
+  } catch (e) {
+    console.debug(
+      '[chatPanelProtocolStorage] removePersistedLastReadForDm failed ' + errLikeToLogString(e),
     );
   }
 }

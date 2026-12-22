@@ -1,11 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { TAKRemoteStatus } from '@/shared/tak-types';
 
 import {
+  buildDeviceAttentionByProtocol,
   CONNECTION_HEADER_PULSE_RED_DOT,
   CONNECTION_HEADER_PULSE_RED_ICON,
   CONNECTION_HEADER_PULSE_RED_TEXT,
+  connectionSurfaceNeedsAttention,
   deviceHeaderVariant,
   headerDotClass,
   headerIconClass,
@@ -18,6 +20,12 @@ import {
   reconnectBannerMaxAttempts,
   takHeaderVariant,
 } from './connectionHeaderStatus';
+import {
+  acknowledgeDeviceAttention,
+  anyDeviceAttentionVisible,
+  resetDeviceAttentionAckForTests,
+  visibleDeviceAttentionByProtocol,
+} from './deviceAttentionAck';
 import {
   RF_MAX_RECONNECT_ATTEMPTS,
   RF_MAX_RECONNECT_ATTEMPTS_BLE,
@@ -64,6 +72,17 @@ describe('connectionHeaderStatus', () => {
 
     it('is false when manually stopped', () => {
       expect(isTakErrorDisconnect(false, false, false)).toBe(false);
+    });
+
+    it('is true for remote TAK error, not bare remote connecting', () => {
+      expect(
+        isTakErrorDisconnect(true, false, false, {
+          state: 'connecting',
+          error: 'relay failed',
+        }),
+      ).toBe(true);
+      expect(isTakErrorDisconnect(true, false, false, { state: 'connecting' })).toBe(false);
+      expect(isTakErrorDisconnect(true, false, false, { state: 'connected' })).toBe(false);
     });
   });
 
@@ -155,6 +174,238 @@ describe('connectionHeaderStatus', () => {
       ['muted', 'off', false],
     ] as const)('maps %s to a %s dot (pulse %s)', (variant, tone, pulse) => {
       expect(headerVariantDot(variant)).toEqual({ tone, pulse });
+    });
+  });
+
+  describe('connectionSurfaceNeedsAttention', () => {
+    it('is false for healthy radio and idle MQTT', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasMqtt: true,
+          mqttStatus: 'connected',
+          mqttConnectionLoss: false,
+        }),
+      ).toBe(false);
+    });
+
+    it('is false for normal connecting (warn)', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'connecting',
+          deviceConnectionLoss: false,
+          hasMqtt: true,
+          mqttStatus: 'connecting',
+          mqttConnectionLoss: false,
+        }),
+      ).toBe(false);
+    });
+
+    it('is true for radio reconnecting / connection loss / stale', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'reconnecting',
+          deviceConnectionLoss: false,
+        }),
+      ).toBe(true);
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'disconnected',
+          deviceConnectionLoss: true,
+        }),
+      ).toBe(true);
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'stale',
+          deviceConnectionLoss: false,
+        }),
+      ).toBe(true);
+    });
+
+    it('is true for MQTT error / loss when MQTT panel is present', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasMqtt: true,
+          mqttStatus: 'error',
+          mqttConnectionLoss: false,
+        }),
+      ).toBe(true);
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasMqtt: true,
+          mqttStatus: 'disconnected',
+          mqttConnectionLoss: true,
+        }),
+      ).toBe(true);
+    });
+
+    it('ignores MQTT errors when the protocol has no MQTT panel', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasMqtt: false,
+          mqttStatus: 'error',
+          mqttConnectionLoss: true,
+        }),
+      ).toBe(false);
+    });
+
+    it('is true for TAK failure when TAK panel is present', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasTak: true,
+          takRunning: false,
+          takServerError: true,
+          takClientLoss: false,
+        }),
+      ).toBe(true);
+    });
+
+    it('is true for remote TAK error, but not bare remote connecting', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasTak: true,
+          takRunning: true,
+          takServerError: false,
+          takClientLoss: false,
+          takRemoteStatus: { state: 'connecting', error: 'relay failed' },
+        }),
+      ).toBe(true);
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          hasTak: true,
+          takRunning: true,
+          takServerError: false,
+          takClientLoss: false,
+          takRemoteStatus: { state: 'connecting' },
+        }),
+      ).toBe(false);
+    });
+
+    it('is true for Reticulum local/remote interface attention', () => {
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          reticulumInterfaceAttention: true,
+        }),
+      ).toBe(true);
+      expect(
+        connectionSurfaceNeedsAttention({
+          deviceStatus: 'configured',
+          deviceConnectionLoss: false,
+          reticulumInterfaceAttention: false,
+        }),
+      ).toBe(false);
+    });
+  });
+
+  describe('buildDeviceAttentionByProtocol', () => {
+    it('marks only enabled protocols that need attention', () => {
+      const map = buildDeviceAttentionByProtocol({
+        enabledProtocols: ['meshtastic', 'meshcom'],
+        entries: [
+          {
+            protocol: 'meshtastic',
+            deviceStatus: 'disconnected',
+            deviceConnectionLoss: true,
+            hasMqtt: false,
+            hasTak: false,
+          },
+          {
+            protocol: 'meshcore',
+            deviceStatus: 'disconnected',
+            deviceConnectionLoss: true,
+            hasMqtt: false,
+            hasTak: false,
+          },
+          {
+            protocol: 'meshcom',
+            deviceStatus: 'configured',
+            deviceConnectionLoss: false,
+            hasMqtt: false,
+            hasTak: false,
+          },
+          {
+            protocol: 'reticulum',
+            deviceStatus: 'configured',
+            deviceConnectionLoss: false,
+            hasMqtt: false,
+            hasTak: false,
+            reticulumInterfaceAttention: true,
+          },
+        ],
+        takRunning: false,
+        takServerError: false,
+        takClientLoss: false,
+      });
+      expect(map.meshtastic).toBe(true);
+      expect(map.meshcom).toBe(false);
+      // Disabled even though entry would need attention.
+      expect(map.meshcore).toBe(false);
+      expect(map.reticulum).toBe(false);
+    });
+
+    describe('Reticulum sidecar problem (issue or shared-instance conflict)', () => {
+      const build = (sidecarProblem: boolean, active: 'meshtastic' | 'meshcom' = 'meshtastic') =>
+        buildDeviceAttentionByProtocol({
+          enabledProtocols: [active, 'reticulum'],
+          entries: [
+            {
+              protocol: active,
+              deviceStatus: 'configured',
+              deviceConnectionLoss: false,
+              hasMqtt: false,
+              hasTak: false,
+            },
+            {
+              protocol: 'reticulum',
+              deviceStatus: 'configured',
+              deviceConnectionLoss: false,
+              hasMqtt: false,
+              hasTak: false,
+              reticulumInterfaceAttention: sidecarProblem,
+            },
+          ],
+          takRunning: false,
+          takServerError: false,
+          takClientLoss: false,
+        });
+
+      beforeEach(() => {
+        resetDeviceAttentionAckForTests();
+      });
+
+      it.each(['meshtastic', 'meshcom'] as const)(
+        'shows on Reticulum while %s is the healthy active protocol',
+        (active) => {
+          const visible = visibleDeviceAttentionByProtocol(build(true, active));
+          expect(visible.reticulum).toBe(true);
+          expect(visible[active]).toBe(false);
+          expect(anyDeviceAttentionVisible(visible)).toBe(true);
+        },
+      );
+
+      it('clears when Device is opened, and re-arms when the problem returns', () => {
+        expect(visibleDeviceAttentionByProtocol(build(true)).reticulum).toBe(true);
+        acknowledgeDeviceAttention('reticulum');
+        expect(visibleDeviceAttentionByProtocol(build(true)).reticulum).toBe(false);
+        // Problem resolves, then returns: a new episode must show again.
+        expect(visibleDeviceAttentionByProtocol(build(false)).reticulum).toBe(false);
+        expect(visibleDeviceAttentionByProtocol(build(true)).reticulum).toBe(true);
+      });
     });
   });
 });

@@ -11,11 +11,13 @@ import {
   resetConnectedMeshcoreBleMacForTests,
   setConnectedMeshcoreBleMac,
 } from '../connectedMeshcoreBleMac';
-import { LORA_BLOCKLIST_SCOPE_ID } from '../loraBlocklist';
+import { LORA_BLOCKLIST_SCOPE_ID, meshcoreChannelNameBlockKey } from '../loraBlocklist';
 import {
   clearMeshtasticConfigIngressGuardsForTests,
   setMeshtasticRemoteConfigTarget,
 } from '../meshtastic/meshtasticConfigIngressGuard';
+import { meshcomProtocol } from '../protocols/MeshComProtocol';
+import { meshcoreProtocol } from '../protocols/MeshCoreProtocol';
 import { meshtasticProtocol } from '../protocols/MeshtasticProtocol';
 import type { DomainEvent } from '../protocols/Protocol';
 import { attachTypedPacketListener } from './attachTypedPacketListener';
@@ -23,6 +25,7 @@ import { packetRouter } from './PacketRouter';
 
 const ID = 'packet-router-test';
 const ID_MT = 'packet-router-meshtastic';
+const ID_MC = 'packet-router-meshcom';
 
 describe('PacketRouter', () => {
   beforeEach(() => {
@@ -194,6 +197,50 @@ describe('PacketRouter', () => {
     expect(useMessageStore.getState().messages[ID].msg1.receivedVia).toBe('both');
   });
 
+  it('honors MeshCom text_message receivedVia network vs rf', () => {
+    addIdentity({
+      id: ID_MC,
+      protocol: meshcomProtocol,
+      signature: 'sig-meshcom-pr',
+      transports: [],
+      createdAt: 1,
+      lastSeenAt: 1,
+    });
+    packetRouter.dispatch(
+      {
+        type: 'text_message',
+        payload: {
+          id: 'cm-gw',
+          from: 1,
+          to: 0xffffffff,
+          payload: 'via gw',
+          channelIndex: 0,
+          timestamp: 1000,
+          receivedVia: 'network',
+        },
+      },
+      ID_MC,
+    );
+    expect(useMessageStore.getState().messages[ID_MC]['cm-gw'].receivedVia).toBe('network');
+
+    packetRouter.dispatch(
+      {
+        type: 'text_message',
+        payload: {
+          id: 'cm-rf',
+          from: 2,
+          to: 0xffffffff,
+          payload: 'via rf',
+          channelIndex: 0,
+          timestamp: 1001,
+          receivedVia: 'rf',
+        },
+      },
+      ID_MC,
+    );
+    expect(useMessageStore.getState().messages[ID_MC]['cm-rf'].receivedVia).toBe('rf');
+  });
+
   it('renames a repeated non-room message after its sender becomes known', () => {
     const textEvent: DomainEvent = {
       type: 'text_message',
@@ -350,6 +397,7 @@ describe('PacketRouter', () => {
       ID_MT,
     );
     expect(window.electronAPI.db.updateMessagePacketId).toHaveBeenCalledWith(
+      ID_MT,
       289800531,
       672866887,
       649425065,
@@ -600,6 +648,76 @@ describe('PacketRouter', () => {
       expect(listener).toHaveBeenCalledTimes(1);
     } finally {
       detach();
+      useBlockStore.setState({ byProtocol: {} });
+    }
+  });
+
+  it('drops a MeshCore channel line from a name-blocked sender (from 0) before the store write', () => {
+    const ID_MC_NAME = 'packet-router-meshcore-name';
+    addIdentity({
+      id: ID_MC_NAME,
+      protocol: meshcoreProtocol,
+      signature: 'sig-mc-name',
+      transports: [],
+      createdAt: 1,
+      lastSeenAt: 1,
+    });
+    const spammerKey = meshcoreChannelNameBlockKey('Spammer') ?? 'missing';
+    useBlockStore.setState({
+      byProtocol: {
+        meshcore: {
+          identityId: LORA_BLOCKLIST_SCOPE_ID,
+          hashes: new Set([spammerKey]),
+          entries: [],
+          loaded: true,
+        },
+      },
+    });
+    try {
+      const text = (id: string, payload: string): DomainEvent => ({
+        type: 'text_message',
+        payload: { id, from: 0, to: 0xffffffff, payload, channelIndex: 0, timestamp: 1 },
+      });
+      packetRouter.dispatch(text('spam', 'Spammer: buy now'), ID_MC_NAME);
+      packetRouter.dispatch(text('fine', 'Friend: hi'), ID_MC_NAME);
+      const stored = useMessageStore.getState().messages[ID_MC_NAME] ?? {};
+      expect(stored.spam).toBeUndefined();
+      expect(stored.fine).toBeDefined();
+    } finally {
+      useBlockStore.setState({ byProtocol: {} });
+    }
+  });
+
+  it('drops a MeshCom text from a blocked callsign node id before the store write', () => {
+    addIdentity({
+      id: ID_MC,
+      protocol: meshcomProtocol,
+      signature: 'sig-mc-blocked',
+      transports: [],
+      createdAt: 1,
+      lastSeenAt: 1,
+    });
+    useBlockStore.setState({
+      byProtocol: {
+        meshcom: {
+          identityId: LORA_BLOCKLIST_SCOPE_ID,
+          hashes: new Set(['77']),
+          entries: [],
+          loaded: true,
+        },
+      },
+    });
+    try {
+      const text = (id: string, from: number): DomainEvent => ({
+        type: 'text_message',
+        payload: { id, from, to: 0xffffffff, payload: 'hello', channelIndex: 0, timestamp: 1 },
+      });
+      packetRouter.dispatch(text('blocked', 77), ID_MC);
+      packetRouter.dispatch(text('allowed', 78), ID_MC);
+      const stored = useMessageStore.getState().messages[ID_MC] ?? {};
+      expect(stored.blocked).toBeUndefined();
+      expect(stored.allowed).toBeDefined();
+    } finally {
       useBlockStore.setState({ byProtocol: {} });
     }
   });
